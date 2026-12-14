@@ -108,13 +108,45 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         }
                     });
 
-                    ui.separator();
-                    midi_pills(ui, midi, controllers, connected, out);
-                    let bt = controllers.and_then(|c| c.bluetooth);
-                    if openrig_core::bluetooth_panel::bluetooth_button(ui, bt, chrome.bluetooth_open) {
-                        chrome.bluetooth_open = !chrome.bluetooth_open;
-                        if chrome.bluetooth_open {
-                            out.push(Intent::BluetoothStart);
+                    // On narrow touch tablets / unfolded foldables (< 1080 pt), keep MIDI/Keys/BT
+                    // inside the ⋯ More sheet (leaving only a compact BT button when space allows)
+                    // so Undo/Redo on the right can never collide with the left cluster.
+                    let tight_touch = layout.touch && layout.size.x < 1080.0;
+                    if !tight_touch {
+                        ui.separator();
+                        midi_pills(ui, midi, controllers, connected, out);
+                    } else {
+                        ui.separator();
+                        let bt = controllers.and_then(|c| c.bluetooth);
+                        let bt_label = bt
+                            .map(|b| {
+                                let n = b
+                                    .state()
+                                    .links
+                                    .iter()
+                                    .filter(|l| l.state == openrig_midi::bluetooth::LinkState::Connected)
+                                    .count();
+                                if n > 0 { format!("BT ({n})") } else { "BT".to_string() }
+                            })
+                            .unwrap_or_else(|| "BT".to_string());
+                        if ui
+                            .selectable_label(chrome.bluetooth_open, RichText::new(bt_label).size(12.0))
+                            .on_hover_text("Bluetooth LE MIDI controllers (full MIDI/Keys settings live in ⋯)")
+                            .clicked()
+                        {
+                            chrome.bluetooth_open = !chrome.bluetooth_open;
+                            if chrome.bluetooth_open {
+                                out.push(Intent::BluetoothStart);
+                            }
+                        }
+                    }
+                    if !tight_touch {
+                        let bt = controllers.and_then(|c| c.bluetooth);
+                        if openrig_core::bluetooth_panel::bluetooth_button(ui, bt, chrome.bluetooth_open) {
+                            chrome.bluetooth_open = !chrome.bluetooth_open;
+                            if chrome.bluetooth_open {
+                                out.push(Intent::BluetoothStart);
+                            }
                         }
                     }
 
@@ -170,7 +202,6 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         // On narrow touch tablets / unfolded foldables (< 1080 pt), keep Stage,
                         // Reconnect, and Panels in the ⋯ More sheet so the top bar never collides
                         // with the MIDI controller section on the left.
-                        let tight_touch = layout.touch && layout.size.x < 1080.0;
                         if !tight_touch
                             && ui
                                 .button("Stage")

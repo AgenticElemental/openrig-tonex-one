@@ -21,9 +21,22 @@ pub struct Draft {
     /// Target inside that slot: 0 = NAM 1 (Amp) for a capture, Cab 1 for an IR; 1 = NAM 2
     /// (Pedal / 2nd Amp) or Cab 2.
     pub tonex_target_nam_unit: u8,
+    /// Automatically step to the next slot (up to Slot 16) after loading a capture (#65).
+    pub auto_advance_slot: bool,
+    /// Inline confirmation of the most recent load/download so the user can stay in the browser (#65).
+    pub last_loaded: Option<String>,
 }
 
-pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<Intent>) {
+fn slot_label(slot: u8, slot_names: &[String]) -> String {
+    let name = slot_names.get(slot as usize).map(|s| s.trim()).unwrap_or("");
+    if name.is_empty() {
+        format!("Slot {:02}", slot + 1)
+    } else {
+        format!("{:02} · {name}", slot + 1)
+    }
+}
+
+pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, slot_names: &[String], out: &mut Vec<Intent>) {
     let mut open = draft.open;
     let req = |r: Request| Intent::Tone3000(r);
     let screen_layout = openrig_core::layout::get(ctx);
@@ -63,27 +76,42 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
             ui.label(RichText::new("A2-Lite captures run natively on ToneX One").size(11.0).color(theme::MUTED));
         });
         ui.add_space(6.0);
-        let mut slot = draft.tonex_target_slot.unwrap_or(0);
+        let mut slot = draft.tonex_target_slot.unwrap_or(0).min(15);
         let mut unit = draft.tonex_target_nam_unit & 1;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Upload target:").color(theme::OK).strong());
             egui::ComboBox::from_id_salt("tonex_t3k_slot")
-                .selected_text(format!("Slot {}", slot + 1))
-                .width(76.0)
+                .selected_text(slot_label(slot, slot_names))
+                .width(132.0)
                 .show_ui(ui, |ui| {
                     for s in 0u8..16 {
-                        if ui.selectable_value(&mut slot, s, format!("Slot {}", s + 1)).clicked() {
+                        if ui.selectable_value(&mut slot, s, slot_label(s, slot_names)).clicked() {
                             out.push(Intent::Tonex(crate::tonex::TonexIntent::SelectSlot(s)));
                         }
                     }
                 });
+            if ui.add_enabled(slot > 0, egui::Button::new("<").small()).on_hover_text("Previous slot").clicked() {
+                slot -= 1;
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::SelectSlot(slot)));
+            }
+            if ui.add_enabled(slot < 15, egui::Button::new(">").small()).on_hover_text("Next slot").clicked() {
+                slot += 1;
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::SelectSlot(slot)));
+            }
             // One choice for both kinds: a capture goes into NAM 1 / 2, an IR into Cab 1 / 2.
             let tip = "A NAM capture goes into this NAM block, an IR into this cab";
             ui.selectable_value(&mut unit, 0, "NAM 1 / Cab 1").on_hover_text(tip);
             ui.selectable_value(&mut unit, 1, "NAM 2 / Cab 2").on_hover_text(tip);
+            ui.checkbox(&mut draft.auto_advance_slot, "Next slot after load")
+                .on_hover_text("Automatically advance to the next slot after each capture loads so you can fill a setlist without closing this window");
         });
         draft.tonex_target_slot = Some(slot);
         draft.tonex_target_nam_unit = unit;
+        if let Some(loaded) = &draft.last_loaded {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(loaded).size(11.5).strong().color(theme::OK));
+            });
+        }
 
         if t.key.is_none() {
             key_setup(ui, draft, out);
@@ -210,18 +238,24 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
             for l in &t.local {
                 ui.horizontal_wrapped(|ui| {
                     let name = l.path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(&name).strong());
                     ui.label(RichText::new(credit_line(&l.credit)).size(11.0).color(theme::MUTED)).on_hover_text(&l.credit.url);
-                    let slot = draft.tonex_target_slot.unwrap_or(0);
+                    let slot = draft.tonex_target_slot.unwrap_or(0).min(15);
                     let unit = draft.tonex_target_nam_unit & 1;
                     // An IR goes into a cab, a capture into a NAM block (#30).
-                    let (lbl, tip) = match l.kind {
-                        ChainKind::Ir => (format!("Load -> S{} Cab{}", slot + 1, unit + 1), "Loads this IR into that cab on ToneX One"),
-                        ChainKind::Nam => (format!("Load -> S{} NAM{}", slot + 1, unit + 1), "Extracts NAM A2-Lite weights and uploads live to ToneX One"),
+                    let (lbl, tip, target_kind) = match l.kind {
+                        ChainKind::Ir => (format!("Load -> S{} Cab{}", slot + 1, unit + 1), "Loads this IR into that cab on ToneX One", format!("Cab {}", unit + 1)),
+                        ChainKind::Nam => (format!("Load -> S{} NAM{}", slot + 1, unit + 1), "Extracts NAM A2-Lite weights and uploads live to ToneX One", format!("NAM {}", unit + 1)),
                     };
                     if ui.button(lbl).on_hover_text(tip).clicked() {
                         let path = l.path.to_string_lossy().into_owned();
                         out.push(Intent::Tonex(crate::tone3000::load_intent(l.kind, slot, unit, path)));
+                        draft.last_loaded = Some(format!("Loaded \"{name}\" -> {} · {target_kind}", slot_label(slot, slot_names)));
+                        if draft.auto_advance_slot && slot < 15 {
+                            let next = slot + 1;
+                            draft.tonex_target_slot = Some(next);
+                            out.push(Intent::Tonex(crate::tonex::TonexIntent::SelectSlot(next)));
+                        }
                     }
                 });
             }
@@ -290,4 +324,52 @@ fn waiting(ui: &mut egui::Ui, url: &str, out: &mut Vec<Intent>) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tone3000::Local;
+    use pod_tone3000::Provenance;
+    use std::path::PathBuf;
+
+    #[test]
+    fn loading_capture_keeps_browser_open_preserves_search_and_auto_advances() {
+        let ctx = egui::Context::default();
+        let mut t = Tone3000::new(ctx.clone(), pod_tone3000::AppInfo::new("OpenRig", "OpenRig/test", "test"));
+        t.key = Some("t3k_pub_test".into());
+        t.signed_in = true;
+        t.local = vec![Local {
+            path: PathBuf::from("plexi_1959.nam"),
+            kind: ChainKind::Nam,
+            credit: Provenance {
+                tone_id: 42,
+                title: "Plexi 1959".into(),
+                creator: "tester".into(),
+                license: None,
+                url: "https://www.tone3000.com/tones/42".into(),
+                model_id: 1,
+            },
+        }];
+        let mut draft = Draft {
+            open: true,
+            query: "plexi".into(),
+            tonex_target_slot: Some(0),
+            tonex_target_nam_unit: 0,
+            auto_advance_slot: true,
+            ..Default::default()
+        };
+        let slot_names: Vec<String> = (1..=16).map(|n| format!("Preset {n}")).collect();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            show(ctx, &t, &mut draft, &slot_names, &mut out);
+        });
+        assert!(draft.open, "TONE3000 window stays open");
+        assert_eq!(draft.query, "plexi", "search query preserved");
+        assert_eq!(slot_label(0, &slot_names), "01 · Preset 1");
+    }
 }

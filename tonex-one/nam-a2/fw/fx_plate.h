@@ -13,9 +13,9 @@
 
 /* 32-bit float counts for the split 24 kHz tank:
  *   fast_mem: 6,892 floats (27,568 bytes <= 30,208 B rev_tank_t in DTCM / OCRAM)
- *   slow_mem: 8,194 floats (32,776 bytes in SDRAM per reverb instance) */
+ *   slow_mem: 8,674 floats (d1..d3 + 20 ms pre-delay in SDRAM per reverb instance) */
 #define PLATE_FAST_SAMPLES 6900u
-#define PLATE_SLOW_SAMPLES 8200u
+#define PLATE_SLOW_SAMPLES 8700u
 
 typedef struct {
     uint16_t off, len, idx; /* place in fast_mem or slow_mem, ring length, write position */
@@ -23,6 +23,7 @@ typedef struct {
 
 typedef struct {
     plate_line_t in_ap[4];               /* input diffusers (fast_mem) */
+    plate_line_t pre_dly;                /* natural pre-delay (slow_mem: 15 ms Studio Plate, 20 ms Cloud) */
     plate_line_t ap1, d1, ap2, d2;       /* left half: ap1/ap2 in fast_mem, d1/d2 in slow_mem */
     plate_line_t ap3, d3, ap4, d4;       /* right half: ap3/ap4/d4 in fast_mem, d3 in slow_mem */
     uint16_t     tap_l[7], tap_r[7];     /* output taps, in 24 kHz samples */

@@ -219,14 +219,26 @@ pub fn set_aside_note(files: &[PathBuf]) -> Option<String> {
     ))
 }
 
-/// Atomically writes `bytes` to `path` via a sibling `.tmp` file + rename.
+/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file + rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("openrig"));
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Sanitizes an arbitrary label into a cross-platform filename stem.
@@ -242,7 +254,7 @@ pub fn safe_file_name(name: &str) -> String {
         .collect()
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crypto crate dependencies).
+/// Pure-Rust streaming FIPS 180-4 SHA-256 digest (zero external deps, zero heap allocation).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -261,16 +273,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
+    let compress = |h: &mut [u32; 8], chunk: &[u8]| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -288,7 +291,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -318,6 +321,23 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        compress(&mut h, chunk);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if total_tail == 128 {
+        compress(&mut h, &tail[64..128]);
     }
 
     let mut out = [0u8; 32];

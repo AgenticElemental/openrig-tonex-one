@@ -4,6 +4,7 @@
 //! SAFETY: Step 1 only ever uploads to volatile OCRAM and jumps. Zero QSPI flash or OTP fuse
 //! writes!
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub use tonex_sdp::{
@@ -38,6 +39,10 @@ pub struct FirmwareBootState {
     pub open: bool,
     pub sdp_present: bool,
     pub last_sdp_check: Instant,
+    sdp_bg_present: Arc<AtomicBool>,
+    sdp_bg_busy: Arc<AtomicBool>,
+    backup_bg_result: Arc<Mutex<Option<Option<std::path::PathBuf>>>>,
+    backup_bg_busy: Arc<AtomicBool>,
     pub progress: Arc<Mutex<BootProgress>>,
     pub verified_backup_path: Option<std::path::PathBuf>,
     pub backup_notice: Option<String>,
@@ -55,6 +60,10 @@ impl FirmwareBootState {
             open: false,
             sdp_present: false,
             last_sdp_check: Instant::now() - Duration::from_secs(10),
+            sdp_bg_present: Arc::new(AtomicBool::new(false)),
+            sdp_bg_busy: Arc::new(AtomicBool::new(false)),
+            backup_bg_result: Arc::new(Mutex::new(None)),
+            backup_bg_busy: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(BootProgress::default())),
             verified_backup_path: None,
             backup_notice: None,
@@ -63,23 +72,48 @@ impl FirmwareBootState {
             risk_accepted: false,
             pending_upgrade: false,
         };
-        s.refresh_backup_status();
+        // Hash 16 MB stock backups on a background thread so startup renders immediately.
+        s.refresh_backup_status_async();
         s
     }
 
-    pub fn refresh_backup_status(&mut self) {
+    fn scan_verified_backup_file() -> Option<std::path::PathBuf> {
         let dir = pod_store::data_dir().join("backups");
-        let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
+        std::fs::read_dir(&dir).ok().and_then(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
                 .filter(|p| crate::flash_ops::validate_stock_backup_file(p).is_ok())
                 .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        })
+    }
+
+    pub fn refresh_backup_status_async(&mut self) {
+        if self.backup_bg_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = Arc::clone(&self.backup_bg_result);
+        let busy = Arc::clone(&self.backup_bg_busy);
+        std::thread::spawn(move || {
+            let found = Self::scan_verified_backup_file();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(found);
+            }
+            busy.store(false, Ordering::Release);
         });
-        self.verified_backup_path = found;
+    }
+
+    pub fn refresh_backup_status(&mut self) {
+        self.verified_backup_path = Self::scan_verified_backup_file();
     }
 
     pub fn poll_sdp(&mut self, connected_open_fw: bool) {
+        if let Ok(mut g) = self.backup_bg_result.try_lock() {
+            if let Some(found) = g.take() {
+                self.verified_backup_path = found;
+            }
+        }
+        self.sdp_present = self.sdp_bg_present.load(Ordering::Acquire);
         let interval = if self.open {
             Duration::from_millis(600)
         } else if !connected_open_fw {
@@ -87,9 +121,15 @@ impl FirmwareBootState {
         } else {
             Duration::from_secs(4)
         };
-        if self.last_sdp_check.elapsed() >= interval {
+        if self.last_sdp_check.elapsed() >= interval && !self.sdp_bg_busy.swap(true, Ordering::AcqRel) {
             self.last_sdp_check = Instant::now();
-            self.sdp_present = is_sdp_present();
+            let flag = Arc::clone(&self.sdp_bg_present);
+            let busy = Arc::clone(&self.sdp_bg_busy);
+            std::thread::spawn(move || {
+                let present = is_sdp_present();
+                flag.store(present, Ordering::Release);
+                busy.store(false, Ordering::Release);
+            });
         }
     }
 
@@ -106,6 +146,10 @@ impl FirmwareBootState {
 
     pub fn snapshot(&self) -> BootProgress {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.progress.lock().map(|p| p.running).unwrap_or(false)
     }
 
     pub fn start_ram_boot(&mut self, ctx: eframe::egui::Context, already_running_open_fw: bool) {

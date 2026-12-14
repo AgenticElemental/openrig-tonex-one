@@ -387,6 +387,8 @@ pub fn tonex_tone_to_fx(t: &TonexFxToneCfg) -> ToneCfg {
         rev_lo_cc: t.rev_lo_cc,
         rev_hi_cc: t.rev_hi_cc,
         flags: t.flags,
+        dly_duck_cc: t.dly_duck_cc,
+        frz_motion_cc: t.frz_motion_cc,
     }
 }
 
@@ -397,6 +399,8 @@ pub fn fx_tone_to_tonex(t: &ToneCfg) -> TonexFxToneCfg {
         rev_lo_cc: t.rev_lo_cc,
         rev_hi_cc: t.rev_hi_cc,
         flags: t.flags,
+        dly_duck_cc: t.dly_duck_cc,
+        frz_motion_cc: t.frz_motion_cc,
     }
 }
 
@@ -1074,6 +1078,9 @@ pub fn default_fx_state(slot: u8) -> TonexFxState {
         eq_cuts: None,
         fx_tone: None,
         mtap: None,
+        dyneq: None,
+        nam_cal: Default::default(),
+        eq_cut_ext: Default::default(),
         tempo: Some(pod_midi::tonex_tempo::TonexTempoState {
             cfg: pod_midi::tonex_tempo::TonexTempoCfg::default(),
             bpm_x10: 1200,

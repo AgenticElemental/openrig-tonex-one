@@ -193,14 +193,14 @@ pub struct TapCounter {
 impl TapCounter {
     /// A tap at `now_ms` (any ms clock). The new BPM, or None while there's no tempo yet.
     pub fn tap(&mut self, now_ms: u64) -> Option<f32> {
-        if self.t.last().is_some_and(|l| now_ms.saturating_sub(*l) > 2000) {
+        if self.t.last().is_some_and(|&l| now_ms < l || now_ms - l > 2000) {
             self.t.clear();
         }
         if self.t.len() == 5 {
             self.t.remove(0);
         }
         self.t.push(now_ms);
-        let gaps: Vec<u64> = self.t.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > 150 && d < 2000).collect();
+        let gaps: Vec<u64> = self.t.windows(2).map(|w| w[1].saturating_sub(w[0])).filter(|&d| d > 150 && d < 2000).collect();
         if gaps.is_empty() {
             return None;
         }

@@ -8,7 +8,7 @@
 
 use crate::tonex::{
     fx_effective_block, fx_sub_model, TonexFxBlock, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
-    FX_DRIVE, FX_DRIVE2, FX_EQ, FX_FEEDBACK, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2, FX_NAM1,
+    FX_DRIVE, FX_DRIVE2, FX_DYNEQ, FX_EQ, FX_FEEDBACK, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2, FX_NAM1,
     FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB,
 };
 
@@ -47,6 +47,8 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         FX_DRIVE2 => [1.0; 8],
         // with guitar playing (fw v1.3.53; silent it costs ~0): its pitch tracking, peaks ~+13 %
         FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
+        // 4 parallel stereo RBJ biquads + 4 envelope followers in EXT_ITCM (fw v1.3.61)
+        FX_DYNEQ => [2.0; 8],
         _ => [0.0; 8],
     };
     row[s]
@@ -71,7 +73,7 @@ impl CpuEstimate {
 /// block on capture with none loaded costs nothing). `cab1_long`: Cab 1 plays a 2048-sample IR.
 pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1_long: bool) -> CpuEstimate {
     let mut parts = Vec::new();
-    let mut time_used = [0usize; 3]; // delay, reverb, pitch
+    let mut cat_used = [0usize; 5]; // delay, reverb, pitch, mod, rotary
     for (blk, b) in fx.iter().enumerate() {
         if !b.enabled {
             continue;
@@ -90,19 +92,22 @@ pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1
             FX_CAB1 => if cab1_long { CAB_LONG } else { CAB },
             FX_CAB2 => if cab1_long { 0.0 } else { CAB }, // a long Cab 1 IR takes Cab 2's memory
             _ => {
+                let sub = fx_sub_model(blk, b.model);
                 let kind = match eff {
                     FX_DELAY => Some(0),
                     FX_REVERB => Some(1),
                     FX_PITCH => Some(2),
+                    FX_MOD => Some(3),
+                    FX_MOD2 if sub == crate::tonex::MOD2_ROTARY_MODEL => Some(4),
                     _ => None,
                 };
                 if let Some(k) = kind {
-                    time_used[k] += 1;
-                    if time_used[k] > TIME_INSTANCES {
+                    cat_used[k] += 1;
+                    if cat_used[k] > TIME_INSTANCES {
                         continue;
                     }
                 }
-                fx_cost(eff, fx_sub_model(blk, b.model))
+                fx_cost(eff, sub)
             }
         };
         if cost > 0.0 {

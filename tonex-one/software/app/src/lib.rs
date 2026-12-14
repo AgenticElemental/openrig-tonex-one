@@ -24,8 +24,8 @@ mod tonex_audio;
 mod tonex_bundle;
 mod views;
 
-// Core's file requests (feature "files") and OS helpers, as `crate::files` / `crate::platform`.
-use openrig_core::{files, platform};
+// Core's file requests (feature "files"), as `crate::files`.
+use openrig_core::files;
 use openrig_core::theme;
 
 const LEGACY_TONEX_FILES: &[&str] = &[

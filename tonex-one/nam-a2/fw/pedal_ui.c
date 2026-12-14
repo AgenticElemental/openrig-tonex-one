@@ -122,6 +122,7 @@ static uint8_t pb_block_color(const dsp_state_t *st, uint8_t blk) {
     case FXCAT_ACOUSTIC: return 3u; /* Yellow */
     case FXCAT_FREEZE:   return 1u; /* Blue */
     case FXCAT_FEEDBACK: return 2u; /* Red: it howls */
+    case FXCAT_EXT:      return 6u; /* White: Dynamic EQ & extended FX */
     default:             return 6u;
     }
 }

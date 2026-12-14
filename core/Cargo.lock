@@ -2294,8 +2294,6 @@ dependencies = [
 name = "openrig-nam"
 version = "1.1.0"
 dependencies = [
- "openrig-audio",
- "serde",
  "serde_json",
 ]
 

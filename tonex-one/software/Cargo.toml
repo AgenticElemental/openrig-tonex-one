@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/tonex-sdp", "crates/openrig-driver-tonex-one", "app", "android"]
+members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/tonex-sdp", "crates/openrig-driver-tonex-one", "app"]
 
 [workspace.package]
 edition = "2021"
-version = "1.4.96"
+version = "1.5.11"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -26,6 +26,7 @@ anyhow = "1"
 
 [profile.release]
 lto = "thin"
+# One codegen unit: smaller and faster code (v1.5.8 dropped it and the exe grew 445 KB).
 codegen-units = 1
 opt-level = 3
 

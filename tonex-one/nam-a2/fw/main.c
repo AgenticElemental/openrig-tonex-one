@@ -82,6 +82,13 @@ static uint8_t  g_ul_slot = 0;
 static uint8_t  g_ul_nam_unit = 0; /* 0 = NAM 1 (Amp), 1 = NAM 2 (Pedal / 2nd Amp) */
 static uint32_t g_ul_bytes_written = 0;
 
+/* Single shared 48-frame audio block buffer for fw_main() and flash_hold_pump_once()
+ * (never concurrent; saves 1,536 B of stack across the main loop + flash-hold save path). */
+static float g_audio_hw_l[DSP_BLOCK_SIZE]  __attribute__((section(".dtcm")));
+static float g_audio_hw_r[DSP_BLOCK_SIZE]  __attribute__((section(".dtcm")));
+static float g_audio_dac_l[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_audio_dac_r[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
+
 /* Verified QSPI flash writer staging buffer (in .usbdma to preserve DTCM stack headroom) */
 static uint8_t  g_fw_sec_buf[4096] __attribute__((section(".usbdma"), aligned(4)));
 static uint8_t  g_fw_unlocked = 0u;
@@ -183,17 +190,20 @@ COLD_TEXT static uint8_t peak_to_db7(float pk) {
 
 /* 0x42: F0 7D 4E 32 42 <in> <out> [v1.3.8+, per assignable slot in fx_slot_index order:
  *       <comp gain x 10: 64 + 2 dB> <comp in x 10> <comp out x 10>] [v1.3.36+: <loop pk x 3>]
- *       [v1.3.59+: <block out pk x 14, FX_* index order>] [v1.3.60+: <out lim GR: 0.5 dB/step>] F7 */
+ *       [v1.3.59+: <block out pk x 14, FX_* index order>] [v1.3.60+: <out lim GR: 0.5 dB/step>]
+ *       [v1.3.61+: <dyneq band gain x 4: 64 + 2 dB>] F7 */
 COLD_TEXT static void send_meters_sysex(void) {
     float pk_in = 0.0f, pk_out = 0.0f;
     float c_in[FX_ASSIGNABLE_SLOTS], c_out[FX_ASSIGNABLE_SLOTS];
     float lp[3];
     float bp[FX_NUM_BLOCKS];
+    uint8_t dq[DYNEQ_BANDS];
     dsp_take_peaks(&pk_in, &pk_out);
     looper_take_peaks(lp);
     dsp_take_block_peaks(bp);
     float lim_min_g = dsp_take_out_lim_min_g();
-    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u] = {
+    dsp_take_dyneq_meters(dq);
+    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out)
     };
     fx_take_comp_meters(&msg[7], c_in, c_out);
@@ -209,6 +219,9 @@ COLD_TEXT static void send_meters_sysex(void) {
     }
     msg[7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS] =
         (uint8_t)(127u - peak_to_db7(lim_min_g));
+    for (unsigned i = 0; i < DYNEQ_BANDS; i++) {
+        msg[7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + i] = dq[i] & 0x7Fu;
+    }
     msg[sizeof(msg) - 1u] = 0xF7;
     usb_midi_send_sysex(msg, sizeof(msg));
 }
@@ -311,6 +324,148 @@ COLD_TEXT static void send_mtap_state(uint8_t target) {
     usb_midi_send_sysex(r, n);
 }
 
+/* Dynamic EQ wire format (32 B): 4 x <freq q gain range thr att rel flags> */
+COLD_TEXT static int dyneq_to_wire(const dyneq_cfg_t *c, uint8_t *w) {
+    int n = 0;
+    for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
+        w[n++] = c->band[k].freq_cc  & 0x7Fu;
+        w[n++] = c->band[k].q_cc     & 0x7Fu;
+        w[n++] = c->band[k].gain_cc  & 0x7Fu;
+        w[n++] = c->band[k].range_cc & 0x7Fu;
+        w[n++] = c->band[k].thr_cc   & 0x7Fu;
+        w[n++] = c->band[k].att_cc   & 0x7Fu;
+        w[n++] = c->band[k].rel_cc   & 0x7Fu;
+        w[n++] = c->band[k].flags    & 0x7Fu;
+    }
+    return n;
+}
+
+/* DYNEQ_STATE 0x4C (v1.3.61, #33): <slot|0x7F> <32 B bands> */
+COLD_TEXT static void send_dyneq_state(uint8_t target) {
+    dyneq_cfg_t c;
+    dsp_get_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
+    uint8_t r[7u + DYNEQ_BANDS * 8u];
+    uint32_t n = 0;
+    r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Cu;
+    r[n++] = target;
+    n += (uint32_t)dyneq_to_wire(&c, &r[n]);
+    r[n++] = 0xF7;
+    usb_midi_send_sysex(r, n);
+}
+
+COLD_TEXT static void dyneq_sysex_set(const uint8_t *p) {
+    uint8_t target = p[0] & 0x7Fu;
+    dyneq_cfg_t c;
+    c.magic = DYNEQ_MAGIC;
+    c.reserved = 0u;
+    for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
+        const uint8_t *q = &p[1u + k * 8u];
+        c.band[k].freq_cc  = q[0] & 0x7Fu;
+        c.band[k].q_cc     = q[1] & 0x7Fu;
+        c.band[k].gain_cc  = q[2] & 0x7Fu;
+        c.band[k].range_cc = q[3] & 0x7Fu;
+        c.band[k].thr_cc   = q[4] & 0x7Fu;
+        c.band[k].att_cc   = q[5] & 0x7Fu;
+        c.band[k].rel_cc   = q[6] & 0x7Fu;
+        c.band[k].flags    = q[7] & 0x7Fu;
+    }
+    dsp_set_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
+    send_dyneq_state(target);
+}
+
+/* Wire helpers for per-block NAM metadata calibration (v1.3.62): 9 bytes (flags + 4 x 2x7b). */
+COLD_TEXT static int nam_cal_to_wire(const nam_cal_cfg_t *c, uint8_t out[NAM_CAL_WIRE_LEN]) {
+    out[0] = c->flags & 0x3Fu;
+    int16_t vals[4] = { c->in_db10[0], c->out_db10[0], c->in_db10[1], c->out_db10[1] };
+    for (int i = 0; i < 4; i++) {
+        int32_t v = (int32_t)vals[i];
+        if (v < -NAM_CAL_DB10_MAX) v = -NAM_CAL_DB10_MAX;
+        if (v >  NAM_CAL_DB10_MAX) v =  NAM_CAL_DB10_MAX;
+        uint32_t u = (uint32_t)(v + NAM_CAL_DB10_MAX);
+        out[1 + i * 2]     = (uint8_t)((u >> 7) & 0x7Fu);
+        out[1 + i * 2 + 1] = (uint8_t)(u & 0x7Fu);
+    }
+    return (int)NAM_CAL_WIRE_LEN;
+}
+
+COLD_TEXT static void send_nam_cal_state(uint8_t target) {
+    nam_cal_cfg_t c;
+    dsp_get_nam_cal((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
+    uint8_t r[7u + NAM_CAL_WIRE_LEN];
+    uint32_t n = 0;
+    r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Du;
+    r[n++] = target;
+    n += (uint32_t)nam_cal_to_wire(&c, &r[n]);
+    r[n++] = 0xF7;
+    usb_midi_send_sysex(r, n);
+}
+
+COLD_TEXT static void nam_cal_sysex_set(const uint8_t *p) {
+    uint8_t target = p[0] & 0x7Fu;
+    nam_cal_cfg_t c;
+    c.magic = NAM_CAL_MAGIC;
+    c.flags = p[1] & 0x3Fu;
+    int16_t vals[4];
+    for (int i = 0; i < 4; i++) {
+        uint32_t u = (((uint32_t)(p[2 + i * 2] & 0x7Fu)) << 7) | (uint32_t)(p[2 + i * 2 + 1] & 0x7Fu);
+        int32_t v = (int32_t)u - NAM_CAL_DB10_MAX;
+        if (v < -NAM_CAL_DB10_MAX) v = -NAM_CAL_DB10_MAX;
+        if (v >  NAM_CAL_DB10_MAX) v =  NAM_CAL_DB10_MAX;
+        vals[i] = (int16_t)v;
+    }
+    c.in_db10[0]  = vals[0];
+    c.out_db10[0] = vals[1];
+    c.in_db10[1]  = vals[2];
+    c.out_db10[1] = vals[3];
+    dsp_set_nam_cal((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
+    send_nam_cal_state(target);
+}
+
+/* Wire helpers for per-slot extra EQ HP/LP cuts (v1.3.62): 12 bytes = 3 x { blk|0x7F, lo, hi, slopes }. */
+COLD_RODATA static const uint8_t k_sidx_to_blk[FX_ASSIGNABLE_SLOTS] = {
+    FX_GATE, FX_COMP, FX_DRIVE, FX_EQ, FX_MOD, FX_DELAY, FX_REVERB, FX_PITCH, FX_FILTER, FX_MOD2
+};
+
+COLD_TEXT static int eq_cut_ext_to_wire(const eq_cut_ext_t *ext, uint8_t out[EQ_CUT_EXT_WIRE_LEN]) {
+    for (unsigned i = 0; i < EQ_CUT_EXT_MAX; i++) {
+        uint8_t sidx = ext->e[i].sidx_slopes & 0x0Fu;
+        if (sidx < FX_ASSIGNABLE_SLOTS) {
+            out[i * 4u + 0u] = k_sidx_to_blk[sidx];
+            out[i * 4u + 1u] = ext->e[i].lo_cc & 0x7Fu;
+            out[i * 4u + 2u] = ext->e[i].hi_cc & 0x7Fu;
+            out[i * 4u + 3u] = (ext->e[i].sidx_slopes >> 4) & 0x0Fu;
+        } else {
+            out[i * 4u + 0u] = 0x7Fu;
+            out[i * 4u + 1u] = EQ_CUT_LO_OFF;
+            out[i * 4u + 2u] = EQ_CUT_HI_OFF;
+            out[i * 4u + 3u] = 0u;
+        }
+    }
+    return (int)EQ_CUT_EXT_WIRE_LEN;
+}
+
+COLD_TEXT static void send_eq_cut_blk_state(uint8_t target) {
+    eq_cut_ext_t ext;
+    dsp_get_eq_cut_ext((target < DSP_NUM_SLOTS) ? (int)target : -1, &ext);
+    uint8_t r[7u + EQ_CUT_EXT_WIRE_LEN];
+    uint32_t n = 0;
+    r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Eu;
+    r[n++] = target;
+    n += (uint32_t)eq_cut_ext_to_wire(&ext, &r[n]);
+    r[n++] = 0xF7;
+    usb_midi_send_sysex(r, n);
+}
+
+COLD_TEXT static void eq_cut_blk_sysex_set(const uint8_t *p) {
+    uint8_t target = p[0] & 0x7Fu;
+    uint8_t blk    = p[1] & 0x0Fu;
+    uint8_t lo_cc  = p[2] & 0x7Fu;
+    uint8_t hi_cc  = p[3] & 0x7Fu;
+    uint8_t slopes = p[4] & 0x0Fu;
+    dsp_set_eq_cut_block((target < DSP_NUM_SLOTS) ? (int)target : -1, blk, lo_cc, hi_cc, slopes);
+    send_eq_cut_blk_state(target);
+}
+
 static void send_autosave_state(void) {
     uint16_t m = autosave_saved_mask();
     uint8_t msg[11] = { 0xF0, 0x7D, 0x4E, 0x32, 0x62, (uint8_t)(autosave_enabled() ? 1u : 0u),
@@ -381,9 +536,14 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
      *   knob_main since v1.3.10: {block, pidx} for Main knob (Main layer), Main knob (ALT layer)
  *   fx_tone[5] since v1.3.28
  *   mtap since v1.3.46: <1 = stored> 2 x (<block> <flags> 4 x <t_hi t_lo fb pan lvl>), before the scalars
- *   tempo since v1.3.52: <div[14]> (tempo.h TEMPO_*) <bpm_x10 hi7 lo7> (the pedal's BPM), before the scalars */
+ *   tempo since v1.3.52: <div[14]> (tempo.h TEMPO_*) <bpm_x10 hi7 lo7> (the pedal's BPM), before the scalars
+ *   dyneq since v1.3.61: <4 x 8B dyneq_band_t> (32 B), before the scalars
+ *   nam_cal + eq_cut_ext since v1.3.62: <9 B nam_cal> <12 B eq_cut_ext>, before the scalars
+ *   dly_duck_cc since v1.3.67: <1 B dly_duck_cc>, before the scalars
+ *   frz_motion_cc since v1.3.68: <1 B frz_motion_cc>, before the scalars */
     uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 5
-                + 1 + FX_TIME_INSTANCES * MTAP_UNIT_WIRE + FX_NUM_BLOCKS + 2 + 7 + 2];
+                + 1 + FX_TIME_INSTANCES * MTAP_UNIT_WIRE + FX_NUM_BLOCKS + 2 + DYNEQ_BANDS * 8u
+                + NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN + 1 + 1 + 7 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
     out[k++] = st->active_slot & 0x0Fu;
@@ -446,6 +606,11 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
     for (int i = 0; i < FX_NUM_BLOCKS; i++) out[k++] = st->tempo.div[i] & 0x7Fu;
     out[k++] = (uint8_t)((st->bpm_x10 >> 7) & 0x7Fu);
     out[k++] = (uint8_t)(st->bpm_x10 & 0x7Fu);
+    k += dyneq_to_wire(&st->dyneq, &out[k]);
+    k += nam_cal_to_wire(&st->nam_cal, &out[k]);
+    k += eq_cut_ext_to_wire(&st->eq_cut_ext, &out[k]);
+    out[k++] = st->fx_tone.dly_duck_cc & 0x7Fu;
+    out[k++] = st->fx_tone.frz_motion_cc & 0x7Fu;
     if (scalars) {
         out[k++] = f_to_cc(st->gain);
         out[k++] = f_to_cc(st->bass);
@@ -958,6 +1123,10 @@ typedef struct {
     openrig_persist_lim_t lim;
 } openrig_persist_sector_t;
 
+/* Shared non-reentrant persist sector staging buffer in .usbdma (keeps ~700 B off DTCM stack
+ * during persist_save_to_flash / persist_save_header_settings / persist_restore_presets). */
+static openrig_persist_sector_t g_persist_sec __attribute__((section(".usbdma"), aligned(4)));
+
 COLD_TEXT static void persist_lim_fill(openrig_persist_lim_t *l) {
     const dsp_state_t *st = dsp_state();
     memset(l, 0, sizeof(*l));
@@ -1081,51 +1250,49 @@ static void persist_load_from_flash(void) {
 /* Persistence code runs a few times per session and only from SDRAM (COLD_TEXT), leaving the
  * on-chip code space to what runs every audio block. */
 COLD_TEXT static void persist_restore_presets(int from_flash) {
-    openrig_persist_hdr_t hdr;
-    openrig_persist_ext_t ext;
-    openrig_persist_out_t outm;
-    openrig_persist_tmp_t tmpm;
-    openrig_persist_lim_t limm;
+    openrig_persist_hdr_t *hdr  = &g_persist_sec.hdr;
+    openrig_persist_ext_t *ext  = &g_persist_sec.ext;
+    openrig_persist_out_t *outm = &g_persist_sec.out;
+    openrig_persist_tmp_t *tmpm = &g_persist_sec.tmp;
+    openrig_persist_lim_t *limm = &g_persist_sec.lim;
     uint8_t *pool = (uint8_t *)0x20248000u;
-    memset(&outm, 0, sizeof(outm));
-    memset(&tmpm, 0, sizeof(tmpm));
-    memset(&limm, 0, sizeof(limm));
+    memset(&g_persist_sec, 0, sizeof(g_persist_sec));
 
     if (from_flash) {
         const volatile uint32_t *orbg = (const volatile uint32_t *)(0x60000000u + QSPI_OPENRIG_MAGIC_OFF);
         if (*orbg != QSPI_OPENRIG_MAGIC) return;
 
-        memcpy(&hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(hdr));
-        if (hdr.magic != PERSIST_HDR_MAGIC ||
-            hdr.version != PERSIST_HDR_VERSION ||
-            hdr.pool_size != QSPI_PERSIST_POOL_LEN) {
+        memcpy(hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(*hdr));
+        if (hdr->magic != PERSIST_HDR_MAGIC ||
+            hdr->version != PERSIST_HDR_VERSION ||
+            hdr->pool_size != QSPI_PERSIST_POOL_LEN) {
             return;
         }
-        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)&hdr,
+        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)hdr,
                                            (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-        if (calc_hdr_crc != hdr.hdr_crc32) return;
+        if (calc_hdr_crc != hdr->hdr_crc32) return;
 
         memcpy(pool, (const void *)(0x60000000u + QSPI_PERSIST_POOL_OFF), QSPI_PERSIST_POOL_LEN);
-        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr.pool_crc32) {
+        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr->pool_crc32) {
             /* Pool corrupted: restore clean Factory A2-Lite defaults! */
             dsp_init();
             return;
         }
-        memcpy(&ext, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(ext));
-        memcpy(&outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(outm));
-        memcpy(&tmpm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(tmpm));
-        memcpy(&limm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(limm));
+        memcpy(ext,  (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(*ext));
+        memcpy(outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(*outm));
+        memcpy(tmpm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(*tmpm));
+        memcpy(limm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(*limm));
     } else {
         if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) return;
-        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&hdr, (uint32_t)sizeof(hdr))) return;
-        if (hdr.magic != PERSIST_HDR_MAGIC ||
-            hdr.version != PERSIST_HDR_VERSION ||
-            hdr.pool_size != QSPI_PERSIST_POOL_LEN) {
+        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)hdr, (uint32_t)sizeof(*hdr))) return;
+        if (hdr->magic != PERSIST_HDR_MAGIC ||
+            hdr->version != PERSIST_HDR_VERSION ||
+            hdr->pool_size != QSPI_PERSIST_POOL_LEN) {
             return;
         }
-        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)&hdr,
+        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)hdr,
                                            (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-        if (calc_hdr_crc != hdr.hdr_crc32) return;
+        if (calc_hdr_crc != hdr->hdr_crc32) return;
 
         for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
             if (!qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, pool + off, 4096u)) {
@@ -1133,53 +1300,53 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                 return;
             }
         }
-        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr.pool_crc32) {
+        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr->pool_crc32) {
             dsp_init();
             return;
         }
         if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, ext),
-                          (uint8_t *)&ext, (uint32_t)sizeof(ext))) {
-            memset(&ext, 0, sizeof(ext));
+                          (uint8_t *)ext, (uint32_t)sizeof(*ext))) {
+            memset(ext, 0, sizeof(*ext));
         }
         (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, out),
-                           (uint8_t *)&outm, (uint32_t)sizeof(outm));
+                           (uint8_t *)outm, (uint32_t)sizeof(*outm));
         (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, tmp),
-                           (uint8_t *)&tmpm, (uint32_t)sizeof(tmpm));
+                           (uint8_t *)tmpm, (uint32_t)sizeof(*tmpm));
         (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, lim),
-                           (uint8_t *)&limm, (uint32_t)sizeof(limm));
+                           (uint8_t *)limm, (uint32_t)sizeof(*limm));
     }
 
     dsp_state_t *st = dsp_state();
-    st->stomp_mode      = (hdr.stomp_mode <= 4u) ? hdr.stomp_mode : 0u;
-    st->ab_slot_a       = hdr.ab_slot_a & 0x0Fu;
-    st->ab_slot_b       = hdr.ab_slot_b & 0x0Fu;
-    st->vol_follow_knob = hdr.vol_follow_knob ? 1u : 0u;
-    st->hp_boost_cc     = hdr.hp_boost_cc & 0x7Fu;
-    st->input_trim_cc   = hdr.input_trim_cc & 0x7Fu;
-    st->trails_en       = hdr.trails_en ? 1u : 0u;
-    persist_out_load(&outm);
-    persist_tmp_load(&tmpm);
-    persist_lim_load(&limm);
-    st->tuner_hold_en   = hdr.tuner_hold_en ? 1u : 0u;
-    st->tuner_mute      = hdr.tuner_mute ? 1u : 0u;
-    g_boot_autosave_en    = (hdr.autosave_en == 1u) ? 1u : 0u;
-    g_boot_autosave_saved = (uint16_t)(hdr.autosave_saved[0] | ((uint16_t)hdr.autosave_saved[1] << 8));
+    st->stomp_mode      = (hdr->stomp_mode <= 4u) ? hdr->stomp_mode : 0u;
+    st->ab_slot_a       = hdr->ab_slot_a & 0x0Fu;
+    st->ab_slot_b       = hdr->ab_slot_b & 0x0Fu;
+    st->vol_follow_knob = hdr->vol_follow_knob ? 1u : 0u;
+    st->hp_boost_cc     = hdr->hp_boost_cc & 0x7Fu;
+    st->input_trim_cc   = hdr->input_trim_cc & 0x7Fu;
+    st->trails_en       = hdr->trails_en ? 1u : 0u;
+    persist_out_load(outm);
+    persist_tmp_load(tmpm);
+    persist_lim_load(limm);
+    st->tuner_hold_en   = hdr->tuner_hold_en ? 1u : 0u;
+    st->tuner_mute      = hdr->tuner_mute ? 1u : 0u;
+    g_boot_autosave_en    = (hdr->autosave_en == 1u) ? 1u : 0u;
+    g_boot_autosave_saved = (uint16_t)(hdr->autosave_saved[0] | ((uint16_t)hdr->autosave_saved[1] << 8));
 
-    uint8_t mc = hdr.midi_map_count;
+    uint8_t mc = hdr->midi_map_count;
     if (mc > MIDI_MAP_MAX) mc = (uint8_t)MIDI_MAP_MAX;
     g_midi_map_count = mc;
     if (mc > 0u) {
-        memcpy(g_midi_map, hdr.midi_map, (size_t)mc * sizeof(midi_map_entry_t));
+        memcpy(g_midi_map, hdr->midi_map, (size_t)mc * sizeof(midi_map_entry_t));
     }
     memset(g_midi_fb, 0, sizeof(g_midi_fb));
-    if (persist_ext_valid(&ext, mc)) {
-        memcpy(g_midi_fb, ext.fb, (size_t)mc * sizeof(midi_fb_t));
-        st->stomp_hold_action = ext.reserved[0] & 1u;
-        st->stomp_lock_mask   = (uint16_t)(ext.reserved[1] | ((uint16_t)ext.reserved[2] << 8));
+    if (persist_ext_valid(ext, mc)) {
+        memcpy(g_midi_fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
+        st->stomp_hold_action = ext->reserved[0] & 1u;
+        st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
     pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
-    uint8_t target = hdr.active_slot & 0x0Fu;
+    uint8_t target = hdr->active_slot & 0x0Fu;
     if (!dsp_select_slot((int)target)) {
         uint16_t mask = dsp_valid_slot_mask();
         int picked = 0;
@@ -1195,7 +1362,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             return;
         }
     }
-    dsp_set_ext_stomp_cfg(hdr.ext_count, hdr.ext_led_mode, hdr.ext_bank_colors, hdr.ext_slots);
+    dsp_set_ext_stomp_cfg(hdr->ext_count, hdr->ext_led_mode, hdr->ext_bank_colors, hdr->ext_slots);
 }
 
 /* Slots whose RAM holds edits the user hasn't saved (marked by the app, SysEx 0x3E: it writes a
@@ -1205,15 +1372,15 @@ static uint16_t g_draft_mask = 0u;
 
 /* Was a CRC-valid pool saved to flash before (so it holds a saved copy of every slot)? */
 COLD_TEXT static int persist_flash_pool_valid(void) {
-    openrig_persist_hdr_t h;
-    if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&h, (uint32_t)sizeof(h))) return 0;
-    if (h.magic != PERSIST_HDR_MAGIC ||
-        h.version != PERSIST_HDR_VERSION ||
-        h.pool_size != QSPI_PERSIST_POOL_LEN) {
+    openrig_persist_hdr_t *h = &g_persist_sec.hdr;
+    if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)h, (uint32_t)sizeof(*h))) return 0;
+    if (h->magic != PERSIST_HDR_MAGIC ||
+        h->version != PERSIST_HDR_VERSION ||
+        h->pool_size != QSPI_PERSIST_POOL_LEN) {
         return 0;
     }
-    return qspi_crc32((const uint8_t *)&h,
-                      (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == h.hdr_crc32;
+    return qspi_crc32((const uint8_t *)h,
+                      (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == h->hdr_crc32;
 }
 
 /* SD_B1_10/11 mux/pad, shared by the QSPI and the AK4619VN bit-banged I2C: saved before a flash
@@ -1251,11 +1418,9 @@ static int persist_hdr_autosave_same(const openrig_persist_hdr_t *h) {
 COLD_TEXT static int flash_hold_pump_once(void) {
     board_led_pwm_tick();
     if (codec_rx_available() >= DSP_BLOCK_SIZE) {
-        float hw_l[DSP_BLOCK_SIZE], hw_r[DSP_BLOCK_SIZE];
-        float dac_l[DSP_BLOCK_SIZE], dac_r[DSP_BLOCK_SIZE];
-        codec_read_48(hw_l, hw_r);
-        dsp_process_hw_block(hw_l, hw_r, dac_l, dac_r);
-        codec_write_48(dac_l, dac_r);
+        codec_read_48(g_audio_hw_l, g_audio_hw_r);
+        dsp_process_hw_block(g_audio_hw_l, g_audio_hw_r, g_audio_dac_l, g_audio_dac_r);
+        codec_write_48(g_audio_dac_l, g_audio_dac_r);
         return 1;
     }
     return 0;
@@ -1330,40 +1495,40 @@ COLD_TEXT static int persist_save_to_flash(void) {
 
         if (ok) {
             const dsp_state_t *st = dsp_state();
-            openrig_persist_sector_t sec;
-            memset(&sec, 0, sizeof(sec));
-            sec.hdr.magic           = PERSIST_HDR_MAGIC;
-            sec.hdr.version         = PERSIST_HDR_VERSION;
-            sec.hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
-            sec.hdr.pool_crc32      = pool_crc;
-            sec.hdr.active_slot     = st->active_slot;
-            sec.hdr.stomp_mode      = st->stomp_mode;
-            sec.hdr.ab_slot_a       = st->ab_slot_a;
-            sec.hdr.ab_slot_b       = st->ab_slot_b;
-            sec.hdr.ext_count       = st->ext_count;
-            sec.hdr.ext_led_mode    = st->ext_led_mode;
-            memcpy(sec.hdr.ext_bank_colors, st->ext_bank_colors, 4u);
-            memcpy(sec.hdr.ext_slots, st->ext_slots, 16u);
-            sec.hdr.vol_follow_knob = st->vol_follow_knob;
-            sec.hdr.hp_boost_cc     = st->hp_boost_cc;
-            sec.hdr.input_trim_cc   = st->input_trim_cc;
-            sec.hdr.trails_en       = st->trails_en;
-            sec.hdr.tuner_hold_en   = st->tuner_hold_en;
-            sec.hdr.tuner_mute      = st->tuner_mute;
-            persist_hdr_autosave_fill(&sec.hdr);
+            openrig_persist_sector_t *sec = &g_persist_sec;
+            memset(sec, 0, sizeof(*sec));
+            sec->hdr.magic           = PERSIST_HDR_MAGIC;
+            sec->hdr.version         = PERSIST_HDR_VERSION;
+            sec->hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
+            sec->hdr.pool_crc32      = pool_crc;
+            sec->hdr.active_slot     = st->active_slot;
+            sec->hdr.stomp_mode      = st->stomp_mode;
+            sec->hdr.ab_slot_a       = st->ab_slot_a;
+            sec->hdr.ab_slot_b       = st->ab_slot_b;
+            sec->hdr.ext_count       = st->ext_count;
+            sec->hdr.ext_led_mode    = st->ext_led_mode;
+            memcpy(sec->hdr.ext_bank_colors, st->ext_bank_colors, 4u);
+            memcpy(sec->hdr.ext_slots, st->ext_slots, 16u);
+            sec->hdr.vol_follow_knob = st->vol_follow_knob;
+            sec->hdr.hp_boost_cc     = st->hp_boost_cc;
+            sec->hdr.input_trim_cc   = st->input_trim_cc;
+            sec->hdr.trails_en       = st->trails_en;
+            sec->hdr.tuner_hold_en   = st->tuner_hold_en;
+            sec->hdr.tuner_mute      = st->tuner_mute;
+            persist_hdr_autosave_fill(&sec->hdr);
             uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
-            sec.hdr.midi_map_count  = mc;
+            sec->hdr.midi_map_count  = mc;
             if (mc > 0u) {
-                memcpy(sec.hdr.midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
+                memcpy(sec->hdr.midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
             }
-            sec.hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec.hdr,
+            sec->hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec->hdr,
                                        (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-            persist_ext_fill(&sec.ext, mc);
-            persist_out_fill(&sec.out);
-            persist_tmp_fill(&sec.tmp);
-            persist_lim_fill(&sec.lim);
-            if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec,
-                                           (uint32_t)sizeof(sec)) == 0) {
+            persist_ext_fill(&sec->ext, mc);
+            persist_out_fill(&sec->out);
+            persist_tmp_fill(&sec->tmp);
+            persist_lim_fill(&sec->lim);
+            if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec,
+                                           (uint32_t)sizeof(*sec)) == 0) {
                 ok = 0;
             }
         }
@@ -1386,22 +1551,22 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
     if (!g_booted_from_flash) return 2u;
     codec_pins_t pins = codec_pins_save();
     uint8_t res = 2u;
-    openrig_persist_sector_t sec;
-    openrig_persist_hdr_t *hdr = &sec.hdr;
+    openrig_persist_sector_t *sec = &g_persist_sec;
+    openrig_persist_hdr_t *hdr = &sec->hdr;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1 &&
-        qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&sec, (uint32_t)sizeof(sec)) &&
+        qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)sec, (uint32_t)sizeof(*sec)) &&
         hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
         hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
         hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))) {
         uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
         if (hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
             hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
-            persist_ext_valid(&sec.ext, mc) &&
-            sec.ext.reserved[0] == (dsp_state()->stomp_hold_action & 1u) &&
-            sec.ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
-            sec.ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
-            memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec.out) &&
-            persist_tmp_same(&sec.tmp) && persist_lim_same(&sec.lim)) {
+            persist_ext_valid(&sec->ext, mc) &&
+            sec->ext.reserved[0] == (dsp_state()->stomp_hold_action & 1u) &&
+            sec->ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
+            sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
+            memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
+            persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim)) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
@@ -1411,11 +1576,11 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             memset(hdr->midi_map, 0, sizeof(hdr->midi_map));
             memcpy(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
             hdr->hdr_crc32 = qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-            persist_ext_fill(&sec.ext, mc);
-            persist_out_fill(&sec.out);
-            persist_tmp_fill(&sec.tmp);
-            persist_lim_fill(&sec.lim);
-            res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec, (uint32_t)sizeof(sec)) ? 0u : 3u;
+            persist_ext_fill(&sec->ext, mc);
+            persist_out_fill(&sec->out);
+            persist_tmp_fill(&sec->tmp);
+            persist_lim_fill(&sec->lim);
+            res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
             return res;
@@ -1514,7 +1679,7 @@ COLD_TEXT static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     /* Max 512B raw -> 604B SysEx (fits safely inside Windows midir's 1024B WinMM SysEx buffer
      * AND blasts in ONE single g_mid_tx[2048] USB Bulk DMA transfer!) */
     if (len == 0u || len > 512u) len = 512u;
-    uint8_t raw[10 + 512];
+    static uint8_t raw[10 + 512] __attribute__((section(".usbdma"), aligned(4)));
     uint8_t ok = (uint8_t)qspi_ro_read(offset, raw + 10, len);
     uint32_t crc = ok ? qspi_crc32(raw + 10, len) : 0u;
     raw[0] = (uint8_t)(offset & 0xFFu);
@@ -1528,7 +1693,7 @@ COLD_TEXT static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     raw[8] = (uint8_t)((crc >> 16) & 0xFFu);
     raw[9] = (uint8_t)((crc >> 24) & 0xFFu);
 
-    uint8_t syx[640];
+    static uint8_t syx[640] __attribute__((section(".usbdma"), aligned(4)));
     int o = 0;
     syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
     syx[o++] = 0x6Au; /* FLASH_CHUNK reply */
@@ -1761,6 +1926,17 @@ static void autosave_apply_and_chase(int enabled);
  * least significant first: usb_uac2_stats_t, zero unless a UAC2 stream ran>. */
 static volatile uint8_t g_usb_reattach;    /* 1 = due, 2 = detached since g_usb_reattach_tick */
 static uint32_t g_usb_reattach_tick;
+/* Deferred reboot (v1.3.64): keeps USB present and quiet for 350 ms after SDP/RUN/Restore so
+ * Windows WinMM can retire the OUT IRP and close MIDI handles before USB detaches. */
+static volatile uint8_t g_pending_reboot;  /* 0 = none, 1 = SDP, 2 = Flash */
+static uint32_t g_pending_reboot_tick;
+
+static void schedule_reboot(uint8_t mode) {
+    if (!g_pending_reboot) {
+        g_pending_reboot = mode;
+        g_pending_reboot_tick = g_ui_tick;
+    }
+}
 
 COLD_TEXT static void send_usb_audio_report(void) {
     uint8_t out[5 + 3 + USB_UAC2_STATS_WORDS * 5 + 1];
@@ -2414,15 +2590,19 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         else g_draft_mask &= (uint16_t)~(1u << slot);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7E, slot, (uint8_t)(p[1] & 1u), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> */
+    } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> [<dly_duck>] [<frz_motion>] */
         uint8_t target = p[0] & 0x7Fu;
         fx_tone_cfg_t t;
         fx_tone_default(&t);
-        t.dly_lo_cc = p[1] & 0x7Fu;
-        t.dly_hi_cc = p[2] & 0x7Fu;
-        t.rev_lo_cc = p[3] & 0x7Fu;
-        t.rev_hi_cc = p[4] & 0x7Fu;
-        t.flags     = p[5] & 0x7Fu;
+        t.dly_lo_cc   = p[1] & 0x7Fu;
+        t.dly_hi_cc   = p[2] & 0x7Fu;
+        t.rev_lo_cc   = p[3] & 0x7Fu;
+        t.rev_hi_cc   = p[4] & 0x7Fu;
+        t.flags       = p[5] & 0x7Fu;
+        if (plen >= 7) t.dly_duck_cc = p[6] & 0x7Fu;
+        if (plen >= 8) t.frz_motion_cc = p[7] & 0x7Fu;
+        else if (target >= DSP_NUM_SLOTS || target == dsp_state()->active_slot)
+            t.frz_motion_cc = dsp_state()->fx_tone.frz_motion_cc; /* apps before v1.5.10 keep Motion */
         int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
         dsp_set_fx_tone(slot_arg, &t);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, target, 0x00, 0xF7 };
@@ -2460,6 +2640,18 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         handle_slot_asset_info(p[0] & 0x0Fu);
     } else if (cmd == 0x56u && plen >= 6) { /* SLOT_ASSET_READ (v1.3.60): <slot> <kind> <off> <len> -> reply 0x1F */
         handle_slot_asset_read(p);
+    } else if (cmd == 0x57u && plen >= 33) { /* DYNEQ_SET (v1.3.61, #33): <slot|0x7F> <32 B bands> -> reply 0x4C */
+        dyneq_sysex_set(p);
+    } else if (cmd == 0x58u && plen >= 1) { /* DYNEQ_GET (v1.3.61, #33): <slot|0x7F> -> reply 0x4C */
+        send_dyneq_state(p[0] & 0x7Fu);
+    } else if (cmd == 0x59u && plen >= 10) { /* NAM_CAL_SET (v1.3.62): <slot|0x7F> <flags> <4 x 2x7b> -> reply 0x4D */
+        nam_cal_sysex_set(p);
+    } else if (cmd == 0x5Au && plen >= 1) { /* NAM_CAL_GET (v1.3.62): <slot|0x7F> -> reply 0x4D */
+        send_nam_cal_state(p[0] & 0x7Fu);
+    } else if (cmd == 0x5Bu && plen >= 5) { /* EQ_CUT_BLK_SET (v1.3.62): <slot|0x7F> <blk> <lo> <hi> <slopes> -> reply 0x4E */
+        eq_cut_blk_sysex_set(p);
+    } else if (cmd == 0x5Cu && plen >= 1) { /* EQ_CUT_BLK_GET (v1.3.62): <slot|0x7F> -> reply 0x4E */
+        send_eq_cut_blk_state(p[0] & 0x7Fu);
     } else if (cmd == 0x22u) { /* AUTOSAVE_GET (v1.3.6): reply 0x62 */
         send_autosave_state();
     } else if (cmd == 0x23u && plen >= 1) { /* AUTOSAVE_SET: <0 off | 1 on>, kept in flash + LED chase; reply 0x62 */
@@ -2795,11 +2987,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         usb_midi_flush_tx(300u);
 
         if (action == 2u && ok) {
-            /* Restore Stock: brief steady green confirmation + USB cushion before rebooting */
+            /* Restore Stock: brief steady green confirmation + WinMM-safe USB grace window */
             g_backup_led_mode = 3u;
+            g_backup_led_ticks = 100u;
             backup_led_render();
-            board_delay_ms(250);
-            board_reboot_to_sdp();
+            schedule_reboot(1u);
         }
     } else if (cmd == 0x49u) { /* FLASH_GET_FCB: send 512-byte NXP ROM-verified FCB in two 256B 0x6E replies */
         if (qspi_ensure_ready()) {
@@ -2926,11 +3118,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         out[k++] = 0xF7;
         usb_midi_send_sysex(out, k);
     } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x53u && p[1] == 0x44u && p[2] == 0x50u) {
-        /* REBOOT TO SDP ("SDP") */
-        board_reboot_to_sdp();
+        /* REBOOT TO SDP ("SDP"): defer USB detach by 350 ms so WinMM closes cleanly first */
+        schedule_reboot(1u);
     } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x52u && p[1] == 0x55u && p[2] == 0x4Eu) {
-        /* RUN INSTALLED ("RUN", v1.3.41): leave a RAM boot for the firmware in flash */
-        board_reboot_to_flash();
+        /* RUN INSTALLED ("RUN", v1.3.41): defer USB detach by 350 ms so WinMM closes cleanly first */
+        schedule_reboot(2u);
     }
 }
 
@@ -3521,9 +3713,11 @@ void fw_main(void) {
         board_led_set(l, 0, 0, 0);
     }
 
-    /* Init NAM A2-Lite DSP engine first so fixed SDRAM buffers (Freeze + NAM Align Delay)
-     * reserve their space before looper_init() claims the rest of SDRAM. */
+    /* Init NAM A2-Lite DSP engine + QSPI SDRAM scratch buffers first so fixed SDRAM buffers
+     * (Freeze, NAM Align Delay, Per-Type store, QSPI verify/pad) reserve their space before
+     * looper_init() claims the rest of SDRAM. */
     dsp_init();
+    if (cold_code_ready()) qspi_ro_alloc_buffers();
     looper_init();
 
     /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
@@ -3582,11 +3776,9 @@ void fw_main(void) {
 
         /* Pump 48-frame (1 ms) hardware 1/4" Guitar ADC -> NAM A2-Lite DSP -> 1/4" Headphone DAC + USB IN */
         if (codec_rx_available() >= DSP_BLOCK_SIZE) {
-            float hw_l[DSP_BLOCK_SIZE], hw_r[DSP_BLOCK_SIZE];
-            float dac_l[DSP_BLOCK_SIZE], dac_r[DSP_BLOCK_SIZE];
-            codec_read_48(hw_l, hw_r);
-            dsp_process_hw_block(hw_l, hw_r, dac_l, dac_r);
-            codec_write_48(dac_l, dac_r);
+            codec_read_48(g_audio_hw_l, g_audio_hw_r);
+            dsp_process_hw_block(g_audio_hw_l, g_audio_hw_r, g_audio_dac_l, g_audio_dac_r);
+            codec_write_48(g_audio_dac_l, g_audio_dac_r);
         } else {
             /* Preset-switch work, a short slice per pass, so USB is polled in between */
             dsp_background_step();
@@ -3603,7 +3795,7 @@ void fw_main(void) {
             midi_press_tick(tick_count);
             controller_feedback_tick();
             tempo_tick();
-            spectrum_tick(tick_count);
+            if (!g_pending_reboot && !g_usb_reattach) spectrum_tick(tick_count);
             {
                 uint32_t cur_psr[5] = { GPIO1_PSR, GPIO2_PSR, GPIO3_PSR, GPIO4_PSR, GPIO5_PSR };
                 if (!g_gpio_latch_init) {
@@ -3620,10 +3812,17 @@ void fw_main(void) {
 
             if (autosave_tick(st->in_peak, st->out_peak)) autosave_write();
             if (g_usb_reattach) usb_reattach_tick(tick_count);
+            if (g_pending_reboot && (uint32_t)(tick_count - g_pending_reboot_tick) >= 35u) {
+                uint8_t mode = g_pending_reboot;
+                g_pending_reboot = 0u;
+                usb_midi_flush_tx(50u);
+                if (mode == 1u) board_reboot_to_sdp();
+                else            board_reboot_to_flash();
+            }
 
             const usb_stats_t *us = usb_dev_stats();
             proto_session_watch(&g_proto, us->configured, us->bus_resets + us->suspends);
-            if (us->configured && g_backup_led_mode == 0u) {
+            if (us->configured && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
                 if (g_proto.role == PROTO_ROLE_EDITOR) {
                     /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
                      * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener

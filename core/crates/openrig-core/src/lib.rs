@@ -28,6 +28,7 @@ pub mod layout;
 pub mod mapping;
 pub mod meta;
 pub mod meters;
+pub mod midi_ports;
 pub mod platform;
 pub mod press;
 pub mod rig;

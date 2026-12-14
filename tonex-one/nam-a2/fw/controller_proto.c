@@ -53,6 +53,12 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x54] = PRIV(0),  /* FLUSH_PERSIST (v1.3.60): write RAM preset bank to QSPI flash once */
     [0x55] = PRIV(1),  /* SLOT_ASSET_INFO (v1.3.60): names, lengths & scales of slot NAM1/2 & CAB1/2 */
     [0x56] = PRIV(6),  /* SLOT_ASSET_READ (v1.3.60): stream compiled NAM weights / IR PCM off pedal */
+    [0x57] = PRIV(33), /* DYNEQ_SET (v1.3.61, #33): <slot|0x7F> <4 x 8B dyneq_band_t>; reply 0x4C */
+    [0x58] = PRIV(1),  /* DYNEQ_GET (v1.3.61, #33): <slot|0x7F>; reply 0x4C */
+    [0x59] = PRIV(10), /* NAM_CAL_SET (v1.3.62): <slot|0x7F> <flags> <in1,out1,in2,out2 as 2x7b>; reply 0x4D */
+    [0x5A] = PRIV(1),  /* NAM_CAL_GET (v1.3.62): <slot|0x7F>; reply 0x4D */
+    [0x5B] = PRIV(5),  /* EQ_CUT_BLK_SET (v1.3.62): <slot|0x7F> <blk> <lo_cc> <hi_cc> <slopes>; reply 0x4E */
+    [0x5C] = PRIV(1),  /* EQ_CUT_BLK_GET (v1.3.62): <slot|0x7F>; reply 0x4E */
     [0x7F] = PRIV(3),  /* "SDP" / "RUN" */
 };
 

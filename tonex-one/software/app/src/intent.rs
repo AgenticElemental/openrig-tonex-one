@@ -8,6 +8,10 @@ pub enum Intent {
     MidiReconnect,
     /// Show (and edit) this controller's map in the MIDI menu.
     MidiShowController(crate::midi_surface::Shown),
+    /// Ignore or re-enable a host MIDI input port (remembered across restarts, #37).
+    MidiSetPortIgnored { port: String, ignored: bool },
+    /// Re-enable all previously ignored host MIDI input ports (#37).
+    MidiClearIgnoredPorts,
     /// The Bluetooth section / modal was opened: start Bluetooth.
     BluetoothStart,
     /// Open the standalone Bluetooth LE MIDI modal (and start Bluetooth).

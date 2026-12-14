@@ -31,6 +31,12 @@ pub struct ToneCfg {
     pub rev_hi_cc: u8,
     /// `TONE_FLAG_*`.
     pub flags: u8,
+    /// 0 = Off, 1..127 -> 0..100% Delay wet ducking (v1.3.67).
+    #[serde(default)]
+    pub dly_duck_cc: u8,
+    /// Audio Freeze Motion: 0 = default (25 %), 1..127 -> 0..100 % (v1.3.68).
+    #[serde(default)]
+    pub frz_motion_cc: u8,
 }
 
 pub const TONE_FLAG_KILL_DRY: u8 = 0x01;
@@ -40,7 +46,7 @@ pub const TONE_EQ_HI_SLOPE_SH: u8 = 4;
 
 impl Default for ToneCfg {
     fn default() -> Self {
-        Self { dly_lo_cc: 0, dly_hi_cc: 127, rev_lo_cc: 0, rev_hi_cc: 127, flags: 0 }
+        Self { dly_lo_cc: 0, dly_hi_cc: 127, rev_lo_cc: 0, rev_hi_cc: 127, flags: 0, dly_duck_cc: 0, frz_motion_cc: 0 }
     }
 }
 
@@ -53,6 +59,8 @@ impl ToneCfg {
             rev_lo_cc: self.rev_lo_cc & 0x7F,
             rev_hi_cc: self.rev_hi_cc & 0x7F,
             flags: self.flags & 0x7F,
+            dly_duck_cc: self.dly_duck_cc & 0x7F,
+            frz_motion_cc: self.frz_motion_cc & 0x7F,
         }
     }
     pub fn kill_dry(&self) -> bool {
@@ -213,20 +221,23 @@ pub enum Family {
     Drive2 = 13,
     /// Feedbacker (`FXCAT_FEEDBACK`, fw v1.3.46).
     Feedback = 14,
+    /// Extended FX (`FXCAT_EXT`, fw v1.3.61: sub 0 = Dynamic EQ).
+    Ext = 15,
     Amp = 32,
     Cab = 33,
     Nam = 34,
 }
 
 impl Family {
-    /// Every family in menu order (Boost / Fuzz and Feedbacker next to Drive, not in code order).
-    pub const ALL: [Family; 17] = [
+    /// Every family in menu order (Boost / Fuzz and Feedbacker next to Drive, Dynamic EQ next to EQ).
+    pub const ALL: [Family; 18] = [
         Family::Gate,
         Family::Comp,
         Family::Drive,
         Family::Drive2,
         Family::Feedback,
         Family::Eq,
+        Family::Ext,
         Family::Filter,
         Family::Mod,
         Family::Mod2,
@@ -249,6 +260,7 @@ impl Family {
             Family::Drive2 => "drive2",
             Family::Feedback => "feedback",
             Family::Eq => "eq",
+            Family::Ext => "ext",
             Family::Filter => "filter",
             Family::Mod => "mod",
             Family::Mod2 => "mod2",

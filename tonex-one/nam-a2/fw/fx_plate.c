@@ -24,12 +24,13 @@ enum {
     L_IN0 = 115, L_IN1 = 86, L_IN2 = 306, L_IN3 = 223,     /* input diffusers: 142, 107, 379, 277 */
     L_AP1 = 444, L_AP2 = 1190, L_AP3 = 600, L_AP4 = 1756,  /* 672, 1800, 908, 2656 */
     L_D4  = 2092,                                          /* 3163 */
-    /* slow_mem (SDRAM): 2945 + 2460 + 2789 = 8,194 floats */
-    L_D1  = 2945, L_D2 = 2460, L_D3 = 2789                 /* 4453, 3720, 4217 */
+    /* slow_mem (SDRAM): 2945 + 2460 + 2789 + 480 = 8,674 floats */
+    L_D1  = 2945, L_D2 = 2460, L_D3 = 2789,                /* 4453, 3720, 4217 */
+    L_PRE = 480                                            /* 20 ms @ 24 kHz pre-delay */
 };
 typedef char plate_fast_check[(L_IN0 + L_IN1 + L_IN2 + L_IN3 + L_AP1 + MODX + L_AP2 +
                                L_AP3 + MODX + L_AP4 + L_D4 <= (int)PLATE_FAST_SAMPLES) ? 1 : -1];
-typedef char plate_slow_check[(L_D1 + L_D2 + L_D3 <= (int)PLATE_SLOW_SAMPLES) ? 1 : -1];
+typedef char plate_slow_check[(L_D1 + L_D2 + L_D3 + L_PRE <= (int)PLATE_SLOW_SAMPLES) ? 1 : -1];
 
 /* 2nd-order Butterworth LPF @ 8.5 kHz / 48 kHz (Direct Form II Transposed).
  * Suppresses 12-24 kHz input aliasing and 20-24 kHz linear-upsampling mirror images. */
@@ -124,7 +125,7 @@ EXT_ITCM void plate_setup(plate_t *P, int cloud) {
         flines[i]->len = (i < 4) ? ffull[i] : pl_len(ffull[i], s);
         off += ffull[i];
     }
-    /* slow_mem layout (SDRAM): d1, d2, d3 */
+    /* slow_mem layout (SDRAM): d1, d2, d3, pre_dly */
     plate_line_t *slines[3] = { &P->d1, &P->d2, &P->d3 };
     EXT_ITCM_RO static const uint16_t sfull[3] = { L_D1, L_D2, L_D3 };
     off = 0u;
@@ -134,6 +135,9 @@ EXT_ITCM void plate_setup(plate_t *P, int cloud) {
         slines[i]->len = pl_len(sfull[i], s);
         off += sfull[i];
     }
+    P->pre_dly.off = (uint16_t)off;
+    P->pre_dly.idx = 0u;
+    P->pre_dly.len = cloud ? 480u : 360u; /* 20 ms Cloud, 15 ms Studio Plate @ 24 kHz */
     /* modulated allpasses: their base delay, with MODX of room around it at any size */
     P->ap1.len = (uint16_t)(pl_len(L_AP1, s) + MODX);
     P->ap3.len = (uint16_t)(pl_len(L_AP3, s) + MODX);
@@ -151,7 +155,7 @@ EXT_ITCM void plate_setup(plate_t *P, int cloud) {
         P->bw = 0.34f;                      /* warm ~2.0 kHz input bandwidth */
         P->dec_lo = 0.62f; P->dec_span = 0.365f; /* 0.62 .. 0.985 */
         P->damp_lo = 0.22f; P->damp_span = 0.60f;
-        P->out_g = 10.0f;
+        P->out_g = 4.6f;
     } else {
         P->mod_exc = 2.0f;                  /* +-0.08 ms: silky plate motion without 1.5-4 kHz FM hiss */
         P->lfo1_inc = 116322u;              /* 0.65 Hz @ 24 kHz */
@@ -160,7 +164,7 @@ EXT_ITCM void plate_setup(plate_t *P, int cloud) {
         P->bw = 0.55f;                      /* natural EMT plate ~4.1 kHz input bandwidth */
         P->dec_lo = 0.25f; P->dec_span = 0.68f;  /* 0.25 .. 0.93 */
         P->damp_lo = 0.12f; P->damp_span = 0.66f;
-        P->out_g = 9.5f;
+        P->out_g = 4.2f;
     }
     P->lfo1 = 0u;
     P->lfo3 = 0x40000000u;
@@ -188,9 +192,10 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
     uint32_t lfo1 = P->lfo1, lfo3 = P->lfo3;
 
     for (int j = 0; j < 24; j++) {
-        /* Anti-aliased 48 -> 24 kHz decimation (2nd-order 8.5 kHz Butterworth) */
+        /* Anti-aliased 48 -> 24 kHz decimation (2nd-order 8.5 kHz Butterworth) + natural pre-delay */
         (void)aa_step(in[2 * j], &iz1, &iz2);
         float x = aa_step(in[2 * j + 1], &iz1, &iz2);
+        x = pl_delay(&P->pre_dly, slow_mem, x);
 
         bw_lp += bw * (x - bw_lp);
         x = pl_allpass(&P->in_ap[0], fast_mem, bw_lp, g1);

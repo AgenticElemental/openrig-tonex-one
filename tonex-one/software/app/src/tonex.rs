@@ -18,12 +18,13 @@ pub use pod_midi::tonex_tempo::{TempoSubdiv, TonexTempoCfg};
 use pod_midi::tonex::{
     self, default_block_lanes, default_cab_mics, default_fx_blocks, default_fx_params_for_category,
     fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
-    TonexCabMicCfg, TonexEvent, TonexFxBlock, TonexFxState, TonexFxToneCfg, TonexKnobMap, TonexMtapCfg,
+    TonexCabMicCfg, TonexDynEqCfg, TonexEqBlockCut, TonexEqCutExt, TonexEvent, TonexFxBlock, TonexFxState,
+    TonexFxToneCfg, TonexKnobMap, TonexMtapCfg, TonexNamCalCfg, TonexNamOutMode,
     TonexKnobTarget, TonexMidi, TonexSplitCfg, TonexTelemetry, CC_AB_SLOT_A, CC_AB_SLOT_B, CC_BASS,
     CC_BYPASS, CC_COLOR, CC_FREEZE, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID, CC_PB_FOCUS,
     CC_ROUTE, CC_STOMP_HOLD_ACT, CC_STOMP_MODE, CC_TRAILS, CC_TREBLE, CC_TUNER, CC_TUNER_HOLD,
-    CC_TUNER_MUTE, CC_USB_REAMP, CC_VOLUME, CC_VOL_FOLLOW, DEFAULT_CHAIN_ORDER, FX_ACOUSTIC,
-    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
+    CC_TUNER_MUTE, CC_USB_REAMP, CC_VOLUME, CC_VOL_FOLLOW, DEFAULT_CHAIN_ORDER, DYNEQ_BANDS, FX_ACOUSTIC,
+    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
     FX_MOD2, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, ALL_LOOPS, LOOPER_CLEAR_LOOP,
     LOOPER_CLEAR_SELECTED, LOOPER_LEVEL, LOOPER_PRESS, LOOPER_SELECT, LOOPER_STATE, LOOPER_STOP_ALL, LOOPER_STOP_ONE, LOOPER_TAP,
     LOOPER_TONE_BASS, LOOP_TONE_FLAT, NUM_SLOTS,
@@ -229,18 +230,35 @@ pub struct TonexPreset {
     /// Per-preset Auto-Level Match override (`None` inherits the bank default `auto_level_nam`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_level_nam: Option<bool>,
-    /// Cached `.nam`/`.namb` loudness (dB LUFS) for NAM 1 & NAM 2 so toggling Auto-Level Match
-    /// switches live between matched dB and `0.0 dB` without re-uploading the capture.
+    /// Cached `.nam`/`.namb` metadata for NAM 1 & NAM 2 so Input Calibration and Output Mode
+    /// (`Raw` / `Normalized` / `Calibrated`) switch live without re-uploading the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nam1_loudness_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nam2_loudness_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam1_input_dbu: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam2_input_dbu: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam1_output_dbu: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam2_output_dbu: Option<f32>,
+    /// Per-block NAM metadata calibration & 3-mode output (FW v1.3.62+).
+    #[serde(default, skip_serializing_if = "TonexNamCalCfg::is_default")]
+    pub nam_cal: TonexNamCalCfg,
+    /// Per-slot extra EQ block HP/LP cuts beyond primary `FX_EQ` (FW v1.3.62+).
+    #[serde(default, skip_serializing_if = "TonexEqCutExt::is_empty")]
+    pub eq_cut_ext: TonexEqCutExt,
     /// Delay/Reverb Low & High Cut + Delay Kill Dry + Gate Clean-Input Sidechain (FW v1.3.28+).
     #[serde(default)]
     pub fx_tone: TonexFxToneCfg,
     /// 4-Tap delays with their own taps (FW v1.3.46+). Empty: the original taps.
     #[serde(default, skip_serializing_if = "TonexMtapCfg::is_empty")]
     pub mtap: TonexMtapCfg,
+    /// Dynamic EQ 4-band settings (FW v1.3.61+, #33). Default omitted from JSON.
+    #[serde(default, skip_serializing_if = "TonexDynEqCfg::is_default")]
+    pub dyneq: TonexDynEqCfg,
     /// Per block: the beat division its Delay Time / Mod Rate follows (v1.4.84; on the pedal from
     /// FW v1.3.52). All Free: nothing synced, nothing written.
     #[serde(default, skip_serializing_if = "TonexTempoCfg::is_free")]
@@ -351,8 +369,15 @@ impl Default for TonexPreset {
             auto_level_nam: None,
             nam1_loudness_db: None,
             nam2_loudness_db: None,
+            nam1_input_dbu: None,
+            nam2_input_dbu: None,
+            nam1_output_dbu: None,
+            nam2_output_dbu: None,
+            nam_cal: TonexNamCalCfg::default(),
+            eq_cut_ext: TonexEqCutExt::default(),
             fx_tone: TonexFxToneCfg::default(),
             mtap: TonexMtapCfg::default(),
+            dyneq: TonexDynEqCfg::default(),
             tempo: TonexTempoCfg::default(),
             fx: default_fx_blocks(),
             type_mem: Vec::new(),
@@ -376,6 +401,12 @@ pub fn preset_holds_something(p: &TonexPreset) -> bool {
 }
 
 impl TonexSetlist {
+    /// A setlist of 16 empty slots ("Slot N (Empty)"): what "+ New setlist" makes. The demo
+    /// presets of `default_setlist` are only for the first run's Main Setlist.
+    fn empty(name: impl Into<String>) -> Self {
+        TonexSetlist { name: name.into(), slots: vec![TonexPreset::default(); NUM_SLOTS] }
+    }
+
     fn default_setlist(name: &str) -> Self {
         let mut slots = vec![TonexPreset::default(); NUM_SLOTS];
         slots[0].name = "Factory A2-Lite".into();
@@ -520,6 +551,12 @@ pub struct UnsavedChanges {
     pub fx_tone: Option<TonexFxToneCfg>,
     /// Per block: its 4-Tap per-tap settings differ.
     pub mtap: [bool; FX_NUM_BLOCKS],
+    /// Dynamic EQ 4-band settings differ.
+    pub dyneq: bool,
+    /// Per-unit NAM metadata calibration differs.
+    pub nam_cal: [bool; 2],
+    /// Per block: extra EQ block HP/LP cuts differ.
+    pub eq_cut_ext: [bool; FX_NUM_BLOCKS],
     /// Per block: the saved beat division, when the live one differs.
     pub tempo: [Option<TempoSubdiv>; FX_NUM_BLOCKS],
     /// Per block: its Time / Rate follows the tempo in both copies, so a different p0 is the BPM's
@@ -534,7 +571,7 @@ pub struct UnsavedChanges {
 
 /// What of the shared tone settings (`TonexFxToneCfg`) differs for a block playing effect
 /// `eff_block`, by setting name: a delay's wet cuts and Kill Dry, a reverb's wet cuts, the gate's
-/// key source, the EQ's cut slopes.
+/// key source, the EQ's cut slopes, the Audio Freeze's Motion.
 pub fn fx_tone_changes(eff_block: usize, saved: &TonexFxToneCfg, live: &TonexFxToneCfg) -> Vec<&'static str> {
     let mut out = Vec::new();
     let mut check = |changed: bool, name: &'static str| {
@@ -546,8 +583,10 @@ pub fn fx_tone_changes(eff_block: usize, saved: &TonexFxToneCfg, live: &TonexFxT
         FX_DELAY => {
             check(saved.dly_lo_cc != live.dly_lo_cc, "Wet Low Cut");
             check(saved.dly_hi_cc != live.dly_hi_cc, "Wet High Cut");
+            check(saved.dly_duck_cc != live.dly_duck_cc, "Ducking");
             check(saved.dly_kill_dry() != live.dly_kill_dry(), "Kill Dry");
         }
+        FX_FREEZE => check(saved.frz_motion_pct() != live.frz_motion_pct(), "Motion"),
         FX_REVERB => {
             check(saved.rev_lo_cc != live.rev_lo_cc, "Wet Low Cut");
             check(saved.rev_hi_cc != live.rev_hi_cc, "Wet High Cut");
@@ -597,7 +636,7 @@ fn patch_snapshot(cur: &SavedSnapshot, from: &SavedSnapshot, to: &SavedSnapshot)
             }
         )*};
     }
-    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, tempo, knobs, knob_mode, type_mem);
+    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, dyneq, nam_cal, eq_cut_ext, tempo, knobs, knob_mode, type_mem);
     for u in 0..2 {
         if from.cab_mics[u] != to.cab_mics[u] {
             out.cab_mics[u] = to.cab_mics[u];
@@ -708,6 +747,9 @@ struct SavedSnapshot {
     eq_ext: MultiBandEqCfg,
     fx_tone: TonexFxToneCfg,
     mtap: TonexMtapCfg,
+    dyneq: TonexDynEqCfg,
+    nam_cal: TonexNamCalCfg,
+    eq_cut_ext: TonexEqCutExt,
     tempo: TonexTempoCfg,
     knobs: TonexKnobMap,
     knob_mode: KnobMode,
@@ -880,8 +922,15 @@ pub enum TonexIntent {
     RevertSlot(u8),
     /// Save the pedal's stored preset for `slot` into `tonex_presets.json` (resolves PedalDiffersFromPc).
     PullSlotFromPedal(u8),
-    /// Import all 16 stored presets, names, per-type settings, and onboard MIDI mappings from the pedal.
+    /// Ask confirmation before pulling a single slot from the pedal (overwriting the current slot; #45).
+    AskPullSlotFromPedal(u8),
+    /// Ask confirmation before pulling all 16 slots from the pedal (overwrite current setlist vs new; #45).
+    AskPullAllFromPedal,
+    /// Import all 16 stored presets, names, per-type settings, and onboard MIDI mappings from the pedal into a new setlist.
     PullAllFromPedal,
+    /// Import all 16 stored presets from the pedal, overwriting the active setlist in place (#45).
+    PullAllFromPedalOverwrite,
+    CancelPullPrompt,
     /// Hide the fresh-install "Import from pedal?" banner for this session.
     DismissFreshPedalPrompt,
     /// Push the PC saved preset for `slot` onto the pedal (resolves PedalDiffersFromPc).
@@ -905,6 +954,7 @@ pub enum TonexIntent {
     ClearNam2(u8),
     PickIrFile { slot: u8, cab_unit: u8 },
     ClearIr { slot: u8, cab_unit: u8 },
+    #[allow(dead_code)]
     SetAutoLevelNam(bool),
     /// One-click stage routing: Path A = Cab 1 panned hard L (FOH), Path B = no Cab panned hard R (Stage Amp).
     ApplyFohAmpSplit,
@@ -931,6 +981,9 @@ pub enum TonexIntent {
     SetFxTone(TonexFxToneCfg),
     /// The live preset's 4-Tap per-tap settings (coalesced while a slider drags).
     SetMtap(TonexMtapCfg),
+    SetDynEq(TonexDynEqCfg),
+    SetNamCalUnit { unit: usize, in_cal_on: bool, out_mode: TonexNamOutMode },
+    SetEqBlockCut { blk: usize, lo_cc: u8, hi_cc: u8, lo_slope: u8, hi_slope: u8 },
     /// Reassign a pedal knob on the active preset: `layer` 0 = Main / 1 = ALT, `knob` 0..2 =
     /// Bass / Mid / Treble; `None` puts it back on its built-in job.
     SetKnob { layer: usize, knob: usize, target: Option<TonexKnobTarget> },
@@ -1032,6 +1085,7 @@ pub fn block_category_title(eff_blk: usize) -> &'static str {
         FX_FREEZE => "Audio Freeze",
         FX_DRIVE2 => "Boost / Fuzz",
         FX_FEEDBACK => "Feedbacker",
+        FX_DYNEQ => "Dynamic EQ",
         _ => "FX Block",
     }
 }
@@ -1046,6 +1100,7 @@ pub struct CopiedFxBlock {
     pub fx: TonexFxBlock,
     pub cab_mic: Option<TonexCabMicCfg>,
     pub eq_ext: Option<MultiBandEqCfg>,
+    pub dyneq: Option<TonexDynEqCfg>,
     pub capture_path: Option<String>,
     pub capture_name: String,
     pub meta_note: String,
@@ -1105,26 +1160,328 @@ struct AssetPullItem {
     name: String,
 }
 
-#[derive(Debug, Clone)]
-struct ActiveAssetDownload {
-    item: AssetPullItem,
-    buf: Vec<u8>,
-    retries: u8,
+/// Confirmation prompt before pulling presets from ToneX One (#45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullPrompt {
+    /// Whole setlist pull: overwrite current setlist in place vs import as a new setlist.
+    Setlist,
+    /// Single-slot pull: overwrite `slot` in the active setlist.
+    Slot(u8),
+}
+
+/// Where an "Import all from pedal" lands. Decided when the import starts, applied only once
+/// every slot has been read, so an import that stops half-way leaves every setlist as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullDest {
+    /// Replace the slots of this setlist in place.
+    Overwrite(usize),
+    /// First run: the app's only (untouched) setlist becomes "ToneX One".
+    FreshBank,
+    /// A new "From ToneX One" setlist; the existing ones stay untouched.
+    NewSetlist,
+    /// Single-slot pull into this slot of the active setlist.
+    Slot(u8),
 }
 
 #[derive(Debug, Clone)]
 struct PedalPullState {
-    target_setlist: usize,
-    next_slot: u8,
-    completed: u8,
+    dest: PullDest,
     pulled_presets: u8,
     pulled_captures: u8,
     pulled_irs: u8,
-    /// Waiting for `0x1E` `SlotAssetInfo` for `next_slot` (FW v1.3.60+).
-    awaiting_asset_info: bool,
-    pending_assets: Vec<AssetPullItem>,
-    active_asset: Option<ActiveAssetDownload>,
-    asked: Instant,
+}
+
+struct PulledSlotData {
+    slot: u8,
+    stored: Option<tonex::StoredPreset>,
+    assets_meta: Option<[tonex::SlotAssetMeta; 4]>,
+    downloaded: Vec<(AssetPullItem, Vec<u8>)>,
+}
+
+/// Why a pull stopped before reading every slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullFailure {
+    /// A send failed or the MIDI link stalled (unplugged, USB hiccup).
+    LinkLost,
+    /// The pedal didn't answer for this slot, even after asking twice.
+    NoAnswer(u8),
+    /// The worker thread died.
+    WorkerDied,
+}
+
+impl PullFailure {
+    fn message(self) -> String {
+        let cause = match self {
+            PullFailure::LinkLost => "the USB connection to ToneX One was interrupted".to_string(),
+            PullFailure::NoAnswer(slot) => format!("ToneX One didn't answer for slot {}", slot + 1),
+            PullFailure::WorkerDied => "the import stopped unexpectedly".to_string(),
+        };
+        format!("Import from ToneX One stopped: {cause}. Nothing was changed; your setlists are as they were. Try again once the pedal is connected.")
+    }
+}
+
+#[derive(Default)]
+struct PulledBankData {
+    presets: Option<Vec<tonex::PresetEntry>>,
+    slots: Vec<PulledSlotData>,
+    /// `Some` when the pull stopped before every slot was read: nothing gets applied.
+    failure: Option<PullFailure>,
+    /// Pedal events that arrived during the pull and weren't part of it (telemetry, auto-save
+    /// notices, name changes...), handed back to the normal event handling in arrival order.
+    passthrough: Vec<TonexEvent>,
+}
+
+/// What [`PedalPullJob::poll`] found.
+enum PullPoll {
+    Running,
+    Done(Box<(TonexMidi, PulledBankData)>),
+    /// The worker is gone without a result (it panicked); the device went with it.
+    Died,
+}
+
+/// Events kept for replay while a pull holds the device; beyond this, telemetry is dropped first.
+const PULL_PASSTHROUGH_MAX: usize = 512;
+
+/// Wire-speed background worker for bulk / single-slot preset + asset pulls from ToneX One.
+/// Temporarily borrows `TonexMidi` (same ownership model as `StockBackupJob` / `FlashOpJob`) and
+/// waits on `dev.poll_timeout` so chunks stream continuously without egui frame-rate stalls.
+struct PedalPullJob {
+    completed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    total: u8,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done_rx: std::sync::mpsc::Receiver<(TonexMidi, PulledBankData)>,
+}
+
+/// Keeps an event the pull didn't ask for, for the app to handle once it has the device back.
+fn keep_passthrough(out: &mut Vec<TonexEvent>, ev: TonexEvent) {
+    if out.len() >= PULL_PASSTHROUGH_MAX {
+        // Telemetry is only ever the latest reading: drop the oldest one to make room.
+        if let Some(i) = out.iter().position(|e| matches!(e, TonexEvent::Telemetry(_))) {
+            out.remove(i);
+        } else {
+            return;
+        }
+    }
+    out.push(ev);
+}
+
+impl PedalPullJob {
+    fn start(
+        mut dev: TonexMidi,
+        start_slot: u8,
+        end_slot: u8,
+        pull_assets: bool,
+        ctx: egui::Context,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let total = end_slot.saturating_sub(start_slot);
+        let completed = std::sync::Arc::new(AtomicU8::new(0));
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let completed_bg = std::sync::Arc::clone(&completed);
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+
+        std::thread::spawn(move || {
+            let on_slot_done = || {
+                completed_bg.fetch_add(1, Ordering::Relaxed);
+                ctx.request_repaint();
+            };
+            let data = run_pedal_pull(&mut dev, start_slot, end_slot, pull_assets, &cancel_bg, &on_slot_done);
+            let _ = done_tx.send((dev, data));
+            ctx.request_repaint();
+        });
+
+        Self {
+            completed,
+            total,
+            cancel,
+            done_rx,
+        }
+    }
+
+    fn completed(&self) -> u8 {
+        self.completed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn poll(&self) -> PullPoll {
+        match self.done_rx.try_recv() {
+            Ok(done) => PullPoll::Done(Box::new(done)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => PullPoll::Running,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => PullPoll::Died,
+        }
+    }
+}
+
+/// The pull itself, on the worker thread. Every slot in `start_slot..end_slot` must be answered
+/// (the pedal answers an empty slot with a short `0x63`); otherwise the result carries a
+/// [`PullFailure`] and the app applies nothing. Events the pull didn't ask for are kept in
+/// `passthrough` for the app.
+fn run_pedal_pull(
+    dev: &mut TonexMidi,
+    start_slot: u8,
+    end_slot: u8,
+    pull_assets: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_slot_done: &dyn Fn(),
+) -> PulledBankData {
+    use std::sync::atomic::Ordering;
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let mut out = PulledBankData::default();
+    while let Some(ev) = dev.poll() {
+        keep_passthrough(&mut out.passthrough, ev);
+    }
+    if dev.request_presets().is_err() || dev.is_stalled() {
+        out.failure = Some(PullFailure::LinkLost);
+        return out;
+    }
+    // Names: nice to have, so a short wait (each slot's own reply doesn't depend on them).
+    let names_deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < names_deadline && !cancelled() {
+        match dev.poll_timeout(Duration::from_millis(20)) {
+            Some(TonexEvent::Presets { slots: entries, .. }) => {
+                out.presets = Some(entries);
+                break;
+            }
+            Some(ev) => keep_passthrough(&mut out.passthrough, ev),
+            None => {}
+        }
+    }
+
+    for slot in start_slot..end_slot {
+        if cancelled() {
+            break;
+        }
+        // `Some(None)` = the pedal said the slot is empty; `None` = no answer yet.
+        let mut answer: Option<Option<tonex::StoredPreset>> = None;
+        for _attempt in 0..2 {
+            if dev.request_slot_state(slot).is_err() || dev.is_stalled() {
+                out.failure = Some(PullFailure::LinkLost);
+                return out;
+            }
+            let deadline = Instant::now() + Duration::from_millis(900);
+            while answer.is_none() && Instant::now() < deadline && !cancelled() {
+                match dev.poll_timeout(Duration::from_millis(20)) {
+                    Some(TonexEvent::SlotState { slot: s, state }) if s == slot => {
+                        answer = Some(state.map(|b| *b));
+                    }
+                    Some(TonexEvent::Presets { slots: entries, .. }) => out.presets = Some(entries),
+                    Some(ev) => keep_passthrough(&mut out.passthrough, ev),
+                    None => {}
+                }
+            }
+            if answer.is_some() || cancelled() {
+                break;
+            }
+        }
+        let Some(stored) = answer else {
+            if !cancelled() {
+                out.failure = Some(if dev.is_stalled() { PullFailure::LinkLost } else { PullFailure::NoAnswer(slot) });
+            }
+            break;
+        };
+
+        let mut assets_meta: Option<[tonex::SlotAssetMeta; 4]> = None;
+        let mut downloaded: Vec<(AssetPullItem, Vec<u8>)> = Vec::new();
+        if stored.is_some() && pull_assets && !cancelled() {
+            if dev.request_slot_asset_info(slot).is_err() {
+                out.failure = Some(PullFailure::LinkLost);
+                return out;
+            }
+            let info_deadline = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < info_deadline && !cancelled() {
+                match dev.poll_timeout(Duration::from_millis(20)) {
+                    Some(TonexEvent::SlotAssetInfo { slot: s, assets }) if s == slot => {
+                        assets_meta = Some(assets);
+                        break;
+                    }
+                    Some(ev) => keep_passthrough(&mut out.passthrough, ev),
+                    None => {}
+                }
+            }
+
+            if let Some(ref assets) = assets_meta {
+                for (kind, meta) in assets.iter().enumerate() {
+                    if cancelled() {
+                        break;
+                    }
+                    if !meta.present || meta.len == 0 {
+                        continue;
+                    }
+                    if kind == 0 && meta.name.eq_ignore_ascii_case("Factory A2-Lite") {
+                        continue;
+                    }
+                    let item = AssetPullItem {
+                        kind: kind as u8,
+                        long_ir: meta.long_ir,
+                        total_len: meta.len,
+                        scale: meta.scale,
+                        name: meta.name.clone(),
+                    };
+                    let mut buf = Vec::with_capacity(item.total_len as usize);
+                    let mut retries = 0u8;
+                    let mut failed = false;
+                    while buf.len() < item.total_len as usize && !cancelled() {
+                        let off = buf.len() as u16;
+                        let rem = item.total_len.saturating_sub(off).min(256);
+                        if dev.request_slot_asset_chunk(slot, item.kind, off, rem).is_err() {
+                            out.failure = Some(PullFailure::LinkLost);
+                            return out;
+                        }
+                        let chunk_deadline = Instant::now() + Duration::from_millis(450);
+                        let mut got_chunk = false;
+                        while Instant::now() < chunk_deadline && !cancelled() {
+                            match dev.poll_timeout(Duration::from_millis(15)) {
+                                Some(TonexEvent::SlotAssetChunk { ok, slot: s, kind: k, offset, data, .. })
+                                    if s == slot && k == item.kind =>
+                                {
+                                    if ok && offset as usize == buf.len() {
+                                        buf.extend_from_slice(&data);
+                                        retries = 0;
+                                        got_chunk = true;
+                                    }
+                                    break;
+                                }
+                                Some(ev) => keep_passthrough(&mut out.passthrough, ev),
+                                None => {}
+                            }
+                        }
+                        if !got_chunk {
+                            if dev.is_stalled() {
+                                out.failure = Some(PullFailure::LinkLost);
+                                return out;
+                            }
+                            if retries < 3 {
+                                retries += 1;
+                            } else {
+                                // This file stays on the pedal only; the preset itself still imports.
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed && buf.len() >= item.total_len as usize {
+                        downloaded.push((item, buf));
+                    }
+                }
+            }
+        }
+
+        out.slots.push(PulledSlotData {
+            slot,
+            stored,
+            assets_meta,
+            downloaded,
+        });
+        on_slot_done();
+    }
+    if out.failure.is_none() && out.slots.len() < end_slot.saturating_sub(start_slot) as usize {
+        out.failure = Some(PullFailure::LinkLost);
+    }
+    out
 }
 
 pub enum PedalMapCheck {
@@ -1152,6 +1509,10 @@ pub struct TonexManager {
     /// can never freeze the UI thread if ToneX One's USB driver is wedged.
     connect_probe: Option<std::sync::mpsc::Receiver<Result<TonexMidi, String>>>,
     last_probe: Instant,
+    /// Suppresses automatic USB-MIDI reconnect probes while a reboot/SDP upload is in flight so
+    /// WinMM never opens a dying USB port mid-detach.
+    probe_paused_until: Option<Instant>,
+    fw_boot_active: bool,
     last_ping: Instant,
     bank_path: PathBuf,
     audio_bridge: TonexAudioBridge,
@@ -1251,6 +1612,8 @@ pub struct TonexManager {
     pub dup_modal: Option<DuplicateDraft>,
     /// The slot whose "Clear Preset…" waits for Clear / Cancel.
     pub clear_prompt: Option<u8>,
+    /// Confirmation prompt before pulling a preset or full setlist from ToneX One (#45).
+    pub pull_prompt: Option<PullPrompt>,
     /// Pending confirmation before pushing a browsed setlist over unsaved pedal-setlist drafts.
     pub push_setlist_prompt: Option<PushSetlistPrompt>,
     /// Inline preset rename state in the sidebar: `(slot, draft_text, just_opened)`.
@@ -1270,6 +1633,14 @@ pub struct TonexManager {
     pub fx_tone: TonexFxToneCfg,
     /// The active preset's 4-Tap per-tap settings.
     pub mtap: TonexMtapCfg,
+    /// The active preset's Dynamic EQ 4-band settings (FW v1.3.61+, #33).
+    pub dyneq: TonexDynEqCfg,
+    /// Live Dynamic EQ per-band gain (dB, negative = cut, positive = boost) from `0x42`.
+    pub dyneq_band_db: [f32; DYNEQ_BANDS],
+    /// Active preset's per-block NAM metadata calibration & 3-mode output (FW v1.3.62+).
+    pub nam_cal: TonexNamCalCfg,
+    /// Active preset's extra per-EQ-slot HP/LP cuts beyond primary `FX_EQ` (FW v1.3.62+).
+    pub eq_cut_ext: TonexEqCutExt,
     pub nam_history: AssetHistory,
     pub ir_history: AssetHistory,
     /// The active preset's own knob map, and which map it uses (Factory / Global / Custom).
@@ -1295,6 +1666,10 @@ pub struct TonexManager {
     fresh_prompt_dismissed: bool,
     /// Active bulk import of all 16 slots from the pedal (`PullAllFromPedal`).
     pedal_pull: Option<PedalPullState>,
+    /// Wire-speed background worker borrowing `TonexMidi` during a live pedal pull.
+    pedal_pull_job: Option<PedalPullJob>,
+    /// Pedal events a pull worker held while it had the device, replayed by the next pump.
+    replay_events: Vec<TonexEvent>,
     /// Set once `PullAllFromPedal` finishes so `app.rs` can also take in all onboard MIDI mappings.
     pending_pull_midi: bool,
 
@@ -1372,6 +1747,9 @@ pub struct TonexManager {
     /// 4-Tap edits coalesced to one send per 16 ms while a slider drags.
     pending_mtap_send: Option<TonexMtapCfg>,
     last_mtap_tx: Instant,
+    /// Dynamic EQ band edits coalesced to one send per 16 ms while a slider drags.
+    pending_dyneq_send: Option<TonexDynEqCfg>,
+    last_dyneq_tx: Instant,
     hw_in_peak: f32,
     hw_out_peak: f32,
     /// Post-block output peak per chain block (`0..FX_NUM_BLOCKS`), from FW v1.3.59+ (`0x42`).
@@ -1433,7 +1811,10 @@ fn load_bank(bank_path: &Path, bak_path: &Path, move_aside: bool) -> LoadedBank 
             Ok(bytes) => bytes,
         };
         let err = match serde_json::from_slice::<PresetBank>(&bytes) {
-            Ok(bank) => return LoadedBank { bank: Some(bank), note: bank_note(&problems, true, keep_files), keep_files },
+            Ok(mut bank) => {
+                normalize_legacy_presets(&mut bank);
+                return LoadedBank { bank: Some(bank), note: bank_note(&problems, true, keep_files), keep_files };
+            }
             Err(e) => e,
         };
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -1454,6 +1835,32 @@ fn load_bank(bank_path: &Path, bak_path: &Path, move_aside: bool) -> LoadedBank 
         }
     }
     LoadedBank { bank: None, note: bank_note(&problems, false, keep_files), keep_files }
+}
+
+/// Mirrors legacy top-level `gain`/`bass`/`mid`/`treble` into `fx[FX_NAM1].p[0]` and
+/// `fx[FX_EQ].p[0..3]` for presets saved before v1.4.91 (`#50`), matching firmware
+/// `dsp_sync_legacy_knobs_to_fx` so selecting slots 2..16 never flashes false `"Unsaved"`.
+fn normalize_legacy_presets(bank: &mut PresetBank) {
+    let fix = |p: &mut TonexPreset| {
+        if p.fx[FX_NAM1].p[0] == 64 && p.gain != 64 {
+            p.fx[FX_NAM1].p[0] = p.gain;
+        }
+        if p.fx[FX_EQ].p[0] == 64 && p.fx[FX_EQ].p[1] == 64 && p.fx[FX_EQ].p[2] == 64
+            && (p.bass != 64 || p.mid != 64 || p.treble != 64)
+        {
+            p.fx[FX_EQ].p[0] = p.bass;
+            p.fx[FX_EQ].p[1] = p.mid;
+            p.fx[FX_EQ].p[2] = p.treble;
+        }
+    };
+    for p in &mut bank.slots {
+        fix(p);
+    }
+    for sl in &mut bank.setlists {
+        for p in &mut sl.slots {
+            fix(p);
+        }
+    }
 }
 
 /// The message for [`load_bank`]'s problems, if there were any.
@@ -1509,6 +1916,8 @@ impl TonexManager {
             device: None,
             connect_probe: None,
             last_probe: Instant::now() - Duration::from_secs(5),
+            probe_paused_until: None,
+            fw_boot_active: false,
             last_ping: Instant::now(),
             bank_path,
             audio_bridge,
@@ -1580,6 +1989,7 @@ impl TonexManager {
             tuner_cents: 0,
             dup_modal: None,
             clear_prompt: None,
+            pull_prompt: None,
             push_setlist_prompt: None,
             renaming_slot: None,
             editing_notes: None,
@@ -1595,6 +2005,10 @@ impl TonexManager {
             eq_ext: MultiBandEqCfg::default_10band(),
             fx_tone: TonexFxToneCfg::default(),
             mtap: TonexMtapCfg::default(),
+            dyneq: TonexDynEqCfg::default(),
+            dyneq_band_db: [0.0; DYNEQ_BANDS],
+            nam_cal: TonexNamCalCfg::default(),
+            eq_cut_ext: TonexEqCutExt::default(),
             nam_history: bank.nam_history,
             ir_history: bank.ir_history,
             knobs: TonexKnobMap::default(),
@@ -1610,6 +2024,8 @@ impl TonexManager {
             is_fresh_bank,
             fresh_prompt_dismissed: false,
             pedal_pull: None,
+            pedal_pull_job: None,
+            replay_events: Vec::new(),
             pending_pull_midi: false,
 
             fx: default_fx_blocks(),
@@ -1658,6 +2074,8 @@ impl TonexManager {
             last_eq_tx: Instant::now() - Duration::from_secs(1),
             pending_mtap_send: None,
             last_mtap_tx: Instant::now() - Duration::from_secs(1),
+            pending_dyneq_send: None,
+            last_dyneq_tx: Instant::now() - Duration::from_secs(1),
             hw_in_peak: 0.0,
             hw_out_peak: 0.0,
             hw_block_peaks: [0.0; FX_NUM_BLOCKS],
@@ -1883,6 +2301,9 @@ impl TonexManager {
             eq_ext: self.eq_ext,
             fx_tone: self.fx_tone,
             mtap: self.mtap,
+            dyneq: self.dyneq,
+            nam_cal: self.nam_cal,
+            eq_cut_ext: self.eq_cut_ext.clone(),
             tempo: self.tempo,
             knobs: self.knobs,
             knob_mode: self.knob_mode,
@@ -1907,11 +2328,14 @@ impl TonexManager {
             && a.cab1_ir_long == b.cab1_ir_long
             && a.eq_ext == b.eq_ext
             && a.fx_tone == b.fx_tone
-            && a.mtap == b.mtap
+            && a.mtap.semantically_eq(&b.mtap)
+            && a.dyneq == b.dyneq
+            && a.nam_cal == b.nam_cal
+            && a.eq_cut_ext.semantically_eq(&b.eq_cut_ext)
             && a.tempo == b.tempo
             && a.knobs == b.knobs
             && a.knob_mode == b.knob_mode
-            && a.type_mem == b.type_mem
+            && type_mem::effective_equal(a, b)
             && (0..FX_NUM_BLOCKS).all(|i| same_block(&a.fx[i], &b.fx[i], synced_in_both(&a.tempo, &b.tempo, i)))
     }
 
@@ -1942,6 +2366,7 @@ impl TonexManager {
         self.pending_mic_send = [None, None];
         self.pending_eq_send = None;
         self.pending_mtap_send = None;
+        self.pending_dyneq_send = None;
     }
 
     /// True if the active ToneX One preset has unsaved edits compared to its stored baseline.
@@ -1991,10 +2416,10 @@ impl TonexManager {
     /// What differs from the saved preset, or `None` when nothing does (or the saved copy isn't known).
     pub fn unsaved_changes(&self) -> Option<UnsavedChanges> {
         let base = self.baseline.as_ref().filter(|b| b.slot == self.active_slot)?;
-        if !self.is_dirty() {
+        let cur = self.live_snapshot();
+        if self.snapshots_equal(base, &cur) {
             return None;
         }
-        let cur = self.live_snapshot();
         let mut c = UnsavedChanges::default();
         let pos = |order: &[u8; FX_NUM_BLOCKS], b: usize| order.iter().position(|&x| x as usize == b);
         for b in 0..FX_NUM_BLOCKS {
@@ -2015,6 +2440,12 @@ impl TonexManager {
         c.eq_ext = base.eq_ext != cur.eq_ext;
         c.fx_tone = (base.fx_tone != cur.fx_tone).then_some(base.fx_tone);
         c.mtap = std::array::from_fn(|b| base.mtap.for_block(b as u8) != cur.mtap.for_block(b as u8));
+        c.dyneq = base.dyneq != cur.dyneq;
+        c.nam_cal = [
+            base.nam_cal.units[0] != cur.nam_cal.units[0],
+            base.nam_cal.units[1] != cur.nam_cal.units[1],
+        ];
+        c.eq_cut_ext = std::array::from_fn(|b| base.eq_cut_ext.get(b as u8) != cur.eq_cut_ext.get(b as u8));
         c.tempo = std::array::from_fn(|b| (base.tempo.get(b) != cur.tempo.get(b)).then_some(base.tempo.get(b)));
         c.synced = std::array::from_fn(|b| synced_in_both(&base.tempo, &cur.tempo, b));
         c.knobs = base.knobs != cur.knobs || base.knob_mode != cur.knob_mode;
@@ -2032,8 +2463,13 @@ impl TonexManager {
             || c.mtap[b]
             || (b == FX_CAB1 && c.cab_mics[0])
             || (b == FX_CAB2 && c.cab_mics[1])
-            || (eff == FX_EQ && c.eq_ext)
-            || !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty()
+            || (b == FX_NAM1 && c.nam_cal[0])
+            || (b == FX_NAM2 && c.nam_cal[1])
+            || (eff == FX_EQ && b == FX_EQ && c.eq_ext)
+            || (eff == FX_EQ && b != FX_EQ && c.eq_cut_ext[b])
+            || (eff == FX_DYNEQ && c.dyneq)
+            || (b == FX_EQ && !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty())
+            || (eff != FX_EQ && !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty())
     }
 
     pub fn is_slot_dirty(&self, slot: u8) -> bool {
@@ -2101,6 +2537,9 @@ impl TonexManager {
             eq_ext,
             fx_tone: sp.fx.fx_tone.unwrap_or(p.fx_tone),
             mtap: sp.fx.mtap.unwrap_or(p.mtap),
+            dyneq: sp.fx.dyneq.unwrap_or(p.dyneq),
+            nam_cal: sp.fx.nam_cal.unwrap_or(p.nam_cal),
+            eq_cut_ext: sp.fx.eq_cut_ext.clone().unwrap_or_else(|| p.eq_cut_ext.clone()),
             tempo: sp.fx.tempo.map(|t| t.cfg).unwrap_or(p.tempo),
             knobs,
             knob_mode,
@@ -2134,6 +2573,9 @@ impl TonexManager {
             eq_ext: p.eq_ext,
             fx_tone: p.fx_tone,
             mtap: p.mtap,
+            dyneq: p.dyneq,
+            nam_cal: p.nam_cal,
+            eq_cut_ext: p.eq_cut_ext.clone(),
             tempo: p.tempo,
             knobs: p.knobs,
             knob_mode: p.knob_mode(),
@@ -2166,6 +2608,17 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &snap.eq_ext.to_bytes(), [snap.eq_ext.low_cut_cc, snap.eq_ext.high_cut_cc]);
             let _ = dev.set_fx_tone(slot, &snap.fx_tone);
             let _ = dev.set_mtap(slot, &snap.mtap);
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW) {
+                let _ = dev.set_dyneq(slot, &snap.dyneq);
+            }
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW) {
+                let _ = dev.set_nam_cal(slot, &snap.nam_cal);
+                for &e in &snap.eq_cut_ext.entries {
+                    if !e.is_empty() {
+                        let _ = dev.set_eq_block_cut(slot, e.blk, e.lo_cc, e.hi_cc, e.lo_slope, e.hi_slope);
+                    }
+                }
+            }
             if tempo_fw {
                 let _ = dev.set_tempo_sync(slot, &snap.tempo);
             }
@@ -2202,6 +2655,9 @@ impl TonexManager {
         self.eq_ext = snap.eq_ext;
         self.fx_tone = snap.fx_tone;
         self.mtap = snap.mtap;
+        self.dyneq = snap.dyneq;
+        self.nam_cal = snap.nam_cal;
+        self.eq_cut_ext = snap.eq_cut_ext.clone();
         self.tempo = snap.tempo;
         self.knobs = snap.knobs;
         self.knob_mode = snap.knob_mode;
@@ -2260,6 +2716,28 @@ impl TonexManager {
             if hw.is_none_or(|h| h.mtap != Some(snap.mtap)) {
                 let _ = dev.set_mtap(0x7F, &snap.mtap);
             }
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW)
+                && hw.is_none_or(|h| h.dyneq != Some(snap.dyneq))
+            {
+                let _ = dev.set_dyneq(0x7F, &snap.dyneq);
+            }
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW) {
+                if hw.is_none_or(|h| h.nam_cal != Some(snap.nam_cal)) {
+                    let _ = dev.set_nam_cal(0x7F, &snap.nam_cal);
+                }
+                if hw.is_none_or(|h| h.eq_cut_ext.as_ref() != Some(&snap.eq_cut_ext)) {
+                    for b in 0..FX_NUM_BLOCKS {
+                        if b == FX_EQ || !fx_is_assignable(b) {
+                            continue;
+                        }
+                        let c = snap.eq_cut_ext.get(b as u8);
+                        let hw_c = hw.and_then(|h| h.eq_cut_ext.as_ref()).map(|e| e.get(b as u8));
+                        if hw_c != Some(c) {
+                            let _ = dev.set_eq_block_cut(0x7F, b as u8, c.lo_cc, c.hi_cc, c.lo_slope, c.hi_slope);
+                        }
+                    }
+                }
+            }
             let knob_wire = snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire();
             if hw.is_none_or(|h| h.knobs != Some(knob_wire)) {
                 let _ = dev.set_knob_map(0x7F, &knob_wire);
@@ -2289,6 +2767,7 @@ impl TonexManager {
     }
 
     /// Effective Auto-Level Match setting for the currently selected preset.
+    #[allow(dead_code)]
     pub fn preset_auto_level_nam(&self) -> bool {
         self.current_preset().auto_level_nam.unwrap_or(self.auto_level_nam)
     }
@@ -2389,7 +2868,11 @@ impl TonexManager {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.device.is_some() || self.backup_running() || self.flash_op_running() || self.demo_connected
+        self.device.is_some()
+            || self.backup_running()
+            || self.flash_op_running()
+            || self.pedal_pull_job.is_some()
+            || self.demo_connected
     }
 
     #[allow(dead_code)]
@@ -2430,9 +2913,24 @@ impl TonexManager {
         }
     }
 
+    /// Tracks whether Step 1 (FastSDP RAM boot) is currently running so USB-MIDI connect probes
+    /// stay paused until the newly booted firmware enumerates.
+    pub fn set_fw_boot_active(&mut self, active: bool) {
+        if self.fw_boot_active && !active {
+            // Brief settle cushion after SDP jump before probing the fresh USB-MIDI device.
+            self.probe_paused_until = Some(Instant::now() + Duration::from_millis(450));
+            self.last_probe = Instant::now() - Duration::from_secs(5);
+        }
+        self.fw_boot_active = active;
+    }
+
     /// Starts a non-blocking background USB-MIDI connect probe (at most one in flight at a time).
     pub fn try_connect(&mut self) {
-        if self.device.is_some() || self.connect_probe.is_some() {
+        if self.device.is_some()
+            || self.connect_probe.is_some()
+            || self.fw_boot_active
+            || self.probe_paused_until.is_some_and(|until| Instant::now() < until)
+        {
             return;
         }
         self.last_probe = Instant::now();
@@ -2668,6 +3166,12 @@ impl TonexManager {
             let msg = "Another flash operation is already running.".to_string();
             return Err(msg);
         }
+        if self.device.as_ref().is_some_and(TonexMidi::is_stalled) {
+            self.handle_disconnect();
+            let msg = "USB MIDI connection was interrupted before writing flash (nothing on the pedal was modified). Replug USB-C or reopen OpenRig and try again.".to_string();
+            self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
+            return Err(msg);
+        }
         let Some(dev) = self.device.take() else {
             let msg = "ToneX One MIDI device is busy or not connected.".to_string();
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
@@ -2695,6 +3199,12 @@ impl TonexManager {
         }
         if self.backup_running() || self.flash_op_running() {
             let msg = "Another flash operation is already running.".to_string();
+            return Err(msg);
+        }
+        if self.device.as_ref().is_some_and(TonexMidi::is_stalled) {
+            self.handle_disconnect();
+            let msg = "USB MIDI connection was interrupted before writing flash (nothing on the pedal was modified). Replug USB-C or reopen OpenRig and try again.".to_string();
+            self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
         }
         let Some(dev) = self.device.take() else {
@@ -2734,6 +3244,9 @@ impl TonexManager {
                 p.eq_ext = self.eq_ext;
                 p.fx_tone = self.fx_tone;
                 p.mtap = self.mtap;
+                p.dyneq = self.dyneq;
+                p.nam_cal = self.nam_cal;
+                p.eq_cut_ext = self.eq_cut_ext.clone();
                 p.tempo = self.tempo;
                 p.knobs = self.knobs;
                 p.knob_mode = Some(self.knob_mode);
@@ -2771,15 +3284,15 @@ impl TonexManager {
             return;
         }
         let payload = self.build_full_backup_payload(false);
-        if let Ok(Some(dir)) = crate::auto_backup::create_snapshot(
-            &pod_store::data_dir(),
-            env!("CARGO_PKG_VERSION"),
-            reason,
-            Some(payload),
-        ) {
-            if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
-                self.status = Some(format!("Auto-backed up setlists & settings ({name})"));
+        match crate::auto_backup::create_snapshot(&pod_store::data_dir(), env!("CARGO_PKG_VERSION"), reason, Some(payload)) {
+            Ok(Some(dir)) => {
+                if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+                    self.status = Some(format!("Auto-backed up setlists & settings ({name})"));
+                }
             }
+            Ok(None) => {}
+            // Core keeps what it copied and tries again next time; say so rather than stay quiet.
+            Err(e) => self.status = Some(format!("The automatic backup didn't finish: {e}")),
         }
     }
 
@@ -2849,7 +3362,18 @@ impl TonexManager {
                 }
             }
         }
-        if self.pending_eq_send.is_some() || self.pending_mtap_send.is_some() {
+        if self.pending_dyneq_send.is_some() && self.last_dyneq_tx.elapsed() >= Duration::from_millis(16) {
+            self.last_dyneq_tx = Instant::now();
+            if let Some(cfg) = self.pending_dyneq_send.take() {
+                if let Some(dev) = self.device.as_mut() {
+                    if dev.set_dyneq(0x7F, &cfg).is_err() {
+                        self.handle_disconnect();
+                        return;
+                    }
+                }
+            }
+        }
+        if self.pending_eq_send.is_some() || self.pending_mtap_send.is_some() || self.pending_dyneq_send.is_some() {
             self.ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -2906,6 +3430,48 @@ impl TonexManager {
             }
         }
 
+        // Reclaim TonexMidi as soon as the background pedal pull worker completes.
+        if let Some(job) = self.pedal_pull_job.as_ref() {
+            match job.poll() {
+                PullPoll::Running => {
+                    let done = job.completed();
+                    let total = job.total;
+                    if total > 1 {
+                        self.status = Some(format!(
+                            "Importing presets from ToneX One ({done} / {total})..."
+                        ));
+                    }
+                    self.ctx.request_repaint_after(Duration::from_millis(40));
+                    return;
+                }
+                PullPoll::Done(done) => {
+                    let (dev, data) = *done;
+                    self.pedal_pull_job = None;
+                    self.device = Some(dev);
+                    self.last_ping = Instant::now();
+                    let link_lost = data.failure == Some(PullFailure::LinkLost);
+                    self.apply_pulled_bank_data(data);
+                    if link_lost {
+                        // The device came back from the worker but its link is gone: reconnect
+                        // the usual way (the failure message stays up).
+                        let err = self.error.take();
+                        self.handle_disconnect();
+                        self.error = err;
+                        return;
+                    }
+                }
+                PullPoll::Died => {
+                    // The device was dropped with the worker (off the UI thread): reconnect.
+                    self.pedal_pull_job = None;
+                    self.pedal_pull = None;
+                    self.handle_disconnect();
+                    self.status = None;
+                    self.error = Some(PullFailure::WorkerDied.message());
+                    return;
+                }
+            }
+        }
+
         if self.device.is_none() {
             self.poll_connect_probe();
             if self.device.is_none()
@@ -2941,11 +3507,8 @@ impl TonexManager {
         }
         self.pump_spectrum(Instant::now());
         self.poll_type_switch(Instant::now());
-        self.tick_pedal_pull();
-        if self.pedal_pull.is_some() {
-            self.ctx.request_repaint_after(Duration::from_millis(25));
-        }
-        let mut events = Vec::new();
+        // Events a pedal pull held for us come first, in the order they arrived.
+        let mut events = std::mem::take(&mut self.replay_events);
         if let Some(dev) = self.device.as_ref() {
             while let Some(ev) = dev.poll() {
                 events.push(ev);
@@ -2985,11 +3548,8 @@ impl TonexManager {
                     }
                     _ => {}
                 },
-                TonexEvent::SlotAssetInfo { slot, assets } => self.on_slot_asset_info(slot, &assets),
-                TonexEvent::SlotAssetChunk { ok, slot, kind, offset, len, data } => {
-                    self.on_slot_asset_chunk(ok, slot, kind, offset, len, &data);
-                }
-                TonexEvent::Meters { in_db7, out_db7, comp, looper, block_peaks, out_lim_gr_half_db } => {
+                TonexEvent::SlotAssetInfo { .. } | TonexEvent::SlotAssetChunk { .. } => {}
+                TonexEvent::Meters { in_db7, out_db7, comp, looper, block_peaks, out_lim_gr_half_db, dyneq_gain_half_db } => {
                     for (m, &[g, i, o]) in self.comp_meter.iter_mut().zip(comp.iter()) {
                         m.follow(&pod_midi::tonex_comp::CompMeter::from_wire(g, i, o));
                     }
@@ -3015,6 +3575,30 @@ impl TonexManager {
                     };
                     if self.out_lim_gr_db < 0.05 {
                         self.out_lim_gr_db = 0.0;
+                    }
+                    if let Some(dq) = dyneq_gain_half_db {
+                        for (dst, &raw) in self.dyneq_band_db.iter_mut().zip(dq.iter()) {
+                            let target = (raw as i32 - 64) as f32 * 0.5;
+                            *dst = if target.abs() >= dst.abs() { target } else { target * 0.4 + *dst * 0.6 };
+                            if dst.abs() < 0.05 {
+                                *dst = 0.0;
+                            }
+                        }
+                    }
+                }
+                TonexEvent::DynEqState { target, cfg } => {
+                    if target == 0x7F && !self.suppress_hw_readback() {
+                        self.dyneq = cfg;
+                    }
+                }
+                TonexEvent::NamCalState { target, cfg } => {
+                    if target == 0x7F && !self.suppress_hw_readback() {
+                        self.nam_cal = cfg;
+                    }
+                }
+                TonexEvent::EqCutBlkState { target, ext } => {
+                    if target == 0x7F && !self.suppress_hw_readback() {
+                        self.eq_cut_ext = ext;
                     }
                 }
                 TonexEvent::Tuner { active, note, cents, locked } => {
@@ -3316,11 +3900,16 @@ impl TonexManager {
         }
         if slot == self.active_slot {
             if let Some(s) = snap {
+                // First stored-preset readback on a freshly entered clean slot (#50): align live
+                // scalars that `0x73` doesn't carry (and that v1.3.51+ `ping()` skips for
+                // `route_mode` or while readback suppression is armed) before locking `baseline`.
+                if self.baseline.is_none() && self.unsaved_drafts[idx].is_none() {
+                    self.color_idx = s.color_idx;
+                    self.volume = s.volume;
+                    self.route_mode = s.route_mode;
+                }
                 self.baseline = Some(s);
             }
-        }
-        if self.pedal_pull.as_ref().is_some_and(|p| p.next_slot == slot) {
-            self.on_pulled_slot(slot, stored);
         }
         if self.autosave_reading & bit == 0 {
             return;
@@ -3357,7 +3946,7 @@ impl TonexManager {
 
     /// Progress `(completed, total)` while a bulk "Import all from pedal" transfer is running.
     pub fn pedal_pull_progress(&self) -> Option<(u8, u8)> {
-        self.pedal_pull.as_ref().map(|p| (p.completed, NUM_SLOTS as u8))
+        self.pedal_pull_job.as_ref().map(|job| (job.completed(), job.total))
     }
 
     /// Returns `Some(preset_count)` when this is a brand-new install (no saved bank yet) connected
@@ -3411,67 +4000,103 @@ impl TonexManager {
         format!("{base} ({})", self.setlists.len() + 1)
     }
 
-    /// Starts importing all 16 stored presets (plus names, per-type memory, and onboard MIDI
-    /// mappings) from the connected ToneX One into a local setlist.
-    fn start_pull_all_from_pedal(&mut self) {
-        if self.pedal_pull.is_some() {
-            return;
-        }
-        let target = if self.is_fresh_bank && self.setlists.len() == 1 {
-            self.setlists[0].name = "ToneX One".into();
-            for s in &mut self.setlists[0].slots {
-                *s = TonexPreset::default();
-            }
-            0
+    /// Why an import from the pedal can't start right now, if it can't.
+    fn pull_blocked(&self) -> Option<&'static str> {
+        if self.pedal_pull.is_some() || self.pedal_pull_job.is_some() {
+            Some("An import from ToneX One is already running.")
+        } else if self.backup_running() || self.flash_op_running() {
+            Some("Wait until the firmware backup or install has finished, then import from the pedal.")
+        } else if self.device.is_none() {
+            Some("Connect ToneX One to import presets from the pedal.")
         } else {
-            let name = self.unique_pedal_setlist_name();
-            self.setlists.push(TonexSetlist {
-                name,
-                slots: vec![TonexPreset::default(); NUM_SLOTS],
-            });
-            self.setlists.len() - 1
-        };
-        // Point active_setlist at target now so async `request_slot_type_mem(slot, true)` writes
-        // directly into the imported setlist as each slot arrives.
-        self.active_setlist = target;
-        self.pedal_setlist = Some(target);
-        self.unsaved_drafts = [const { None }; NUM_SLOTS];
-        self.fresh_prompt_dismissed = true;
-        self.pedal_pull = Some(PedalPullState {
-            target_setlist: target,
-            next_slot: 0,
-            completed: 0,
-            pulled_presets: 0,
-            pulled_captures: 0,
-            pulled_irs: 0,
-            awaiting_asset_info: false,
-            pending_assets: Vec::new(),
-            active_asset: None,
-            asked: Instant::now(),
-        });
-        if let Some(dev) = self.device.as_mut() {
-            let _ = dev.request_presets();
-            let _ = dev.request_slot_state(0);
+            None
         }
-        self.status = Some(format!("Importing presets from ToneX One (0 / {NUM_SLOTS})…"));
     }
 
-    fn supports_asset_readback(&self) -> bool {
-        self.fw_ver.is_some_and(|v| v >= (1, 3, 60))
+    /// Where "Import all" lands: the active setlist (`overwrite_current`), the untouched first-run
+    /// setlist, or a new "From ToneX One" setlist.
+    fn pull_all_dest(&self, overwrite_current: bool) -> PullDest {
+        if overwrite_current {
+            PullDest::Overwrite(self.active_setlist.min(self.setlists.len().saturating_sub(1)))
+        } else if self.is_fresh_bank && self.setlists.len() == 1 {
+            PullDest::FreshBank
+        } else {
+            PullDest::NewSetlist
+        }
     }
 
-    fn supports_flush_persist(&self) -> bool {
-        self.fw_ver.is_some_and(|v| v >= (1, 3, 60))
-    }
-
-    fn on_pulled_slot(&mut self, slot: u8, stored: Option<&tonex::StoredPreset>) {
-        let Some(target) = self.pedal_pull.as_ref().map(|p| p.target_setlist) else {
+    /// Hands the device to a [`PedalPullJob`] for slots `start..end`. Nothing in the setlists
+    /// changes until every slot has been read ([`Self::apply_pulled_bank_data`]).
+    fn start_pedal_pull(&mut self, dest: PullDest, start: u8, end: u8, status: String) {
+        if let Some(why) = self.pull_blocked() {
+            self.error = Some(why.into());
+            return;
+        }
+        if self.device.as_ref().is_some_and(TonexMidi::is_stalled) {
+            self.handle_disconnect();
+            self.error = Some(PullFailure::LinkLost.message());
+            return;
+        }
+        let Some(dev) = self.device.take() else {
             return;
         };
+        self.pedal_pull = Some(PedalPullState { dest, pulled_presets: 0, pulled_captures: 0, pulled_irs: 0 });
+        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.ctx.clone()));
+        self.status = Some(status);
+    }
+
+    /// Starts importing all 16 stored presets (plus names, per-type memory, and onboard MIDI
+    /// mappings) from the connected ToneX One into either the active setlist (`overwrite_current`)
+    /// or a new `"From ToneX One"` setlist.
+    fn start_pull_all_from_pedal(&mut self, overwrite_current: bool) {
+        let dest = self.pull_all_dest(overwrite_current);
+        self.start_pedal_pull(dest, 0, NUM_SLOTS as u8, format!("Importing presets from ToneX One (0 / {NUM_SLOTS})..."));
+    }
+
+    /// Starts pulling a single preset slot (including compiled NAM captures & IRs on FW v1.3.60+)
+    /// from the connected ToneX One into the active setlist's `slot` (#45).
+    fn start_pull_single_slot(&mut self, slot: u8) {
+        let slot = slot & 0x0F;
+        self.start_pedal_pull(PullDest::Slot(slot), slot, slot + 1, format!("Pulling slot {} from ToneX One...", slot + 1));
+    }
+
+    /// Makes room for a pull that read every slot and returns the setlist it lands in. A target
+    /// that changed meanwhile (setlist deleted, first-run bank no longer fresh) gets a new setlist.
+    fn prepare_pull_target(&mut self, dest: PullDest) -> usize {
+        let clear = |sl: &mut TonexSetlist| sl.slots.iter_mut().for_each(|p| *p = TonexPreset::default());
+        match dest {
+            PullDest::Slot(_) => self.active_setlist.min(self.setlists.len().saturating_sub(1)),
+            PullDest::Overwrite(i) if i < self.setlists.len() => {
+                clear(&mut self.setlists[i]);
+                i
+            }
+            PullDest::FreshBank if self.setlists.len() == 1 => {
+                self.setlists[0].name = "ToneX One".into();
+                clear(&mut self.setlists[0]);
+                0
+            }
+            _ => {
+                let name = self.unique_pedal_setlist_name();
+                self.setlists.push(TonexSetlist::empty(name));
+                self.setlists.len() - 1
+            }
+        }
+    }
+
+    fn apply_pulled_slot_stored(
+        &mut self,
+        target: usize,
+        slot: u8,
+        stored: Option<&tonex::StoredPreset>,
+    ) {
         let idx = (slot as usize).min(NUM_SLOTS - 1);
         if let Some(sp) = stored {
             let mut snap = self.snapshot_from_stored(slot, sp);
-            let pulled_knobs = sp.fx.knobs.map(|raw| TonexKnobMap::from_wire(&raw)).unwrap_or_default();
+            let pulled_knobs = sp
+                .fx
+                .knobs
+                .map(|raw| TonexKnobMap::from_wire(&raw))
+                .unwrap_or_default();
             snap.knobs = pulled_knobs;
             snap.knob_mode = if pulled_knobs == TonexKnobMap::default() {
                 KnobMode::Factory
@@ -3488,7 +4113,11 @@ impl TonexManager {
             let prev_active = self.active_setlist;
             self.active_setlist = target;
             self.apply_snapshot_to_preset(slot, &snap);
-            if let Some(p) = self.setlists.get_mut(target).and_then(|sl| sl.slots.get_mut(idx)) {
+            if let Some(p) = self
+                .setlists
+                .get_mut(target)
+                .and_then(|sl| sl.slots.get_mut(idx))
+            {
                 p.name = self
                     .pedal_session
                     .name(slot)
@@ -3505,167 +4134,82 @@ impl TonexManager {
             if let Some(p) = self.pedal_pull.as_mut() {
                 p.pulled_presets = p.pulled_presets.saturating_add(1);
             }
-            if self.supports_asset_readback() {
-                if let Some(p) = self.pedal_pull.as_mut() {
-                    p.awaiting_asset_info = true;
-                    p.pending_assets.clear();
-                    p.active_asset = None;
-                    p.asked = Instant::now();
-                }
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.request_slot_asset_info(slot);
-                }
-                return;
-            }
-        } else if let Some(sl) = self.setlists.get_mut(target) {
-            if let Some(p) = sl.slots.get_mut(idx) {
+        } else {
+            self.pedal_stored[idx] = None;
+            if let Some(p) = self.setlists.get_mut(target).and_then(|sl| sl.slots.get_mut(idx)) {
                 *p = TonexPreset::default();
             }
         }
-        self.advance_pedal_pull();
     }
 
-    fn on_slot_asset_info(&mut self, slot: u8, assets: &[tonex::SlotAssetMeta; 4]) {
-        let Some((target, expected_slot, awaiting)) = self
-            .pedal_pull
-            .as_ref()
-            .map(|p| (p.target_setlist, p.next_slot, p.awaiting_asset_info))
-        else {
+    /// Applies a finished pull: all of it when every slot was read, nothing when it stopped early.
+    fn apply_pulled_bank_data(&mut self, data: PulledBankData) {
+        let PulledBankData { presets, slots, failure, passthrough } = data;
+        self.replay_events.extend(passthrough);
+        let Some(dest) = self.pedal_pull.as_ref().map(|p| p.dest) else {
             return;
         };
-        if !awaiting || slot != expected_slot {
+        if let Some(f) = failure {
+            self.pedal_pull = None;
+            self.status = None;
+            self.error = Some(f.message());
             return;
         }
-        let idx = (slot as usize).min(NUM_SLOTS - 1);
-        let mut queue = Vec::new();
-        if let Some(p) = self.setlists.get_mut(target).and_then(|sl| sl.slots.get_mut(idx)) {
-            if assets[0].present && !assets[0].name.is_empty() {
-                p.nam1_name = assets[0].name.clone();
-            }
-            if assets[1].present && !assets[1].name.is_empty() {
-                p.nam2_name = assets[1].name.clone();
-            }
-            if assets[2].present && !assets[2].name.is_empty() {
-                p.cab1_ir_name = assets[2].name.clone();
-                p.cab1_ir_long = assets[2].long_ir;
-            }
-            if assets[3].present && !assets[3].name.is_empty() {
-                p.cab2_ir_name = assets[3].name.clone();
-            }
+        if let Some(entries) = presets {
+            self.pedal_session.on_presets(&entries);
         }
-        for (kind, meta) in assets.iter().enumerate() {
-            if !meta.present || meta.len == 0 {
-                continue;
-            }
-            // Skip downloading the built-in Factory A2-Lite capture on NAM 1.
-            if kind == 0 && meta.name.eq_ignore_ascii_case("Factory A2-Lite") {
-                continue;
-            }
-            queue.push(AssetPullItem {
-                kind: kind as u8,
-                long_ir: meta.long_ir,
-                total_len: meta.len,
-                scale: meta.scale,
-                name: meta.name.clone(),
-            });
-        }
-        if let Some(pull) = self.pedal_pull.as_mut() {
-            pull.awaiting_asset_info = false;
-            pull.pending_assets = queue;
-            pull.active_asset = None;
-        }
-        self.start_next_asset_download();
-    }
-
-    fn start_next_asset_download(&mut self) {
-        let (slot, next_item) = match self.pedal_pull.as_mut() {
-            Some(pull) => {
-                if pull.pending_assets.is_empty() {
-                    (pull.next_slot, None)
-                } else {
-                    let item = pull.pending_assets.remove(0);
-                    let len = item.total_len as usize;
-                    pull.active_asset = Some(ActiveAssetDownload {
-                        item: item.clone(),
-                        buf: Vec::with_capacity(len),
-                        retries: 0,
-                    });
-                    pull.asked = Instant::now();
-                    (pull.next_slot, Some(item))
+        let target = self.prepare_pull_target(dest);
+        let mut pulled_mask = 0u16;
+        for slot_data in slots {
+            pulled_mask |= 1u16 << (slot_data.slot & 0x0F);
+            let slot = slot_data.slot;
+            let idx = (slot as usize).min(NUM_SLOTS - 1);
+            self.apply_pulled_slot_stored(target, slot, slot_data.stored.as_ref());
+            if slot_data.stored.is_some() {
+                if let Some(assets) = slot_data.assets_meta {
+                    if let Some(p) = self
+                        .setlists
+                        .get_mut(target)
+                        .and_then(|sl| sl.slots.get_mut(idx))
+                    {
+                        if assets[0].present && !assets[0].name.is_empty() {
+                            p.nam1_name = assets[0].name.clone();
+                        }
+                        if assets[1].present && !assets[1].name.is_empty() {
+                            p.nam2_name = assets[1].name.clone();
+                        }
+                        if assets[2].present && !assets[2].name.is_empty() {
+                            p.cab1_ir_name = assets[2].name.clone();
+                            p.cab1_ir_long = assets[2].long_ir;
+                        }
+                        if assets[3].present && !assets[3].name.is_empty() {
+                            p.cab2_ir_name = assets[3].name.clone();
+                        }
+                    }
+                }
+                for (item, bytes) in slot_data.downloaded {
+                    self.save_pulled_asset(target, slot, &item, &bytes);
                 }
             }
-            None => return,
-        };
-        if let Some(item) = next_item {
-            let chunk_len = item.total_len.min(256);
+        }
+        self.finish_pedal_pull(target);
+        // A pedal auto-save read whose answer the pull used: ask again so it completes as usual.
+        let pending = self.autosave_reading & pulled_mask;
+        if pending != 0 {
             if let Some(dev) = self.device.as_mut() {
-                let _ = dev.request_slot_asset_chunk(slot, item.kind, 0, chunk_len);
+                for s in (0..NUM_SLOTS as u8).filter(|s| pending & (1u16 << s) != 0) {
+                    let _ = dev.request_slot_state(s);
+                }
             }
-        } else {
-            self.advance_pedal_pull();
         }
     }
 
-    fn on_slot_asset_chunk(
-        &mut self,
-        ok: bool,
-        slot: u8,
-        kind: u8,
-        offset: u16,
-        _len: u16,
-        data: &[u8],
-    ) {
-        let (target, expected_slot, finished_item_and_bytes, next_req) = {
-            let Some(pull) = self.pedal_pull.as_mut() else {
-                return;
-            };
-            if slot != pull.next_slot {
-                return;
-            }
-            let Some(act) = pull.active_asset.as_mut() else {
-                return;
-            };
-            if act.item.kind != kind {
-                return;
-            }
-            if !ok || offset as usize != act.buf.len() {
-                if act.retries < 3 {
-                    act.retries += 1;
-                    pull.asked = Instant::now();
-                    let off = act.buf.len() as u16;
-                    let rem = act.item.total_len.saturating_sub(off).min(256);
-                    (pull.target_setlist, pull.next_slot, None, Some((kind, off, rem)))
-                } else {
-                    pull.active_asset = None;
-                    (pull.target_setlist, pull.next_slot, Some((None, Vec::new())), None)
-                }
-            } else {
-                act.buf.extend_from_slice(data);
-                act.retries = 0;
-                pull.asked = Instant::now();
-                if act.buf.len() >= act.item.total_len as usize {
-                    let done = pull.active_asset.take().unwrap();
-                    (pull.target_setlist, pull.next_slot, Some((Some(done.item), done.buf)), None)
-                } else {
-                    let off = act.buf.len() as u16;
-                    let rem = act.item.total_len.saturating_sub(off).min(256);
-                    (pull.target_setlist, pull.next_slot, None, Some((kind, off, rem)))
-                }
-            }
-        };
+    fn supports_asset_readback(&self) -> bool {
+        self.fw_ver.is_some_and(|v| v >= (1, 3, 60))
+    }
 
-        if let Some((k, off, rem)) = next_req {
-            if let Some(dev) = self.device.as_mut() {
-                let _ = dev.request_slot_asset_chunk(expected_slot, k, off, rem);
-            }
-            return;
-        }
-        if let Some((maybe_item, bytes)) = finished_item_and_bytes {
-            if let Some(item) = maybe_item {
-                self.save_pulled_asset(target, expected_slot, &item, &bytes);
-            }
-            self.start_next_asset_download();
-        }
+    fn supports_flush_persist(&self) -> bool {
+        self.fw_ver.is_some_and(|v| v >= (1, 3, 60))
     }
 
     fn save_pulled_asset(&mut self, target: usize, slot: u8, item: &AssetPullItem, bytes: &[u8]) {
@@ -3758,75 +4302,41 @@ impl TonexManager {
         }
     }
 
-    fn advance_pedal_pull(&mut self) {
-        let Some(p) = self.pedal_pull.as_mut() else {
-            return;
-        };
-        p.completed = p.completed.saturating_add(1);
-        p.next_slot = p.next_slot.saturating_add(1);
-        p.awaiting_asset_info = false;
-        p.pending_assets.clear();
-        p.active_asset = None;
-        p.asked = Instant::now();
-        let next = p.next_slot;
-        let done = p.completed;
-        if (next as usize) < NUM_SLOTS {
-            if let Some(dev) = self.device.as_mut() {
-                let _ = dev.request_slot_state(next);
-            }
-            self.status = Some(format!("Importing presets from ToneX One ({done} / {NUM_SLOTS})…"));
-        } else {
-            self.finish_pedal_pull();
-        }
-    }
-
-    fn tick_pedal_pull(&mut self) {
-        let retry_or_skip = {
-            let Some(p) = self.pedal_pull.as_mut() else {
-                return;
-            };
-            if let Some(act) = p.active_asset.as_mut() {
-                if p.asked.elapsed() >= Duration::from_millis(450) {
-                    if act.retries < 3 {
-                        act.retries += 1;
-                        p.asked = Instant::now();
-                        let off = act.buf.len() as u16;
-                        let rem = act.item.total_len.saturating_sub(off).min(256);
-                        Some((p.next_slot, Some((act.item.kind, off, rem))))
-                    } else {
-                        p.active_asset = None;
-                        Some((p.next_slot, None))
-                    }
-                } else {
-                    None
-                }
-            } else if p.asked.elapsed() >= Duration::from_millis(900) {
-                Some((p.next_slot, None))
-            } else {
-                None
-            }
-        };
-        if let Some((slot, maybe_chunk)) = retry_or_skip {
-            if let Some((kind, off, rem)) = maybe_chunk {
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.request_slot_asset_chunk(slot, kind, off, rem);
-                }
-            } else if self.pedal_pull.as_ref().is_some_and(|p| !p.pending_assets.is_empty()) {
-                self.start_next_asset_download();
-            } else {
-                self.advance_pedal_pull();
-            }
-        }
-    }
-
-    fn finish_pedal_pull(&mut self) {
+    fn finish_pedal_pull(&mut self, target: usize) {
         let Some(pull) = self.pedal_pull.take() else {
             return;
         };
         self.is_fresh_bank = false;
         self.fresh_prompt_dismissed = true;
-        self.active_setlist = pull.target_setlist;
-        self.pedal_setlist = Some(pull.target_setlist);
+        if let PullDest::Slot(slot) = pull.dest {
+            let idx = (slot as usize).min(NUM_SLOTS - 1);
+            self.unsaved_drafts[idx] = None;
+            if slot == self.active_slot {
+                if let Some(snap) = self.pedal_stored[idx].clone() {
+                    self.set_from_snapshot(&snap);
+                    self.sync_live_ir_from_preset(slot);
+                    self.baseline = Some(snap);
+                } else {
+                    self.baseline = Some(self.preset_snapshot(slot));
+                }
+            }
+            self.save_bank();
+            let assets_note = if pull.pulled_captures > 0 || pull.pulled_irs > 0 {
+                format!(
+                    " ({} capture{}, {} IR{})",
+                    pull.pulled_captures,
+                    if pull.pulled_captures == 1 { "" } else { "s" },
+                    pull.pulled_irs,
+                    if pull.pulled_irs == 1 { "" } else { "s" },
+                )
+            } else {
+                String::new()
+            };
+            self.status = Some(format!("Pulled slot {}{assets_note} from ToneX One", slot + 1));
+            return;
+        }
+        self.active_setlist = target;
+        self.pedal_setlist = Some(target);
         self.unsaved_drafts = [const { None }; NUM_SLOTS];
         let active = (self.active_slot as usize).min(NUM_SLOTS - 1);
         if let Some(snap) = self.pedal_stored[active].clone() {
@@ -3841,7 +4351,7 @@ impl TonexManager {
         let n = pull.pulled_presets;
         let sl_name = self
             .setlists
-            .get(pull.target_setlist)
+            .get(target)
             .map(|s| s.name.as_str())
             .unwrap_or("ToneX One");
         let assets_note = if pull.pulled_captures > 0 || pull.pulled_irs > 0 {
@@ -3855,8 +4365,13 @@ impl TonexManager {
         } else {
             String::new()
         };
+        let suffix = if matches!(pull.dest, PullDest::Overwrite(_) | PullDest::FreshBank) {
+            ""
+        } else {
+            " (existing setlists kept untouched)"
+        };
         self.status = Some(format!(
-            "Imported {}{assets_note} from ToneX One into \"{sl_name}\" (existing setlists kept untouched)",
+            "Imported {}{assets_note} from ToneX One into \"{sl_name}\"{suffix}",
             if n == 1 { "1 preset".to_string() } else { format!("{n} presets") }
         ));
     }
@@ -3883,6 +4398,9 @@ impl TonexManager {
             p.eq_ext = snap.eq_ext;
             p.fx_tone = snap.fx_tone;
             p.mtap = snap.mtap;
+            p.dyneq = snap.dyneq;
+            p.nam_cal = snap.nam_cal;
+            p.eq_cut_ext = snap.eq_cut_ext.clone();
             p.tempo = snap.tempo;
             p.knobs = snap.knobs;
             p.knob_mode = Some(snap.knob_mode);
@@ -3982,6 +4500,9 @@ impl TonexManager {
             fx_tone: Some(cur.fx_tone),
             mtap: Some(cur.mtap),
             tempo: None,
+            dyneq: Some(cur.dyneq),
+            nam_cal: Some(cur.nam_cal),
+            eq_cut_ext: Some(cur.eq_cut_ext.clone()),
             blocks: cur.fx,
         }
     }
@@ -3997,6 +4518,9 @@ impl TonexManager {
         let preset_eq = self.presets()[slot as usize].eq_ext;
         let preset_tone = self.presets()[slot as usize].fx_tone;
         let preset_mtap = self.presets()[slot as usize].mtap;
+        let preset_dyneq = self.presets()[slot as usize].dyneq;
+        let preset_nam_cal = self.presets()[slot as usize].nam_cal;
+        let preset_eq_cut_ext = self.presets()[slot as usize].eq_cut_ext.clone();
         let preset_tempo = self.presets()[slot as usize].tempo;
         if let Some(raw_eq) = st.eq_ext {
             self.eq_ext = MultiBandEqCfg::from_bytes(&raw_eq);
@@ -4008,6 +4532,9 @@ impl TonexManager {
         }
         self.fx_tone = st.fx_tone.unwrap_or(preset_tone);
         self.mtap = st.mtap.unwrap_or(preset_mtap);
+        self.dyneq = st.dyneq.unwrap_or(preset_dyneq);
+        self.nam_cal = st.nam_cal.unwrap_or(preset_nam_cal);
+        self.eq_cut_ext = st.eq_cut_ext.clone().unwrap_or(preset_eq_cut_ext);
         match st.tempo {
             Some(t) => {
                 self.tempo = t.cfg;
@@ -4016,12 +4543,18 @@ impl TonexManager {
             None => self.tempo = preset_tempo,
         }
         if entering_slot || self.baseline.as_ref().is_none_or(|b| b.slot != slot) {
-            let (mode, knobs) = {
-                let p = &self.presets()[slot as usize];
-                (p.knob_mode(), p.knobs)
-            };
+            let (mode, knobs, color_idx, volume, route_mode) =
+                if let Some(stored) = self.pedal_stored[slot as usize].as_ref() {
+                    (stored.knob_mode, stored.knobs, stored.color_idx, stored.volume, stored.route_mode)
+                } else {
+                    let p = &self.presets()[slot as usize];
+                    (p.knob_mode(), p.knobs, p.color_idx, p.volume, p.route_mode)
+                };
             self.knob_mode = mode;
             self.knobs = knobs;
+            self.color_idx = color_idx;
+            self.volume = volume;
+            self.route_mode = route_mode;
         }
         if self.knob_mode == KnobMode::Custom {
             if let Some(raw) = st.knobs {
@@ -4450,6 +4983,42 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 3, 46))
     }
 
+    /// 4-Band Dynamic EQ (FW v1.3.61+, #33).
+    pub fn dyneq_supported(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW)
+    }
+
+    /// Separated per-block NAM metadata calibration & per-slot EQ HP/LP cuts (FW v1.3.62+).
+    pub fn nam_cal_supported(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW)
+    }
+
+    /// Independent HP/LP cut settings for EQ block `blk` (`FX_EQ` uses primary `eq_ext`/`fx_tone`,
+    /// any additional EQ block uses `eq_cut_ext`).
+    pub fn eq_cut_for_block(&self, blk: usize) -> TonexEqBlockCut {
+        if blk == FX_EQ {
+            TonexEqBlockCut {
+                blk: blk as u8,
+                lo_cc: self.eq_ext.low_cut_cc,
+                hi_cc: self.eq_ext.high_cut_cc,
+                lo_slope: self.fx_tone.eq_lo_slope(),
+                hi_slope: self.fx_tone.eq_hi_slope(),
+            }
+        } else {
+            self.eq_cut_ext.get(blk as u8)
+        }
+    }
+
+    /// Cached `.nam`/`.namb` metadata `(loudness_db, input_level_dbu, output_level_dbu)` for NAM 1 (`0`) or NAM 2 (`1`).
+    pub fn nam_unit_meta(&self, unit: usize) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let p = self.current_preset();
+        if unit == 0 {
+            (p.nam1_loudness_db, p.nam1_input_dbu, p.nam1_output_dbu)
+        } else {
+            (p.nam2_loudness_db, p.nam2_input_dbu, p.nam2_output_dbu)
+        }
+    }
+
     /// A tap sets each Delay left on Free to one beat (`tonex_tempo::tap_free_p0`). From FW v1.3.52
     /// the pedal does it on its own tap; older firmware gets the Time from here.
     fn tap_free_delays(&mut self) {
@@ -4580,12 +5149,10 @@ impl TonexManager {
         }
         let p = self.presets()[slot as usize].clone();
         let global_knobs = self.global_knobs;
-        let mut uploaded_any = false;
         let mut have_capture = false;
         if let Some(path) = &p.capture_path {
             if Path::new(path).exists() && self.upload_file_unit_ex(slot, 0, path, silent) {
                 have_capture = true;
-                uploaded_any = true;
             }
         }
         let already_hw =
@@ -4601,23 +5168,19 @@ impl TonexManager {
         // An empty slot (no capture, no name) is still written and selected so the signal flow
         // shows that slot instead of leaving the previous preset sounding.
         if let Some(path2) = &p.nam2_capture_path {
-            if Path::new(path2).exists() && self.upload_file_unit_ex(slot, 1, path2, silent) {
-                uploaded_any = true;
+            if Path::new(path2).exists() {
+                let _ = self.upload_file_unit_ex(slot, 1, path2, silent);
             }
         }
         if let Some(ir1) = &p.cab1_ir_path {
-            if Path::new(ir1).exists() && self.upload_ir_file_ex(slot, 0, ir1, silent) {
-                uploaded_any = true;
+            if Path::new(ir1).exists() {
+                let _ = self.upload_ir_file_ex(slot, 0, ir1, silent);
             }
         }
         if let Some(ir2) = &p.cab2_ir_path {
-            if Path::new(ir2).exists() && self.upload_ir_file_ex(slot, 1, ir2, silent) {
-                uploaded_any = true;
+            if Path::new(ir2).exists() {
+                let _ = self.upload_ir_file_ex(slot, 1, ir2, silent);
             }
-        }
-        // Only pause briefly if a heavy NAM/IR upload just committed; built-in Amp/Cab slots sync instantaneously!
-        if uploaded_any {
-            std::thread::sleep(Duration::from_millis(2));
         }
         let out_modes = self.pedal_fw().out_modes();
         let tempo_fw = self.pedal_fw().tempo();
@@ -4640,6 +5203,17 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &p.eq_ext.to_bytes(), [p.eq_ext.low_cut_cc, p.eq_ext.high_cut_cc]);
             let _ = dev.set_fx_tone(slot, &p.fx_tone);
             let _ = dev.set_mtap(slot, &p.mtap);
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW) {
+                let _ = dev.set_dyneq(slot, &p.dyneq);
+            }
+            if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW) {
+                let _ = dev.set_nam_cal(slot, &p.nam_cal);
+                for &e in &p.eq_cut_ext.entries {
+                    if !e.is_empty() {
+                        let _ = dev.set_eq_block_cut(slot, e.blk, e.lo_cc, e.hi_cc, e.lo_slope, e.hi_slope);
+                    }
+                }
+            }
             if tempo_fw {
                 let _ = dev.set_tempo_sync(slot, &p.tempo);
             }
@@ -4875,6 +5449,9 @@ impl TonexManager {
             TonexIntent::SetEqExt(_) => record("EQ".into(), Some("eq".into())),
             TonexIntent::SetFxTone(_) => record("Delay / Reverb tone".into(), Some("tone".into())),
             TonexIntent::SetMtap(_) => record("4-Tap delay".into(), Some("mtap".into())),
+            TonexIntent::SetDynEq(_) => record("Dynamic EQ".into(), Some("dyneq".into())),
+            TonexIntent::SetNamCalUnit { unit, .. } => record(format!("NAM {} calibration", unit + 1), None),
+            TonexIntent::SetEqBlockCut { blk, .. } => record("EQ cuts".into(), Some(format!("eqcut:{blk}"))),
             TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
@@ -4913,6 +5490,10 @@ impl TonexManager {
             TonexIntent::SwapSlots { .. }
             | TonexIntent::PushAllSaved
             | TonexIntent::PullAllFromPedal
+            | TonexIntent::PullAllFromPedalOverwrite
+            | TonexIntent::AskPullAllFromPedal
+            | TonexIntent::AskPullSlotFromPedal(_)
+            | TonexIntent::CancelPullPrompt
             | TonexIntent::LoadArtistSetlist => UndoKind::ForgetAll,
             _ => UndoKind::Keep,
         }
@@ -5022,8 +5603,10 @@ impl TonexManager {
             self.undo[slot].past.push(moved);
         }
         // Debounced Mic / EQ sends not out yet: the pedal may not have `cur`, so send everything.
-        let pending =
-            self.pending_mic_send.iter().any(Option::is_some) || self.pending_eq_send.is_some() || self.pending_mtap_send.is_some();
+        let pending = self.pending_mic_send.iter().any(Option::is_some)
+            || self.pending_eq_send.is_some()
+            || self.pending_mtap_send.is_some()
+            || self.pending_dyneq_send.is_some();
         self.clear_pending_slot_sends();
         let known = (!pending).then(|| TonexFxState {
             slot: cur.slot,
@@ -5041,6 +5624,9 @@ impl TonexManager {
             fx_tone: Some(cur.fx_tone),
             mtap: Some(cur.mtap),
             tempo: Some(tempo::TonexTempoState { cfg: cur.tempo, bpm_x10: tempo::bpm_x10(self.bpm) }),
+            dyneq: Some(cur.dyneq),
+            nam_cal: Some(cur.nam_cal),
+            eq_cut_ext: Some(cur.eq_cut_ext.clone()),
             blocks: cur.fx,
         });
         self.set_from_snapshot(&target);
@@ -5159,7 +5745,7 @@ impl TonexManager {
             }
             TonexIntent::NewSetlist => {
                 let n = self.setlists.len() + 1;
-                self.setlists.push(TonexSetlist::default_setlist(&format!("Setlist {n}")));
+                self.setlists.push(TonexSetlist::empty(format!("Setlist {n}")));
                 let new_idx = self.setlists.len() - 1;
                 self.switch_setlist(new_idx);
             }
@@ -5285,6 +5871,9 @@ impl TonexManager {
                         let _ = dev.set_eq_ext(0x7F, &snap.eq_ext.to_bytes(), [snap.eq_ext.low_cut_cc, snap.eq_ext.high_cut_cc]);
                         let _ = dev.set_fx_tone(0x7F, &snap.fx_tone);
                         let _ = dev.set_mtap(0x7F, &snap.mtap);
+                        if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW) {
+                            let _ = dev.set_dyneq(0x7F, &snap.dyneq);
+                        }
                         let _ = dev.set_knob_map(0x7F, &snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire());
                         let _ = dev.save_slot_params(slot);
                     }
@@ -5298,20 +5887,53 @@ impl TonexManager {
                 self.sync_pedal_name(slot);
                 self.status = Some(format!("Saved preset & FX chain to slot {}", slot + 1));
             }
+            TonexIntent::AskPullSlotFromPedal(slot) => {
+                if self.is_connected() {
+                    self.pull_prompt = Some(PullPrompt::Slot(slot & 0x0F));
+                } else {
+                    self.error = Some("Connect ToneX One to pull a preset from the pedal.".into());
+                }
+            }
+            TonexIntent::AskPullAllFromPedal => {
+                if !self.is_connected() {
+                    self.error = Some("Connect ToneX One to import presets from the pedal.".into());
+                } else if self.is_fresh_bank && self.setlists.len() == 1 {
+                    self.start_pull_all_from_pedal(false);
+                } else {
+                    self.pull_prompt = Some(PullPrompt::Setlist);
+                }
+            }
+            TonexIntent::CancelPullPrompt => {
+                self.pull_prompt = None;
+            }
             TonexIntent::PullSlotFromPedal(slot) => {
+                self.pull_prompt = None;
                 let slot = slot & 0x0F;
-                let idx = (slot as usize).min(NUM_SLOTS - 1);
-                let snap = self.pedal_stored[idx]
-                    .clone()
-                    .unwrap_or_else(|| self.live_snapshot());
-                self.apply_snapshot_to_preset(slot, &snap);
-                self.is_fresh_bank = false;
-                self.save_bank();
-                self.status = Some(format!("Saved ToneX One slot {} preset to PC", slot + 1));
+                if self.is_connected() && (self.supports_asset_readback() || self.pedal_stored[(slot as usize).min(NUM_SLOTS - 1)].is_none()) {
+                    self.start_pull_single_slot(slot);
+                } else {
+                    let idx = (slot as usize).min(NUM_SLOTS - 1);
+                    let snap = self.pedal_stored[idx]
+                        .clone()
+                        .unwrap_or_else(|| self.live_snapshot());
+                    self.apply_snapshot_to_preset(slot, &snap);
+                    self.is_fresh_bank = false;
+                    self.save_bank();
+                    self.status = Some(format!("Saved ToneX One slot {} preset to PC", slot + 1));
+                }
             }
             TonexIntent::PullAllFromPedal => {
+                self.pull_prompt = None;
                 if self.is_connected() {
-                    self.start_pull_all_from_pedal();
+                    self.start_pull_all_from_pedal(false);
+                } else {
+                    self.error = Some("Connect ToneX One to import presets from the pedal.".into());
+                }
+            }
+            TonexIntent::PullAllFromPedalOverwrite => {
+                self.pull_prompt = None;
+                if self.is_connected() {
+                    self.start_pull_all_from_pedal(true);
                 } else {
                     self.error = Some("Connect ToneX One to import presets from the pedal.".into());
                 }
@@ -5949,6 +6571,119 @@ impl TonexManager {
                     self.pending_mtap_send = Some(cfg);
                 }
             }
+            TonexIntent::SetDynEq(cfg) => {
+                self.dyneq = cfg;
+                if self.last_dyneq_tx.elapsed() >= Duration::from_millis(16) {
+                    self.last_dyneq_tx = Instant::now();
+                    self.pending_dyneq_send = None;
+                    if self.dyneq_supported() {
+                        if let Some(dev) = self.live_device() {
+                            if dev.set_dyneq(0x7F, &cfg).is_err() {
+                                self.handle_disconnect();
+                            }
+                        }
+                    }
+                } else {
+                    self.pending_dyneq_send = Some(cfg);
+                }
+            }
+            TonexIntent::SetNamCalUnit { unit, in_cal_on, out_mode } => {
+                let u = unit.min(1);
+                let slot = self.selected_slot as usize;
+                let (lufs, in_dbu, out_dbu) = {
+                    let p = &self.presets()[slot];
+                    let (cl, ci, co, path) = if u == 0 {
+                        (p.nam1_loudness_db, p.nam1_input_dbu, p.nam1_output_dbu, p.capture_path.as_deref())
+                    } else {
+                        (p.nam2_loudness_db, p.nam2_input_dbu, p.nam2_output_dbu, p.nam2_capture_path.as_deref())
+                    };
+                    if (cl.is_none() || ci.is_none() || co.is_none())
+                        && path.is_some_and(|s| Path::new(s).exists())
+                    {
+                        if let Some(e) = path.and_then(|s| tonex::extract_a2lite_with_meta(Path::new(s)).ok()) {
+                            (cl.or(e.loudness_db), ci.or(e.input_level_dbu), co.or(e.output_level_dbu))
+                        } else {
+                            (cl, ci, co)
+                        }
+                    } else {
+                        (cl, ci, co)
+                    }
+                };
+                {
+                    let p = &mut self.presets_mut()[slot];
+                    if u == 0 {
+                        if lufs.is_some() { p.nam1_loudness_db = lufs; }
+                        if in_dbu.is_some() { p.nam1_input_dbu = in_dbu; }
+                        if out_dbu.is_some() { p.nam1_output_dbu = out_dbu; }
+                    } else {
+                        if lufs.is_some() { p.nam2_loudness_db = lufs; }
+                        if in_dbu.is_some() { p.nam2_input_dbu = in_dbu; }
+                        if out_dbu.is_some() { p.nam2_output_dbu = out_dbu; }
+                    }
+                }
+                let in_db10 = if in_cal_on {
+                    in_dbu.map(tonex::nam_in_cal_db10).unwrap_or(0)
+                } else {
+                    0
+                };
+                let out_db10 = match out_mode {
+                    TonexNamOutMode::Raw => 0,
+                    TonexNamOutMode::Normalized => lufs.map(tonex::nam_out_norm_db10).unwrap_or(0),
+                    TonexNamOutMode::Calibrated => out_dbu.map(tonex::nam_out_cal_db10).unwrap_or(0),
+                };
+                self.nam_cal.units[u] = pod_midi::tonex::TonexNamCalUnit {
+                    in_cal_on,
+                    out_mode,
+                    in_db10,
+                    out_db10,
+                };
+                let cal = self.nam_cal;
+                if self.nam_cal_supported() {
+                    if let Some(dev) = self.live_device() {
+                        if dev.set_nam_cal(0x7F, &cal).is_err() {
+                            self.handle_disconnect();
+                        }
+                    }
+                }
+            }
+            TonexIntent::SetEqBlockCut { blk, lo_cc, hi_cc, lo_slope, hi_slope } => {
+                if blk == FX_EQ {
+                    let mut next_eq = self.eq_ext;
+                    next_eq.low_cut_cc = lo_cc & 0x7F;
+                    next_eq.high_cut_cc = hi_cc & 0x7F;
+                    let mut next_tone = self.fx_tone;
+                    next_tone.set_eq_lo_slope(lo_slope & 3);
+                    next_tone.set_eq_hi_slope(hi_slope & 3);
+                    if next_tone != self.fx_tone {
+                        self.fx_tone = next_tone;
+                        if let Some(dev) = self.live_device() {
+                            let _ = dev.set_fx_tone(0x7F, &next_tone);
+                        }
+                    }
+                    if next_eq != self.eq_ext {
+                        self.eq_ext = next_eq;
+                        if let Some(dev) = self.live_device() {
+                            let _ = dev.set_eq_ext(0x7F, &next_eq.to_bytes(), [next_eq.low_cut_cc, next_eq.high_cut_cc]);
+                        }
+                    }
+                } else if blk < FX_NUM_BLOCKS && fx_is_assignable(blk) {
+                    let cut = TonexEqBlockCut {
+                        blk: blk as u8,
+                        lo_cc: lo_cc & 0x7F,
+                        hi_cc: hi_cc & 0x7F,
+                        lo_slope: lo_slope & 3,
+                        hi_slope: hi_slope & 3,
+                    };
+                    self.eq_cut_ext.set(cut);
+                    if self.nam_cal_supported() {
+                        if let Some(dev) = self.live_device() {
+                            if dev.set_eq_block_cut(0x7F, cut.blk, cut.lo_cc, cut.hi_cc, cut.lo_slope, cut.hi_slope).is_err() {
+                                self.handle_disconnect();
+                            }
+                        }
+                    }
+                }
+            }
             TonexIntent::SetFxTone(cfg) => {
                 self.fx_tone = cfg;
                 if let Some(dev) = self.live_device() {
@@ -6318,10 +7053,11 @@ impl TonexManager {
                 self.push_setlist_prompt = None;
             }
             TonexIntent::RebootToSdp => {
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.reboot_to_sdp();
+                if let Some(dev) = self.device.take() {
+                    dev.reboot_to_sdp_and_close();
                 }
-                close_after_reboot(self.device.take());
+                self.probe_paused_until = Some(Instant::now() + Duration::from_millis(2500));
+                self.last_probe = Instant::now();
                 self.clear_fw_status();
                 self.status = Some("Rebooted ToneX One into SDP mode".into());
             }
@@ -6330,10 +7066,11 @@ impl TonexManager {
                     return;
                 }
                 let what = self.installed_fw_phrase();
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.reboot_to_installed();
+                if let Some(dev) = self.device.take() {
+                    dev.reboot_to_installed_and_close();
                 }
-                close_after_reboot(self.device.take());
+                self.probe_paused_until = Some(Instant::now() + Duration::from_millis(2500));
+                self.last_probe = Instant::now();
                 self.clear_fw_status();
                 self.status = Some(format!("Restarting ToneX One with {what}"));
             }
@@ -6567,6 +7304,7 @@ impl TonexManager {
                         fx: fb,
                         cab_mic,
                         eq_ext: (eff_block == FX_EQ).then_some(self.eq_ext),
+                        dyneq: (eff_block == FX_DYNEQ).then_some(self.dyneq),
                         capture_path,
                         capture_name,
                         meta_note,
@@ -6680,6 +7418,14 @@ impl TonexManager {
                                     self.eq_ext = eq_cfg;
                                     if let Some(dev) = self.device.as_mut() {
                                         let _ = dev.set_eq_ext(0x7F, &eq_cfg.to_bytes(), [eq_cfg.low_cut_cc, eq_cfg.high_cut_cc]);
+                                    }
+                                }
+                                if let Some(dq_cfg) = copied.dyneq {
+                                    self.dyneq = dq_cfg;
+                                    if self.dyneq_supported() {
+                                        if let Some(dev) = self.device.as_mut() {
+                                            let _ = dev.set_dyneq(0x7F, &dq_cfg);
+                                        }
                                     }
                                 }
                                 if let Some(sync) = copied.tempo_sync {
@@ -6870,6 +7616,9 @@ impl TonexManager {
         if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DRIVE2_FW) {
             types.push(FX_DRIVE2);
             types.push(FX_FEEDBACK);
+        }
+        if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW) {
+            types.push(FX_DYNEQ);
         }
         types.sort_by_cached_key(|&t| block_category_title(t).to_lowercase());
         types
@@ -7218,25 +7967,30 @@ impl TonexManager {
                 let weights = extracted.weights;
                 let blk = if unit == 0 { FX_NAM1 } else { FX_NAM2 };
 
-                // Only apply Auto-Level Match & auto-enable when the user EXPLICITLY loads a new
+                // Only apply metadata calibration & auto-enable when the user EXPLICITLY loads a new
                 // capture (!silent). During silent background sync (startup / Push Setlist / Swap),
                 // NEVER mutate the user's saved block enabled/bypassed state or custom Block Level!
+                let cal_fw = self.nam_cal_supported();
                 let preset_auto = self.presets()[slot as usize]
                     .auto_level_nam
                     .unwrap_or(self.auto_level_nam);
                 let mut meta_parts: Vec<String> = Vec::new();
                 let mut matched_lvl_cc: Option<u8> = None;
+                let mut updated_nam_cal: Option<TonexNamCalCfg> = None;
                 if let Some(lufs) = extracted.loudness_db {
                     meta_parts.push(format!("Loudness {lufs:.1} dB"));
-                    if !silent && preset_auto {
-                        // Show the gain the Level really gives: the block tops out near +6 dB.
+                    if !silent && preset_auto && !cal_fw {
+                        // Legacy firmware fallback: write clamped gain into manual Level knob.
                         let (cc, applied_db) = tonex::nam_level_cc_for_db((-18.0 - lufs).clamp(-9.0, 9.0));
                         matched_lvl_cc = Some(cc);
                         meta_parts.push(format!("Auto-Match {applied_db:+.1} dB"));
                     }
                 }
                 if let Some(in_dbu) = extracted.input_level_dbu {
-                    meta_parts.push(format!("Cal {in_dbu:+.1} dBu"));
+                    meta_parts.push(format!("In {in_dbu:+.1} dBu"));
+                }
+                if let Some(out_dbu) = extracted.output_level_dbu {
+                    meta_parts.push(format!("Out {out_dbu:+.1} dBu"));
                 }
                 if let Some(sr) = extracted.sample_rate.filter(|sr| (sr - 48_000.0).abs() > 0.5) {
                     // The pedal runs NAM at 48 kHz: a capture trained at another rate plays shifted in tone.
@@ -7266,6 +8020,28 @@ impl TonexManager {
                     self.nam_history.record(path_str);
                     let live_active = slot == self.active_slot;
                     let supports_names = self.pedal_session.names_supported();
+                    let u_idx = unit as usize;
+                    let mut cal = if live_active { self.nam_cal } else { self.presets()[slot as usize].nam_cal };
+                    if cal_fw {
+                        let cu = &mut cal.units[u_idx];
+                        if preset_auto && cu.out_mode == TonexNamOutMode::Raw && extracted.loudness_db.is_some() {
+                            cu.out_mode = TonexNamOutMode::Normalized;
+                        }
+                        cu.in_db10 = if cu.in_cal_on {
+                            extracted.input_level_dbu.map(tonex::nam_in_cal_db10).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        cu.out_db10 = match cu.out_mode {
+                            TonexNamOutMode::Raw => 0,
+                            TonexNamOutMode::Normalized => extracted.loudness_db.map(tonex::nam_out_norm_db10).unwrap_or(0),
+                            TonexNamOutMode::Calibrated => extracted.output_level_dbu.map(tonex::nam_out_cal_db10).unwrap_or(0),
+                        };
+                        if live_active {
+                            self.nam_cal = cal;
+                        }
+                        updated_nam_cal = Some(cal);
+                    }
                     let p = &mut self.presets_mut()[slot as usize];
                     let final_name = if unit == 0 {
                         if p.name.trim().is_empty() || p.name == "Factory A2-Lite" {
@@ -7275,6 +8051,8 @@ impl TonexManager {
                         p.capture_path = Some(path_str.to_string());
                         p.nam1_meta_note = meta_note.clone();
                         p.nam1_loudness_db = extracted.loudness_db;
+                        p.nam1_input_dbu = extracted.input_level_dbu;
+                        p.nam1_output_dbu = extracted.output_level_dbu;
                         if !live_active {
                             p.fx[FX_NAM1].enabled = true;
                         }
@@ -7284,11 +8062,18 @@ impl TonexManager {
                         p.nam2_capture_path = Some(path_str.to_string());
                         p.nam2_meta_note = meta_note.clone();
                         p.nam2_loudness_db = extracted.loudness_db;
+                        p.nam2_input_dbu = extracted.input_level_dbu;
+                        p.nam2_output_dbu = extracted.output_level_dbu;
                         if !live_active {
                             p.fx[FX_NAM2].enabled = true;
                         }
                         name.clone()
                     };
+                    if let Some(cal) = updated_nam_cal {
+                        if !live_active {
+                            p.nam_cal = cal;
+                        }
+                    }
                     if let Some(cc) = matched_lvl_cc {
                         if live_active {
                             self.fx[blk].p[1] = cc;
@@ -7322,6 +8107,10 @@ impl TonexManager {
                                 if let Some(cc) = matched_lvl_cc {
                                     self.fx[blk].p[1] = cc;
                                     let _ = dev.set_fx_param(blk as u8, 1, cc);
+                                }
+                                if let Some(cal) = updated_nam_cal {
+                                    let target = if slot == self.active_slot { 0x7F } else { slot };
+                                    let _ = dev.set_nam_cal(target, &cal);
                                 }
                                 let tag = if unit == 0 { "NAM 1" } else { "NAM 2" };
                                 let extra = if meta_note.is_empty() { String::new() } else { format!(" ({meta_note})") };
@@ -7541,12 +8330,10 @@ impl TonexManager {
         if same || !self.pedal_fw().usb_audio_modes() {
             return;
         }
-        let Some(dev) = self.device.as_mut() else { return };
-        if let Err(e) = dev.set_usb_audio_mode(mode) {
-            self.error = Some(format!("Couldn't change the USB audio setting: {e}"));
-            return;
-        }
-        self.usb_switch = Some((mode, Instant::now()));
+        let Some(dev) = self.device.take() else { return };
+        // Close MIDI IN first, transmit 0x51, then close MIDI OUT off the UI thread while the pedal
+        // is still online (pedal waits 1.5 s before USB detach) so Windows WinMM never deadlocks.
+        dev.set_usb_audio_mode_and_close(mode);
         self.status = Some(match mode {
             tonex::UsbAudioMode::Uac2 => format!(
                 "{USB_SWITCH_STATUS} 24-bit USB audio: it reconnects in a few seconds. If your DAW goes silent, pick ToneX One again in its audio settings"
@@ -7555,6 +8342,9 @@ impl TonexManager {
                 "{USB_SWITCH_STATUS} 16-bit compatibility USB audio: it reconnects in a few seconds. If your DAW goes silent, pick ToneX One again in its audio settings"
             ),
         });
+        self.handle_disconnect();
+        self.probe_paused_until = Some(Instant::now() + Duration::from_millis(3500));
+        self.last_probe = Instant::now();
     }
 
     /// An EQ panel showing `block` live is on screen: the pedal is asked for its spectrum while
@@ -7612,6 +8402,10 @@ impl TonexManager {
         self.autosave_reading = 0;
         self.autosave_taken.clear();
         self.pedal_pull = None;
+        if let Some(job) = self.pedal_pull_job.take() {
+            job.cancel();
+        }
+        self.replay_events.clear();
         self.pending_pull_midi = false;
         self.pedal_stored = [const { None }; NUM_SLOTS];
         let base = self.preset_snapshot(self.active_slot);
@@ -8030,6 +8824,9 @@ mod preset_data_tests {
             fx_tone: Some(TonexFxToneCfg::default()),
             mtap: Some(TonexMtapCfg::default()),
             tempo: None,
+            dyneq: None,
+            nam_cal: None,
+            eq_cut_ext: None,
             knobs: None,
             blocks: mgr2.presets()[0].fx,
         };
@@ -8126,6 +8923,9 @@ mod preset_data_tests {
             fx_tone: Some(base0.fx_tone),
             mtap: Some(base0.mtap),
             tempo: None,
+            dyneq: None,
+            nam_cal: None,
+            eq_cut_ext: None,
             knobs: None,
             blocks: base0.fx,
         };
@@ -8241,9 +9041,17 @@ mod preset_data_tests {
     #[test]
     fn every_type_the_menus_offer_can_be_chosen_on_every_slot() {
         let offered = TonexManager::new(egui::Context::default()).offered_effect_types();
-        for t in [FX_DRIVE2, FX_FEEDBACK, FX_ACOUSTIC, FX_FREEZE] {
+        for t in [FX_DRIVE2, FX_FEEDBACK, FX_ACOUSTIC, FX_FREEZE, FX_DYNEQ] {
             assert!(offered.contains(&t), "{} missing offline", block_category_title(t));
         }
+        for &t in &offered {
+            assert_ne!(
+                block_category_title(t),
+                "FX Block",
+                "offered effect type {t} fell back to generic \"FX Block\" title"
+            );
+        }
+        assert_eq!(block_category_title(FX_DYNEQ), "Dynamic EQ");
         for &slot in &pod_midi::tonex::ASSIGNABLE_FX_CATEGORIES {
             for &t in &offered {
                 let mut mgr = TonexManager::new(egui::Context::default());
@@ -8892,6 +9700,26 @@ mod undo_tests {
         assert_eq!(m.undo[m.active_slot as usize].past.len(), UNDO_MAX_STEPS);
     }
 
+    /// Pulled data for all 16 slots: `stored` for the slots given, the rest answered empty.
+    fn pulled_bank(filled: &[(u8, &tonex::StoredPreset)]) -> PulledBankData {
+        PulledBankData {
+            slots: (0..NUM_SLOTS as u8)
+                .map(|slot| PulledSlotData {
+                    slot,
+                    stored: filled.iter().find(|(s, _)| *s == slot).map(|(_, sp)| (*sp).clone()),
+                    assets_meta: None,
+                    downloaded: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Stands in for a started pull (the worker's device side is tested in `pull_worker_*`).
+    fn begin_pull(m: &mut TonexManager, dest: PullDest) {
+        m.pedal_pull = Some(PedalPullState { dest, pulled_presets: 0, pulled_captures: 0, pulled_irs: 0 });
+    }
+
     #[test]
     fn pull_all_from_pedal_populates_slots_names_custom_knobs_and_clears_empty() {
         let mut m = mgr();
@@ -8912,11 +9740,6 @@ mod undo_tests {
         m.pedal_session.on_presets(&entries);
         assert_eq!(m.pedal_session.filled_count(), 2);
 
-        m.start_pull_all_from_pedal();
-        assert_eq!(m.setlists.len(), 1);
-        assert_eq!(m.setlists[0].name, "ToneX One");
-        assert_eq!(m.pedal_pull_progress(), Some((0, NUM_SLOTS as u8)));
-
         let base_fx = |slot: u8| tonex::TonexFxState {
             slot,
             nam1_ready: true,
@@ -8933,6 +9756,9 @@ mod undo_tests {
             fx_tone: None,
             mtap: None,
             tempo: None,
+            dyneq: None,
+            nam_cal: None,
+            eq_cut_ext: None,
             blocks: default_fx_blocks(),
         };
 
@@ -8963,16 +9789,17 @@ mod undo_tests {
         };
         sp2.fx.blocks[FX_DRIVE].enabled = true;
 
-        for slot in 0..NUM_SLOTS as u8 {
-            match slot {
-                0 => m.on_stored_preset(0, Some(&sp0)),
-                2 => m.on_stored_preset(2, Some(&sp2)),
-                s => m.on_stored_preset(s, None),
-            }
-        }
+        // A stale stored copy of an empty slot must not survive the import.
+        m.pedal_stored[5] = Some(m.preset_snapshot(5));
 
-        assert_eq!(m.pedal_pull_progress(), None);
+        assert_eq!(m.pull_all_dest(false), PullDest::FreshBank);
+        begin_pull(&mut m, PullDest::FreshBank);
+        m.apply_pulled_bank_data(pulled_bank(&[(0, &sp0), (2, &sp2)]));
+
+        assert!(m.pedal_pull.is_none());
         assert!(!m.is_fresh_bank);
+        assert_eq!(m.setlists.len(), 1);
+        assert_eq!(m.setlists[0].name, "ToneX One");
         assert_eq!(m.pedal_setlist, Some(0));
         assert_eq!(m.setlists[0].slots[0].name, "Clean Twin");
         assert_eq!(m.setlists[0].slots[0].volume, 101);
@@ -8982,27 +9809,271 @@ mod undo_tests {
         assert_eq!(m.setlists[0].slots[1].name, "");
         assert_eq!(m.setlists[0].slots[2].name, "Lead 800");
         assert!(m.setlists[0].slots[2].fx[FX_DRIVE].enabled);
+        assert!(m.pedal_stored[5].is_none(), "empty slot keeps no stale stored copy");
 
         // Pulling again on a non-fresh bank creates a new "From ToneX One" setlist without overwriting.
-        m.start_pull_all_from_pedal();
+        assert_eq!(m.pull_all_dest(false), PullDest::NewSetlist);
+        begin_pull(&mut m, PullDest::NewSetlist);
+        m.apply_pulled_bank_data(pulled_bank(&[(2, &sp2)]));
         assert_eq!(m.setlists.len(), 2);
         assert_eq!(m.setlists[1].name, "From ToneX One");
         assert_eq!(m.active_setlist, 1);
-    }
-}
+        assert_eq!(m.setlists[0].slots[0].name, "Clean Twin", "existing setlist untouched");
 
-/// Closes the pedal's link right after a reboot command. Android's MIDI service sends
-/// asynchronously and closing the port at once can lose the message (the pedal then never
-/// reboots), so there the port closes half a second later on a worker thread, never on the UI
-/// thread. Desktop sends synchronously and closes at once, as before.
-fn close_after_reboot(dev: Option<TonexMidi>) {
-    #[cfg(target_os = "android")]
-    if let Some(dev) = dev {
-        let _ = std::thread::Builder::new().name("tonex-close-after-reboot".into()).spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            drop(dev);
-        });
+        // Pulling with overwrite_current = true replaces the active setlist in place (no duplicate setlist).
+        assert_eq!(m.pull_all_dest(true), PullDest::Overwrite(1));
+        begin_pull(&mut m, PullDest::Overwrite(1));
+        m.apply_pulled_bank_data(pulled_bank(&[(0, &sp0)]));
+        assert_eq!(m.setlists.len(), 2);
+        assert_eq!(m.active_setlist, 1);
+        assert_eq!(m.setlists[1].name, "From ToneX One");
+        assert_eq!(m.setlists[1].slots[0].name, "Clean Twin");
+        assert_eq!(m.setlists[1].slots[2].name, "", "overwrite clears slots the pedal has empty");
+
+        // Single-slot pull targets only that slot in the active setlist.
+        begin_pull(&mut m, PullDest::Slot(2));
+        let mut one = pulled_bank(&[(2, &sp2)]);
+        one.slots.retain(|d| d.slot == 2);
+        m.apply_pulled_bank_data(one);
+        assert!(m.pedal_pull.is_none());
+        assert_eq!(m.setlists[1].slots[2].name, "Lead 800");
+        assert_eq!(m.setlists[1].slots[0].name, "Clean Twin", "other slots untouched");
+        assert_eq!(m.setlists.len(), 2);
     }
-    #[cfg(not(target_os = "android"))]
-    drop(dev);
+
+    /// v1.5.9 saved a half-read import (an unplug mid-way) as if it had worked. A pull that
+    /// stopped early changes nothing, says so, and hands back the pedal's other events.
+    #[test]
+    fn pull_that_stopped_early_changes_no_setlist() {
+        for dest in [PullDest::Overwrite(0), PullDest::NewSetlist, PullDest::Slot(3)] {
+            let mut m = mgr();
+            let before: Vec<String> =
+                m.setlists.iter().flat_map(|sl| sl.slots.iter().map(|p| p.name.clone())).collect();
+            let count = m.setlists.len();
+            begin_pull(&mut m, dest);
+            let mut data = pulled_bank(&[]);
+            data.slots.truncate(5);
+            data.failure = Some(PullFailure::LinkLost);
+            data.passthrough = vec![TonexEvent::Param { id: 7, value: 9 }];
+            m.apply_pulled_bank_data(data);
+
+            let after: Vec<String> =
+                m.setlists.iter().flat_map(|sl| sl.slots.iter().map(|p| p.name.clone())).collect();
+            assert_eq!(after, before, "{dest:?}: setlists unchanged");
+            assert_eq!(m.setlists.len(), count, "{dest:?}: no setlist added");
+            assert!(m.pedal_pull.is_none());
+            assert!(m.error.as_deref().is_some_and(|e| e.contains("Nothing was changed")), "{dest:?}");
+            assert_eq!(m.replay_events, vec![TonexEvent::Param { id: 7, value: 9 }]);
+        }
+    }
+
+    /// "+ New setlist" used to copy the first run's demo presets (Factory A2-Lite, Lead Boost,
+    /// Ambient Stereo, Crunch Rhythm) into slots 1-4. A new setlist is now 16 empty slots.
+    #[test]
+    fn a_new_setlist_starts_with_sixteen_empty_slots() {
+        let mut m = mgr();
+        let before = m.setlists.len();
+        m.apply(TonexIntent::NewSetlist);
+        assert_eq!(m.setlists.len(), before + 1);
+        assert_eq!(m.active_setlist, before, "the new setlist is shown");
+        let sl = &m.setlists[before];
+        assert_eq!(sl.name, format!("Setlist {}", before + 1));
+        assert_eq!(sl.slots.len(), NUM_SLOTS);
+        for (i, p) in sl.slots.iter().enumerate() {
+            assert!(p.name.is_empty(), "slot {} is named {:?}", i + 1, p.name);
+            let empty = serde_json::to_string(&TonexPreset::default()).unwrap();
+            assert_eq!(serde_json::to_string(p).unwrap(), empty, "slot {} is not an empty slot", i + 1);
+        }
+    }
+
+    /// v1.5.9 cleared the setlist and then waited forever when an import started while a
+    /// firmware job (or nothing) held the pedal. Now it refuses before touching anything.
+    #[test]
+    fn pull_without_the_device_is_refused_and_changes_nothing() {
+        let mut m = mgr();
+        assert!(m.device.is_none());
+        let before: Vec<String> = m.setlists[m.active_setlist].slots.iter().map(|p| p.name.clone()).collect();
+        assert!(before.iter().any(|n| !n.is_empty()), "fixture has named presets");
+        m.start_pull_all_from_pedal(true);
+        m.start_pull_single_slot(1);
+        let after: Vec<String> = m.setlists[m.active_setlist].slots.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(after, before);
+        assert!(m.pedal_pull.is_none());
+        assert!(m.pedal_pull_job.is_none());
+        assert!(m.error.is_some());
+    }
+
+    /// A ToneX One on a fake MIDI port layer: echoes barriers and answers slot reads (as empty)
+    /// for slots below `answer_below`; after `unplug_after` answers every send fails (unplugged).
+    struct FakePedal {
+        answer_below: u8,
+        unplug_after: Option<usize>,
+        sink: std::sync::Arc<std::sync::Mutex<Option<openrig_midi::InputSink>>>,
+    }
+
+    struct FakePedalOut {
+        answer_below: u8,
+        unplug_after: Option<usize>,
+        answered: usize,
+        sink: std::sync::Arc<std::sync::Mutex<Option<openrig_midi::InputSink>>>,
+    }
+
+    impl openrig_midi::OutputPort for FakePedalOut {
+        fn send(&mut self, b: &[u8]) -> bool {
+            if self.unplug_after.is_some_and(|n| self.answered >= n) {
+                return false;
+            }
+            let reply = match *b {
+                [0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, tok, 0xF7] => Some(vec![0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, tok, 0, 0xF7]),
+                [0xF0, 0x7D, 0x4E, 0x32, 0x25, slot, 0xF7] if slot < self.answer_below => {
+                    self.answered += 1;
+                    Some(vec![0xF0, 0x7D, 0x4E, 0x32, 0x63, slot, 0xF7])
+                }
+                _ => None,
+            };
+            if let (Some(r), Some(sink)) = (reply, self.sink.lock().unwrap().as_mut()) {
+                sink(&r);
+            }
+            true
+        }
+    }
+
+    impl openrig_midi::Backend for FakePedal {
+        fn inputs(&mut self) -> Vec<(String, String)> {
+            vec![("in".into(), "ToneX One".into())]
+        }
+        fn outputs(&mut self) -> Vec<(String, String)> {
+            vec![("out".into(), "ToneX One".into())]
+        }
+        fn open_input(&mut self, _: &str, sink: openrig_midi::InputSink) -> Result<openrig_midi::InputConnection, String> {
+            *self.sink.lock().unwrap() = Some(sink);
+            Ok(Box::new(()))
+        }
+        fn open_output(&mut self, _: &str) -> Result<Box<dyn openrig_midi::OutputPort>, String> {
+            Ok(Box::new(FakePedalOut {
+                answer_below: self.answer_below,
+                unplug_after: self.unplug_after,
+                answered: 0,
+                sink: std::sync::Arc::clone(&self.sink),
+            }))
+        }
+    }
+
+    fn fake_pedal_pull(answer_below: u8, unplug_after: Option<usize>) -> PulledBankData {
+        let mut backend = FakePedal { answer_below, unplug_after, sink: Default::default() };
+        let mut dev = TonexMidi::connect_via(&mut backend, std::sync::Arc::new(|| {}), "test").expect("fake pedal");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        run_pedal_pull(&mut dev, 0, NUM_SLOTS as u8, false, &cancel, &|| {})
+    }
+
+    #[test]
+    fn pull_worker_reads_every_slot_of_an_answering_pedal() {
+        let data = fake_pedal_pull(NUM_SLOTS as u8, None);
+        assert_eq!(data.failure, None);
+        assert_eq!(data.slots.len(), NUM_SLOTS);
+        assert!(data.slots.iter().all(|d| d.stored.is_none()));
+    }
+
+    /// v1.5.9 counted a slot that never answered as empty and carried on.
+    #[test]
+    fn pull_worker_stops_when_the_pedal_goes_quiet() {
+        let data = fake_pedal_pull(5, None);
+        assert_eq!(data.failure, Some(PullFailure::NoAnswer(5)));
+        assert_eq!(data.slots.len(), 5);
+    }
+
+    #[test]
+    fn pull_worker_stops_when_the_pedal_is_unplugged() {
+        let data = fake_pedal_pull(NUM_SLOTS as u8, Some(3));
+        assert_eq!(data.failure, Some(PullFailure::LinkLost));
+        assert!(data.slots.len() <= 3);
+    }
+
+    #[test]
+    fn pull_passthrough_keeps_the_newest_events_without_growing_unbounded() {
+        let mut out = Vec::new();
+        for i in 0..PULL_PASSTHROUGH_MAX {
+            keep_passthrough(&mut out, TonexEvent::Param { id: (i % 100) as u8, value: 0 });
+        }
+        keep_passthrough(&mut out, TonexEvent::Param { id: 1, value: 1 });
+        assert_eq!(out.len(), PULL_PASSTHROUGH_MAX, "full of non-telemetry: newest dropped, no growth");
+    }
+
+    /// #50: Selecting Main Setlist slots 2..4 (which have non-default color_idx / volume / route)
+    /// must not falsely mark them Unsaved when `0x73` and `0x63` arrive before (or without) `ping()`.
+    #[test]
+    fn entering_non_first_slot_aligns_scalars_and_stays_clean() {
+        let mut m = TonexManager::new(egui::Context::default());
+        m.fw_ver = Some((1, 3, 65));
+
+        // Slot 2 ("Ambient Stereo") has color_idx = 1, volume = 70 (differs from Slot 0's 0 / 64).
+        let p2 = m.presets()[2].clone();
+        assert_ne!(p2.color_idx, m.color_idx);
+        assert_ne!(p2.volume, m.volume);
+
+        // Simulate SelectSlot(2) -> active_slot = 2, baseline = None, then 0x73 arrives before 0x63.
+        m.active_slot = 2;
+        m.selected_slot = 2;
+        m.baseline = None;
+        m.draft_replayed_slot = None;
+
+        let fx2 = pod_midi::tonex::TonexFxState {
+            slot: 2,
+            nam1_ready: true,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: p2.chain_order,
+            lanes: p2.block_lane,
+            split: p2.split,
+            cab_mics: p2.cab_mics,
+            eq_ext: Some(p2.eq_ext.to_bytes()),
+            knobs: None,
+            eq_cuts: Some([p2.eq_ext.low_cut_cc, p2.eq_ext.high_cut_cc]),
+            fx_tone: Some(p2.fx_tone),
+            mtap: Some(p2.mtap),
+            tempo: None,
+            dyneq: Some(p2.dyneq),
+            nam_cal: Some(p2.nam_cal),
+            eq_cut_ext: Some(p2.eq_cut_ext.clone()),
+            blocks: p2.fx,
+        };
+        m.apply_fx_state(fx2.clone());
+        let sp2 = pod_midi::tonex::StoredPreset {
+            gain: p2.gain,
+            bass: p2.bass,
+            mid: p2.mid,
+            treble: p2.treble,
+            volume: p2.volume,
+            color_idx: p2.color_idx,
+            route_mode: p2.route_mode,
+            fx: fx2,
+        };
+        m.on_stored_preset(2, Some(&sp2));
+
+        assert!(!m.is_dirty(), "cleanly selected slot 2 must not be marked Unsaved (#50)");
+        assert_eq!(m.color_idx, p2.color_idx);
+        assert_eq!(m.volume, p2.volume);
+    }
+
+    /// #50: Legacy `tonex_presets.json` saved before v1.4.91 had gain/EQ scalars unmirrored in
+    /// `fx[FX_NAM1].p[0]` / `fx[FX_EQ].p[0..3]`; `normalize_legacy_presets` migrates them cleanly.
+    #[test]
+    fn legacy_unmirrored_presets_normalize_on_load() {
+        let mut bank = PresetBank::default_bank();
+        let p = &mut bank.setlists[0].slots[1];
+        p.gain = 92;
+        p.bass = 70;
+        p.mid = 83;
+        p.treble = 79;
+        p.fx[FX_NAM1].p[0] = 64;
+        p.fx[FX_EQ].p[0] = 64;
+        p.fx[FX_EQ].p[1] = 64;
+        p.fx[FX_EQ].p[2] = 64;
+
+        normalize_legacy_presets(&mut bank);
+        let p = &bank.setlists[0].slots[1];
+        assert_eq!(p.fx[FX_NAM1].p[0], 92);
+        assert_eq!([p.fx[FX_EQ].p[0], p.fx[FX_EQ].p[1], p.fx[FX_EQ].p[2]], [70, 83, 79]);
+    }
 }

@@ -154,6 +154,7 @@ impl RigModule for TonexOneRig {
     }
 
     fn update(&mut self, ctx: &egui::Context, shell: &mut CoreShell) {
+        self.tonex.set_fw_boot_active(self.fw_boot.is_running());
         self.tonex.pump();
         if shell.demo_mode {
             crate::demo_scenes::maintain(&mut self.tonex);
@@ -251,7 +252,7 @@ impl RigModule for TonexOneRig {
             }
         }
 
-        {
+        if self.displays.has_enabled_outputs() {
             let vars = self.display_vars();
             let lights = match (self.displays.wants_lights(), self.midi.as_ref()) {
                 (true, Some(m)) if self.tonex.is_connected() => m.light_messages(&self.tonex.led_state()),
@@ -273,9 +274,30 @@ impl RigModule for TonexOneRig {
                 .ui
                 .tone3000
                 .tonex_target_slot
-                .unwrap_or(self.tonex.selected_slot);
-            let unit = self.ui.tone3000.tonex_target_nam_unit;
+                .unwrap_or(self.tonex.selected_slot)
+                .min(15);
+            let unit = self.ui.tone3000.tonex_target_nam_unit & 1;
+            let stem = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Capture");
+            let slot_name = self.tonex.presets().get(slot as usize).map(|p| p.name.trim()).unwrap_or("");
+            let slot_lbl = if slot_name.is_empty() {
+                format!("Slot {:02}", slot + 1)
+            } else {
+                format!("{:02} · {slot_name}", slot + 1)
+            };
+            let target_lbl = match kind {
+                pod_device::hub::ChainKind::Ir => format!("Cab {}", unit + 1),
+                pod_device::hub::ChainKind::Nam => format!("NAM {}", unit + 1),
+            };
+            self.ui.tone3000.last_loaded = Some(format!("Loaded \"{stem}\" -> {slot_lbl} · {target_lbl}"));
             self.tone3000_loads.push(crate::tone3000::load_intent(kind, slot, unit, path));
+            if self.ui.tone3000.auto_advance_slot && slot < 15 {
+                let next = slot + 1;
+                self.ui.tone3000.tonex_target_slot = Some(next);
+                self.tonex.apply(crate::tonex::TonexIntent::SelectSlot(next));
+            }
         }
         if let Some(load) = self.tone3000_loads.next(self.tonex.ir_prompt.is_some()) {
             self.tonex.apply(load);
@@ -458,6 +480,7 @@ impl RigModule for TonexOneRig {
             views::panes::show_editor(ctx, layout, shell, &mut self.tonex, router, &mut self.ui.chrome, &mut out);
             views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
             views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+            views::tonex::show_pull_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_push_setlist_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
         }
@@ -486,7 +509,8 @@ impl RigModule for TonexOneRig {
         }
 
         if self.ui.tone3000.open {
-            views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &mut out);
+            let slot_names: Vec<String> = self.tonex.presets().iter().map(|p| p.name.clone()).collect();
+            views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &slot_names, &mut out);
         }
 
         for intent in out {
@@ -688,6 +712,16 @@ impl TonexOneRig {
                     m.show(shown);
                 }
             }
+            Intent::MidiSetPortIgnored { port, ignored } => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.set_port_ignored(&port, ignored);
+                }
+            }
+            Intent::MidiClearIgnoredPorts => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.clear_ignored_ports();
+                }
+            }
             Intent::BluetoothStart => {
                 if let Some(m) = self.midi.as_mut() {
                     m.start_bluetooth();
@@ -789,10 +823,11 @@ impl TonexOneRig {
                 self.ui.tone3000.open = true;
                 self.ui.tone3000.tonex_target_slot = Some(slot);
                 self.ui.tone3000.tonex_target_nam_unit = nam_unit & 1;
+                let a2 = self.tone3000.filter.a2;
                 self.tone3000
                     .request(crate::tone3000::Request::SetFilter(pod_tone3000::Filter {
                         format: pod_tone3000::Format::Nam,
-                        a2: true,
+                        a2,
                     }));
                 self.tone3000.rescan();
             }

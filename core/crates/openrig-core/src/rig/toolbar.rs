@@ -94,7 +94,7 @@ pub fn tuner_bar(ui: &mut egui::Ui, t: &TunerReadout) -> TunerBarResponse {
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            crate::adaptive::row(ui, |ui| {
                 let hdr = RichText::new(if t.muted { "TUNER (MUTED)" } else { "TUNER (LIVE)" }).strong().size(11.5).color(CYAN);
                 if t.can_mute {
                     let hover = if t.muted { "The output is muted while you tune · click: hear the guitar while tuning" } else { "You hear the guitar while tuning · click: mute the output while tuning" };
