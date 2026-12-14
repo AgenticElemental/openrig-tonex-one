@@ -16,7 +16,11 @@
 #include "board.h"
 #include "../deps/imxrt.h"
 
-#define SDRAM_BR0_16MB   0x80000019u /* base | MS=12 (16 MB) | VLD */
+#ifdef TONEX_PEDAL_IK129
+#define SDRAM_BR0_VAL    0x8000001Bu /* base | MS=13 (32 MB) | VLD */
+#else
+#define SDRAM_BR0_VAL    0x80000019u /* base | MS=12 (16 MB) | VLD */
+#endif
 #define SEMC_IPCMD_KEY   0xA55A0000u
 #define SEMC_IP_PRECHARGE_ALL  (SEMC_IPCMD_KEY | 0x0Fu)
 #define SEMC_IP_AUTOREFRESH    (SEMC_IPCMD_KEY | 0x0Cu)
@@ -33,11 +37,16 @@ static uint8_t *g_bump;
 static uint8_t *g_bump_end;
 
 static void sdram_pins(void) {
-    /* GPIO_EMC_00..39 → SEMC (ALT0). Pad = 0x110F9 matches the stock DCD.
+    /* GPIO_EMC_00..39 (00..40 on ik129 32 MB) → SEMC (ALT0). Pad = 0x110F9 matches the stock DCD.
      * EMC_39 (DQS) keeps SION (mux 0x10) as in the DCD. */
     volatile uint32_t *mux = &IOMUXC_SW_MUX_CTL_PAD_GPIO_EMC_00;
     volatile uint32_t *pad = &IOMUXC_SW_PAD_CTL_PAD_GPIO_EMC_00;
-    for (int i = 0; i < 40; i++) {
+#ifdef TONEX_PEDAL_IK129
+    const int n_pins = 41;
+#else
+    const int n_pins = 40;
+#endif
+    for (int i = 0; i < n_pins; i++) {
         mux[i] = (i == 39) ? 0x10u : 0x0u;
         pad[i] = 0x000110F9u;
     }
@@ -93,7 +102,7 @@ static void sdram_semc_program(void) {
     SEMC_MCR     = 0x10000004u;
     SEMC_BMCR0   = 0x00030524u;
     SEMC_BMCR1   = 0x06030524u;
-    SEMC_BR0     = SDRAM_BR0_16MB;
+    SEMC_BR0     = SDRAM_BR0_VAL;
     /* Other CS windows: clear VLD so we do not claim empty address space. */
     SEMC_BR1 = 0; SEMC_BR2 = 0; SEMC_BR3 = 0;
     SEMC_BR4 = 0; SEMC_BR5 = 0; SEMC_BR6 = 0; SEMC_BR7 = 0; SEMC_BR8 = 0;
@@ -178,7 +187,11 @@ static int sdram_selftest(void) {
     volatile uint32_t *base = (volatile uint32_t *)SDRAM_BASE;
     /* Stay above the cold window (SDRAM_COLD_RESERVE). The stub is copied in after this test. */
     static const uint32_t offs[] = {
+#ifdef TONEX_PEDAL_IK129
+        0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x1000000u, 0x1FFFFFCu
+#else
         0x100000u, 0x200000u, 0x400000u, 0x800000u, 0xFFFFFCu
+#endif
     };
     for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
         uint32_t o = offs[i] / 4u;

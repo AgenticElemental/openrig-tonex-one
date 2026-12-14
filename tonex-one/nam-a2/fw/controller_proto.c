@@ -15,6 +15,9 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x02] = PRIV(0),  [0x03] = PRIV(1),  [0x04] = PRIV(3),  [0x05] = PRIV(3),  [0x06] = PRIV(1),
     [0x07] = PRIV(0),  [0x08] = PRIV(0),  [0x09] = PRIV(0),  [0x0A] = PRIV(0),
     [0x0B] = PUB(0),   /* LOOPER (no op = state request) */
+#ifdef TONEX_PEDAL_IK129
+    [0x0C] = PRIV(1),  /* IK125_DIAG: <sub 0=status|1=led|2=disp|3=clear>; reply 0x0D */
+#endif
     [0x10] = PRIV(1),  [0x11] = PRIV(4),  [0x12] = PRIV(1),  [0x13] = PRIV(2),  [0x14] = PRIV(1),
     [0x15] = PRIV(2),  [0x16] = PRIV(2),  [0x17] = PRIV(2),
     [0x18] = PRIV(2),  /* SET_BLOCK_TYPE (v1.3.55): <block> <model> [flags] */

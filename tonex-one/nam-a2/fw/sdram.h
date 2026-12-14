@@ -8,7 +8,11 @@
  * 0x80000000 (stock DCD maps a 32 MB window that mirrors). See docs/looper-design.md. */
 
 #define SDRAM_BASE      0x80000000u
+#ifdef TONEX_PEDAL_IK129
+#define SDRAM_SIZE      0x02000000u /* 32 MB on full-size TONEX Pedal (ik129) */
+#else
 #define SDRAM_SIZE      0x01000000u /* 16 MB */
+#endif
 #define SDRAM_COLD_RESERVE 0x20000u  /* first 128 KB (v1.3.55, was 64 KB): .text.cold window (see link_fw.ld) */
 
 /* Bring up SEMC + pins (stock DCD values, BR0 forced to 16 MB), run a short
