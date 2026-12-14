@@ -258,6 +258,9 @@ COLD_TEXT int  dsp_slot_view(int slot, dsp_state_t *out);
  * dsp_slot_name: NULL for an empty slot. dsp_set_slot_name: 0 = empty slot (nothing set). */
 COLD_TEXT const char *dsp_slot_name(int slot);
 COLD_TEXT int  dsp_set_slot_name(int slot, const char *name);
+#ifdef TONEX_PEDAL_IK129
+COLD_TEXT uint8_t dsp_slot_color(int slot);
+#endif
 
 /* 1 when the live preset differs from what slot `slot` holds (sound, chain, split, mics, EQ, knob
  * assignments; bypass and, with "volume follows the knob", volume don't count): unsaved edits. */
