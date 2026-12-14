@@ -53,6 +53,8 @@ static uint8_t             g_knob_active[IK125_NUM_KNOBS];
 static uint8_t             g_prev_btns[IK125_NUM_BTNS];
 static uint16_t            g_btn_hold[IK125_NUM_BTNS];
 static uint8_t             g_btn_consumed[IK125_NUM_BTNS];
+static uint8_t             g_fs_chord_active   = 0u;
+static uint8_t             g_fs_chord_cd       = 0u;
 static uint8_t             g_prev_hw_fsb       = 0u;
 
 static uint8_t             g_bank              = 0u;
@@ -553,6 +555,8 @@ COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
     g_param_idx      = 0u;
     g_edit_ticks     = 0u;
     g_overlay_ticks  = 0u;
+    g_fs_chord_active = 0u;
+    g_fs_chord_cd     = 0u;
     g_prev_hw_fsb    = 0u;
     for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
         g_prev_knobs[i]  = 0.5f;
@@ -876,28 +880,46 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
     uint8_t cur_btns[IK125_NUM_BTNS];
     for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) cur_btns[i] = g_panel.btns[i];
 
+    if (g_fs_chord_cd > 0u) g_fs_chord_cd--;
+
+    /* Reset per-button edge latches BEFORE chord detection so a newly pressed second
+     * footswitch does not clear g_btn_consumed on the same tick and double-step banks. */
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
+        int pressed = (cur_btns[i] == 0u);
+        int prev    = (g_prev_btns[i] == 0u);
+        if (pressed && !prev) {
+            g_btn_hold[i]     = 0u;
+            g_btn_consumed[i] = 0u;
+        }
+    }
+
     int fs_a = (cur_btns[IK125_BTN_FS_A] == 0u);
     int fs_b = (cur_btns[IK125_BTN_FS_B] == 0u);
     int fs_c = (cur_btns[IK125_BTN_FS_C] == 0u);
+    int chord_ab = fs_a && fs_b && !fs_c;
+    int chord_bc = fs_b && fs_c && !fs_a;
 
-    if (fs_a && fs_b && (!g_btn_consumed[IK125_BTN_FS_A] || !g_btn_consumed[IK125_BTN_FS_B])) {
-        g_btn_consumed[IK125_BTN_FS_A] = 1u;
-        g_btn_consumed[IK125_BTN_FS_B] = 1u;
-        if (tuner_state()->active) set_tuner_on(0);
-        else if (st->stomp_mode != 3u) step_bank(-1);
-    }
-    if (fs_b && fs_c && (!g_btn_consumed[IK125_BTN_FS_B] || !g_btn_consumed[IK125_BTN_FS_C])) {
-        g_btn_consumed[IK125_BTN_FS_B] = 1u;
-        g_btn_consumed[IK125_BTN_FS_C] = 1u;
-        if (tuner_state()->active) {
-            set_tuner_on(0);
-        } else if (st->stomp_mode == 3u) {
-            looper_cmd(4u, 0u, 0u, tick_count);
-            if (g_host.send_looper_state) g_host.send_looper_state();
-            set_overlay("STOP ALL", 120u);
-        } else {
-            step_bank(+1);
+    if (chord_ab || chord_bc) {
+        if (fs_a) g_btn_consumed[IK125_BTN_FS_A] = 1u;
+        if (fs_b) g_btn_consumed[IK125_BTN_FS_B] = 1u;
+        if (fs_c) g_btn_consumed[IK125_BTN_FS_C] = 1u;
+        if (!g_fs_chord_active && g_fs_chord_cd == 0u) {
+            g_fs_chord_active = 1u;
+            g_fs_chord_cd     = 20u; /* 200 ms bounce guard */
+            if (tuner_state()->active) {
+                set_tuner_on(0);
+            } else if (chord_ab) {
+                if (st->stomp_mode != 3u) step_bank(-1);
+            } else if (st->stomp_mode == 3u) {
+                looper_cmd(4u, 0u, 0u, tick_count);
+                if (g_host.send_looper_state) g_host.send_looper_state();
+                set_overlay("STOP ALL", 120u);
+            } else {
+                step_bank(+1);
+            }
         }
+    } else if (!fs_a && !fs_b && !fs_c) {
+        g_fs_chord_active = 0u;
     }
 
     for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
@@ -905,9 +927,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         int prev    = (g_prev_btns[i] == 0u);
 
         if (pressed && !prev) {
-            g_btn_hold[i]     = 0u;
-            g_btn_consumed[i] = 0u;
-            if (st->stomp_mode == 3u && i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C && !tuner_state()->active) {
+            if (!g_btn_consumed[i] && st->stomp_mode == 3u && i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C && !tuner_state()->active) {
                 uint8_t loop_idx = (uint8_t)(i - IK125_BTN_FS_A);
                 looper_cmd(9u, loop_idx, 0u, tick_count);
                 if (g_host.send_looper_state) g_host.send_looper_state();
