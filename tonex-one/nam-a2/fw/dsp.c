@@ -48,8 +48,9 @@ static void nam_align_reset_all(void) {
     }
 }
 
-#ifndef TONEX_PEDAL_IK129
 static hdr_adc_t        g_hdr_adc;
+#ifdef TONEX_PEDAL_IK129
+static hdr_adc_cal_t    g_hdr_adc_cal;
 #endif
 static volatile uint8_t g_out_hold_req = 0u;
 static float            g_out_hold_gain = 1.0f;
@@ -3001,8 +3002,9 @@ void dsp_init(void) {
         g_nam_dly_slew[u] = 0.0f;
     }
     nam_align_reset_all();
-#ifndef TONEX_PEDAL_IK129
     hdr_adc_reset(&g_hdr_adc);
+#ifdef TONEX_PEDAL_IK129
+    hdr_adc_cal_init(&g_hdr_adc_cal, HDR_ADC_IK129_GAIN_NOM);
 #endif
     g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
 
@@ -3752,31 +3754,45 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
         float trim = g_dsp.in_trim_lin;
 #ifdef TONEX_PEDAL_IK129
-        (void)hw_r;
+        int cal_ok = (g_hdr_adc.env < HDR_ADC_HI);
+        float g = g_hdr_adc_cal.gain, ig = g_hdr_adc_cal.inv_gain;
 #endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float ul = usb_l_blk[i], ur = usb_r_blk[i];
             float usb_mono = (fast_abs(ur) > 1e-4f) ? (0.5f * (ul + ur)) : ul;
 #ifdef TONEX_PEDAL_IK129
-            in_blk[i] = hw_l[i] * trim + usb_mono;
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_r[i], hw_l[i], g, ig, HDR_ADC_IK129_POLARITY) * trim + usb_mono;
 #else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim + usb_mono;
 #endif
         }
+#ifdef TONEX_PEDAL_IK129
+        if (cal_ok && g_hdr_adc.env < HDR_ADC_HI) {
+            hdr_adc_cal_update(&g_hdr_adc_cal, hw_r, hw_l, DSP_BLOCK_SIZE,
+                               HDR_ADC_IK129_POLARITY, HDR_ADC_IK129_GAIN_MIN, HDR_ADC_IK129_GAIN_MAX);
+        }
+#endif
     } else {
         /* Dual-ADC HDR stitching (v1.3.56, hdr_adc.h): ~123 dB noise floor on quiet passages via
-         * normalized ADC1L, seamless crossfade to full-headroom ADC1R on loud transients! */
+         * normalized high-gain ADC, seamless crossfade to full-headroom unity ADC on loud transients! */
         float trim = g_dsp.in_trim_lin;
 #ifdef TONEX_PEDAL_IK129
-        (void)hw_r;
+        int cal_ok = (g_hdr_adc.env < HDR_ADC_HI);
+        float g = g_hdr_adc_cal.gain, ig = g_hdr_adc_cal.inv_gain;
 #endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
 #ifdef TONEX_PEDAL_IK129
-            in_blk[i] = hw_l[i] * trim;
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_r[i], hw_l[i], g, ig, HDR_ADC_IK129_POLARITY) * trim;
 #else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim;
 #endif
         }
+#ifdef TONEX_PEDAL_IK129
+        if (cal_ok && g_hdr_adc.env < HDR_ADC_HI) {
+            hdr_adc_cal_update(&g_hdr_adc_cal, hw_r, hw_l, DSP_BLOCK_SIZE,
+                               HDR_ADC_IK129_POLARITY, HDR_ADC_IK129_GAIN_MIN, HDR_ADC_IK129_GAIN_MAX);
+        }
+#endif
     }
 
     process_48_frames(in_blk, in_blk, out_l, out_r, hold_unity ? NULL : hold_env);

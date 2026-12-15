@@ -50,31 +50,57 @@
 #define HDR_ADC_REF_DB   0.0f           /* 0.0 dB ADC1 analog + 0.0 dB digital = 0.0 dB net (~+12.3 dBu 0 dBFS) */
 #endif
 
+/* Empirically measured on live full-size TONEX Pedal (ik129, PCM1863 Stereo I2S):
+ *   - Slot 0 (hw_l) = unity / high-headroom reference; Slot 1 (hw_r) = high-gain low-noise path
+ *   - Alignment: 0-sample lag (+0.011 smp fractional across 500 Hz..4 kHz, coh 1.0000), polarity +1
+ *   - Linearity: flat +/-0.01 dB up to 0.96 FS; clips cleanly above 0.96 FS
+ *   - Gain ratio: +20.337 dB (10.396x) on 0x2C rev, ~+20.8 dB on non-0x2C rev; hdr_adc_cal_update()
+ *     auto-trims within [8.5, 13.5] onto each unit's exact analog ratio during linear playing. */
+#define HDR_ADC_IK129_GAIN_NOM  10.396f
+#define HDR_ADC_IK129_GAIN_MIN  8.5f
+#define HDR_ADC_IK129_GAIN_MAX  13.5f
+#define HDR_ADC_IK129_POLARITY  1.0f
+
 #define HDR_ADC_INV_GAIN (1.0f / HDR_ADC_GAIN)
-#define HDR_ADC_LO       0.65f          /* 100% normalized ADC2 (L) below this peak level */
-#define HDR_ADC_HI       0.90f          /* 100% aligned ADC1 (R) above this peak level (below 0.97 linear ceiling) */
+#define HDR_ADC_LO       0.65f          /* 100% normalized high-gain path below this peak level */
+#define HDR_ADC_HI       0.90f          /* 100% unity path above this peak level (below 0.96 linear ceiling) */
 #define HDR_ADC_ENV_CAP  1.65f          /* caps release hold to ~25 ms after a full-scale transient */
 #define HDR_ADC_RELEASE  0.9995f        /* exp(-1/(0.042*48000)) -> ~42 ms time constant */
 
 typedef struct {
     float env;
-    float r_prev; /* 1-sample delay aligns ADC1R with ADC1L from SAI1 TDM128 RX */
+    float r_prev; /* 1-sample delay aligns ADC1R with ADC1L from SAI1 TDM128 RX (ToneX One only) */
 } hdr_adc_t;
+
+typedef struct {
+    float gain;
+    float inv_gain;
+    float sum_hl;
+    float sum_ll;
+    float sum_hh;
+    uint32_t count;
+} hdr_adc_cal_t;
 
 static inline void hdr_adc_reset(hdr_adc_t *s) {
     s->env = 0.0f;
     s->r_prev = 0.0f;
 }
 
-static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
-                                     float gain, float inv_gain, float polarity) {
-    float r = s->r_prev;
-    s->r_prev = r_in;
+static inline void hdr_adc_cal_init(hdr_adc_cal_t *c, float nominal_gain) {
+    c->gain     = nominal_gain;
+    c->inv_gain = 1.0f / nominal_gain;
+    c->sum_hl   = 0.0f;
+    c->sum_ll   = 0.0f;
+    c->sum_hh   = 0.0f;
+    c->count    = 0u;
+}
 
-    float al = (l < 0.0f) ? -l : l;
-    float ar = (r < 0.0f) ? -r : r;
-    float ar_scaled = ar * gain;
-    float m = (al > ar_scaled) ? al : ar_scaled;
+static inline float hdr_adc_step_aligned(hdr_adc_t *s, float hi, float lo,
+                                         float gain, float inv_gain, float polarity) {
+    float ahi = (hi < 0.0f) ? -hi : hi;
+    float alo = (lo < 0.0f) ? -lo : lo;
+    float alo_scaled = alo * gain;
+    float m = (ahi > alo_scaled) ? ahi : alo_scaled;
 
     float env = s->env * HDR_ADC_RELEASE;
     if (m > env) env = m;
@@ -82,17 +108,58 @@ static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
     else if (env < 1e-7f) env = 0.0f;
     s->env = env;
 
-    float l_norm = (polarity * l) * inv_gain;
-    if (env <= HDR_ADC_LO) return l_norm;
-    if (env >= HDR_ADC_HI) return r;
+    float hi_norm = (polarity * hi) * inv_gain;
+    if (env <= HDR_ADC_LO) return hi_norm;
+    if (env >= HDR_ADC_HI) return lo;
 
     float t = (env - HDR_ADC_LO) * (1.0f / (HDR_ADC_HI - HDR_ADC_LO));
     float w = t * t * (3.0f - 2.0f * t);
-    return l_norm + w * (r - l_norm);
+    return hi_norm + w * (lo - hi_norm);
+}
+
+static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
+                                     float gain, float inv_gain, float polarity) {
+    float r = s->r_prev;
+    s->r_prev = r_in;
+    return hdr_adc_step_aligned(s, l, r, gain, inv_gain, polarity);
 }
 
 static inline float hdr_adc_step(hdr_adc_t *s, float l, float r_in) {
     return hdr_adc_step_cfg(s, l, r_in, HDR_ADC_GAIN, HDR_ADC_INV_GAIN, HDR_ADC_POLARITY);
+}
+
+static inline void hdr_adc_cal_update(hdr_adc_cal_t *c,
+                                      const float *hi, const float *lo, int n,
+                                      float polarity, float g_min, float g_max) {
+    for (int i = 0; i < n; i++) {
+        float h = polarity * hi[i];
+        float ah = (h < 0.0f) ? -h : h;
+        if (ah > 0.15f && ah < 0.85f) {
+            float l = lo[i];
+            c->sum_hl += h * l;
+            c->sum_ll += l * l;
+            c->sum_hh += h * h;
+            c->count++;
+        }
+    }
+    if (c->count >= 256u) {
+        float ll = c->sum_ll;
+        float hh = c->sum_hh;
+        float hl = c->sum_hl;
+        if (ll > 1e-6f && hh > 1e-6f && hl > 0.0f &&
+            (hl * hl) >= 0.995f * ll * hh) {
+            float g_meas = 0.5f * ((hl / ll) + (hh / hl));
+            if (g_meas >= g_min && g_meas <= g_max) {
+                float g = c->gain + 0.15f * (g_meas - c->gain);
+                c->gain     = g;
+                c->inv_gain = 1.0f / g;
+            }
+        }
+        c->sum_hl = 0.0f;
+        c->sum_ll = 0.0f;
+        c->sum_hh = 0.0f;
+        c->count  = 0u;
+    }
 }
 
 #endif /* TONEX_HDR_ADC_H */

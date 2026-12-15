@@ -106,11 +106,81 @@ static void test_dc_recovery_hold_keeps_clipped_l_out(void) {
     CHECK(fabsf(y - 0.005f) < 1e-6f);
 }
 
+static void test_ik129_zero_lag_blend_and_self_cal(void) {
+    printf("ik129 0-lag stereo I2S blend + bounded self-calibration across board revisions\n");
+    const float board_gains[2] = { 10.396f, 11.000f }; /* 0x2C (+20.34 dB) and non-0x2C (~+20.83 dB) */
+    for (int b = 0; b < 2; b++) {
+        float true_g = board_gains[b];
+        hdr_adc_t s;
+        hdr_adc_cal_t cal;
+        hdr_adc_reset(&s);
+        hdr_adc_cal_init(&cal, HDR_ADC_IK129_GAIN_NOM);
+
+        /* 1. Feed 2 kHz linear playing blocks (0.15 < |hi| < 0.85) -> cal converges onto true_g */
+        float hi_blk[24], lo_blk[24];
+        for (int blk = 0; blk < 600; blk++) {
+            for (int i = 0; i < 24; i++) {
+                int idx = blk * 24 + i;
+                float x = 0.045f * sinf(2.0f * 3.14159265f * 440.0f * (float)idx / 48000.0f);
+                lo_blk[i] = x;
+                hi_blk[i] = clip1(x * true_g);
+            }
+            hdr_adc_cal_update(&cal, hi_blk, lo_blk, 24,
+                               HDR_ADC_IK129_POLARITY, HDR_ADC_IK129_GAIN_MIN, HDR_ADC_IK129_GAIN_MAX);
+        }
+        CHECK(fabsf(cal.gain - true_g) < 0.005f);
+        CHECK(fabsf(cal.inv_gain - (1.0f / cal.gain)) < 1e-6f);
+
+        /* 2. Sweep 2 kHz across crossfade at 0-sample lag -> < 1e-4 error (1-lag would be ~26%!) */
+        hdr_adc_reset(&s);
+        float max_err = 0.0f;
+        for (int i = 0; i < 16000; i++) {
+            float env_amp = (i < 8000)
+                ? (0.005f + 0.25f * ((float)i / 8000.0f))
+                : (0.255f * expf(-4.5f * ((float)(i - 8000) / 8000.0f)));
+            float x = env_amp * sinf(2.0f * 3.14159265f * 2000.0f * (float)i / 48000.0f);
+            float hi = clip1(x * true_g);
+            float y = hdr_adc_step_aligned(&s, hi, x, cal.gain, cal.inv_gain, HDR_ADC_IK129_POLARITY);
+            float err = fabsf(y - x);
+            if (err > max_err) max_err = err;
+        }
+        CHECK(max_err < 1e-4f);
+
+        /* 3. Uncorrelated / clipped / out-of-range blocks must NOT corrupt cal.gain */
+        float locked_g = cal.gain;
+        for (int blk = 0; blk < 40; blk++) {
+            for (int i = 0; i < 24; i++) {
+                int idx = blk * 24 + i;
+                /* Quadrature signals (zero correlation) inside [0.15, 0.85] */
+                hi_blk[i] = 0.50f * sinf(2.0f * 3.14159265f * 300.0f * (float)idx / 48000.0f);
+                lo_blk[i] = 0.05f * cosf(2.0f * 3.14159265f * 300.0f * (float)idx / 48000.0f);
+            }
+            hdr_adc_cal_update(&cal, hi_blk, lo_blk, 24,
+                               HDR_ADC_IK129_POLARITY, HDR_ADC_IK129_GAIN_MIN, HDR_ADC_IK129_GAIN_MAX);
+        }
+        CHECK(cal.gain == locked_g);
+
+        /* Out-of-bounds gain (e.g. 20x) is rejected by [MIN, MAX] clamp */
+        for (int blk = 0; blk < 40; blk++) {
+            for (int i = 0; i < 24; i++) {
+                int idx = blk * 24 + i;
+                float x = 0.025f * sinf(2.0f * 3.14159265f * 440.0f * (float)idx / 48000.0f);
+                lo_blk[i] = x;
+                hi_blk[i] = x * 20.0f;
+            }
+            hdr_adc_cal_update(&cal, hi_blk, lo_blk, 24,
+                               HDR_ADC_IK129_POLARITY, HDR_ADC_IK129_GAIN_MIN, HDR_ADC_IK129_GAIN_MAX);
+        }
+        CHECK(cal.gain == locked_g);
+    }
+}
+
 int main(void) {
     test_quiet_uses_low_noise_adc1l();
     test_hard_strum_switches_immediately_zero_clipping();
     test_crossfade_continuity_and_1_sample_alignment();
     test_dc_recovery_hold_keeps_clipped_l_out();
+    test_ik129_zero_lag_blend_and_self_cal();
     if (g_failed) return 1;
     printf("test_hdr_adc: OK\n");
     return 0;

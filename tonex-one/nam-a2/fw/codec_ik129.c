@@ -127,7 +127,7 @@ static inline int32_t next_tri_440(uint32_t *phase_ptr) {
 }
 
 /* SAI1 ISR for ik129 (48 kHz 2x32-bit Stereo I2S, I-cached OCRAM2):
- * RX Slot 0 is unity guitar input; Slot 1 is a +16.5 dB boosted copy.
+ * RX Slot 0 is unity guitar input; Slot 1 is a 0-sample-aligned ~+20.3 dB boosted copy (HDR-stitched in dsp.c).
  * TX writes all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC). */
 static void sai1_isr(void) {
     g_cstats.isr_count++;
