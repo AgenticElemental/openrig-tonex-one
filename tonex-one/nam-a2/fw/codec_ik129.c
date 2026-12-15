@@ -125,7 +125,8 @@ static inline int32_t next_tri_440(uint32_t *phase_ptr) {
 }
 
 /* SAI1 ISR for ik129 (48 kHz 2x32-bit Stereo I2S, I-cached OCRAM2):
- * RX Slot 0 is unity guitar input; Slot 1 is a +16.5 dB boosted copy.
+ * RX Slot 0 is unity high-headroom guitar input; Slot 1 is a +20.78 dB (10.943x) low-noise copy.
+ * Stored as g_hw_rx_l = Slot 1 (high-gain) and g_hw_rx_r = Slot 0 (unity) to match hdr_adc.h.
  * TX writes all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC). */
 static void sai1_isr(void) {
     g_cstats.isr_count++;
@@ -144,16 +145,17 @@ static void sai1_isr(void) {
         uint32_t rfr = I2S1_RFR0;
         uint32_t words = ((rfr >> 16) - rfr) & 0x3Fu;
         if (words < 2u) break;
-        int32_t l = (int32_t)I2S1_RDR0;
-        (void)I2S1_RDR0;
-        int32_t al = (l < 0) ? -l : l;
-        if (al > g_cstats.last_adc_l_pk) g_cstats.last_adc_l_pk = al;
-        if (al > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = al;
+        int32_t lo = (int32_t)I2S1_RDR0; /* Slot 0: unity high-headroom */
+        int32_t hi = (int32_t)I2S1_RDR0; /* Slot 1: +20.78 dB low-noise */
+        int32_t ahi = (hi < 0) ? -hi : hi;
+        int32_t alo = (lo < 0) ? -lo : lo;
+        if (ahi > g_cstats.last_adc_l_pk) g_cstats.last_adc_l_pk = ahi;
+        if (alo > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = alo;
         uint32_t wr = g_hw_rx_wr;
         if ((uint32_t)(wr - g_hw_rx_rd) < HW_RING_FRAMES) {
             uint32_t idx = wr & HW_RING_MASK;
-            g_hw_rx_l[idx] = l;
-            g_hw_rx_r[idx] = l;
+            g_hw_rx_l[idx] = hi;
+            g_hw_rx_r[idx] = lo;
             g_hw_rx_wr = wr + 1u;
         } else {
             g_cstats.rx_overruns++;

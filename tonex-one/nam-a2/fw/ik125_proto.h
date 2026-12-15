@@ -304,6 +304,7 @@ static inline int ik125_get_f32(const uint8_t *buf, size_t len, size_t *pos, flo
                   | ((uint32_t)buf[*pos + 3u] << 16)
                   | ((uint32_t)buf[*pos + 4u] << 24);
     *pos += 5u;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return 0; /* reject NaN / +-Inf even under -ffast-math */
     union { uint32_t u; float f; } u = { bits };
     *out = u.f;
     return 1;
@@ -344,7 +345,7 @@ static inline int ik125_decode_body(const uint8_t *body, size_t blen, ik125_even
         float val = 0.0f;
         if (!ik125_get_u32(body, blen, &pos, &kid)) return 0;
         if (!ik125_get_f32(body, blen, &pos, &val)) return 0;
-        if (kid >= IK125_NUM_KNOBS) return 0;
+        if (kid >= IK125_NUM_KNOBS || !(val >= 0.0f && val <= 1.0f)) return 0;
         ev->type = IK125_EV_KNOB;
         ev->id = (uint8_t)kid;
         ev->f32_val = val;
@@ -395,7 +396,10 @@ static inline int ik125_decode_body(const uint8_t *body, size_t blen, ik125_even
         if (pos + 2u > blen || body[pos] != 0xBAu || body[pos + 1u] != IK125_NUM_KNOBS) return 0;
         pos += 2u;
         for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
-            if (!ik125_get_f32(body, blen, &pos, &ev->snap_knobs[i])) return 0;
+            float v = 0.0f;
+            if (!ik125_get_f32(body, blen, &pos, &v)) return 0;
+            if (!(v >= 0.0f && v <= 1.0f)) return 0;
+            ev->snap_knobs[i] = v;
         }
         ev->type = IK125_EV_SNAPSHOT;
         return 1;

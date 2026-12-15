@@ -100,19 +100,26 @@ static void lpuart1_isr(void) {
     }
 }
 
-static void ik125_tx_queue(const uint8_t *data, size_t len) {
-    if (!g_hw_inited || !data || len == 0u) return;
-    __asm__ volatile("cpsid i" ::: "memory");
+static int ik125_tx_queue(const uint8_t *data, size_t len) {
+    if (!g_hw_inited || !data || len == 0u) return 0;
     uint32_t wr = g_tx_wr;
-    uint32_t free_space = IK125_TX_RING_SIZE - (uint32_t)(wr - g_tx_rd);
-    if (len <= free_space) {
-        for (size_t i = 0u; i < len; i++) {
-            g_tx_ring[(wr + i) & IK125_TX_RING_MASK] = data[i];
-        }
-        g_tx_wr = wr + (uint32_t)len;
-        LPUART1_CTRL |= LPUART_CTRL_TIE;
+    uint32_t rd = g_tx_rd;
+    uint32_t free_space = IK125_TX_RING_SIZE - (uint32_t)(wr - rd);
+    if (len > free_space) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        g_tx_ring[(wr + i) & IK125_TX_RING_MASK] = data[i];
     }
-    __asm__ volatile("cpsie i" ::: "memory");
+    __asm__ volatile("dmb" ::: "memory");
+    g_tx_wr = wr + (uint32_t)len;
+    /* Mask only IRQ_LPUART1 (never IRQ_SAI1!) around the LPUART1_CTRL RMW so lpuart1_isr
+     * cannot race clearing TIE while we set it. */
+    volatile uint32_t *icer = (volatile uint32_t *)0xE000E180u;
+    volatile uint32_t *iser = (volatile uint32_t *)0xE000E100u;
+    icer[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    LPUART1_CTRL |= LPUART_CTRL_TIE;
+    iser[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    return 1;
 }
 
 void ik125_panel_shutdown(int power_off) {
@@ -225,10 +232,11 @@ COLD_TEXT static void ik125_set_led_blink_cold(uint8_t led_id, uint8_t r, uint8_
         c->on_t == on_t && c->off_t == off_t && c->repeat == rep) {
         return;
     }
-    c->r = r; c->g = g; c->b = b; c->on_t = on_t; c->off_t = off_t; c->repeat = rep; c->valid = 1u;
     uint8_t frame[64];
     size_t n = ik125_build_led(frame, sizeof(frame), led_id, r, g, b, on_t, 0u, off_t, 0u, rep);
-    if (n) ik125_tx_queue(frame, n);
+    if (n && ik125_tx_queue(frame, n)) {
+        c->r = r; c->g = g; c->b = b; c->on_t = on_t; c->off_t = off_t; c->repeat = rep; c->valid = 1u;
+    }
 }
 
 COLD_TEXT static void ik125_set_display_cold(const char *text, uint8_t scroll_mode, uint8_t align) {
@@ -243,15 +251,16 @@ COLD_TEXT static void ik125_set_display_cold(const char *text, uint8_t scroll_mo
     }
     norm[len] = '\0';
     if (g_disp_scroll_cache == scroll_mode && g_disp_align_cache == align &&
-        g_disp_cache[len] == '\0' && memcmp(g_disp_cache, norm, len) == 0) {
+        memcmp(g_disp_cache, norm, len + 1u) == 0) {
         return;
     }
-    memcpy(g_disp_cache, norm, len + 1u);
-    g_disp_scroll_cache = scroll_mode;
-    g_disp_align_cache  = align;
-    uint8_t frame[160];
+    uint8_t frame[IK125_MAX_FRAME];
     size_t n = ik125_build_display(frame, sizeof(frame), norm, scroll_mode, align);
-    if (n) ik125_tx_queue(frame, n);
+    if (n && ik125_tx_queue(frame, n)) {
+        memcpy(g_disp_cache, norm, len + 1u);
+        g_disp_scroll_cache = scroll_mode;
+        g_disp_align_cache  = align;
+    }
 }
 
 COLD_TEXT static void ik125_set_word_rgb(uint8_t led_l, uint8_t led_r, uint8_t r, uint8_t g, uint8_t b) {
@@ -363,6 +372,10 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     case FXCAT_REVERB:   return "REV ";
     case FXCAT_ACOUSTIC: return "ACOU";
     case FXCAT_FREEZE:   return "FRZ ";
+    case FXCAT_DRIVE2:   return "BST ";
+    case FXCAT_FEEDBACK: return "FDBK";
+    case FXCAT_EXT:
+        return ((st->fx[blk].model & 0x07u) == FXEXT_DYNEQ) ? "DEQ " : "FX  ";
     default:             return "FX  ";
     }
 }

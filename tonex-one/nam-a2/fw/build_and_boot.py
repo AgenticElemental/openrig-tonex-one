@@ -36,14 +36,25 @@ SIZE     = _tool_path(GCC_BASE, "arm-none-eabi-size")
 NM       = _tool_path(GCC_BASE, "arm-none-eabi-nm")
 
 
-def _toolchain_flags() -> list:
-    ver = "9.2.1"
+def _gcc_version() -> str:
     try:
         out = subprocess.check_output([GCC, "-dumpversion"], text=True, stderr=subprocess.DEVNULL).strip()
         if out:
-            ver = out
+            return out
     except Exception:
         pass
+    return "9.2.1"
+
+
+def _gcc_major() -> int:
+    try:
+        return int(_gcc_version().split(".", 1)[0])
+    except Exception:
+        return 9
+
+
+def _toolchain_flags() -> list:
+    ver = _gcc_version()
     flags = []
     for d in (
         os.path.join(GCC_BASE, "libexec", "gcc", "arm-none-eabi", ver),
@@ -119,14 +130,24 @@ IK129_HAL_OVERRIDES = {
 IK129_SKIP_SOURCES = {"usb_host.c"}
 
 
+IK129_GCC12_O2_SOURCES = {
+    "fx.c", "fx_plate.c", "freeze.c", "amp_sim.c", "acoustic.c",
+    "cab_ir.c", "looper.c", "tuner.c", "spectrum.c",
+}
+
+
 def ik129_sources():
+    gcc12 = _gcc_major() >= 12
     out = []
     for src_name, src_path, flags in SOURCES:
         if src_name in IK129_SKIP_SOURCES:
             continue
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
-        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129"] + list(flags)))
+        f = list(flags)
+        if gcc12 and src_name in IK129_GCC12_O2_SOURCES:
+            f = ["-O2" if x == "-O3" else x for x in f]
+        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129"] + f))
     out.append((
         "ik125_panel_ik129.c",
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),

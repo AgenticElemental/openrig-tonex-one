@@ -35,6 +35,12 @@ void board_init_clocks_600mhz(void) {
     while (CCM_CDHIPR & 0x10000u) {}
     CCM_CACRR = 1u;
     while (CCM_CDHIPR & 0x10000u) {}
+    /* Ensure AHB=/1 (600 MHz) and IPG=/4 (150 MHz) while bypassed, even if a prior DCD
+     * flash boot left AHB_PODF=/4 (~150 MHz). Set IPG=/4 before AHB=/1 so IPG stays <=150 MHz. */
+    CCM_CBCDR = (CCM_CBCDR & ~CCM_CBCDR_IPG_PODF_MASK) | CCM_CBCDR_IPG_PODF(3);
+    while (CCM_CDHIPR & CCM_CDHIPR_AHB_PODF_BUSY) {}
+    CCM_CBCDR = (CCM_CBCDR & ~CCM_CBCDR_AHB_PODF_MASK) | CCM_CBCDR_AHB_PODF(0);
+    while (CCM_CDHIPR & CCM_CDHIPR_AHB_PODF_BUSY) {}
     CCM_ANALOG_PLL_ARM = CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE | CCM_ANALOG_PLL_ARM_DIV_SELECT(100);
     while (!(CCM_ANALOG_PLL_ARM & CCM_ANALOG_PLL_ARM_LOCK)) {}
     CCM_ANALOG_PLL_ARM_CLR = CCM_ANALOG_PLL_ARM_BYPASS;

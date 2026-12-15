@@ -47,9 +47,7 @@ static void nam_align_reset_all(void) {
     }
 }
 
-#ifndef TONEX_PEDAL_IK129
 static hdr_adc_t        g_hdr_adc;
-#endif
 static volatile uint8_t g_out_hold_req = 0u;
 static float            g_out_hold_gain = 1.0f;
 static uint8_t          g_usb_primed = 0u;
@@ -2892,9 +2890,7 @@ void dsp_init(void) {
         g_nam_dly_slew[u] = 0.0f;
     }
     nam_align_reset_all();
-#ifndef TONEX_PEDAL_IK129
     hdr_adc_reset(&g_hdr_adc);
-#endif
     g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
 
     g_dsp.gain   = 0.5f;
@@ -3641,28 +3637,22 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
     } else if (g_dsp.usb_reamp) {
         /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
         float trim = g_dsp.in_trim_lin;
-#ifdef TONEX_PEDAL_IK129
-        (void)hw_r;
-#endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float ul = usb_l_blk[i], ur = usb_r_blk[i];
             float usb_mono = (fast_abs(ur) > 1e-4f) ? (0.5f * (ul + ur)) : ul;
 #ifdef TONEX_PEDAL_IK129
-            in_blk[i] = hw_l[i] * trim + usb_mono;
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_l[i], hw_r[i], IK129_HDR_ADC_GAIN, IK129_HDR_ADC_INV_GAIN, 1.0f) * trim + usb_mono;
 #else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim + usb_mono;
 #endif
         }
     } else {
         /* Dual-ADC HDR stitching (v1.3.56, hdr_adc.h): ~123 dB noise floor on quiet passages via
-         * normalized ADC1L, seamless crossfade to full-headroom ADC1R on loud transients! */
+         * normalized high-gain ADC, seamless crossfade to full-headroom unity ADC on loud transients! */
         float trim = g_dsp.in_trim_lin;
-#ifdef TONEX_PEDAL_IK129
-        (void)hw_r;
-#endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
 #ifdef TONEX_PEDAL_IK129
-            in_blk[i] = hw_l[i] * trim;
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_l[i], hw_r[i], IK129_HDR_ADC_GAIN, IK129_HDR_ADC_INV_GAIN, 1.0f) * trim;
 #else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim;
 #endif

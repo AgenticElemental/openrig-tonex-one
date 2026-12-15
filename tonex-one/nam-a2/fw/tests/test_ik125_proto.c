@@ -69,6 +69,14 @@ static void test_tx_builders(void) {
     assert(n == 88u);
     assert(buf[0] == 0x7eu && buf[n - 1u] == 0x7eu);
     assert(buf[n - 3u] == 0xbbu && buf[n - 2u] == 0x7au);
+
+    /* Worst-case display stuffing (64x '~' = 0x7E) must fit inside IK125_MAX_FRAME (> 160 B) */
+    char tilde64[65];
+    memset(tilde64, '~', 64u);
+    tilde64[64] = '\0';
+    n = ik125_build_display(buf, sizeof(buf), tilde64, 3u, 0u);
+    assert(n > 150u && n <= IK125_MAX_FRAME);
+    assert(buf[0] == 0x7eu && buf[n - 1u] == 0x7eu);
 }
 
 static void test_rx_parser(void) {
@@ -140,6 +148,26 @@ static void test_rx_parser(void) {
     assert(fired == 1 && ev.type == IK125_EV_SNAPSHOT);
     assert(ev.snap_btns[3] == 0u && ev.snap_btns[0] == 1u);
     assert(fabsf(ev.snap_knobs[4] - 0.9741918f) < 1e-4f);
+
+    /* NaN / +Inf / out-of-range knob floats must be rejected */
+    const uint32_t bad_floats[3] = { 0x7FC00000u, 0x7F800000u, 0x40000000u }; /* NaN, +Inf, 2.0f */
+    for (unsigned k = 0u; k < 3u; k++) {
+        uint8_t kb[] = {
+            0xb9, 0x03, 0x81, 0x01, 0x01, 0x08, 0x0d,
+            0xb9, 0x02, 0x00, 0x88,
+            (uint8_t)(bad_floats[k] & 0xFFu),
+            (uint8_t)((bad_floats[k] >> 8) & 0xFFu),
+            (uint8_t)((bad_floats[k] >> 16) & 0xFFu),
+            (uint8_t)((bad_floats[k] >> 24) & 0xFFu)
+        };
+        uint8_t kw[32];
+        size_t kl = ik125_frame_body(kw, sizeof(kw), kb, sizeof(kb));
+        fired = 0;
+        for (size_t i = 0; i < kl; i++) {
+            if (ik125_parser_feed(&p, kw[i], &ev)) fired++;
+        }
+        assert(fired == 0);
+    }
 
     /* Corrupted CRC must be rejected */
     uint8_t bad_wire[32];
