@@ -3,6 +3,7 @@
 #include "codec.h"
 #include "qspi_ro.h"
 #include "led_fingerprint.h"
+#include "sdram.h"
 #include "../deps/imxrt.h"
 
 const board_info_t *board_info(void) {
@@ -52,8 +53,8 @@ void board_init_clocks_600mhz(void) {
     CCM_CCGR3 = 0xFFFFFFFFu; CCM_CCGR4 = 0xFFFFFFFFu; CCM_CCGR5 = 0xFFFFFFFFu;
     CCM_CCGR6 = 0xFFFFFFFFu;
 
-    /* Enable I-Cache (leave D-Cache off so USB1 DMA in OCRAM2 is always coherent;
-     * NAM A2-Lite code/data live in 0-wait ITCM/DTCM so CPU load stays ~30%!). */
+    /* Enable I-Cache now; D-Cache stays off until sdram_init() arms the MPU regions
+     * that keep .usbdma and FlexSPI AHB non-cacheable. */
     SCB_CACHE_ICIALLU = 0;
     __asm__ volatile("dsb\nisb" ::: "memory");
     SCB_CCR |= SCB_CCR_IC;
@@ -361,6 +362,7 @@ static void board_rom_boot(uint32_t arg) {
     }
     *(volatile uint32_t *)0xE000E010u = 0u;           /* SysTick off */
     *(volatile uint32_t *)0xE000ED08u = 0x00200000u;  /* VTOR -> ROM vectors */
+    sdram_dcache_disable();
     __asm__ volatile("dsb\nisb" ::: "memory");
     {
         typedef struct { uint32_t version; const char *copyright; void (*runBootloader)(void *arg); } tree_t;

@@ -7,9 +7,13 @@
  *   - forces BR0 to a 16 MB window (MS=12) so a stray access past the chip
  *     faults instead of silently aliasing the mirror
  *
- * D-cache stays off (board policy). The default map marks 0x80000000 execute-never.
- * After the controller is up, one MPU region covers the first 128 KB: executable,
- * normal, non-cacheable. Privileged accesses elsewhere keep the default map. */
+ * The default map marks 0x80000000 execute-never. After SEMC bring-up, the MPU
+ * configures four regions before enabling L1 D-cache:
+ *   0: 0x80000000  16/32 MB SDRAM data pool (WBWA cacheable, XN; 32 MB on ik129)
+ *   1: 0x80000000 128 KB  .text.cold window (non-cacheable, executable; overrides region 0)
+ *   2: 0x20242000  24 KB  USBDMA via 32 KB base 0x20240000 + SRD=0x03 (non-cacheable, XN)
+ *   3: 0x60000000  16 MB  FlexSPI QSPI flash AHB window (non-cacheable, XN)
+ * USB Host EHCI descriptors/buffers live in DTCM (hardware D-cache bypass). */
 
 #include "sdram.h"
 #include "cold.h"
@@ -128,21 +132,84 @@ static int sdram_ip_init(void) {
     return 1;
 }
 
-/* 128 KB (SDRAM_COLD_RESERVE, v1.3.55; 64 KB before), normal, non-cacheable, privileged RW,
- * executable. SIZE=16 → 2^(16+1) = 128 KB. TEX=001 C=0 B=0 → inner/outer non-cacheable,
- * so the I-cache (which is on) cannot hold a stale line of this window. */
-/* TEX=001, C=0, B=0: normal, non-cacheable, executable. A cacheable window faulted
- * on the first fetch (the chip reset to the installed firmware). D-cache is off
- * anyway. XN stays clear. */
-#define COLD_RASR (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_SIZE(16) | SCB_MPU_RASR_ENABLE)
+/* Region 0: External SDRAM data pool (16 MB SIZE=23, or 32 MB SIZE=24 on ik129) — Normal WBWA cacheable, XN.
+ * Region 1: First 128 KB cold-code window (SIZE=16, higher priority overrides Region 0) —
+ *           Normal non-cacheable, executable (identical to prior COLD_RASR).
+ * Region 2: 0x20240000 32 KB with SRD=0x03 (disables 0x20240000..0x20241FFF) ->
+ *           covers exact 24 KB USBDMA (0x20242000..0x20247FFF) as Normal non-cacheable.
+ * Region 3: 0x60000000 16 MB FlexSPI QSPI flash AHB window — Normal non-cacheable. */
+#ifdef TONEX_PEDAL_IK129
+#define SDRAM_DATA_SIZE SCB_MPU_RASR_SIZE(24)
+#else
+#define SDRAM_DATA_SIZE SCB_MPU_RASR_SIZE(23)
+#endif
+#define SDRAM_DATA_RASR (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
+                         SCB_MPU_RASR_C | SCB_MPU_RASR_B | SDRAM_DATA_SIZE | \
+                         SCB_MPU_RASR_ENABLE)
+#define COLD_RASR       (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_SIZE(16) | \
+                         SCB_MPU_RASR_ENABLE)
+#define USBDMA_RASR     (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
+                         SCB_MPU_RASR_SRD(0x03u) | SCB_MPU_RASR_SIZE(14) | SCB_MPU_RASR_ENABLE)
+#define QSPI_AHB_RASR   (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
+                         SCB_MPU_RASR_SIZE(23) | SCB_MPU_RASR_ENABLE)
+
+__attribute__((noinline))
+static void dcache_op_all(volatile uint32_t *reg) {
+    SCB_ID_CSSELR = 0u;
+    __asm__ volatile("dsb" ::: "memory");
+    uint32_t ccsidr = SCB_ID_CCSIDR;
+    uint32_t sets = ((ccsidr >> 13) & 0x7FFFu) + 1u;
+    uint32_t ways = ((ccsidr >> 3)  & 0x3FFu)  + 1u;
+    uint32_t line_shift = (ccsidr & 7u) + 4u;
+    uint32_t way_shift  = (ways > 1u) ? (uint32_t)__builtin_clz(ways - 1u) : 31u;
+    for (uint32_t s = 0u; s < sets; s++) {
+        for (uint32_t w = 0u; w < ways; w++) {
+            *reg = (w << way_shift) | (s << line_shift);
+        }
+    }
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+static void dcache_enable(void) {
+    if (SCB_CCR & SCB_CCR_DC) return;
+    dcache_op_all(&SCB_CACHE_DCISW);
+    SCB_CCR |= SCB_CCR_DC;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+}
+
+void sdram_dcache_disable(void) {
+    if (SCB_CCR & SCB_CCR_DC) {
+        SCB_CCR &= ~SCB_CCR_DC;
+        __asm__ volatile("dsb\nisb" ::: "memory");
+        dcache_op_all(&SCB_CACHE_DCCISW);
+        __asm__ volatile("isb" ::: "memory");
+    }
+    SCB_MPU_CTRL = 0u;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+}
 
 static void cold_arm_mpu(void) {
     __asm__ volatile("dmb" ::: "memory");
     SCB_MPU_CTRL = 0;
     __asm__ volatile("dsb\nisb" ::: "memory");
-    SCB_MPU_RNR = 0;
+
     SCB_MPU_RBAR = (SDRAM_BASE & SCB_MPU_RBAR_ADDR_MASK) | SCB_MPU_RBAR_VALID | SCB_MPU_RBAR_REGION(0);
+    SCB_MPU_RASR = SDRAM_DATA_RASR;
+
+    SCB_MPU_RBAR = (SDRAM_BASE & SCB_MPU_RBAR_ADDR_MASK) | SCB_MPU_RBAR_VALID | SCB_MPU_RBAR_REGION(1);
     SCB_MPU_RASR = COLD_RASR;
+
+    SCB_MPU_RBAR = (0x20240000u & SCB_MPU_RBAR_ADDR_MASK) | SCB_MPU_RBAR_VALID | SCB_MPU_RBAR_REGION(2);
+    SCB_MPU_RASR = USBDMA_RASR;
+
+    SCB_MPU_RBAR = (0x60000000u & SCB_MPU_RBAR_ADDR_MASK) | SCB_MPU_RBAR_VALID | SCB_MPU_RBAR_REGION(3);
+    SCB_MPU_RASR = QSPI_AHB_RASR;
+
+    for (uint32_t r = 4u; r < 16u; r++) {
+        SCB_MPU_RNR  = r;
+        SCB_MPU_RASR = 0u;
+    }
+
     __asm__ volatile("dsb\nisb" ::: "memory");
     SCB_MPU_CTRL = SCB_MPU_CTRL_PRIVDEFENA | SCB_MPU_CTRL_ENABLE;
     __asm__ volatile("dsb\nisb" ::: "memory");
@@ -259,6 +326,9 @@ int sdram_init(void) {
             }
         }
     }
+
+    if (!g_cold) cold_arm_mpu();
+    dcache_enable();
 
     g_bump = (uint8_t *)(SDRAM_BASE + SDRAM_COLD_RESERVE);
     g_bump_end = (uint8_t *)(SDRAM_BASE + SDRAM_SIZE);

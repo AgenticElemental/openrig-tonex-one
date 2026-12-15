@@ -877,23 +877,54 @@ void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
     uint32_t pos = e->fdl_pos;
     rfft128_fwd(g_time_out, g_fdl_re[p0 + pos], g_fdl_im[p0 + pos]);
 
-    for (uint32_t k = 0u; k < CAB_BINS; k++) {
-        g_acc_re[k] = 0.0f;
-        g_acc_im[k] = 0.0f;
-    }
-    uint32_t f_idx = pos;
-    for (uint32_t p = 0u; p < np; p++) {
-        const float *xr = g_fdl_re[p0 + f_idx];
-        const float *xi = g_fdl_im[p0 + f_idx];
-        const float *hr = g_h_re[p0 + p];
-        const float *hi = g_h_im[p0 + p];
-        for (uint32_t k = 0u; k < CAB_BINS; k++) {
-            float ar = xr[k], ai = xi[k];
-            float br = hr[k], bi = hi[k];
-            g_acc_re[k] += ar * br - ai * bi;
-            g_acc_im[k] += ar * bi + ai * br;
+    /* 4-bin register-tiled, branchless complex-MAC over partitions (eliminates 22x DTCM
+     * accumulator reloads/stores and hides Cortex-M7 3-cycle FMA latency). */
+    const uint32_t seg_n[2]   = { pos + 1u, np - (pos + 1u) };
+    const uint32_t seg_fdl[2] = { p0 + pos, p0 + np - 1u };
+    const uint32_t seg_h[2]   = { p0,       p0 + pos + 1u };
+    uint32_t k = 0u;
+    for (; k + 4u <= CAB_BINS; k += 4u) {
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        float i0 = 0.0f, i1 = 0.0f, i2 = 0.0f, i3 = 0.0f;
+        for (int s = 0; s < 2; s++) {
+            const float *xr = &g_fdl_re[seg_fdl[s]][k];
+            const float *xi = &g_fdl_im[seg_fdl[s]][k];
+            const float *hr = &g_h_re[seg_h[s]][k];
+            const float *hi = &g_h_im[seg_h[s]][k];
+            for (uint32_t p = 0u; p < seg_n[s]; p++) {
+                float ar0 = xr[0], ai0 = xi[0], br0 = hr[0], bi0 = hi[0];
+                float ar1 = xr[1], ai1 = xi[1], br1 = hr[1], bi1 = hi[1];
+                float ar2 = xr[2], ai2 = xi[2], br2 = hr[2], bi2 = hi[2];
+                float ar3 = xr[3], ai3 = xi[3], br3 = hr[3], bi3 = hi[3];
+                r0 += ar0 * br0 - ai0 * bi0; i0 += ar0 * bi0 + ai0 * br0;
+                r1 += ar1 * br1 - ai1 * bi1; i1 += ar1 * bi1 + ai1 * br1;
+                r2 += ar2 * br2 - ai2 * bi2; i2 += ar2 * bi2 + ai2 * br2;
+                r3 += ar3 * br3 - ai3 * bi3; i3 += ar3 * bi3 + ai3 * br3;
+                xr -= CAB_BINS; xi -= CAB_BINS;
+                hr += CAB_BINS; hi += CAB_BINS;
+            }
         }
-        f_idx = (f_idx == 0u) ? (np - 1u) : (f_idx - 1u);
+        g_acc_re[k + 0u] = r0; g_acc_im[k + 0u] = i0;
+        g_acc_re[k + 1u] = r1; g_acc_im[k + 1u] = i1;
+        g_acc_re[k + 2u] = r2; g_acc_im[k + 2u] = i2;
+        g_acc_re[k + 3u] = r3; g_acc_im[k + 3u] = i3;
+    }
+    for (; k < CAB_BINS; k++) {
+        float sr = 0.0f, si = 0.0f;
+        for (int s = 0; s < 2; s++) {
+            const float *xr = &g_fdl_re[seg_fdl[s]][k];
+            const float *xi = &g_fdl_im[seg_fdl[s]][k];
+            const float *hr = &g_h_re[seg_h[s]][k];
+            const float *hi = &g_h_im[seg_h[s]][k];
+            for (uint32_t p = 0u; p < seg_n[s]; p++) {
+                float ar = *xr, ai = *xi, br = *hr, bi = *hi;
+                sr += ar * br - ai * bi; si += ar * bi + ai * br;
+                xr -= CAB_BINS; xi -= CAB_BINS;
+                hr += CAB_BINS; hi += CAB_BINS;
+            }
+        }
+        g_acc_re[k] = sr;
+        g_acc_im[k] = si;
     }
     e->fdl_pos = (pos + 1u >= np) ? 0u : (pos + 1u);
 

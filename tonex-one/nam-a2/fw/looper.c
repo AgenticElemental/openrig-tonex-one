@@ -1013,6 +1013,22 @@ void looper_sample(float *l, float *r) {
     *r = in_r + add_r;
 }
 
+static int looper_is_active(void) {
+    if (!g_ready) return 0;
+    if (g_cycle != 0u) return 1;
+    for (int i = 0; i < LOOP_N; i++) {
+        uint8_t st = g_loop[i].state;
+        if (st == LOOP_REC) return 1;
+        if (g_loop[i].length != 0u && (st == LOOP_PLAY || st == LOOP_MUTE)) return 1;
+    }
+    return 0;
+}
+
+void looper_process_block(float *l, float *r, int n) {
+    if (!looper_is_active() || !l || !r) return;
+    for (int i = 0; i < n; i++) looper_sample(&l[i], &r[i]);
+}
+
 COLD_TEXT void looper_draw_leds(uint32_t tick) {
     static const int led[LOOP_N] = { LED_BASS, LED_MID, LED_TREB };
     int pulse = ((tick / 25u) & 1u) != 0u;
