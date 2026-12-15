@@ -102,9 +102,22 @@ static uint8_t               g_sr[3] = { 0xFFu, 0xFFu, 0xFFu };
 static uint8_t              *g_verify_sec = (uint8_t *)0;
 static uint8_t              *g_pad_sec    = (uint8_t *)0;
 
+/* CRC-32 table (v1.3.70): the Step 2 backup takes ~2 CRCs of the whole chip. */
+static uint32_t *g_crc_lut  = (uint32_t *)0;
+
 void qspi_ro_alloc_buffers(void) {
     if (!g_verify_sec) g_verify_sec = (uint8_t *)sdram_alloc(4096u);
     if (!g_pad_sec)    g_pad_sec    = (uint8_t *)sdram_alloc(4096u);
+    if (!g_crc_lut) {
+        g_crc_lut = (uint32_t *)sdram_alloc(256u * 4u);
+        if (g_crc_lut) {
+            for (uint32_t i = 0; i < 256u; i++) {
+                uint32_t c = i;
+                for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(c & 1u));
+                g_crc_lut[i] = c;
+            }
+        }
+    }
 }
 
 static void read_jedec_id_via_rom(const rom_flexspi_nor_api_t *api, uint8_t out3[3]) {
@@ -451,6 +464,17 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
     return qspi_ro_read_ip(offset, dst, len);
 }
 
+int qspi_ro_read_alt(uint32_t offset, uint8_t *dst, uint32_t len, uint8_t alt) {
+    g_ahb_readaddropt = alt ? 1u : 0u;
+    int ok = qspi_ro_read(offset, dst, len);
+    g_ahb_readaddropt = 0u;
+    return ok;
+}
+
+void qspi_ro_pause_us(uint32_t us) {
+    qspi_delay_cycles(us * 600u);
+}
+
 int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
     if (!g_info.ready || g_info.flash_size < 4096u || !g_verify_sec || !g_pad_sec) return 0;
     uint32_t sz = g_info.flash_size;
@@ -749,6 +773,10 @@ uint32_t qspi_crc32(const uint8_t *data, uint32_t len) {
 
 uint32_t qspi_crc32_update(uint32_t state, const uint8_t *data, uint32_t len) {
     uint32_t crc = state;
+    if (g_crc_lut) {
+        for (uint32_t i = 0; i < len; i++) crc = (crc >> 8) ^ g_crc_lut[(crc ^ data[i]) & 0xFFu];
+        return crc;
+    }
     for (uint32_t i = 0; i < len; i++) {
         crc ^= (uint32_t)data[i];
         for (int b = 0; b < 8; b++) {
@@ -758,3 +786,4 @@ uint32_t qspi_crc32_update(uint32_t state, const uint8_t *data, uint32_t len) {
     }
     return crc;
 }
+

@@ -411,11 +411,12 @@ pub fn flow_blocks_choice(ui: &mut egui::Ui, view: &FlowView) {
     let ctx = ui.ctx().clone();
     let mut active = crate::ui_prefs::flow_active_only(&ctx, view.id_salt);
     let was = active;
-    let hidden = view.blocks.iter().filter(|b| !view.is_active(b)).count();
+    let keep = if active { active_only_keep(&ctx, view, "flow") } else { None };
+    let hidden = view.blocks.iter().filter(|b| !view.is_active(b, keep)).count();
     let all = if active && hidden > 0 { format!("All ({hidden} off)") } else { "All".to_string() };
     crate::widgets::choice_label(ui, "Blocks:");
     crate::widgets::choice(ui, &mut active, true, "Active Only")
-        .on_hover_text("Show only the blocks that are on (and the one selected)");
+        .on_hover_text("Show only the blocks that are on (a block you turn off stays until you pick another)");
     crate::widgets::choice(ui, &mut active, false, &all).on_hover_text("Show every block in the signal flow, on or off");
     if active != was {
         crate::ui_prefs::set_flow_active_only(&ctx, view.id_salt, active);
@@ -450,12 +451,35 @@ pub fn show_signal_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowH
 /// With "Active Only" ([`flow_blocks_choice`]) the blocks that are off are left out.
 pub fn show_signal_flow_with(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
     if crate::ui_prefs::flow_active_only(ui.ctx(), view.id_salt) {
-        let (active, hidden) = view.active_only();
+        let keep = active_only_keep(ui.ctx(), view, "flow");
+        let (active, hidden) = view.active_only(keep);
         if hidden > 0 {
             return draw_flow(ui, &active, host, density);
         }
+    } else {
+        forget_active_only_keep(ui.ctx(), view, "flow");
     }
     draw_flow(ui, view, host, density)
+}
+
+fn keep_id(view: &FlowView, scope: &'static str) -> egui::Id {
+    egui::Id::new(("active-only-keep", scope, view.id_salt))
+}
+
+/// The off block "Active Only" keeps drawing in `scope` ("flow", "inspector"): see
+/// [`FlowView::active_only_keep`]. Remembered from frame to frame, so calling it again in the
+/// same frame gives the same answer.
+pub(crate) fn active_only_keep(ctx: &egui::Context, view: &FlowView, scope: &'static str) -> Option<BlockId> {
+    let id = keep_id(view, scope);
+    let prev = ctx.data(|d| d.get_temp::<Option<BlockId>>(id)).flatten();
+    let keep = view.active_only_keep(prev);
+    ctx.data_mut(|d| d.insert_temp(id, keep));
+    keep
+}
+
+/// Active Only is off in `scope`: a block that's off when it comes back on isn't kept.
+pub(crate) fn forget_active_only_keep(ctx: &egui::Context, view: &FlowView, scope: &'static str) {
+    ctx.data_mut(|d| d.remove::<Option<BlockId>>(keep_id(view, scope)));
 }
 
 fn draw_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {

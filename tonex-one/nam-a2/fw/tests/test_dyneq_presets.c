@@ -4,10 +4,13 @@
  * preset cuts what it is meant to cut, leaves the rest alone, and does nothing under its thresholds. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../dyneq.c"
 #include "../dyneq_presets.h"
+
+void *sdram_alloc(size_t bytes) { return calloc(1, bytes); }
 
 static int g_failed;
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); g_failed = 1; } } while (0)
@@ -133,6 +136,7 @@ static void test_quiet_is_bit_exact(void) {
 }
 
 int main(void) {
+    if (!dyneq_init()) return 1;
     test_bytes_and_decoding();
     test_behaviour();
     test_quiet_is_bit_exact();

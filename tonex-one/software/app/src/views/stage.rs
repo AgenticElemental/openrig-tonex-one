@@ -543,39 +543,68 @@ fn preset_card(ui: &mut egui::Ui, tonex: &TonexManager, slot: u8, led: Color32, 
 }
 
 /// Gain / Bass / Mid / Treble / Volume of the playing preset as big sliders (0-10, like the pedal).
+/// Bass / Mid / Treble turn the preset's EQ block, not the capture, so they sit in their own
+/// "EQ" group in the EQ block's colour (wide: GAIN | EQ | VOLUME in one row; narrow: GAIN and
+/// VOLUME, then the EQ group below).
 fn amp_knobs(ui: &mut egui::Ui, tonex: &TonexManager, m: StageMetrics, out: &mut Vec<Intent>) {
     let gain_src = if tonex.fx[FX_NAM1].model == 0 { "NAM 1" } else { "Amp 1" };
-    let eq_src = if tonex.fx[FX_EQ].enabled { "EQ" } else { "EQ (off)" };
-    let knobs = [
-        ("GAIN", gain_src, CC_GAIN, tonex.gain),
-        ("BASS", eq_src, CC_BASS, tonex.bass),
-        ("MID", eq_src, CC_MID, tonex.mid),
-        ("TREBLE", eq_src, CC_TREBLE, tonex.treble),
-        ("VOLUME", "Output", CC_VOLUME, tonex.volume),
-    ];
+    let nam_col = block_meta(FX_NAM1).2;
+    let eq_col = block_meta(FX_EQ).2;
     let avail = ui.available_width().max(120.0);
     let gap = if m.compact || m.short { 10.0 } else { 22.0 };
-    let cols: f32 = if avail >= 480.0 {
-        5.0
-    } else if avail >= 280.0 {
-        3.0
-    } else {
-        2.0
+    // The EQ group's frame: inner margin on each side plus its stroke.
+    let pad = if m.compact || m.short { 8.0 } else { 10.0 };
+    let wide = avail >= 560.0;
+    let knob = |ui: &mut egui::Ui, w: f32, label: &str, src: Option<&str>, cc: u8, value: u8, col: Color32, out: &mut Vec<Intent>| {
+        // With "volume follows knob" the pedal's Main knob sets the volume, not the preset.
+        let follows = cc == CC_VOLUME && tonex.vol_follow_knob;
+        let shown = if follows { "pedal knob".to_owned() } else { format!("{:.1}", value as f32 * 10.0 / 127.0) };
+        let r = big_slider(ui, w, label, src, value, &shown, col, !follows, m);
+        if follows {
+            r.1.on_hover_text("Volume follows the pedal's Main knob (Output card in the editor)");
+        } else if let Some(v) = r.0 {
+            out.push(Intent::Tonex(TonexIntent::SetCc { cc, value: v }));
+        }
     };
-    let w = ((avail - gap * (cols - 1.0)) / cols).floor().max(72.0).min(avail);
-    let col = block_meta(FX_NAM1).2;
+    let eq_group = |ui: &mut egui::Ui, w: f32, out: &mut Vec<Intent>| {
+        egui::Frame::NONE
+            .fill(eq_col.gamma_multiply(0.07))
+            .stroke(Stroke::new(1.0_f32, eq_col.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(pad as i8))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        bold_label(ui, "EQ", if m.compact || m.short { 13.0 } else { 15.0 }, eq_col);
+                        let note = if tonex.fx[FX_EQ].enabled { "the preset's EQ block" } else { "the preset's EQ block (off)" };
+                        ui.label(RichText::new(note).size(if m.compact || m.short { 10.5 } else { 12.0 }).color(theme::MUTED));
+                    })
+                    .response
+                    .on_hover_text("Bass, Mid and Treble turn the EQ block in the signal flow (as the pedal's knobs do), not the NAM capture");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        knob(ui, w, "BASS", None, CC_BASS, tonex.bass, eq_col, out);
+                        knob(ui, w, "MID", None, CC_MID, tonex.mid, eq_col, out);
+                        knob(ui, w, "TREBLE", None, CC_TREBLE, tonex.treble, eq_col, out);
+                    });
+                });
+            });
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(gap, if m.short { 6.0 } else { 10.0 });
-        for (label, src, cc, value) in knobs {
-            // With "volume follows knob" the pedal's Main knob sets the volume, not the preset.
-            let follows = cc == CC_VOLUME && tonex.vol_follow_knob;
-            let shown = if follows { "pedal knob".to_owned() } else { format!("{:.1}", value as f32 * 10.0 / 127.0) };
-            let r = big_slider(ui, w, label, Some(src), value, &shown, col, !follows, m);
-            if follows {
-                r.1.on_hover_text("Volume follows the pedal's Main knob (Output card in the editor)");
-            } else if let Some(v) = r.0 {
-                out.push(Intent::Tonex(TonexIntent::SetCc { cc, value: v }));
-            }
+        if wide {
+            // GAIN | [EQ: BASS MID TREBLE] | VOLUME: five knobs, four gaps, the group's padding.
+            let w = ((avail - gap * 4.0 - pad * 2.0 - 2.0) / 5.0).floor().max(72.0);
+            knob(ui, w, "GAIN", Some(gain_src), CC_GAIN, tonex.gain, nam_col, out);
+            eq_group(ui, w, out);
+            knob(ui, w, "VOLUME", Some("Output"), CC_VOLUME, tonex.volume, nam_col, out);
+        } else {
+            let w2 = ((avail - gap) / 2.0).floor().max(72.0).min(avail);
+            knob(ui, w2, "GAIN", Some(gain_src), CC_GAIN, tonex.gain, nam_col, out);
+            knob(ui, w2, "VOLUME", Some("Output"), CC_VOLUME, tonex.volume, nam_col, out);
+            ui.end_row();
+            let w3 = ((avail - gap * 2.0 - pad * 2.0 - 2.0) / 3.0).floor().max(56.0);
+            eq_group(ui, w3, out);
         }
     });
 }

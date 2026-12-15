@@ -8,6 +8,8 @@
 
 #include "../dyneq.c"
 
+void *sdram_alloc(size_t bytes) { return calloc(1, bytes); }
+
 static int g_failed;
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); g_failed = 1; } } while (0)
 
@@ -241,7 +243,44 @@ static void test_reset_and_bad_slot(void) {
     CHECK(fx_effective_cat(FX_NAM1, FX_MODEL_DYNEQ) == 0u);
 }
 
+static void test_blocks_keep_their_own_settings(void) {
+    printf("two Dynamic EQ blocks: each plays its own settings (v1.3.73, #79)\n");
+    dyneq_cfg_t cut = one_band_cfg();     /* the low band cuts above its threshold */
+    dyneq_cfg_t off = one_band_cfg();
+    off.band[0].flags &= (uint8_t)~DYNEQ_BAND_ON; /* every band off: the block passes the sound */
+    dyneq_set_block_cfg(0, &cut);
+    dyneq_set_block_cfg(5, &off);
+    dyneq_reset_slot(0);
+    dyneq_reset_slot(5);
+    fx_block_t b = blk(127, 64, 64);
+    double ph0 = 0, ph5 = 0;
+    for (int k = 0; k < 300; k++) {
+        float l0[BLK], r0[BLK], l5[BLK], r5[BLK];
+        for (int i = 0; i < BLK; i++) {
+            l0[i] = r0[i] = (float)(0.5 * sin(ph0)); ph0 += PI2 * 108.0 / SR;
+            l5[i] = r5[i] = (float)(0.5 * sin(ph5)); ph5 += PI2 * 108.0 / SR;
+        }
+        dyneq_process(0, l0, r0, &b);
+        dyneq_process(5, l5, r5, &b);
+    }
+    CHECK(dyneq_band_gain_db(0, 0) < -3.0);
+    CHECK(fabs(dyneq_band_gain_db(5, 0)) < 0.001);
+    dyneq_cfg_t got;
+    dyneq_get_block_cfg(5, &got);
+    CHECK(!(got.band[0].flags & DYNEQ_BAND_ON));
+    dyneq_get_block_cfg(0, &got);
+    CHECK(got.band[0].flags & DYNEQ_BAND_ON);
+    /* The same settings for every block (an editor before v1.3.73) */
+    dyneq_set_cfg(&off);
+    dyneq_get_block_cfg(0, &got);
+    CHECK(!(got.band[0].flags & DYNEQ_BAND_ON));
+    dyneq_get_block_cfg(99, &got); /* bad index: the defaults */
+    CHECK(got.magic == DYNEQ_MAGIC && (got.band[0].flags & DYNEQ_BAND_ON));
+}
+
 int main(void) {
+    CHECK(dyneq_init());
+    test_blocks_keep_their_own_settings();
     test_passthrough();
     test_cut_above_threshold();
     test_attack_and_release();

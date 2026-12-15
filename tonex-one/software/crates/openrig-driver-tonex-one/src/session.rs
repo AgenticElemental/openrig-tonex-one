@@ -1185,7 +1185,7 @@ impl TonexSession {
         let step2 = WizardStep {
             number: "2".into(),
             title: "Stock Firmware Backup".into(),
-            description: "Read-only SHA-256 backup so you can restore factory stock firmware anytime.".into(),
+            description: "Read-only, verified backup so you can restore factory stock firmware anytime.".into(),
             badge: s2_badge.into(),
             badge_tone: s2_badge_tone,
             tone: s2_tone,

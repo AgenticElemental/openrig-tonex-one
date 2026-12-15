@@ -41,10 +41,12 @@ pub struct FirmwareBootState {
     pub last_sdp_check: Instant,
     sdp_bg_present: Arc<AtomicBool>,
     sdp_bg_busy: Arc<AtomicBool>,
-    backup_bg_result: Arc<Mutex<Option<Option<std::path::PathBuf>>>>,
+    backup_bg_result: Arc<Mutex<Option<BackupScan>>>,
     backup_bg_busy: Arc<AtomicBool>,
     pub progress: Arc<Mutex<BootProgress>>,
     pub verified_backup_path: Option<std::path::PathBuf>,
+    /// A backup newer than the verified one, waiting for the user's OK (weak flash bits, #31).
+    pub pending_backup_path: Option<std::path::PathBuf>,
     pub backup_notice: Option<String>,
     pub confirm_install: bool,
     pub confirm_restore: bool,
@@ -52,6 +54,12 @@ pub struct FirmwareBootState {
     /// "Upgrade" was clicked: once the new firmware runs from RAM (Step 1), open the install
     /// confirmation (Step 3).
     pub pending_upgrade: bool,
+}
+
+/// The stock backups found in the backups folder.
+struct BackupScan {
+    verified: Option<std::path::PathBuf>,
+    pending: Option<std::path::PathBuf>,
 }
 
 impl FirmwareBootState {
@@ -66,6 +74,7 @@ impl FirmwareBootState {
             backup_bg_busy: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(BootProgress::default())),
             verified_backup_path: None,
+            pending_backup_path: None,
             backup_notice: None,
             confirm_install: false,
             confirm_restore: false,
@@ -77,15 +86,19 @@ impl FirmwareBootState {
         s
     }
 
-    fn scan_verified_backup_file() -> Option<std::path::PathBuf> {
+    fn scan_backups() -> BackupScan {
         let dir = pod_store::data_dir().join("backups");
-        std::fs::read_dir(&dir).ok().and_then(|rd| {
+        let modified = |p: &std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let verified = std::fs::read_dir(&dir).ok().and_then(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
                 .filter(|p| crate::flash_ops::validate_stock_backup_file(p).is_ok())
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        })
+                .max_by_key(modified)
+        });
+        let pending = pod_midi::tonex_flash::find_pending_backup(&dir)
+            .filter(|p| verified.as_ref().is_none_or(|v| modified(p) > modified(v)));
+        BackupScan { verified, pending }
     }
 
     pub fn refresh_backup_status_async(&mut self) {
@@ -95,7 +108,7 @@ impl FirmwareBootState {
         let slot = Arc::clone(&self.backup_bg_result);
         let busy = Arc::clone(&self.backup_bg_busy);
         std::thread::spawn(move || {
-            let found = Self::scan_verified_backup_file();
+            let found = Self::scan_backups();
             if let Ok(mut g) = slot.lock() {
                 *g = Some(found);
             }
@@ -104,14 +117,18 @@ impl FirmwareBootState {
     }
 
     pub fn refresh_backup_status(&mut self) {
-        self.verified_backup_path = Self::scan_verified_backup_file();
+        self.set_scan(Self::scan_backups());
+    }
+
+    fn set_scan(&mut self, scan: BackupScan) {
+        self.verified_backup_path = scan.verified;
+        self.pending_backup_path = scan.pending;
     }
 
     pub fn poll_sdp(&mut self, connected_open_fw: bool) {
-        if let Ok(mut g) = self.backup_bg_result.try_lock() {
-            if let Some(found) = g.take() {
-                self.verified_backup_path = found;
-            }
+        let found = self.backup_bg_result.try_lock().ok().and_then(|mut g| g.take());
+        if let Some(found) = found {
+            self.set_scan(found);
         }
         self.sdp_present = self.sdp_bg_present.load(Ordering::Acquire);
         let interval = if self.open {

@@ -434,6 +434,7 @@ impl TonexManager {
         }
         if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
             b.type_mem = mem.clone();
+            self.stash_active_if_dirty(); // the draft, measured against the true saved copy
         }
         let bit = 1u16 << idx;
         if self.types.take_into_preset & bit != 0 {

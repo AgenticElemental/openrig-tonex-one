@@ -1,6 +1,7 @@
 #ifndef TONEX_DSP_H
 #define TONEX_DSP_H
 
+#include "pool_keep.h"
 #include <stdint.h>
 #include "cold.h"
 #include "fx.h"
@@ -207,6 +208,8 @@ typedef struct {
     float      out_peak;        /* 0.0 .. 1.0 decaying peak meter */
     uint32_t   usb_rx_frames;
     uint32_t   usb_rx_peak16;
+    uint8_t    pedal_lock;      /* v1.3.70: 0 off, 1 knobs + ALT do nothing, 2 also the footswitch (CC 44, persisted) */
+    uint8_t    rev_ext;         /* v1.3.71: active preset's reverb extras (REV_EXT_*: Shimmer Plate interval) */
 } dsp_state_t;
 
 void dsp_init(void);
@@ -293,10 +296,12 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
 /* Live Cab Dual-Mic & Position config (unit: 0=CAB1, 1=CAB2) */
 void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
 
-/* Overwrites slot `slot`'s records (preset, EQ cuts, knobs, EQ) in `sector0`, a copy of the 4 KB
- * pool sector at 0x20248000, with the copies saved in flash (pool image at QSPI `flash_pool_off`).
- * The display name stays the one in RAM: a name is stored when it is set, it is not an edit. */
-COLD_TEXT int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot);
+/* The pool bytes of slot `slot`'s saved preset, pool-relative (pool_keep.h): all its records
+ * except the display name (a name is stored when it is set, it is not an edit), and the capture
+ * and IR pool entries its saved record in flash (pool image at QSPI `flash_pool_off`) plays.
+ * Returns the number of ranges written to `out` (at most POOL_KEEP_MAX_RANGES), -1 if flash
+ * couldn't be read. */
+COLD_TEXT int dsp_saved_slot_ranges(int slot, uint32_t flash_pool_off, pool_range_t *out);
 
 /* Set a slot's (0..15) or the live preset's (0x7F; also stored in the active slot, like EQ) EQ cuts. */
 COLD_TEXT void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
@@ -361,15 +366,23 @@ COLD_TEXT void dsp_set_out_limiter(uint8_t en, uint8_t ceil_cc);
 COLD_TEXT float dsp_take_out_lim_min_g(void);
 
 /* Dynamic EQ per-preset config & live per-band gain meters (v1.3.61, #33). */
-COLD_TEXT void dsp_set_dyneq(int slot_or_live, const dyneq_cfg_t *c);
-COLD_TEXT void dsp_get_dyneq(int slot_or_live, dyneq_cfg_t *out);
+/* Dynamic EQ: `blk` = an FX_* block (its own setting, v1.3.73, #79), or -1 = the preset's setting
+ * (set: every block gets it, as editors before v1.3.73 expect). */
+COLD_TEXT void dsp_set_dyneq(int slot_or_live, int blk, const dyneq_cfg_t *c);
+COLD_TEXT void dsp_get_dyneq(int slot_or_live, int blk, dyneq_cfg_t *out);
+COLD_TEXT int  dsp_block_is_dyneq(const dsp_state_t *st, uint8_t blk);
+COLD_TEXT void dsp_apply_dyneq(void);          /* the engine plays the live preset's settings */
+COLD_TEXT void dsp_dyneq_save(int slot);       /* dsp_save_params_to_slot */
 COLD_TEXT void dsp_take_dyneq_meters(uint8_t out[DYNEQ_BANDS]);
+COLD_TEXT void dsp_take_dyneq_block_meters(uint8_t out[FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS]);
 
 /* Per-block NAM metadata calibration & per-slot extra EQ HP/LP cuts (v1.3.62). */
 COLD_TEXT void dsp_set_nam_cal(int slot_or_live, const nam_cal_cfg_t *c);
 COLD_TEXT void dsp_get_nam_cal(int slot_or_live, nam_cal_cfg_t *out);
 COLD_TEXT void dsp_set_eq_cut_block(int slot_or_live, uint8_t blk, uint8_t lo_cc, uint8_t hi_cc, uint8_t slopes);
 COLD_TEXT void dsp_get_eq_cut_ext(int slot_or_live, eq_cut_ext_t *out);
+/* Reverb extras (v1.3.71): `bits` = REV_EXT_* bits (0..15) for a slot, or the live preset (-1). */
+COLD_TEXT void dsp_set_rev_ext(int slot_or_live, uint8_t bits);
 
 /* Per-slot asset readback (v1.3.60, #45): kind 0=NAM1, 1=NAM2, 2=CAB1 IR, 3=CAB2 IR. */
 COLD_TEXT int dsp_get_slot_asset_info(int slot, uint8_t kind, uint8_t *flags_out,

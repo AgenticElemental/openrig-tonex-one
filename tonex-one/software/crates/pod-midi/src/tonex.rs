@@ -77,6 +77,9 @@ pub const FX_DYNEQ: usize = 18;
 pub const DRIVE2_FW: (u8, u8, u8) = (1, 3, 46);
 /// First firmware that runs Dynamic EQ (`FXCAT_EXT / FXEXT_DYNEQ`, #33).
 pub const DYNEQ_FW: (u8, u8, u8) = (1, 3, 61);
+/// Firmware with Dynamic EQ settings per block (#79): `0x57` / `0x58` / `0x4C` carry a block, the
+/// preset state lists each Dynamic EQ block's own settings and the meters every block's band gains.
+pub const DYNEQ_BLOCK_FW: (u8, u8, u8) = (1, 3, 73);
 /// First firmware with separated per-block NAM metadata calibration (`0x59`/`0x5A` -> `0x4D`)
 /// and per-slot independent EQ HP/LP cuts (`0x5B`/`0x5C` -> `0x4E`).
 pub const NAM_CAL_FW: (u8, u8, u8) = (1, 3, 62);
@@ -660,6 +663,13 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_tempo::TEMPO_FW)
     }
 
+    /// Can follow a 1/16 division: firmware that knows it, or firmware so old the app works the
+    /// Time / Rate out itself ([`crate::tonex_tempo::SIXTEENTH_FW`], #36).
+    pub fn tempo_sixteenth(self) -> bool {
+        use crate::tonex_tempo::{SIXTEENTH_FW, TEMPO_FW};
+        self.0.is_none_or(|v| v >= SIXTEENTH_FW || v < TEMPO_FW)
+    }
+
     /// Empties a preset slot when asked ([`CLEAR_SLOT_FW`]).
     pub fn clears_slots(self) -> bool {
         self.0.is_none_or(|v| v >= CLEAR_SLOT_FW)
@@ -678,6 +688,11 @@ impl PedalFw {
     /// Switches types itself and remembers each type's settings per preset ([`TYPE_FW`]).
     pub fn type_switch(self) -> bool {
         self.0.is_none_or(|v| v >= TYPE_FW)
+    }
+
+    /// Can lock its own knobs, ALT and footswitch ([`PEDAL_LOCK_FW`]).
+    pub fn pedal_lock(self) -> bool {
+        self.0.is_none_or(|v| v >= PEDAL_LOCK_FW)
     }
 }
 const SYSEX_SET_PARAM: u8 = 0x26;
@@ -1001,6 +1016,10 @@ pub struct TonexFxToneCfg {
     pub dly_duck_cc: u8, // 0 = Off, 1..127 -> 0..100% Delay wet ducking (FW v1.3.67+)
     #[serde(default)]
     pub frz_motion_cc: u8, // 0 = default (25 %), 1..127 -> 0..100% Audio Freeze Motion (FW v1.3.68+)
+    /// Reverb extras (FW v1.3.71+): bits 0..1 the Shimmer Plate's interval
+    /// (`openrig_fx::block::SHIMMER_INTERVALS`), bits 2..3 reserved. 0 = +1 octave.
+    #[serde(default)]
+    pub rev_ext: u8,
 }
 
 impl Default for TonexFxToneCfg {
@@ -1013,6 +1032,7 @@ impl Default for TonexFxToneCfg {
             flags: 0,
             dly_duck_cc: 0,
             frz_motion_cc: 0,
+            rev_ext: 0,
         }
     }
 }
@@ -1031,6 +1051,13 @@ impl TonexFxToneCfg {
     pub fn set_frz_motion_pct(&mut self, pct: u8) {
         let pct = u32::from(pct.min(100));
         self.frz_motion_cc = (1 + (pct * 126 + 50) / 100) as u8;
+    }
+    /// The Shimmer Plate's interval (0 +1 octave, 1 +5th, 2 +1 octave & +5th, 3 -1 octave).
+    pub fn shimmer_interval(&self) -> u8 {
+        self.rev_ext & 3
+    }
+    pub fn set_shimmer_interval(&mut self, i: u8) {
+        self.rev_ext = (self.rev_ext & !3) | (i & 3);
     }
     pub fn dly_kill_dry(&self) -> bool {
         (self.flags & FX_TONE_FLAG_KILL_DRY) != 0
@@ -1383,6 +1410,67 @@ impl TonexDynEqCfg {
                 TonexDynEqBand::from_wire(&w[24..32])?,
             ],
         })
+    }
+}
+
+/// A preset's Dynamic EQ settings (#79, firmware v1.3.73): the preset's own (`preset`, what firmware
+/// before v1.3.73 plays on every Dynamic EQ block) and each block's own (`blocks`, by `FX_*` index).
+/// A block without its own plays the preset's. Serialized flat (`bands` + `blocks`), so presets saved
+/// before keep loading and older apps read the preset's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TonexDynEqSet {
+    #[serde(flatten)]
+    pub preset: TonexDynEqCfg,
+    #[serde(default, skip_serializing_if = "TonexDynEqSet::no_blocks")]
+    pub blocks: [Option<TonexDynEqCfg>; FX_NUM_BLOCKS],
+}
+
+impl From<TonexDynEqCfg> for TonexDynEqSet {
+    fn from(preset: TonexDynEqCfg) -> Self {
+        Self { preset, blocks: [None; FX_NUM_BLOCKS] }
+    }
+}
+
+/// Block `b` plays a Dynamic EQ.
+pub fn fx_is_dyneq(fx: &[TonexFxBlock; FX_NUM_BLOCKS], b: usize) -> bool {
+    b < FX_NUM_BLOCKS && fx_is_assignable(b) && fx_effective_block(b, fx[b].model) == FX_DYNEQ
+}
+
+impl TonexDynEqSet {
+    fn no_blocks(blocks: &[Option<TonexDynEqCfg>; FX_NUM_BLOCKS]) -> bool {
+        blocks.iter().all(Option::is_none)
+    }
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    /// What block `b` plays.
+    pub fn for_block(&self, b: usize) -> TonexDynEqCfg {
+        self.blocks.get(b).copied().flatten().unwrap_or(self.preset)
+    }
+    pub fn set_block(&mut self, b: usize, cfg: TonexDynEqCfg) {
+        if let Some(slot) = self.blocks.get_mut(b) {
+            *slot = Some(cfg);
+        }
+    }
+    /// Every block plays `cfg` (an editor or firmware before v1.3.73).
+    pub fn set_all(&mut self, cfg: TonexDynEqCfg) {
+        *self = cfg.into();
+    }
+    /// The one setting firmware before v1.3.73 can play: its first Dynamic EQ block's, in chain order.
+    pub fn shared(&self, order: &[u8; FX_NUM_BLOCKS], fx: &[TonexFxBlock; FX_NUM_BLOCKS]) -> TonexDynEqCfg {
+        order
+            .iter()
+            .map(|&b| b as usize)
+            .find(|&b| fx_is_dyneq(fx, b))
+            .map_or(self.preset, |b| self.for_block(b))
+    }
+    /// Plays the same as `other`: every block that is a Dynamic EQ in either chain plays the same
+    /// settings (what the other blocks keep only matters once they become one, and the pedal
+    /// reports it then).
+    pub fn same_sound(&self, other: &Self, fx_a: &[TonexFxBlock; FX_NUM_BLOCKS], fx_b: &[TonexFxBlock; FX_NUM_BLOCKS]) -> bool {
+        (0..FX_NUM_BLOCKS)
+            .filter(|&b| fx_is_dyneq(fx_a, b) || fx_is_dyneq(fx_b, b))
+            .all(|b| self.for_block(b) == other.for_block(b))
     }
 }
 
@@ -1793,7 +1881,8 @@ pub struct TonexFxState {
     /// Tempo sync and the pedal's BPM (Firmware v1.3.52+).
     pub tempo: Option<crate::tonex_tempo::TonexTempoState>,
     /// Dynamic EQ 4-band config (Firmware v1.3.61+, #33).
-    pub dyneq: Option<TonexDynEqCfg>,
+    /// The preset's Dynamic EQ settings; each Dynamic EQ block's own from firmware v1.3.73.
+    pub dyneq: Option<TonexDynEqSet>,
     /// Per-block NAM metadata calibration & 3-mode output (Firmware v1.3.62+).
     pub nam_cal: Option<TonexNamCalCfg>,
     /// Extra per-EQ-slot HP/LP cuts beyond primary `FX_EQ` (Firmware v1.3.62+).
@@ -1829,9 +1918,49 @@ pub const CC_PB_FOCUS: u8 = 35;
 pub const CC_KILL_DRY: u8 = 36;
 /// Every pedal parameter id: the old built-in CC chart, CC 14..=36.
 pub const PARAM_IDS: std::ops::RangeInclusive<u8> = CC_GAIN..=CC_KILL_DRY;
+/// Pedal Lock (Firmware v1.3.70+): 0-42 off, 43-85 knobs and ALT, 86-127 knobs, ALT and the
+/// footswitch. The pedal keeps it (saved, survives a power cycle) and is the one source of truth:
+/// the app shows and sets it but never sends a stored value back. Unlock on the pedal: hold ALT 3 s.
+/// Not in the classic chart ([`PARAM_IDS`]): that chart is CC 14..=36.
+pub const CC_PEDAL_LOCK: u8 = 44;
+/// First firmware with [`CC_PEDAL_LOCK`].
+pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
+/// Reverb type 7 Shimmer Plate and its interval (the reverb extras byte of `0x3F` / the dump).
+/// Older firmware plays type 7 as Hall.
+pub const SHIMMER_PLATE_FW: (u8, u8, u8) = (1, 3, 71);
+
+/// How locked the pedal's own controls are ([`CC_PEDAL_LOCK`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PedalLock {
+    #[default]
+    Off,
+    /// The knobs and ALT do nothing; the footswitch still plays.
+    Knobs,
+    /// Knobs, ALT and the footswitch: only MIDI and the app change anything.
+    All,
+}
+
+impl PedalLock {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            0..=42 => Self::Off,
+            43..=85 => Self::Knobs,
+            _ => Self::All,
+        }
+    }
+
+    /// The value the pedal reports for it, and the one the app sends.
+    pub fn value(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Knobs => 64,
+            Self::All => 127,
+        }
+    }
+}
 
 /// What pedal parameter `id` sets, and how its value 0..127 reads, as the release notes and the
-/// "Restore the classic CC chart" list say it. `None` outside [`PARAM_IDS`].
+/// "Restore the classic CC chart" list say it. `None` outside [`PARAM_IDS`] and [`CC_PEDAL_LOCK`].
 pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
     Some(match id {
         CC_GAIN => ("Gain", "0-127"),
@@ -1857,6 +1986,7 @@ pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
         CC_STOMP_HOLD_ACT => ("3-second hold does", "0-63 tuner, 64-127 bypass"),
         CC_PB_FOCUS => ("Pedalboard focus", "block 0-13"),
         CC_KILL_DRY => ("Delay Kill Dry", "64-127 on"),
+        CC_PEDAL_LOCK => ("Pedal Lock", "0-42 off, 43-85 knobs + ALT, 86-127 knobs + ALT + footswitch"),
         _ => return None,
     })
 }
@@ -1941,6 +2071,45 @@ impl Default for SlotAssetMeta {
     }
 }
 
+/// One verified 512-byte chunk of the Step 2 backup (`0x2F`, FW v1.3.70+, #31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashVChunk {
+    /// 0 ok, 1 read error, 3 the sector reads too inconsistently (a bad read mode, not weak cells)
+    pub status: u8,
+    pub offset: u32,
+    pub len: u16,
+    /// CRC-32 of the chunk's bytes (also when they came as one repeated byte)
+    pub crc32: u32,
+    pub data: Vec<u8>,
+    /// Bits the pedal's reads disagreed on: (byte in the 4 KB sector, bit 0..7 or 0xFF for the
+    /// whole sector, reads of 17 that gave 1). `data` holds the value most reads gave.
+    pub weak: Vec<(u16, u8, u8)>,
+}
+
+impl FlashVChunk {
+    /// `raw`: off32 len16 crc32 kind val nweak {idx16 bit ones} x nweak [data when kind 0].
+    pub fn parse(status: u8, raw: &[u8]) -> Option<Self> {
+        if raw.len() < 13 {
+            return None;
+        }
+        let offset = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let len = u16::from_le_bytes([raw[4], raw[5]]);
+        let crc32 = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+        let (kind, val, nweak) = (raw[10], raw[11], raw[12] as usize);
+        if status != 0 {
+            return Some(Self { status, offset, len, crc32, data: Vec::new(), weak: Vec::new() });
+        }
+        let body = raw.get(13..)?;
+        let weak_bytes = body.get(..nweak * 4)?;
+        let weak = weak_bytes.chunks_exact(4).map(|w| (u16::from_le_bytes([w[0], w[1]]), w[2], w[3])).collect();
+        let data = match kind {
+            1 => vec![val; len as usize],
+            _ => body.get(nweak * 4..nweak * 4 + len as usize)?.to_vec(),
+        };
+        Some(Self { status, offset, len, crc32, data, weak })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
@@ -1961,6 +2130,9 @@ pub enum TonexEvent {
         out_lim_gr_half_db: u8,
         /// Live Dynamic EQ per-band gain (`64 + 2 dB`, 0.5 dB/step; FW v1.3.61+, #33).
         dyneq_gain_half_db: Option<[u8; DYNEQ_BANDS]>,
+        /// Firmware v1.3.73+: every Dynamic EQ block's band gains (64 + 2 per dB), by `FX_*` block
+        /// (64 for the blocks that aren't one).
+        dyneq_block_half_db: Option<[[u8; DYNEQ_BANDS]; FX_NUM_BLOCKS]>,
     },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     /// The pedal changed one of its parameters (`CC_*` id): SysEx 0x5D from v1.3.46, a CC on
@@ -1984,7 +2156,8 @@ pub enum TonexEvent {
     /// 1 = RAM-only (stock firmware still in flash), 2 = flash write failed.
     FlushPersistAck { status: u8 },
     /// Answer to `DYNEQ_SET` (`0x57`) / `DYNEQ_GET` (`0x58`) (`0x4C`, FW v1.3.61+, #33).
-    DynEqState { target: u8, cfg: TonexDynEqCfg },
+    /// `block`: the `FX_*` block whose own settings these are (firmware v1.3.73+), `None` = the preset's.
+    DynEqState { target: u8, block: Option<u8>, cfg: TonexDynEqCfg },
     /// Answer to `NAM_CAL_SET` (`0x59`) / `NAM_CAL_GET` (`0x5A`) (`0x4D`, FW v1.3.62+).
     NamCalState { target: u8, cfg: TonexNamCalCfg },
     /// Answer to `EQ_CUT_BLK_SET` (`0x5B`) / `EQ_CUT_BLK_GET` (`0x5C`) (`0x4E`, FW v1.3.62+).
@@ -1995,6 +2168,14 @@ pub enum TonexEvent {
     SlotAssetChunk { ok: bool, slot: u8, kind: u8, offset: u16, len: u16, data: Vec<u8> },
     FlashSha256 { status: u8, sha256: [u8; 32] },
     FlashChunk { ok: bool, offset: u32, len: u16, crc32: u32, data: Vec<u8> },
+    /// Answer to [`TonexMidi::request_flash_prepare`] (`0x2E`, FW v1.3.70+, #31): the read mode
+    /// the pedal settled on and its check pass. status 0 ok, 1 flash not ready, 2 no backup
+    /// buffers, 4 check pass failed.
+    FlashPrepared { status: u8, mode: u8, tried: u8, probe_fail: u8 },
+    /// One part of the check pass's CRC-32 per 4 KB sector ([`TonexMidi::request_flash_check_crcs`]).
+    FlashCheckCrcs { part: u8, parts: u8, crcs: Vec<u32> },
+    /// One verified chunk of the Step 2 backup ([`TonexMidi::request_flash_verified`]).
+    FlashVChunk(FlashVChunk),
     FlashFcbPart { part: u8, data: Vec<u8> },
     FlashWriteBeginAck { ok: bool },
     FlashSectorAck { status: u8 },
@@ -2321,6 +2502,9 @@ struct AsyncMidiOut {
     tx: SyncSender<TxMsg>,
     dead: Arc<AtomicBool>,
     in_flight_ms: Arc<AtomicU64>,
+    /// Messages queued and not yet sent (a capture upload is a few hundred): the app shows a
+    /// spinner while it's above zero.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
     epoch: Instant,
     next_token: u8,
     /// Signalled when the connection is dropped, so a barrier wait never holds the port open.
@@ -2344,6 +2528,8 @@ impl AsyncMidiOut {
 
         let dead_bg = Arc::clone(&dead);
         let flight_bg = Arc::clone(&in_flight_ms);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_bg = Arc::clone(&queued);
         std::thread::spawn(move || {
             let mut pending: Vec<TxMsg> = Vec::new();
             // Firmware older than v1.3.0 doesn't answer barriers: until one is answered, a few
@@ -2389,10 +2575,12 @@ impl AsyncMidiOut {
                     }
                     i += 1;
                 }
+                // The whole batch is out (coalesced ones included).
+                queued_bg.fetch_sub(pending.len(), Ordering::Relaxed);
             }
         });
 
-        Self { tx, dead, in_flight_ms, epoch, next_token: BARRIER_TOKEN_FIRST, echo }
+        Self { tx, dead, in_flight_ms, queued, epoch, next_token: BARRIER_TOKEN_FIRST, echo }
     }
 
     fn is_stalled(&self) -> bool {
@@ -2430,10 +2618,24 @@ impl AsyncMidiOut {
         Ok(())
     }
 
+    /// Whether messages are still waiting to go to the pedal (an upload under way).
+    fn sending(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) > 0 && !self.dead.load(Ordering::Relaxed)
+    }
+
     fn enqueue(&mut self, item: TxMsg) -> Result<()> {
         if self.is_stalled() {
             bail!("ToneX One USB MIDI output stalled/disconnected");
         }
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let r = self.enqueue_counted(item);
+        if r.is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn enqueue_counted(&mut self, item: TxMsg) -> Result<()> {
         match self.tx.try_send(item) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(mut payload)) => {
@@ -2621,6 +2823,11 @@ impl TonexMidi {
 
     pub fn is_stalled(&self) -> bool {
         self.output.is_stalled()
+    }
+
+    /// Whether messages are still on their way to the pedal (a capture or IR upload under way).
+    pub fn is_sending(&self) -> bool {
+        self.output.sending()
     }
 
     pub fn port_name(&self) -> &str {
@@ -2834,8 +3041,8 @@ impl TonexMidi {
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
-    /// Sets per-slot (`0..=15`) or live (`0x7F`) Delay/Reverb Low & High Cut, Kill Dry, Gate Sidechain, Delay Ducking and
-    /// Audio Freeze Motion (`0x3F`).
+    /// Sets per-slot (`0..=15`) or live (`0x7F`) Delay/Reverb Low & High Cut, Kill Dry, Gate Sidechain, Delay Ducking,
+    /// Audio Freeze Motion and the reverb extras (`0x3F`; firmware before v1.3.71 ignores the last byte).
     pub fn set_fx_tone(&mut self, slot_or_live: u8, t: &TonexFxToneCfg) -> Result<()> {
         let msg = [
             0xF0,
@@ -2851,6 +3058,7 @@ impl TonexMidi {
             t.flags & 0x7F,
             t.dly_duck_cc & 0x7F,
             t.frz_motion_cc & 0x7F,
+            t.rev_ext & 0x0F,
             0xF7,
         ];
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
@@ -2880,6 +3088,39 @@ impl TonexMidi {
         msg.extend_from_slice(&c.to_wire());
         msg.push(0xF7);
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets the Dynamic EQ settings of block `block` (`FX_*`) alone, in a slot (`0..=15`) or the live
+    /// preset (`0x7F`) (`0x57` with a block, firmware v1.3.73+, #79; answered by `0x4C`).
+    pub fn set_dyneq_block(&mut self, slot_or_live: u8, block: u8, c: &TonexDynEqCfg) -> Result<()> {
+        let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x57, slot_or_live & 0x7F];
+        msg.extend_from_slice(&c.to_wire());
+        msg.push(block & 0x7F);
+        msg.push(0xF7);
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sends a preset's Dynamic EQ settings: the preset's, then each block's own (`per_block`,
+    /// firmware v1.3.73+). Without `per_block` the firmware plays one setting on every block: the one
+    /// of the first Dynamic EQ block in chain order.
+    pub fn set_dyneq_set(
+        &mut self,
+        slot_or_live: u8,
+        set: &TonexDynEqSet,
+        per_block: bool,
+        order: &[u8; FX_NUM_BLOCKS],
+        fx: &[TonexFxBlock; FX_NUM_BLOCKS],
+    ) -> Result<()> {
+        if !per_block {
+            return self.set_dyneq(slot_or_live, &set.shared(order, fx));
+        }
+        self.set_dyneq(slot_or_live, &set.preset)?;
+        for (b, cfg) in set.blocks.iter().enumerate() {
+            if let Some(cfg) = cfg {
+                self.set_dyneq_block(slot_or_live, b as u8, cfg)?;
+            }
+        }
+        Ok(())
     }
 
     /// Queries the Dynamic EQ 4-band config of a slot (`0..=15`) or the live preset (`0x7F`) (`0x58`,
@@ -3502,6 +3743,27 @@ impl TonexMidi {
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Step 2 (FW v1.3.70+, #31): the pedal settles on a read mode and reads the whole chip once,
+    /// keeping a CRC-32 per sector; answered by [`TonexEvent::FlashPrepared`] after
+    /// [`TonexEvent::FlashVerifyProgress`] ticks (pass 3).
+    pub fn request_flash_prepare(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x2E, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The check pass's CRC-32 per sector, in [`TonexEvent::FlashCheckCrcs`] parts.
+    /// Parts `first..first + count` of the check pass's CRC table, one
+    /// [`TonexEvent::FlashCheckCrcs`] each (asked a few at a time: the MIDI input has 16 buffers).
+    pub fn request_flash_check_crcs(&mut self, first: u8, count: u8) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x2E, 0x01, first & 0x7F, count & 0x7F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// `count` (1..=16) verified 512-byte chunks from `offset`, one [`TonexEvent::FlashVChunk`] each.
+    pub fn request_flash_verified(&mut self, offset: u32, count: u8) -> Result<()> {
+        let o = pack_u32_5(offset);
+        let msg = [0xF0, 0x7D, 0x4E, 0x32, 0x2F, o[0], o[1], o[2], o[3], o[4], count.clamp(1, 16), 0xF7];
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
     /// Triggers Victory Rainbow Celebration LEDs (`ok = true`) or restores normal LEDs (`ok = false`).
     pub fn send_flash_backup_done(&mut self, ok: bool) -> Result<()> {
         self.output
@@ -3832,6 +4094,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                             flags: bytes[ko + 23] & 0x7F,
                             dly_duck_cc: 0,
                             frz_motion_cc: 0,
+                            rev_ext: 0,
                         });
                     }
                     // Firmware v1.3.46+: 45 bytes of 4-Tap per-tap settings (ko + 24..69).
@@ -3846,7 +4109,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                     // Firmware v1.3.61+ (#33): 32 bytes of Dynamic EQ bands (ko + 69 + tl .. +32).
                     let dq_off = ko + 69 + tl;
                     if bytes.len() >= dq_off + DYNEQ_WIRE_LEN + 1 {
-                        dyneq_parsed = TonexDynEqCfg::from_wire(&bytes[dq_off..dq_off + DYNEQ_WIRE_LEN]);
+                        dyneq_parsed = TonexDynEqCfg::from_wire(&bytes[dq_off..dq_off + DYNEQ_WIRE_LEN]).map(TonexDynEqSet::from);
                     }
                     // Firmware v1.3.62+: 9 bytes NAM calibration + 12 bytes extra EQ HP/LP cuts.
                     let nc_off = dq_off + DYNEQ_WIRE_LEN;
@@ -3868,6 +4131,28 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                     if bytes.len() >= dk_off + 2 + 1 {
                         if let Some(ft) = fx_tone_parsed.as_mut() {
                             ft.frz_motion_cc = bytes[dk_off + 1] & 0x7F;
+                        }
+                    }
+                    // Firmware v1.3.71+: 1 byte reverb extras (the Shimmer Plate's interval) after it.
+                    if bytes.len() >= dk_off + 3 + 1 {
+                        if let Some(ft) = fx_tone_parsed.as_mut() {
+                            ft.rev_ext = bytes[dk_off + 2] & 0x0F;
+                        }
+                    }
+                    // Firmware v1.3.73+ (#79): each Dynamic EQ block's own settings,
+                    // <n> n x (<block> <32 B>).
+                    let db_off = dk_off + 3;
+                    if let (Some(set), true) = (dyneq_parsed.as_mut(), bytes.len() >= db_off + 1 + 1) {
+                        let n = (bytes[db_off] & 0x7F) as usize;
+                        for i in 0..n {
+                            let o = db_off + 1 + i * (1 + DYNEQ_WIRE_LEN);
+                            if bytes.len() < o + 1 + DYNEQ_WIRE_LEN + 1 {
+                                break;
+                            }
+                            let b = (bytes[o] & 0x7F) as usize;
+                            if let (true, Some(cfg)) = (b < FX_NUM_BLOCKS, TonexDynEqCfg::from_wire(&bytes[o + 1..o + 1 + DYNEQ_WIRE_LEN])) {
+                                set.set_block(b, cfg);
+                            }
                         }
                     }
                     knobs_parsed = Some(k);
@@ -4070,6 +4355,18 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 } else {
                     None
                 };
+                let dqb_base = dq_base + DYNEQ_BANDS;
+                let dyneq_block_half_db = (bytes.len() >= dqb_base + 10 * DYNEQ_BANDS + 1).then(|| {
+                    let mut per = [[64u8; DYNEQ_BANDS]; FX_NUM_BLOCKS];
+                    for (b, dst) in per.iter_mut().enumerate() {
+                        if let Some(si) = fx_slot_index(b) {
+                            for (k, v) in dst.iter_mut().enumerate() {
+                                *v = bytes[dqb_base + si * DYNEQ_BANDS + k] & 0x7F;
+                            }
+                        }
+                    }
+                    per
+                });
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
                     out_db7: bytes[6] & 0x7F,
@@ -4078,6 +4375,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     block_peaks,
                     out_lim_gr_half_db,
                     dyneq_gain_half_db,
+                    dyneq_block_half_db,
                 });
             }
             0x1C if bytes.len() >= 9 => {
@@ -4142,7 +4440,10 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
             }
             0x4C if bytes.len() >= 7 + DYNEQ_WIRE_LEN => {
                 if let Some(cfg) = TonexDynEqCfg::from_wire(&bytes[6..6 + DYNEQ_WIRE_LEN]) {
-                    return Some(TonexEvent::DynEqState { target: bytes[5] & 0x7F, cfg });
+                    let block = (bytes.len() >= 8 + DYNEQ_WIRE_LEN)
+                        .then_some(bytes[6 + DYNEQ_WIRE_LEN] & 0x7F)
+                        .filter(|&b| (b as usize) < FX_NUM_BLOCKS);
+                    return Some(TonexEvent::DynEqState { target: bytes[5] & 0x7F, block, cfg });
                 }
             }
             0x4D if bytes.len() >= 7 + NAM_CAL_WIRE_LEN => {
@@ -4232,6 +4533,26 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     let mut sha256 = [0u8; 32];
                     sha256.copy_from_slice(&raw[..32]);
                     return Some(TonexEvent::FlashSha256 { status, sha256 });
+                }
+            }
+            0x2E if bytes.len() >= 9 && bytes[5] == 0x10 => {
+                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                let raw = unpack_7bit(&bytes[8..end]);
+                let crcs = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                return Some(TonexEvent::FlashCheckCrcs { part: bytes[6], parts: bytes[7], crcs });
+            }
+            0x2E if bytes.len() >= 10 => {
+                return Some(TonexEvent::FlashPrepared {
+                    status: bytes[5],
+                    mode: bytes[6],
+                    tried: bytes[7],
+                    probe_fail: bytes[8],
+                });
+            }
+            0x2F if bytes.len() >= 8 => {
+                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                if let Some(c) = FlashVChunk::parse(bytes[5], &unpack_7bit(&bytes[6..end])) {
+                    return Some(TonexEvent::FlashVChunk(c));
                 }
             }
             0x6A if bytes.len() >= 18 => {
@@ -5355,7 +5676,7 @@ mod tests {
             panic!("not a stored preset: {:?}", parse_incoming(&msg));
         };
         assert_eq!(slot, 5);
-        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume, sp.color_idx, sp.route_mode), (11, 22, 33, 44, 55, 3, crate::tonex_out::norm(1))); // old L wet / R dry: both outputs Per preset, L amp · R dry
+        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume, sp.color_idx, sp.route_mode), (11, 22, 33, 44, 55, 3, crate::tonex_out::norm(1))); // old L wet / R dry: both outputs Per preset, L wet · R dry
         assert_eq!(sp.fx.blocks[3].p, [3, 13, 23, 33]);
         assert!(sp.fx.blocks[3].enabled && !sp.fx.blocks[2].enabled);
         assert!(sp.fx.split.enabled);
@@ -5416,6 +5737,166 @@ mod tests {
         let Some(TonexEvent::SlotState { state: Some(sp), .. }) = parse_incoming(&old) else { panic!("old dump") };
         assert_eq!(sp.fx.mtap, None);
         assert!(sp.fx.fx_tone.is_some());
+    }
+
+    #[test]
+    fn dump_carries_the_shimmer_interval_after_freeze_motion_and_older_dumps_default_it() {
+        // The dump's whole tail as fw v1.3.71 sends it: fx_tone, 4-Tap, tempo, Dynamic EQ, NAM
+        // calibration, EQ cuts, Ducking, Motion, then the reverb extras; a stored preset's scalars
+        // follow, and must not be taken for it.
+        let with = |tail: &[u8], scalars: Option<[u8; 7]>| {
+            let mut v = state_dump(if scalars.is_some() { 0x63 } else { 0x73 }, 4, None);
+            v.pop();
+            v.extend([0, 127, 0, 127, 0]);
+            v.push(1);
+            for u in &TonexMtapCfg::default().units {
+                v.extend(u.to_wire());
+            }
+            v.extend(vec![0u8; crate::tonex_tempo::TEMPO_DUMP_LEN + DYNEQ_WIRE_LEN + NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN]);
+            v.extend(tail);
+            if let Some(sc) = scalars {
+                v.extend(sc);
+            }
+            v.push(0xF7);
+            v
+        };
+        let tone = |msg: &[u8]| match parse_incoming(msg) {
+            Some(TonexEvent::FxState(st)) => st.fx_tone.unwrap(),
+            Some(TonexEvent::SlotState { state: Some(sp), .. }) => sp.fx.fx_tone.unwrap(),
+            e => panic!("{e:?}"),
+        };
+        let t = tone(&with(&[30, 40, 3], None));
+        assert_eq!((t.dly_duck_cc, t.frz_motion_cc, t.shimmer_interval()), (30, 40, 3));
+        let t = tone(&with(&[30, 40, 2], Some([1, 2, 3, 4, 5, 6, 0])));
+        assert_eq!((t.frz_motion_cc, t.shimmer_interval()), (40, 2));
+        // v1.3.70: no reverb extras; the scalars after Motion stay scalars.
+        let t = tone(&with(&[30, 40], Some([1, 2, 3, 4, 5, 6, 0])));
+        assert_eq!((t.frz_motion_cc, t.rev_ext), (40, 0));
+        let t = tone(&with(&[30, 40], None));
+        assert_eq!(t.rev_ext, 0);
+    }
+
+    #[test]
+    fn dump_carries_each_dynamic_eq_blocks_own_settings() {
+        // fw v1.3.73 (#79): after the reverb extras, <n> n x (<block> <32 B>); the preset's setting
+        // (the 32 bytes after tempo) plays on the blocks without their own.
+        let mut preset = TonexDynEqCfg::default();
+        preset.bands[0].freq_cc = 40;
+        let mut own = TonexDynEqCfg::default();
+        own.bands[0].freq_cc = 90;
+        let with = |per_block: &[(u8, TonexDynEqCfg)], scalars: Option<[u8; 7]>| {
+            let mut v = state_dump(if scalars.is_some() { 0x63 } else { 0x73 }, 4, None);
+            v.pop();
+            v.extend([0, 127, 0, 127, 0]);
+            v.push(1);
+            for u in &TonexMtapCfg::default().units {
+                v.extend(u.to_wire());
+            }
+            v.extend(vec![0u8; crate::tonex_tempo::TEMPO_DUMP_LEN]);
+            v.extend(preset.to_wire());
+            v.extend(vec![0u8; NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN]);
+            v.extend([30, 40, 2]);
+            v.push(per_block.len() as u8);
+            for (b, c) in per_block {
+                v.push(*b);
+                v.extend(c.to_wire());
+            }
+            if let Some(sc) = scalars {
+                v.extend(sc);
+            }
+            v.push(0xF7);
+            v
+        };
+        let set = |msg: &[u8]| match parse_incoming(msg) {
+            Some(TonexEvent::FxState(st)) => st.dyneq.unwrap(),
+            Some(TonexEvent::SlotState { state: Some(sp), .. }) => sp.fx.dyneq.unwrap(),
+            e => panic!("{e:?}"),
+        };
+        let d = set(&with(&[(FX_DELAY as u8, own)], None));
+        assert_eq!((d.preset, d.for_block(FX_DELAY), d.for_block(FX_EQ)), (preset, own, preset));
+        let d = set(&with(&[(FX_EQ as u8, own), (FX_MOD2 as u8, preset)], Some([1, 2, 3, 4, 5, 6, 0])));
+        assert_eq!((d.for_block(FX_EQ), d.blocks[FX_MOD2], d.blocks[FX_DELAY]), (own, Some(preset), None));
+        // No Dynamic EQ block: nothing of their own.
+        assert!(set(&with(&[], None)).blocks.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn dyneq_reply_names_its_block_and_meters_cover_every_block() {
+        let mut c = TonexDynEqCfg::default();
+        c.bands[2].gain_cc = 70;
+        let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x4C, 0x7F];
+        msg.extend(c.to_wire());
+        msg.push(0xF7);
+        assert!(matches!(parse_incoming(&msg), Some(TonexEvent::DynEqState { target: 0x7F, block: None, cfg }) if cfg == c));
+        msg.insert(msg.len() - 1, FX_REVERB as u8);
+        assert!(matches!(parse_incoming(&msg), Some(TonexEvent::DynEqState { block: Some(b), .. }) if b as usize == FX_REVERB));
+
+        // Meters: ... <dyneq x 4> then v1.3.73 <dyneq x 4 x 10, fx_slot_index order>.
+        let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x42, 100, 100];
+        m.extend(vec![64u8; 30 + 3 + FX_NUM_BLOCKS + 1 + DYNEQ_BANDS]);
+        let old_len = m.len();
+        let mut per = vec![64u8; 10 * DYNEQ_BANDS];
+        per[fx_slot_index(FX_DELAY).unwrap() * DYNEQ_BANDS + 1] = 50;
+        m.extend(per);
+        m.push(0xF7);
+        let Some(TonexEvent::Meters { dyneq_block_half_db: Some(b), .. }) = parse_incoming(&m) else { panic!() };
+        assert_eq!((b[FX_DELAY][1], b[FX_DELAY][0], b[FX_NAM1][1]), (50, 64, 64));
+        let mut old = m[..old_len].to_vec();
+        old.push(0xF7);
+        assert!(matches!(parse_incoming(&old), Some(TonexEvent::Meters { dyneq_block_half_db: None, dyneq_gain_half_db: Some(_), .. })));
+    }
+
+    #[test]
+    fn dyneq_set_reads_presets_saved_before_and_older_apps_read_the_preset_setting() {
+        let mut preset = TonexDynEqCfg::default();
+        preset.bands[1].thr_cc = 11;
+        let old_json = serde_json::to_string(&preset).unwrap();
+        let set: TonexDynEqSet = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(set, TonexDynEqSet::from(preset));
+        let mut own = preset;
+        own.bands[0].freq_cc = 99;
+        let mut set = set;
+        set.set_block(FX_DELAY, own);
+        let new_json = serde_json::to_string(&set).unwrap();
+        assert_eq!(serde_json::from_str::<TonexDynEqSet>(&new_json).unwrap(), set);
+        assert_eq!(serde_json::from_str::<TonexDynEqCfg>(&new_json).unwrap(), preset); // an app before v1.5.15
+        assert_eq!(serde_json::to_string(&TonexDynEqSet::from(preset)).unwrap(), old_json); // nothing new when unused
+    }
+
+    #[test]
+    fn dyneq_set_shared_is_the_first_dynamic_eq_block_in_chain_order() {
+        let mut fx = default_fx_blocks();
+        let dq = fx_encode_model(FX_DELAY, FX_DYNEQ, 0);
+        fx[FX_DELAY].model = dq;
+        fx[FX_EQ].model = fx_encode_model(FX_EQ, FX_DYNEQ, 0);
+        let (mut a, mut b) = (TonexDynEqCfg::default(), TonexDynEqCfg::default());
+        a.bands[0].freq_cc = 10;
+        b.bands[0].freq_cc = 20;
+        let mut set = TonexDynEqSet::default();
+        set.set_block(FX_DELAY, a);
+        set.set_block(FX_EQ, b);
+        let mut order = DEFAULT_CHAIN_ORDER;
+        let pos = |o: &[u8; FX_NUM_BLOCKS], blk: usize| o.iter().position(|&x| x as usize == blk).unwrap();
+        let first = if pos(&order, FX_DELAY) < pos(&order, FX_EQ) { a } else { b };
+        assert_eq!(set.shared(&order, &fx), first);
+        let (i, j) = (pos(&order, FX_DELAY), pos(&order, FX_EQ));
+        order.swap(i, j);
+        assert_ne!(set.shared(&order, &fx), first);
+        // Only the Dynamic EQ blocks count for the sound.
+        let mut other = set;
+        other.set_block(FX_GATE, a);
+        assert!(set.same_sound(&other, &fx, &fx));
+        other.set_block(FX_EQ, a);
+        assert!(!set.same_sound(&other, &fx, &fx));
+    }
+
+    #[test]
+    fn shimmer_interval_keeps_the_reserved_bits() {
+        let mut t = TonexFxToneCfg { rev_ext: 0b1100, ..Default::default() };
+        t.set_shimmer_interval(3);
+        assert_eq!((t.shimmer_interval(), t.rev_ext), (3, 0b1111));
+        t.set_shimmer_interval(5);
+        assert_eq!(t.shimmer_interval(), 1);
     }
 
     #[test]
@@ -6299,6 +6780,20 @@ mod tests {
         let (cc, db) = nam_level_cc_for_db(-9.0);
         assert_eq!(cc, 23);
         assert!((db + 8.9).abs() < 0.05, "{db}");
+    }
+
+    #[test]
+    fn pedal_lock_levels_read_as_the_firmware_splits_them() {
+        // fw param_pedal_lock_from_value: < 43 off, < 86 knobs + ALT, else everything.
+        for (v, want) in [(0, PedalLock::Off), (42, PedalLock::Off), (43, PedalLock::Knobs), (85, PedalLock::Knobs), (86, PedalLock::All), (127, PedalLock::All)] {
+            assert_eq!(PedalLock::from_value(v), want, "value {v}");
+        }
+        for l in [PedalLock::Off, PedalLock::Knobs, PedalLock::All] {
+            assert_eq!(PedalLock::from_value(l.value()), l, "what the app sends reads back the same");
+        }
+        assert_eq!(param_name(CC_PEDAL_LOCK).unwrap().0, "Pedal Lock");
+        assert!(!PARAM_IDS.contains(&CC_PEDAL_LOCK), "not in the classic CC chart");
+        assert!(PedalFw(Some(PEDAL_LOCK_FW)).pedal_lock() && !PedalFw(Some((1, 3, 69))).pedal_lock());
     }
 
     #[test]

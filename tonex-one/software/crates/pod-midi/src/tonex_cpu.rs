@@ -41,7 +41,8 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         // 6 = Harmonizer with guitar playing (its pitch tracker; silent it reads 3.5), 7 = Pitch Glide
         FX_PITCH => [3.0, 3.0, 6.0, 6.0, 3.0, 3.0, 5.5, 3.0],
         FX_DELAY => [6.0, 3.0, 3.0, 4.0, 5.5, 3.0, 17.0, 5.0], // 6 = 4-Tap Modulated, 7 = Reverse (measured)
-        FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 3.0, 3.0, 4.0], // 5, 6 = Studio Plate, Cloud (measured)
+        // 5, 6 = Studio Plate, Cloud (measured); 7 = Shimmer Plate (fw v1.3.71: 1.5 x Cloud on the pedal)
+        FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 3.0, 3.0, 4.5],
         FX_ACOUSTIC => [4.0, 4.0, 4.0, 4.0, 7.0, 7.0, 4.0, 4.0], // 4, 5 = 12-string
         FX_FREEZE => [5.0; 8],
         FX_DRIVE2 => [1.0; 8],

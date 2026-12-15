@@ -18,9 +18,10 @@
  *
  *   gain_dB = Gain + Range x Amount x smoothstep((level - (Threshold - Knee / 2)) / Knee)
  *
- * Range < 0 cuts above the threshold, Range > 0 lifts. The settings of the bands live in one
- * dyneq_cfg_t per preset (7-bit clean bytes, so it goes over SysEx as it is). Until the preset
- * brings its own (dyneq_set_cfg), the built-in defaults run: one "low tighten" band on, three off. */
+ * Range < 0 cuts above the threshold, Range > 0 lifts. The settings of the bands are a dyneq_cfg_t
+ * (7-bit clean bytes, so it goes over SysEx as it is). Every block has its own (v1.3.73, #79; before,
+ * one per preset was shared by every Dynamic EQ block): dyneq_store.h keeps them per preset. Until a
+ * block gets its own, the built-in defaults run: one "low tighten" band on, three off. */
 #ifndef TONEX_DYNEQ_H
 #define TONEX_DYNEQ_H
 
@@ -48,11 +49,19 @@ typedef struct {
     dyneq_band_t band[DYNEQ_BANDS];
 } dyneq_cfg_t; /* 34 B */
 
+#include "cold.h"
+
 void  dyneq_cfg_default(dyneq_cfg_t *c);
-/* NULL or a config without DYNEQ_MAGIC = the defaults. Safe to call from the control path: the
- * coefficients are recomputed by the audio path at the next block. */
-void  dyneq_set_cfg(const dyneq_cfg_t *c);
-void  dyneq_get_cfg(dyneq_cfg_t *out);
+/* Boot / factory (dsp_init): the per-block settings in SDRAM, every block at the defaults. 0 = no
+ * SDRAM: dyneq_process passes the audio through. */
+COLD_TEXT int dyneq_init(void);
+/* The settings of the block at assignable slot `slot_idx` (fx_slot_index). NULL or a config without
+ * DYNEQ_MAGIC = the defaults. Safe to call from the control path: the coefficients are recomputed by
+ * the audio path at that block's next run. */
+COLD_TEXT void dyneq_set_block_cfg(int slot_idx, const dyneq_cfg_t *c);
+COLD_TEXT void dyneq_get_block_cfg(int slot_idx, dyneq_cfg_t *out);
+/* The same settings for every block. */
+COLD_TEXT void dyneq_set_cfg(const dyneq_cfg_t *c);
 void  dyneq_reset_slot(int slot_idx);
 void  dyneq_process(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 /* Gain of band `band` (dB) at the start of the last block of slot `slot_idx`, for meters / tests. */

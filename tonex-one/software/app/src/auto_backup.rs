@@ -165,7 +165,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("midi")).unwrap();
         std::fs::write(dir.join("midi").join("apc_mini.json"), r#"{"entries":[1]}"#).unwrap();
         let fake_nam = dir.join("test_amp.nam");
-        std::fs::write(&fake_nam, b"NAM_CAPTURE_BYTES_12345").unwrap();
+        std::fs::write(&fake_nam, br#"{"architecture": "WaveNet", "weights": [12345]}"#).unwrap();
 
         let snap = create_snapshot(
             &dir,

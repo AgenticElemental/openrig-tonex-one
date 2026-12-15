@@ -60,6 +60,7 @@ pub fn to_device_tempo(d: TempoSubdiv) -> TempoDiv {
         TempoSubdiv::Eighth => TempoDiv::Eighth,
         TempoSubdiv::Triplet8th => TempoDiv::TripletEighth,
         TempoSubdiv::Half => TempoDiv::Half,
+        TempoSubdiv::Sixteenth => TempoDiv::Sixteenth,
     }
 }
 
@@ -71,6 +72,7 @@ pub fn from_device_tempo(d: TempoDiv) -> TempoSubdiv {
         TempoDiv::Eighth => TempoSubdiv::Eighth,
         TempoDiv::TripletEighth => TempoSubdiv::Triplet8th,
         TempoDiv::Half => TempoSubdiv::Half,
+        TempoDiv::Sixteenth => TempoSubdiv::Sixteenth,
     }
 }
 
@@ -389,6 +391,7 @@ pub fn tonex_tone_to_fx(t: &TonexFxToneCfg) -> ToneCfg {
         flags: t.flags,
         dly_duck_cc: t.dly_duck_cc,
         frz_motion_cc: t.frz_motion_cc,
+        rev_ext: t.rev_ext,
     }
 }
 
@@ -401,6 +404,7 @@ pub fn fx_tone_to_tonex(t: &ToneCfg) -> TonexFxToneCfg {
         flags: t.flags,
         dly_duck_cc: t.dly_duck_cc,
         frz_motion_cc: t.frz_motion_cc,
+        rev_ext: t.rev_ext,
     }
 }
 
@@ -430,6 +434,7 @@ fn tonex_tempo_to_sync(d: TempoSubdiv) -> Option<String> {
         TempoSubdiv::Eighth => Some("1/8".into()),
         TempoSubdiv::Triplet8th => Some("1/8t".into()),
         TempoSubdiv::Half => Some("1/2".into()),
+        TempoSubdiv::Sixteenth => Some("1/16".into()),
     }
 }
 
@@ -440,6 +445,7 @@ pub fn sync_str_to_tonex_tempo(s: Option<&str>) -> TempoSubdiv {
         Some("1/8") => TempoSubdiv::Eighth,
         Some("1/8t") => TempoSubdiv::Triplet8th,
         Some("1/2") => TempoSubdiv::Half,
+        Some("1/16") => TempoSubdiv::Sixteenth,
         _ => TempoSubdiv::Free,
     }
 }

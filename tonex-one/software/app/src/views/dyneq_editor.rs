@@ -1,15 +1,21 @@
 //! 4-Band Dynamic EQ editor panel (Firmware v1.3.61+, #33; DSP contributed by @ikaridubwarrior-prog).
 //!
-//! Shows starter presets, 4 band selector cards with live per-band gain-reduction meter bars,
-//! and per-band Frequency / Q / Static Gain / Dynamic Range / Threshold / Knee / Attack / Release
-//! controls. Phone and desktop friendly.
+//! Shows starter presets, the frequency response graph (core `dyneq_graph`, #33), 4 band selector
+//! cards with live per-band gain-reduction meter bars, and per-band Frequency / Q / Static Gain /
+//! Dynamic Range / Threshold / Knee / Attack / Release controls. Each Dynamic EQ block edits its own
+//! settings (firmware v1.3.73+, #79). Phone and desktop friendly.
 
 use crate::intent::Intent;
 use crate::theme;
 use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, vec2, Color32, RichText, Sense, Stroke};
+use openrig_core::views::dyneq_graph::{self, DynEqBandView, DynEqGraphEdit, GainLimits};
+use openrig_core::views::eq_panel::{db_to_gain_cc, hz_to_freq_cc};
 use openrig_core::widgets::apply_wheel_u8;
-use pod_midi::tonex::{TonexDynEqCfg, DYNEQ_BANDS, DYNEQ_STARTER_PRESETS};
+use pod_midi::tonex::{fx_is_dyneq, TonexDynEqCfg, DYNEQ_BANDS, DYNEQ_STARTER_PRESETS, FX_NUM_BLOCKS};
+
+/// The live curve's colour: the Dynamic EQ card's.
+const LIVE_COLOR: Color32 = Color32::from_rgb(95, 210, 175);
 
 const LABEL_W: f32 = 104.0;
 const VALUE_W: f32 = 72.0;
@@ -77,7 +83,8 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
         return;
     }
 
-    let mut cfg = tonex.dyneq;
+    let mut cfg = tonex.dyneq.for_block(blk);
+    let live_db = tonex.dyneq_band_db[blk.min(tonex.dyneq_band_db.len() - 1)];
     let before = cfg;
     let sel_id = egui::Id::new(("dyneq_sel", blk));
     let mut sel: usize = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or(0).min(DYNEQ_BANDS - 1);
@@ -105,6 +112,51 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
         }
     });
 
+    // Older firmware plays one setting on every Dynamic EQ block: say so where it matters.
+    let dyneq_blocks = (0..FX_NUM_BLOCKS).filter(|&b| fx_is_dyneq(&tonex.fx, b)).count();
+    if dyneq_blocks > 1 && !tonex.dyneq_per_block() {
+        ui.label(
+            RichText::new(
+                "This firmware plays one Dynamic EQ setting on every Dynamic EQ block. Update to \
+                 v1.3.73 to give each block its own.",
+            )
+            .size(11.0)
+            .color(theme::WARN),
+        );
+    }
+
+    // Frequency response (#33): static curve, live curve, range shading, draggable band points.
+    ui.add_space(6.0);
+    let live = tonex.is_connected() && tonex.fx.get(blk).is_some_and(|b| b.enabled);
+    let views: Vec<DynEqBandView> = (0..DYNEQ_BANDS)
+        .map(|i| {
+            let b = cfg.bands[i];
+            DynEqBandView {
+                on: b.enabled(),
+                freq_hz: b.freq_hz(),
+                q: b.q_val(),
+                static_db: b.gain_db(),
+                range_db: b.range_db(),
+                live_db: live.then_some(live_db[i]),
+                color: BAND_COLORS[i],
+            }
+        })
+        .collect();
+    let amount = tonex.fx.get(blk).map_or(1.0, |b| f32::from(b.p[0] & 0x7F) / 127.0);
+    let graph_id = egui::Id::new(("dyneq_graph", blk));
+    match dyneq_graph::show_dyneq_graph(ui, graph_id, LIVE_COLOR, &views, amount, GainLimits::default(), &mut sel, 176.0) {
+        Some(DynEqGraphEdit::Move { band, freq_hz, static_db }) => {
+            cfg.bands[band].freq_cc = hz_to_freq_cc(freq_hz);
+            cfg.bands[band].gain_cc = db_to_gain_cc(static_db);
+        }
+        Some(DynEqGraphEdit::Q { band, steps }) => {
+            let q = &mut cfg.bands[band].q_cc;
+            *q = (i32::from(*q) + steps * 2).clamp(0, 127) as u8;
+        }
+        Some(DynEqGraphEdit::ResetGain { band }) => cfg.bands[band].gain_cc = 64,
+        None => {}
+    }
+
     ui.add_space(6.0);
     // 4-band selector tabs with live GR meter bar
     ui.horizontal_wrapped(|ui| {
@@ -113,7 +165,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
             let on = band.enabled();
             let is_sel = sel == i;
             let accent = BAND_COLORS[i];
-            let gr_db = tonex.dyneq_band_db[i];
+            let gr_db = live_db[i];
 
             let fill = if is_sel {
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34)
@@ -196,7 +248,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
     ui.add_space(6.0);
     // Selected band detail controls
     let b = &mut cfg.bands[sel];
-    let live_db = tonex.dyneq_band_db[sel];
+    let live_db = live_db[sel];
     ui.horizontal_wrapped(|ui| {
         let mut on = b.enabled();
         if ui
@@ -232,6 +284,6 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
     u8_slider_row(ui, "Release", &mut b.rel_cc, 127, fmt_ms(snap.rel_ms()));
 
     if cfg != before {
-        out.push(Intent::Tonex(TonexIntent::SetDynEq(cfg)));
+        out.push(Intent::Tonex(TonexIntent::SetDynEq { block: blk, cfg }));
     }
 }

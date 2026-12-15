@@ -1,16 +1,16 @@
-//! This app's section of the MIDI menu (core's `mapping_pills_with_section`): which controller's
-//! map the menu shows when several are connected, and core's Bluetooth controllers panel.
+//! This app's section of the Controllers panel's MIDI list (core's `controllers`): which
+//! controller's map the panel shows when several are connected, and the MIDI devices on this
+//! computer (each can be ignored). Bluetooth has its own section in the panel.
 //!
-//! It only reads the surface (`ControllersMenu`) and returns intents; the Bluetooth panel's own
-//! buttons queue commands on core's Bluetooth worker. Rows wrap and stay within a phone's width.
+//! It only reads the surface (`ControllersMenu`) and returns intents. Rows wrap and stay within a
+//! phone's width.
 
 use crate::intent::Intent;
 use crate::midi_surface::ControllersMenu;
 use crate::theme;
 use eframe::egui::{self, RichText};
 
-/// Draws the section. Returns `true` when it opens the standalone Bluetooth modal so the small
-/// MIDI popup closes cleanly.
+/// Draws the section. Returns `true` to close the panel (nothing here does now).
 pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>) -> bool {
     let max_w = ui.available_width().min(openrig_core::bluetooth_panel::PANEL_WIDTH);
     if !menu.entries.is_empty() {
@@ -103,12 +103,5 @@ pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>)
         ui.add_space(4.0);
     }
 
-    let label = openrig_core::bluetooth_panel::header_text(menu.bluetooth.map(|b| b.state()));
-    let bt_btn = egui::Button::new(RichText::new(format!("{label}…")).size(12.0))
-        .min_size(egui::vec2(max_w, 0.0));
-    if ui.add(bt_btn).on_hover_text("Open the Bluetooth LE MIDI controllers window").clicked() {
-        out.push(Intent::OpenBluetooth);
-        return true;
-    }
     false
 }

@@ -1,11 +1,12 @@
 /* Dynamic EQ (FXCAT_EXT / FXEXT_DYNEQ, v1.3.61; contributed by @ikaridubwarrior-prog, MIT):
- * see dyneq.h. One state per assignable slot; the gain of every band is decided once per 48-sample
+ * see dyneq.h. One config and one state per assignable slot; the gain of every band is decided once per 48-sample
  * block (1 ms) and glides linearly across the next block, the detector and the biquads run per
  * sample. No libm: the helpers are in dsp_math.h. Hot audio code runs from EXT_ITCM (zero-wait ITCM
  * loaded from the cold blob, 0 bytes of OCRAM). */
 #include "dyneq.h"
 #include "cold.h"
 #include "dsp_math.h"
+#include "sdram.h"
 
 #define DQ_GAIN_MIN_DB (-36.0f) /* a band never cuts more than this ... */
 #define DQ_GAIN_MAX_DB  (18.0f) /* ... nor lifts more than this, whatever the settings add up to */
@@ -29,12 +30,14 @@ typedef struct {
     float           lvl;        /* output trim at the end of the last block */
 } dq_slot_t;
 
-/* No initializers here: .dtcm is NOLOAD and zeroed at boot (see fx.c). */
-static dyneq_cfg_t g_dq_cfg  __attribute__((section(".dtcm")));
-static dq_coef_t   g_dq_co[DYNEQ_BANDS] __attribute__((section(".dtcm")));
-static dq_slot_t   g_dq_st[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
-static uint8_t     g_dq_have  __attribute__((section(".dtcm"))); /* 1 once a config is in place */
-static uint8_t     g_dq_dirty __attribute__((section(".dtcm"))); /* coefficients need recomputing */
+/* Every block keeps its own settings (v1.3.73, #79): one config and its coefficients per assignable
+ * slot, in SDRAM (DTCM has no room for them; the audio path reads each band's few coefficients once
+ * per 48-sample block). The per-sample state stays in DTCM. No initializers: .dtcm is NOLOAD and
+ * zeroed at boot (see fx.c). */
+static dyneq_cfg_t *g_dq_cfg   __attribute__((section(".dtcm"))); /* [FX_ASSIGNABLE_SLOTS], SDRAM */
+static dq_coef_t   *g_dq_co    __attribute__((section(".dtcm"))); /* [FX_ASSIGNABLE_SLOTS][DYNEQ_BANDS], SDRAM */
+static dq_slot_t    g_dq_st[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
+static volatile uint16_t g_dq_dirty __attribute__((section(".dtcm"))); /* slots whose coefficients need recomputing */
 
 /* Same polynomial as fast_sin_cos_pos in fx.c, for w in [0, pi]. */
 EXT_ITCM static void dq_sin_cos(float w, float *out_s, float *out_c) {
@@ -70,29 +73,50 @@ void dyneq_cfg_default(dyneq_cfg_t *c) {
     for (unsigned i = 0; i < DYNEQ_BANDS; i++) c->band[i] = k_def[i];
 }
 
-void dyneq_set_cfg(const dyneq_cfg_t *c) {
-    if (!c || c->magic != DYNEQ_MAGIC) {
-        dyneq_cfg_default(&g_dq_cfg);
-    } else {
-        g_dq_cfg.magic = DYNEQ_MAGIC;
-        g_dq_cfg.reserved = 0u;
-        for (unsigned i = 0; i < DYNEQ_BANDS; i++) {
-            const dyneq_band_t *s = &c->band[i];
-            dyneq_band_t *d = &g_dq_cfg.band[i];
-            d->freq_cc = s->freq_cc & 0x7Fu;  d->q_cc   = s->q_cc & 0x7Fu;
-            d->gain_cc = s->gain_cc & 0x7Fu;  d->range_cc = s->range_cc & 0x7Fu;
-            d->thr_cc  = s->thr_cc & 0x7Fu;   d->att_cc = s->att_cc & 0x7Fu;
-            d->rel_cc  = s->rel_cc & 0x7Fu;   d->flags  = s->flags & 0x7Fu;
-        }
+COLD_TEXT int dyneq_init(void) {
+    if (!g_dq_cfg) {
+        dyneq_cfg_t *c = (dyneq_cfg_t *)sdram_alloc(FX_ASSIGNABLE_SLOTS * sizeof(dyneq_cfg_t));
+        dq_coef_t *co = c ? (dq_coef_t *)sdram_alloc(FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS * sizeof(dq_coef_t)) : 0;
+        if (!co) return 0; /* no SDRAM: no Dynamic EQ (it runs from SDRAM-loaded ITCM code anyway) */
+        g_dq_co = co;
+        g_dq_cfg = c;
     }
-    g_dq_have = 1u;
-    g_dq_dirty = 1u;
+    dyneq_set_cfg((const dyneq_cfg_t *)0);
+    return 1;
 }
 
-void dyneq_get_cfg(dyneq_cfg_t *out) {
+/* `c` cleaned into `d` (7-bit bytes); NULL or no DYNEQ_MAGIC = the defaults. */
+COLD_TEXT static void dq_clean(dyneq_cfg_t *d, const dyneq_cfg_t *c) {
+    if (!c || c->magic != DYNEQ_MAGIC) {
+        dyneq_cfg_default(d);
+        return;
+    }
+    d->magic = DYNEQ_MAGIC;
+    d->reserved = 0u;
+    for (unsigned i = 0; i < DYNEQ_BANDS; i++) {
+        const dyneq_band_t *s = &c->band[i];
+        dyneq_band_t *o = &d->band[i];
+        o->freq_cc = s->freq_cc & 0x7Fu;  o->q_cc     = s->q_cc & 0x7Fu;
+        o->gain_cc = s->gain_cc & 0x7Fu;  o->range_cc = s->range_cc & 0x7Fu;
+        o->thr_cc  = s->thr_cc & 0x7Fu;   o->att_cc   = s->att_cc & 0x7Fu;
+        o->rel_cc  = s->rel_cc & 0x7Fu;   o->flags    = s->flags & 0x7Fu;
+    }
+}
+
+COLD_TEXT void dyneq_set_block_cfg(int slot_idx, const dyneq_cfg_t *c) {
+    if (!g_dq_cfg || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
+    dq_clean(&g_dq_cfg[slot_idx], c);
+    g_dq_dirty = (uint16_t)(g_dq_dirty | (1u << slot_idx));
+}
+
+COLD_TEXT void dyneq_set_cfg(const dyneq_cfg_t *c) {
+    for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) dyneq_set_block_cfg(i, c);
+}
+
+COLD_TEXT void dyneq_get_block_cfg(int slot_idx, dyneq_cfg_t *out) {
     if (!out) return;
-    if (!g_dq_have) dyneq_cfg_default(out);
-    else *out = g_dq_cfg;
+    if (!g_dq_cfg || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) dyneq_cfg_default(out);
+    else *out = g_dq_cfg[slot_idx];
 }
 
 void dyneq_reset_slot(int slot_idx) {
@@ -109,11 +133,12 @@ float dyneq_band_gain_db(int slot_idx, int band) {
     return g_dq_st[slot_idx].band[band].gdb;
 }
 
-/* Runs only when the settings change (not per block): the sine/cosine and the exponentials. */
-EXT_ITCM static void dq_update_coeffs(void) {
+/* Runs only when a block's settings change (not per block): the sine/cosine and the exponentials. */
+EXT_ITCM static void dq_update_coeffs(int slot_idx) {
+    g_dq_dirty = (uint16_t)(g_dq_dirty & ~(1u << slot_idx)); /* first: a change while this runs comes back */
     for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
-        const dyneq_band_t *s = &g_dq_cfg.band[k];
-        dq_coef_t *c = &g_dq_co[k];
+        const dyneq_band_t *s = &g_dq_cfg[slot_idx].band[k];
+        dq_coef_t *c = &g_dq_co[slot_idx * DYNEQ_BANDS + k];
         c->static_db = dq_cc_db12(s->gain_cc);
         c->range_db  = dq_cc_db24(s->range_cc);
         c->active = ((s->flags & DYNEQ_BAND_ON) != 0u && (c->static_db != 0.0f || c->range_db != 0.0f)) ? 1u : 0u;
@@ -136,13 +161,11 @@ EXT_ITCM static void dq_update_coeffs(void) {
         c->a1 = -2.0f * cos_w * inv_a0;
         c->a2 = (1.0f - alpha) * inv_a0;
     }
-    g_dq_dirty = 0u;
 }
 
 EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
-    if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
-    if (!g_dq_have) dyneq_set_cfg((const dyneq_cfg_t *)0);
-    if (g_dq_dirty) dq_update_coeffs();
+    if (!g_dq_co || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
+    if (g_dq_dirty & (1u << slot_idx)) dq_update_coeffs(slot_idx);
 
     dq_slot_t *st = &g_dq_st[slot_idx];
     const float amount = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
@@ -155,7 +178,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_blo
     for (int i = 0; i < 48; i++) { dl[i] = 0.0f; dr[i] = 0.0f; }
 
     for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
-        const dq_coef_t *c = &g_dq_co[k];
+        const dq_coef_t *c = &g_dq_co[slot_idx * DYNEQ_BANDS + k];
         if (!c->active) {
             st->band[k].gdb = 0.0f;
             continue;

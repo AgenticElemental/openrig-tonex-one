@@ -2,6 +2,76 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.5.15] - 2026-12-15 (Bundled Firmware v1.3.73)
+
+### New
+- **Dynamic EQ graph.** The Dynamic EQ editor shows what the bands do: a grey curve for the sound below the thresholds, a live curve for what plays right now, and a shaded area for how far each band can move. Drag a band's point left and right for its frequency and up and down for its gain, scroll on it for its width (Q), double-click for 0 dB. (#33, requested by @ikaridubwarrior-prog)
+
+### Fixed
+- **Two Dynamic EQ blocks in one preset no longer share their settings.** Each block now has its own four bands, its own live meters and its own graph. A block keeps its settings when you move it in the chain, or switch it to another effect and back. Presets saved before start with every block on the preset's settings. Needs firmware v1.3.73; with older firmware the blocks still share one setting, and the editor says so. (#79, reported by @danielrigler)
+
+### Firmware v1.3.73
+- Dynamic EQ settings per block (#79): one config and its coefficients per assignable slot (SDRAM), each preset's in SDRAM and two flash sectors at 0x102000 (`dyneq_store.c`; a save keeps flash's records for presets with unsaved edits). The preset's own setting (`DYNEQ_SLOTS`) stays: blocks without their own play it, a save sets it to the first Dynamic EQ block's in chain order (what older firmware plays). SysEx 0x57 / 0x58 / 0x4C take an optional block (without one: every block, as before), the preset dump (0x73 / 0x63) lists each Dynamic EQ block's own settings before the scalars, and the meters (0x42) add every block's band gains.
+
+## [v1.5.14] - 2026-12-15 (Bundled Firmware v1.3.72)
+
+### New
+- **TONE3000 browser in the app.** Search, Favorites and Download history from your TONE3000 account, and the files on this computer, in one window (Amp Model menu: "TONE3000 (A2)…"). Click a tone or file to load it, Up / Down loads the next one, Left / Right moves between the lists. The one playing has a green border and a "Loaded" chip, and a spinner shows while it loads or downloads. Files that aren't A2-Lite captures are greyed out. (#67)
+- **Stars and Remove for downloaded files.** Star a capture or IR in "On this computer": starred captures are listed in the Amp Model menu under Neural Capture, starred IRs under "★ Starred" in the Cab menu. Remove sends a file to the Recycle Bin (Trash on macOS / Linux).
+- **Shimmer Plate reverb** (reverb type 7) with a per-preset interval: what each pass round the tank adds. Needs firmware v1.3.71 or newer; older firmware plays it as Hall. (#63)
+
+### Improved
+- **Loading a NAM capture is one undo step.** Undo loads the previous capture back, redo the new one, and your edits around it keep their order. Before, a capture load cleared the preset's undo history.
+- **A/B Compare keeps each side's NAM captures.** A capture loaded while listening to B is B's; flipping back to A plays A's again.
+
+### Fixed
+- **Unsaved changes stay unsaved, also after you close the app.** Loading a NAM capture into the preset that's playing saved it straight away, and closing the app with unsaved edits forgot them, so on the next start the app took what the pedal was still playing for the saved preset. Now a capture or IR load (and Clear NAM 2) is an edit like a knob: **Save** keeps it, **Reset** loads the saved one back. Unsaved edits are kept on this computer, so after a restart the preset still shows as unsaved and the pedal gets them again (also after it was powered off). On the pedal itself, saving any preset no longer saves another preset's unsaved capture, IR, 4-Tap, tempo sync, Dynamic EQ, NAM calibration, cut or reverb settings. Needs firmware v1.3.72.
+- **Duplicate and Export take the preset as it plays,** its loaded captures and IRs included (before, only the knobs and blocks). Copying a Cab block copies the IR it plays.
+- **Menus:** Back closes an open menu, and a tap outside a menu only closes it, without also clicking what's under it. (#41)
+- **Toolbar buttons sit on one line** (A/B and the first buttons of a row were a few pixels higher).
+
+### Firmware v1.3.72
+- A capture or IR loaded into (or an IR cleared from) the active preset marks it unsaved (`g_draft_mask`), like `SLOT_DRAFT`. A flash save keeps the saved bytes of every unsaved preset from flash: all its records (also 4-Tap, tempo, Dynamic EQ, NAM calibration, extra cuts and reverb extras, which were written as they were in RAM) and the capture and IR pool entries its saved record plays (`pool_keep.h`, `dsp_saved_slot_ranges`). The pool checksum is taken over the bytes written.
+
+### Firmware v1.3.71
+- Shimmer Plate: reverb type 7, its interval per preset (`REV_EXT_SLOTS`, `FX_SET_TONE` last byte).
+
+## [v1.5.13] - 2026-12-15 (Bundled Firmware v1.3.70)
+
+### Security
+- **Imported presets, setlists and backups can't touch files outside OpenRig's import folder.** A specially made `.txpreset`, `.txsetlist` or `.txbackup` could create a file elsewhere in your user folder (on macOS or Linux, for example a shell startup file that runs commands), or crash the app on import. Every file a bundle carries now goes into its own folder named after its content, under a plain file name. Reported privately by Richard_G on The Gear Forum, thanks!
+- **A bundle can't point a preset at another file on your computer.** On import, any capture or IR path that isn't one of the bundle's own files is dropped. Before, a crafted bundle could keep a path to any local file, and exporting that preset later copied the file into the export. On Windows, a path to a network share could make the app contact that server and reveal a fingerprint of your Windows login (the NTLM hash).
+- **Exports only carry captures and IRs.** A file is embedded only if its content is a NAM capture (`.nam`, `.namb`) or a WAV IR, and a path that can't be embedded is left out instead of putting your folder names in a file you share.
+
+## [v1.5.12] - 2026-12-15 (Bundled Firmware v1.3.70)
+
+### New
+- **Pedal Lock.** For a pedal you play only over MIDI: a new **Pedal Lock** row in the Hardware drawer locks the pedal's own controls. **Knobs & ALT** stops the knobs and the ALT button from changing anything; **Everything** locks the footswitch too. A locked control blinks the LEDs red. To unlock on the pedal itself, hold ALT for 3 seconds (green blink). The pedal remembers the setting; controllers can set it with CC 44 or a MIDI mapping. Needs firmware v1.3.70. (Reddit, chadt927)
+- **1/16 tempo sync.** Delay times and modulation rates can follow the tempo in sixteenth notes, after 1/8t in the menu. Needs firmware v1.3.69 or newer. (#36)
+- **One Controllers panel.** MIDI controllers, Bluetooth controllers and keyboard keys now live in one panel, opened from one **Controllers** button that shows what's connected ("Controllers · APC MINI (5) · BT 1 · Keys 3"). On a phone it's one Controllers row in the ⋯ menu. Before, the MIDI list could open behind the ⋯ menu, and "BT" didn't look like a button. (Gear Forum)
+
+### Improved
+- **The stock firmware backup (Firmware page, Step 2) is verified and about 4 times faster.** Some pedals have a few flash cells that read differently from one read to the next, which made the backup fail its check now and then (#31). The pedal now checks every 4 KB piece three times. If a piece still reads differently, it reads it 17 more times and keeps the value most reads agree on, then tells you how many bits were uncertain and asks whether to keep the backup. Measured on a pedal: about 1 min 20 s, down from about 5 minutes. It only reads, never writes. Needs firmware v1.3.70; older firmware backs up the old way. (#31)
+- **Output modes say wet and dry.** "Stereo wet", "L wet · R dry", "Stereo dry" and "None" (were "Stereo amp" and "L amp · R dry"). "Apply USB routing:" and "Apply headphones routing:" (Global / Per preset) sit on their own line. (Gear Forum)
+- **NAM calibration on two labelled lines.** "Input level: Input Cal" and "Output level: Raw / Norm / Cal". Input Cal turns on by itself when you load a capture that has an input level, and off when it has none; existing presets are unchanged. (Gear Forum)
+- **Stage view groups Bass / Mid / Treble in an "EQ" frame** in the EQ block's colour, since those knobs turn the EQ block, not the capture. NAM's "EQ block ->" link now opens the EQ card. (Gear Forum)
+- **Active Only hides a block that was already off when you picked it.** A block you turn off while editing it still stays on screen. (#60)
+
+### Fixed
+- **Picking a stock preset no longer shows it Unsaved.** In v1.5.11, choosing a stock preset other than the first (in the app or with the footswitch) could mark it Unsaved, depending on the order the pedal answered in. (#50, Gear Forum)
+- **MIDI no longer freezes after the pedal reboots into a RAM firmware.** On Windows the app could stay "disconnected" until restarted. If Windows' MIDI driver still stops answering, the status line says so and asks you to restart OpenRig.
+
+### Under the hood
+- The Windows program file is now `openrig-tonex-one.exe` inside the build (#71). Windows MIDI input has 64 receive buffers (was 16), so long bursts of pedal replies are no longer cut short.
+
+### Firmware v1.3.70
+- Verified read-only backup: `0x2E` runs a check pass (one CRC-32 per 4 KB sector, sent as a windowed table) and `0x2F` serves each sector from two more reads that must match it; on a mismatch a 512-byte chunk is read 17 times and every bit takes the majority. Uniform chunks go as one byte. Runs from SDRAM.
+- USB MIDI: the transmit-complete is taken before incoming commands are handled, so queued replies no longer wait 200 ms each or get dropped. Pipelined requests all get their replies.
+- Pedal Lock: param / CC 44 (0-42 off, 43-85 knobs and ALT, 86-127 everything), stored in the pedal's settings; older firmware reads it as unlocked. PARAMS now carries 31 values (14-44).
+
+### Firmware v1.3.69
+- Tempo sync division 1/16 (`TEMPO_SIXTEENTH` = 6); older firmware reads it as Free.
+
 ## [v1.5.11] - 2026-12-14 (Bundled Firmware v1.3.68)
 
 ### Fixed

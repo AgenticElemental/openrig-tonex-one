@@ -30,8 +30,8 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Pitch => assignable(8, |_| 1),
         // fx_process_delay_trails: 7 = Reverse (v1.3.53; before it ran the plain path).
         Family::Delay => assignable(8, |s| s),
-        // fx_process_reverb_trails: 1..6 explicit, else hall.
-        Family::Reverb => assignable(7, |_| 0),
+        // fx_process_reverb_trails: 0..7 explicit (7 Shimmer Plate since v1.3.71).
+        Family::Reverb => assignable(8, |s| s),
         // acoustic_process: voice >= 6 -> 0.
         Family::Acoustic => assignable(6, |_| 0),
         // freeze_process: `sub & 1`.
@@ -103,7 +103,7 @@ const IDS: &[&str] = &[
     "pitch.glide",
     "delay.tape", "delay.pingpong", "delay.digital", "delay.bbd", "delay.mod", "delay.slapback", "delay.four_tap",
     "delay.reverse",
-    "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer", "reverb.studio_plate", "reverb.cloud",
+    "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer", "reverb.studio_plate", "reverb.cloud", "reverb.shimmer_plate",
     "acoustic.dreadnought", "acoustic.jumbo", "acoustic.parlor", "acoustic.nylon", "acoustic.dread12", "acoustic.jumbo12",
     "freeze.latch", "freeze.momentary",
     "amp.twin", "amp.bassman", "amp.jc120", "amp.dumble", "amp.ac30", "amp.plexi", "amp.jcm800", "amp.rockerverb",
@@ -145,9 +145,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 3), (Feedback, 8), (Eq, 8), (Ext, 1), (Filter, 5), (Mod, 5), (Mod2, 6), (Pitch, 8), (Delay, 8), (Reverb, 7), (Acoustic, 6), (Freeze, 2), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 3), (Feedback, 8), (Eq, 8), (Ext, 1), (Filter, 5), (Mod, 5), (Mod2, 6), (Pitch, 8), (Delay, 8), (Reverb, 8), (Acoustic, 6), (Freeze, 2), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 119);
+    assert_eq!(models().count(), 120);
 }
 
 /// Every knob of every model and every setting outside the knobs.

@@ -40,8 +40,8 @@ pub const PITCH_MODELS: [&str; 8] = [
 ];
 pub const DELAY_MODELS: [&str; 8] =
     ["Tape Stereo", "Ping-Pong", "Crisp Digital", "Analog BBD", "Modulated Delay", "Slapback", "4-Tap Modulated", "Reverse"];
-pub const REVERB_MODELS: [&str; 7] =
-    ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud"];
+pub const REVERB_MODELS: [&str; 8] =
+    ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
 pub const EXT_MODELS: [&str; 1] = ["Dynamic EQ"];
 pub const FREEZE_MODELS: [&str; 2] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)"];
@@ -249,6 +249,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_REVERB, 4, "reverb.shimmer"),
     (FXCAT_REVERB, 5, "reverb.studio_plate"),
     (FXCAT_REVERB, 6, "reverb.cloud"),
+    (FXCAT_REVERB, 7, "reverb.shimmer_plate"),
     (FXCAT_ACOUSTIC, 0, "acoustic.dreadnought"),
     (FXCAT_ACOUSTIC, 1, "acoustic.jumbo"),
     (FXCAT_ACOUSTIC, 2, "acoustic.parlor"),

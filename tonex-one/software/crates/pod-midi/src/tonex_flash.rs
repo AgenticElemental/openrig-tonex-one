@@ -7,6 +7,7 @@
 use crate::tonex::{
     crc32_ieee, sha256_bytes, sha256_hex, PedalErrorCode, TonexEvent, TonexFlashInfo, TonexMidi,
 };
+use crate::tonex_backup::{self, WeakBit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -55,6 +56,9 @@ pub struct BackupOutcome {
     pub chip_summary: String,
     pub size_bytes: u32,
     pub elapsed_s: f32,
+    /// Bits the pedal's reads disagreed on (FW v1.3.70+). When there are any, the backup is saved
+    /// waiting for the user's OK ([`keep_backup`] / [`discard_backup`]) and isn't used until then.
+    pub weak: Vec<WeakBit>,
 }
 
 /// Outcome of a verified flash install or stock restore.
@@ -77,12 +81,12 @@ pub struct ValidatedStockBackup {
 }
 
 /// The error a flash backup, install or restore stops with when the pedal refused one of its
-/// commands (`0x40..=0x4B`), or `None` for any other event.
+/// commands (`0x40..=0x4B`, the verified backup's `0x2E`/`0x2F`), or `None` for any other event.
 pub fn flash_refusal(ev: &TonexEvent) -> Option<String> {
     let TonexEvent::PedalError { cmd, code } = *ev else {
         return None;
     };
-    if !(0x40..=0x4B).contains(&cmd) {
+    if !(0x40..=0x4B).contains(&cmd) && !matches!(cmd, 0x2E | 0x2F) {
         return None;
     }
     Some(match code {
@@ -252,11 +256,22 @@ pub fn format_sha_mismatch_error(
     }
 }
 
+/// The `# Verified:` line of a backup read the SHA-256 way (before FW v1.3.70).
+pub const VERIFIED_SHA: &str = "# Verified: MCU double-pass SHA-256 == PC SHA-256";
+/// The `# Verified:` line of a backup read the verified way (FW v1.3.70+, #31).
+pub const VERIFIED_SECTORS: &str =
+    "# Verified: every 4 KB sector read 3 times by the pedal (check pass + double read) == PC CRC-32 per sector";
+/// In the `.sha256` of a backup with weak bits until the user keeps it; such a backup is refused.
+const AWAITING_OK: &str = "# Awaiting your OK:";
+const WEAK_LIST_MAX: usize = 64;
+
 fn save_verified_backup(
     dir: &Path,
     info: TonexFlashInfo,
     data: &[u8],
     sha_hex: &str,
+    verified_line: &str,
+    weak: &[WeakBit],
 ) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let mb = info.flash_size / (1024 * 1024);
@@ -273,18 +288,34 @@ fn save_verified_backup(
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, &bin_path)?;
 
-    let sha_text = format!(
+    let mut sha_text = format!(
         "{sha_hex}  {stem}.bin\n\
          # Device: ToneX One (MIMXRT1061)\n\
          # Flash: {}\n\
          # Size: {} bytes\n\
          # ROM API: 0x{:08X}\n\
-         # Verified: MCU double-pass SHA-256 == PC SHA-256\n",
+         {verified_line}\n",
         info.summary(),
         info.flash_size,
         info.rom_version,
     );
-    std::fs::write(&sha_path, sha_text)?;
+    if !weak.is_empty() {
+        sha_text.push_str(&format!(
+            "# Weak bits: {}, each saved as most of {} reads gave it:\n",
+            weak.len(),
+            tonex_backup::VOTES
+        ));
+        for w in weak.iter().take(WEAK_LIST_MAX) {
+            sha_text.push_str(&format!("#   {}\n", w.describe()));
+        }
+        if weak.len() > WEAK_LIST_MAX {
+            sha_text.push_str(&format!("#   ... and {} more\n", weak.len() - WEAK_LIST_MAX));
+        }
+        sha_text.push_str(&format!("{AWAITING_OK} keep or discard this backup in Step 2\n"));
+    }
+    let sha_tmp = sha_path.with_extension(format!("sha256.{}.tmp", std::process::id()));
+    std::fs::write(&sha_tmp, sha_text)?;
+    std::fs::rename(&sha_tmp, &sha_path)?;
     Ok(bin_path)
 }
 
@@ -321,6 +352,44 @@ fn run_backup_inner(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(FlashProgress<'_>),
 ) -> Result<BackupOutcome, String> {
+    let started = Instant::now();
+    let info = read_flash_info(dev, bundled_fw_version, cancel, on_progress)?;
+    if info.openrig_installed {
+        return Err(
+            "OpenRig is already installed in flash (not factory stock firmware), so a stock \
+             backup cannot be created now. To enable Restore Stock on this device, use Load... \
+             to import the stock backup (.bin + .sha256) saved before installing OpenRig."
+                .into(),
+        );
+    }
+    let (data, weak, verified_line) = match tonex_backup::read_verified(dev, &info, running_fw, cancel, on_progress)? {
+        Some(r) => (r.data, r.weak, VERIFIED_SECTORS),
+        None => (
+            read_legacy(dev, &info, running_fw, bundled_fw_version, bundled_fw_ver, cancel, on_progress)?,
+            Vec::new(),
+            VERIFIED_SHA,
+        ),
+    };
+    let hex = sha256_hex(&sha256_bytes(&data));
+    let path = save_verified_backup(backups_dir, info, &data, &hex, verified_line, &weak)
+        .map_err(|e| format!("Failed to save backup file: {e}"))?;
+    Ok(BackupOutcome {
+        path,
+        sha256_hex: hex,
+        chip_summary: info.summary(),
+        size_bytes: info.flash_size,
+        elapsed_s: started.elapsed().as_secs_f32().max(0.1),
+        weak,
+    })
+}
+
+/// Step 2, first phase: the flash chip's JEDEC ID and size (`FLASH_INFO`), checked.
+pub fn read_flash_info(
+    dev: &mut TonexMidi,
+    bundled_fw_version: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(FlashProgress<'_>),
+) -> Result<TonexFlashInfo, String> {
     while dev.poll().is_some() {}
 
     on_progress(FlashProgress {
@@ -331,7 +400,6 @@ fn run_backup_inner(
         bytes_total: None,
     });
 
-    // Phase 1: FLASH_INFO (JEDEC ID + size + openrig_installed check)
     let mut info: Option<TonexFlashInfo> = None;
     for _ in 0..4 {
         if cancel.load(Ordering::Relaxed) {
@@ -363,16 +431,21 @@ fn run_backup_inner(
             info.jedec_hex()
         ));
     }
-    if info.openrig_installed {
-        return Err(
-            "OpenRig is already installed in flash (not factory stock firmware), so a stock \
-             backup cannot be created now. To enable Restore Stock on this device, use Load... \
-             to import the stock backup (.bin + .sha256) saved before installing OpenRig."
-                .into(),
-        );
-    }
+    Ok(info)
+}
 
-    // Phase 2: Hardware Double-Read SHA-256 (Pass 1 == Pass 2)
+/// Step 2 the SHA-256 way (firmware before v1.3.70): the pedal hashes the chip twice, the app
+/// downloads it and its SHA-256 must match the pedal's.
+pub fn read_legacy(
+    dev: &mut TonexMidi,
+    info: &TonexFlashInfo,
+    running_fw: Option<(u8, u8, u8)>,
+    bundled_fw_version: &str,
+    bundled_fw_ver: (u8, u8, u8),
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(FlashProgress<'_>),
+) -> Result<Vec<u8>, String> {
+    let info = *info;
     let summary = info.summary();
     let verify_started = Instant::now();
     on_progress(FlashProgress {
@@ -462,7 +535,7 @@ fn run_backup_inner(
         }
     })?;
 
-    // Phase 3: Wire-speed burst download (512B CRC32 chunks)
+    // The download, in 512-byte CRC-32 chunks.
     let total_bytes = info.flash_size as usize;
     let total_chunks = total_bytes.div_ceil(CHUNK_SIZE);
     let mut buf = vec![0u8; total_bytes];
@@ -556,7 +629,7 @@ fn run_backup_inner(
         }
     }
 
-    // Phase 4: PC SHA-256 == MCU SHA-256 verification & atomic save
+    // PC SHA-256 == the pedal's.
     on_progress(FlashProgress {
         fraction: 0.99,
         stage: "Verifying SHA-256 checksum...",
@@ -564,7 +637,6 @@ fn run_backup_inner(
         bytes_done: Some(total_bytes as u64),
         bytes_total: Some(total_bytes as u64),
     });
-    let elapsed_s = dl_started.elapsed().as_secs_f32().max(0.1);
     let pc_sha = sha256_bytes(&buf);
     if pc_sha != hw_sha256 {
         return Err(format!(
@@ -573,17 +645,7 @@ fn run_backup_inner(
             sha256_hex(&pc_sha)
         ));
     }
-    let hex = sha256_hex(&pc_sha);
-    let path = save_verified_backup(backups_dir, info, &buf, &hex)
-        .map_err(|e| format!("Failed to save backup file: {e}"))?;
-
-    Ok(BackupOutcome {
-        path,
-        sha256_hex: hex,
-        chip_summary: summary,
-        size_bytes: info.flash_size,
-        elapsed_s,
-    })
+    Ok(buf)
 }
 
 fn fetch_fcb_512(
@@ -1008,14 +1070,70 @@ pub fn parse_openrig_sidecar(text: &str) -> Result<String, String> {
         return Err("Invalid .sha256 sidecar format - refused.".into());
     }
     let has_device = text.contains("# Device: ToneX One (MIMXRT1061)");
-    let has_verified = text.contains("# Verified: MCU double-pass SHA-256 == PC SHA-256");
+    let has_verified = text.lines().any(|l| l.trim_end() == VERIFIED_SHA || l.trim_end() == VERIFIED_SECTORS);
     if !has_device || !has_verified {
         return Err(
             "The .sha256 file was not created by OpenRig's verified ToneX One backup - refused."
                 .into(),
         );
     }
+    if text.contains(AWAITING_OK) {
+        return Err(
+            "This backup is waiting for your OK: some flash bits read differently from one read to the \
+             next. Keep or discard it in Step 2 first."
+                .into(),
+        );
+    }
     Ok(token[..64].to_string())
+}
+
+/// The weak-bit lines of a backup waiting for the user's OK, or `None` when `bin_path` isn't one.
+pub fn pending_backup_notes(bin_path: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(bin_path.with_extension("sha256")).ok()?;
+    if !text.contains(AWAITING_OK) {
+        return None;
+    }
+    Some(text.lines().filter_map(|l| l.strip_prefix("#   ")).map(str::to_string).collect())
+}
+
+/// The newest backup in `backups_dir` waiting for the user's OK.
+pub fn find_pending_backup(backups_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(backups_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "bin") && pending_backup_notes(p).is_some())
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// The user keeps a backup that was waiting for their OK: from now on Restore uses it, the weak
+/// bits as saved (each the value most of the pedal's reads gave).
+pub fn keep_backup(bin_path: &Path) -> Result<(), String> {
+    let sha_path = bin_path.with_extension("sha256");
+    let text = std::fs::read_to_string(&sha_path).map_err(|e| format!("Couldn't read {}: {e}", sha_path.display()))?;
+    if !text.contains(AWAITING_OK) {
+        return Ok(());
+    }
+    let kept: String = text
+        .lines()
+        .map(|l| if l.starts_with(AWAITING_OK) { "# Kept by you: the weak bits as saved above" } else { l })
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let tmp = sha_path.with_extension(format!("sha256.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, kept)
+        .and_then(|_| std::fs::rename(&tmp, &sha_path))
+        .map_err(|e| format!("Couldn't update {}: {e}", sha_path.display()))?;
+    validate_stock_backup_file(bin_path).map(|_| ())
+}
+
+/// Deletes a backup that was waiting for the user's OK (never a kept one).
+pub fn discard_backup(bin_path: &Path) -> Result<(), String> {
+    if pending_backup_notes(bin_path).is_none() {
+        return Err("Only a backup waiting for your OK can be discarded here.".into());
+    }
+    std::fs::remove_file(bin_path).map_err(|e| format!("Couldn't delete {}: {e}", bin_path.display()))?;
+    let _ = std::fs::remove_file(bin_path.with_extension("sha256"));
+    Ok(())
 }
 
 pub fn validate_stock_backup_bytes(data: &[u8]) -> Result<(), String> {
@@ -1264,7 +1382,7 @@ mod tests {
         assert!(OPENRIG_IMAGE_SIZE <= QSPI_PERSIST_HDR_OFF);
     }
 
-    fn synthetic_stock_dump() -> Vec<u8> {
+    pub(super) fn synthetic_stock_dump() -> Vec<u8> {
         let mut data = vec![0xFFu8; 1024 * 1024];
         data[0..4].copy_from_slice(b"FCFB");
         data[0x1000] = 0xD1;
@@ -1338,5 +1456,90 @@ mod tests {
             .contains("IVT"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod backup_file_tests {
+    use super::*;
+
+    fn info() -> TonexFlashInfo {
+        TonexFlashInfo {
+            ok: true,
+            rom_version: 0x0102_0304,
+            flash_size: 1024 * 1024,
+            page_size: 256,
+            jedec_mfg: 0xEF,
+            jedec_type: 0x40,
+            jedec_cap: 0x18,
+            openrig_installed: false,
+        }
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("openrig-bk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn image() -> Vec<u8> {
+        super::tests::synthetic_stock_dump()
+    }
+
+    #[test]
+    fn a_clean_verified_backup_is_usable_at_once_and_older_backups_still_are() {
+        let d = dir("clean");
+        let data = image();
+        let hex = sha256_hex(&sha256_bytes(&data));
+        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &[]).unwrap();
+        assert!(validate_stock_backup_file(&p).is_ok());
+        assert!(pending_backup_notes(&p).is_none());
+        assert_eq!(find_latest_verified_backup(&d), Some(p.clone()));
+        let old = save_verified_backup(&dir("legacy"), info(), &data, &hex, VERIFIED_SHA, &[]).unwrap();
+        assert!(validate_stock_backup_file(&old).is_ok(), "a backup made the SHA-256 way");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(old.parent().unwrap());
+    }
+
+    /// Ask first (#31): a backup with weak bits isn't used until the user keeps it.
+    #[test]
+    fn a_backup_with_weak_bits_waits_for_the_users_ok() {
+        let d = dir("weak");
+        let data = image();
+        let hex = sha256_hex(&sha256_bytes(&data));
+        let weak = vec![
+            WeakBit { offset: 0x2748C8, bit: Some(3), ones: 5 },
+            WeakBit { offset: 0x274000, bit: None, ones: 0 },
+        ];
+        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
+        let err = validate_stock_backup_file(&p).err().unwrap();
+        assert!(err.contains("waiting for your OK"), "{err}");
+        assert_eq!(find_latest_verified_backup(&d), None, "Restore doesn't pick it");
+        assert_eq!(find_pending_backup(&d), Some(p.clone()));
+        let notes = pending_backup_notes(&p).unwrap();
+        assert_eq!(notes[0], "0x002748C8 bit 3: saved 0 (5 of 17 reads gave 1)");
+        assert!(notes[1].starts_with("sector 0x00274000"));
+
+        keep_backup(&p).unwrap();
+        assert!(validate_stock_backup_file(&p).is_ok());
+        assert_eq!(find_latest_verified_backup(&d), Some(p.clone()));
+        assert_eq!(find_pending_backup(&d), None);
+        let text = std::fs::read_to_string(p.with_extension("sha256")).unwrap();
+        assert!(text.contains("# Kept by you") && text.contains("0x002748C8 bit 3"), "{text}");
+        assert!(discard_backup(&p).is_err(), "a kept backup is never deleted here");
+        assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn discarding_a_waiting_backup_deletes_both_files() {
+        let d = dir("discard");
+        let data = image();
+        let hex = sha256_hex(&sha256_bytes(&data));
+        let weak = vec![WeakBit { offset: 16, bit: Some(0), ones: 9 }];
+        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
+        discard_backup(&p).unwrap();
+        assert!(!p.exists() && !p.with_extension("sha256").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

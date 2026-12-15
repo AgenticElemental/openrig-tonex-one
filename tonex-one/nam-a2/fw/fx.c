@@ -232,6 +232,11 @@ static float one_pole_alpha(float hz) {
 
 /* Per-preset Delay/Reverb 12 dB/oct Butterworth Low & High Cuts + Delay Kill Dry + Gate SC */
 static fx_tone_cfg_t g_fx_tone;
+static uint8_t g_rev_ext = REV_EXT_DEFAULT; /* the live preset's reverb extras (v1.3.71) */
+
+void fx_set_rev_ext(uint8_t v) {
+    g_rev_ext = rev_ext_valid(v);
+}
 static eq_biquad_t   g_dly_lo_bq __attribute__((section(".dtcm")));
 static eq_biquad_t   g_dly_hi_bq __attribute__((section(".dtcm")));
 static eq_biquad_t   g_rev_lo_bq __attribute__((section(".dtcm")));
@@ -874,7 +879,8 @@ static int dly_sdram_claim(void) {
     return 1;
 }
 
-/* Claims the SDRAM half (d1..d3, 2 x 32.8 KB, v1.3.57) of the 32-bit float Studio Plate / Cloud tanks. */
+/* Claims the SDRAM half (d1..d3 + pre-delay, then the Shimmer Plate's two 8 KB pitch-shifter rings:
+ * 2 x 51 KB since v1.3.71) of the 32-bit float Studio Plate / Cloud / Shimmer Plate tanks. */
 static void plate_sdram_claim(void) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         if (!g_plate_sdram[k]) {
@@ -2676,15 +2682,18 @@ static void rev_finish(rev_inst_t *R, float l[48], float r[48], float wbl[48], f
     }
 }
 
-/* Reverb models 5 Studio Plate and 6 Cloud: the figure-of-eight tank of fx_plate.c in this
- * reverb's memory. p0 Decay, p1 Damping, p2 Mix, p3 Width. Runs from ITCM via the cold blob. */
+/* Reverb models 5 Studio Plate, 6 Cloud and 7 Shimmer Plate: the figure-of-eight tank of
+ * fx_plate.c in this reverb's memory. p0 Decay, p1 Damping, p2 Mix, p3 Width (Shimmer Plate:
+ * Shimmer, the amount pitch-shifted, at full width; its interval is the preset's reverb extras).
+ * Runs from ITCM via the cold blob. */
 EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], const fx_block_t *b,
-                                     int input_en, int cloud) {
-    if (R->pl.mode != (cloud ? 2u : 1u)) {
+                                     int input_en, int kind) {
+    if (R->pl.mode != (uint8_t)(kind + 1)) {
         memset(R->t->plate_fast, 0, PLATE_FAST_SAMPLES * sizeof(float));
         memset(R->plate_mem, 0, PLATE_SLOW_SAMPLES * sizeof(float));
-        plate_setup(&R->pl, cloud);
+        plate_setup(&R->pl, kind);
     }
+    const int shimmer = (kind == PLATE_SHIMMER);
     float in[48], wl[48], wr[48];
     float in_pk = 0.0f;
     for (int i = 0; i < 48; i++) {
@@ -2694,10 +2703,11 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], co
         if (ax > in_pk) in_pk = ax;
     }
     plate_block(&R->pl, R->t->plate_fast, R->plate_mem, in, wl, wr,
-                (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f));
+                (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f),
+                shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f, g_rev_ext & REV_EXT_SHIM_MASK);
 
     const float mix_tgt = (float)b->p[2] * (0.72f / 127.0f);
-    const float width   = 0.5f + (float)b->p[3] * (0.5f / 127.0f);
+    const float width   = shimmer ? 1.0f : (0.5f + (float)b->p[3] * (0.5f / 127.0f));
     float mix = R->mix_slew;
     for (int i = 0; i < 48; i++) {
         mix += 0.008f * (mix_tgt - mix);
@@ -2718,9 +2728,10 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
     if (!input_en && R->drain_blocks == 0u) return;
 
     uint8_t mode = fx_sub_model(b->model);
-    if (mode == 5u || mode == 6u) { /* 7 is unnamed: the Hall settings below */
-        if (ext_itcm_ready() && R->plate_mem) { rev_plate_block(R, l, r, b, input_en, mode == 6u); return; }
-        mode = (mode == 5u) ? 1u : 0u; /* without SDRAM / cold ITCM: fall back to the nearest classic type */
+    if (mode >= 5u) { /* 5 Studio Plate, 6 Cloud, 7 Shimmer Plate: the float tank */
+        if (ext_itcm_ready() && R->plate_mem) { rev_plate_block(R, l, r, b, input_en, (int)mode - 5); return; }
+        /* without SDRAM / cold ITCM: the nearest classic type */
+        mode = (mode == 5u) ? 1u : ((mode == 7u) ? 4u : 0u);
     }
     if (R->pl.mode) rev_clear_inst(R); /* back from the plate / cloud tank: start the combs clean */
     /* shim_buf is shared between Shimmer's +1 oct ring (mode 4) and natural pre-delay (modes 0..3) */

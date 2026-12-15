@@ -108,47 +108,12 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         }
                     });
 
-                    // On narrow touch tablets / unfolded foldables (< 1080 pt), keep MIDI/Keys/BT
-                    // inside the ⋯ More sheet (leaving only a compact BT button when space allows)
-                    // so Undo/Redo on the right can never collide with the left cluster.
+                    // One Controllers button (MIDI, Bluetooth, keys); on narrow touch tablets and
+                    // unfolded foldables (< 1080 pt) just "Controllers (n)", so Undo/Redo on the
+                    // right never collide with the left cluster.
+                    ui.separator();
                     let tight_touch = layout.touch && layout.size.x < 1080.0;
-                    if !tight_touch {
-                        ui.separator();
-                        midi_pills(ui, midi, controllers, connected, out);
-                    } else {
-                        ui.separator();
-                        let bt = controllers.and_then(|c| c.bluetooth);
-                        let bt_label = bt
-                            .map(|b| {
-                                let n = b
-                                    .state()
-                                    .links
-                                    .iter()
-                                    .filter(|l| l.state == openrig_midi::bluetooth::LinkState::Connected)
-                                    .count();
-                                if n > 0 { format!("BT ({n})") } else { "BT".to_string() }
-                            })
-                            .unwrap_or_else(|| "BT".to_string());
-                        if ui
-                            .selectable_label(chrome.bluetooth_open, RichText::new(bt_label).size(12.0))
-                            .on_hover_text("Bluetooth LE MIDI controllers (full MIDI/Keys settings live in ⋯)")
-                            .clicked()
-                        {
-                            chrome.bluetooth_open = !chrome.bluetooth_open;
-                            if chrome.bluetooth_open {
-                                out.push(Intent::BluetoothStart);
-                            }
-                        }
-                    }
-                    if !tight_touch {
-                        let bt = controllers.and_then(|c| c.bluetooth);
-                        if openrig_core::bluetooth_panel::bluetooth_button(ui, bt, chrome.bluetooth_open) {
-                            chrome.bluetooth_open = !chrome.bluetooth_open;
-                            if chrome.bluetooth_open {
-                                out.push(Intent::BluetoothStart);
-                            }
-                        }
-                    }
+                    controllers_button(ui, midi, controllers, chrome, tight_touch);
 
                     let fw_update_available =
                         connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
@@ -303,30 +268,19 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
         });
 }
 
-/// The MIDI (and Keys) pills: the controller, its mappings, the controller picker and Bluetooth
-/// (in the MIDI menu, as intents after it).
-pub fn midi_pills(
+/// The Controllers button (core's): toggles the Controllers panel, which the app draws.
+pub fn controllers_button(
     ui: &mut egui::Ui,
     midi: MidiBar<'_>,
     controllers: Option<&crate::midi_surface::ControllersMenu>,
-    connected: bool,
-    out: &mut Vec<Intent>,
+    chrome: &mut Chrome,
+    short: bool,
 ) {
-    let mut from_section = Vec::new();
-    let mut draw_section = |ui: &mut egui::Ui| match controllers {
-        Some(c) => super::controllers_menu::section(ui, c, &mut from_section),
-        None => false,
-    };
-    midi_menu::pills(
-        ui,
-        midi.map(|(name, _, _)| name),
-        midi.and_then(|(_, r, _)| r),
-        midi.and_then(|(_, _, p)| p),
-        connected && controllers.is_none_or(|c| c.pedal_map_shown),
-        controllers.is_some().then_some(&mut draw_section as &mut dyn FnMut(&mut egui::Ui) -> bool),
-        out,
-    );
-    out.extend(from_section);
+    let st = midi_menu::status(ui.ctx(), midi.map(|(name, _, _)| name), midi.and_then(|(_, r, _)| r));
+    let bt = controllers.and_then(|c| c.bluetooth);
+    if openrig_core::controllers::controllers_button(ui, &st, bt, chrome.controllers_open, short) {
+        chrome.controllers_open = !chrome.controllers_open;
+    }
 }
 
 /// Tablet upright and phone: one finger-sized row. On the left the current preset, with its
@@ -339,7 +293,7 @@ fn app_bar(
     ctx: &egui::Context,
     layout: Screen,
     shell: &mut CoreShell,
-    _midi: MidiBar<'_>,
+    midi: MidiBar<'_>,
     controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
     chrome: &mut Chrome,
@@ -356,17 +310,8 @@ fn app_bar(
                 }
                 if layout.medium() {
                     openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
-                    if let Some((dbm, dev_name)) = controllers
-                        .and_then(|c| c.bluetooth)
-                        .and_then(|b| openrig_core::bluetooth_panel::worst_connected_signal(b.state()))
-                    {
-                        let (_, q, _) = openrig_core::bluetooth_panel::signal_quality(dbm);
-                        let (sr, sresp) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::click());
-                        openrig_core::bluetooth_panel::signal_bars(ui.painter(), sr, dbm);
-                        if sresp.on_hover_text(format!("{dev_name}: {q} signal ({dbm} dBm)")).clicked() {
-                            out.push(Intent::OpenBluetooth);
-                        }
-                    }
+                    // A tablet upright: the Controllers button in the bar; a phone: in the ⋯ sheet.
+                    controllers_button(ui, midi, controllers, chrome, true);
                 }
                 if layout.medium()
                     && ui

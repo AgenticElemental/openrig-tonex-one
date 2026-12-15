@@ -241,6 +241,74 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Keeps one file in step with state that changes often (unsaved edits, caches): `keep` writes
+/// only when the bytes differ from what's on disk, on one background writer where only the newest
+/// bytes matter; `keep_now` writes on this thread after any queued write (closing). Empty bytes
+/// remove the file. Writes go through [`write_atomic`].
+pub struct FileKeeper {
+    path: PathBuf,
+    /// What's on disk, or queued for it (empty = no file).
+    written: Vec<u8>,
+    writer: Option<(std::sync::mpsc::Sender<Vec<u8>>, std::thread::JoinHandle<()>)>,
+}
+
+impl FileKeeper {
+    /// Opens `path` and returns its bytes (empty when missing or unreadable).
+    pub fn open(path: PathBuf) -> (Self, Vec<u8>) {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        (FileKeeper { path, written: bytes.clone(), writer: None }, bytes)
+    }
+
+    /// Writes `bytes` in the background if they differ from what's on disk.
+    pub fn keep(&mut self, bytes: Vec<u8>) {
+        if bytes == self.written {
+            return;
+        }
+        self.written = bytes.clone();
+        if self.writer.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let path = self.path.clone();
+            let spawned = std::thread::Builder::new().name("openrig-file-keeper".into()).spawn(move || {
+                while let Ok(mut b) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        b = newer;
+                    }
+                    keep_file(&path, &b);
+                }
+            });
+            match spawned {
+                Ok(h) => self.writer = Some((tx, h)),
+                Err(_) => return keep_file(&self.path, &bytes),
+            }
+        }
+        if let Some((tx, _)) = &self.writer {
+            if tx.send(bytes.clone()).is_err() {
+                keep_file(&self.path, &bytes);
+            }
+        }
+    }
+
+    /// Writes `bytes` now, after any queued write, if they differ from what's on disk.
+    pub fn keep_now(&mut self, bytes: Vec<u8>) {
+        if let Some((tx, h)) = self.writer.take() {
+            drop(tx);
+            let _ = h.join();
+        }
+        if bytes != self.written {
+            keep_file(&self.path, &bytes);
+            self.written = bytes;
+        }
+    }
+}
+
+fn keep_file(path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else {
+        let _ = write_atomic(path, bytes);
+    }
+}
+
 /// Sanitizes an arbitrary label into a cross-platform filename stem.
 pub fn safe_file_name(name: &str) -> String {
     name.chars()
@@ -531,5 +599,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod file_keeper_tests {
+    use super::FileKeeper;
+
+    #[test]
+    fn keeps_the_newest_bytes_and_removes_the_file_when_empty() {
+        let dir = std::env::temp_dir().join(format!("openrig-keeper-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_file(&path);
+        let (mut k, first) = FileKeeper::open(path.clone());
+        assert!(first.is_empty());
+        for i in 0..50u8 {
+            k.keep(vec![b'a' + (i % 26)]);
+        }
+        k.keep_now(b"last".to_vec());
+        assert_eq!(std::fs::read(&path).unwrap(), b"last");
+        let (_, back) = FileKeeper::open(path.clone());
+        assert_eq!(back, b"last");
+        k.keep_now(Vec::new());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -59,13 +59,28 @@ pub fn run_backup(
         cancel,
         on_progress,
     )?;
-    Ok(FlashOutcome {
-        message: format!(
+    let message = if out.weak.is_empty() {
+        format!(
             "Verified {} stock backup saved ({:.1}s, SHA-256 {}...).",
             out.chip_summary,
             out.elapsed_s,
             &out.sha256_hex[..12]
-        ),
+        )
+    } else {
+        // Ask first (#31): this host has no keep / discard step, so the backup waits for the
+        // user's OK in OpenRig for ToneX One, and Restore doesn't use it until then.
+        format!(
+            "{} stock backup saved ({:.1}s), but {} flash bit{} read differently from one read to the next. \
+             Each was saved as most of the pedal's reads gave it. Open Step 2 in OpenRig for ToneX One to \
+             keep or discard this backup; Restore won't use it until you do.",
+            out.chip_summary,
+            out.elapsed_s,
+            out.weak.len(),
+            if out.weak.len() == 1 { "" } else { "s" }
+        )
+    };
+    Ok(FlashOutcome {
+        message,
         saved_file: Some(out.path),
         rebooted: false,
     })

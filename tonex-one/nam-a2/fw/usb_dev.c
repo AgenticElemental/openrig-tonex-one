@@ -558,6 +558,15 @@ void usb_dev_poll(void) {
             if (g_stats.audio_in_active) prime_audio_in();
         }
 
+        /* EP2 IN: Bulk USB-MIDI TX complete. Before EP2 OUT: the RX callback below can run a whole
+         * command that sends many replies (a backup request), and the completion bit is already
+         * cleared in hardware above, so usb_midi_tx_service() could never see it. TX then stalled
+         * 200 ms per reply and dropped them whenever a request arrived while a reply was in flight. */
+        if (comp & (1u << 18)) {
+            g_stats.midi_tx_pkts++;
+            g_mid_tx_busy = 0;
+        }
+
         /* EP2 OUT: Bulk USB-MIDI from Host/DAW/Line6-POD-HD-PRO */
         if (comp & (1u << 2)) {
             g_mid_out_idle_polls = 0;
@@ -574,11 +583,6 @@ void usb_dev_poll(void) {
             }
         }
 
-        /* EP2 IN: Bulk USB-MIDI TX complete */
-        if (comp & (1u << 18)) {
-            g_stats.midi_tx_pkts++;
-            g_mid_tx_busy = 0;
-        }
     }
 
     /* Self-heal Isochronous OUT/IN ONLY if genuinely unprimed AND no completion is pending!
@@ -679,6 +683,29 @@ void usb_midi_send_sysex(const uint8_t *data, int len) {
             break;
         }
     }
+}
+
+void usb_midi_tx_service(void) {
+    if (!g_stats.configured) return;
+    if (USB1_ENDPTCOMPLETE & (1u << 18)) {
+        USB1_ENDPTCOMPLETE = (1u << 18);
+        g_stats.midi_tx_pkts++;
+        g_mid_tx_busy = 0;
+    }
+    pump_midi_in();
+}
+
+int usb_midi_wait_room(int len, uint32_t timeout_ms) {
+    if (!g_stats.configured || len <= 0) return 0;
+    uint32_t needed = (uint32_t)((len + 2) / 3);
+    uint32_t start = ARM_DWT_CYCCNT;
+    uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
+    while ((uint32_t)(g_mid_tx_head - g_mid_tx_tail) + needed > 504u) {
+        usb_midi_tx_service();
+        board_led_pwm_tick();
+        if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) return 0;
+    }
+    return 1;
 }
 
 const usb_stats_t *usb_dev_stats(void) {

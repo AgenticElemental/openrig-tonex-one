@@ -47,6 +47,7 @@ SOURCES = [
     ("usb_host.c", os.path.join(SCRIPT_DIR, "usb_host.c"), ["-Os"]),
     ("usb_role.c", os.path.join(SCRIPT_DIR, "usb_role.c"), ["-Os"]),
     ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os", "-mlong-calls"]),
+    ("flash_bk.c", os.path.join(SCRIPT_DIR, "flash_bk.c"), ["-Os", "-mlong-calls"]),  # Step 2 verified backup (v1.3.70), all SDRAM
     ("autosave.c", os.path.join(SCRIPT_DIR, "autosave.c"), ["-Os"]),
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
@@ -64,6 +65,7 @@ SOURCES = [
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
     ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
+    ("dyneq_store.c", os.path.join(SCRIPT_DIR, "dyneq_store.c"), ["-Os", "-mlong-calls"]),  # Dynamic EQ setting per block (v1.3.73), all SDRAM
     ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os", "-mlong-calls"]),
     ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os", "-mlong-calls"]),
     ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),

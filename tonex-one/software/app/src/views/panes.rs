@@ -50,16 +50,16 @@ pub struct Chrome {
     pub presets_drawer: bool,
     /// The "more" sheet (MIDI, firmware, updates, interface size, about) is open.
     pub more_open: bool,
-    /// The standalone Bluetooth LE MIDI modal is open.
-    pub bluetooth_open: bool,
+    /// The Controllers panel (MIDI, Bluetooth, keyboard keys) is open.
+    pub controllers_open: bool,
 }
 
 impl Chrome {
-    /// Android's Back inside the editor: closes the Bluetooth modal, sheet, or drawer, or goes
+    /// Android's Back inside the editor: closes the Controllers panel, sheet, or drawer, or goes
     /// from a block's settings back to the chain. `false` when there's nothing to go back from.
     pub fn back(&mut self, layout: Layout) -> bool {
-        if self.bluetooth_open {
-            self.bluetooth_open = false;
+        if self.controllers_open {
+            self.controllers_open = false;
         } else if self.more_open {
             self.more_open = false;
         } else if self.presets_drawer {

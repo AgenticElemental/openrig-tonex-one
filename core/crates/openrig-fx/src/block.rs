@@ -37,7 +37,19 @@ pub struct ToneCfg {
     /// Audio Freeze Motion: 0 = default (25 %), 1..127 -> 0..100 % (v1.3.68).
     #[serde(default)]
     pub frz_motion_cc: u8,
+    /// Reverb extras (v1.3.71): bits 0..1 the Shimmer Plate's interval ([`SHIMMER_INTERVALS`]),
+    /// bits 2..3 reserved. 0 = +1 octave.
+    #[serde(default)]
+    pub rev_ext: u8,
 }
+
+/// The Shimmer Plate's intervals, in `rev_ext` bit order: name and what it does.
+pub const SHIMMER_INTERVALS: [(&str, &str); 4] = [
+    ("+1 Oct", "Each pass round the tank adds a copy an octave up: the classic shimmer"),
+    ("+5th", "Each pass adds a copy a fifth up: an open, organ-like bloom"),
+    ("+1 Oct & +5th", "One half of the tank climbs in octaves, the other in fifths: a big, choral pad"),
+    ("-1 Oct", "Each pass adds a copy an octave down: a dark swell under the note"),
+];
 
 pub const TONE_FLAG_KILL_DRY: u8 = 0x01;
 pub const TONE_FLAG_GATE_SC: u8 = 0x02;
@@ -46,7 +58,7 @@ pub const TONE_EQ_HI_SLOPE_SH: u8 = 4;
 
 impl Default for ToneCfg {
     fn default() -> Self {
-        Self { dly_lo_cc: 0, dly_hi_cc: 127, rev_lo_cc: 0, rev_hi_cc: 127, flags: 0, dly_duck_cc: 0, frz_motion_cc: 0 }
+        Self { dly_lo_cc: 0, dly_hi_cc: 127, rev_lo_cc: 0, rev_hi_cc: 127, flags: 0, dly_duck_cc: 0, frz_motion_cc: 0, rev_ext: 0 }
     }
 }
 
@@ -61,7 +73,15 @@ impl ToneCfg {
             flags: self.flags & 0x7F,
             dly_duck_cc: self.dly_duck_cc & 0x7F,
             frz_motion_cc: self.frz_motion_cc & 0x7F,
+            rev_ext: self.rev_ext & 0x0F,
         }
+    }
+    /// The Shimmer Plate's interval, an index into [`SHIMMER_INTERVALS`].
+    pub fn shimmer_interval(&self) -> u8 {
+        self.rev_ext & 3
+    }
+    pub fn set_shimmer_interval(&mut self, i: u8) {
+        self.rev_ext = (self.rev_ext & !3) | (i & 3);
     }
     pub fn kill_dry(&self) -> bool {
         self.flags & TONE_FLAG_KILL_DRY != 0

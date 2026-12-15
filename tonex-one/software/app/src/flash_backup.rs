@@ -29,6 +29,12 @@ pub enum BackupStatus {
         size_bytes: u32,
         elapsed_s: f32,
     },
+    /// Saved, but some flash bits read differently from one read to the next (#31): the backup
+    /// counts once the user keeps it (`notes`: one line per weak bit).
+    NeedsOk {
+        path: PathBuf,
+        notes: Vec<String>,
+    },
     Failed(String),
 }
 
@@ -93,6 +99,15 @@ impl StockBackupJob {
             );
 
             match result {
+                Ok(out) if !out.weak.is_empty() => {
+                    set_status(
+                        BackupStatus::NeedsOk {
+                            path: out.path,
+                            notes: out.weak.iter().map(|w| w.describe()).collect(),
+                        },
+                        true,
+                    );
+                }
                 Ok(out) => {
                     set_status(
                         BackupStatus::Verified {
@@ -145,6 +160,18 @@ impl StockBackupJob {
             return_rx,
             finished: false,
         }
+    }
+
+    /// The user kept (`Verified`) or discarded (`Idle`) a backup waiting for their OK.
+    pub fn settle(&self, st: BackupStatus) {
+        if let Ok(mut s) = self.shared.lock() {
+            *s = st;
+        }
+    }
+
+    pub fn demo_status(st: BackupStatus) -> Self {
+        let (_, return_rx) = mpsc::channel();
+        Self { shared: Arc::new(Mutex::new(st)), cancel: Arc::new(AtomicBool::new(false)), return_rx, finished: true }
     }
 
     pub fn cancel(&self) {

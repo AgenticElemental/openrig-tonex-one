@@ -16,12 +16,14 @@
 #include "dsp.h"
 #include "tuner.h"
 #include "qspi_ro.h"
+#include "flash_bk.h"
 #include "autosave.h"
 #include "looper.h"
 #include "freeze.h"
 #include "pedal_ui.h"
 #include "tempo.h"
 #include "ptype.h"
+#include "dyneq_store.h"
 #include "spectrum.h"
 #include "out_route.h"
 
@@ -191,19 +193,22 @@ COLD_TEXT static uint8_t peak_to_db7(float pk) {
 /* 0x42: F0 7D 4E 32 42 <in> <out> [v1.3.8+, per assignable slot in fx_slot_index order:
  *       <comp gain x 10: 64 + 2 dB> <comp in x 10> <comp out x 10>] [v1.3.36+: <loop pk x 3>]
  *       [v1.3.59+: <block out pk x 14, FX_* index order>] [v1.3.60+: <out lim GR: 0.5 dB/step>]
- *       [v1.3.61+: <dyneq band gain x 4: 64 + 2 dB>] F7 */
+ *       [v1.3.61+: <dyneq band gain x 4: 64 + 2 dB>, the first enabled Dynamic EQ block]
+ *       [v1.3.73+: <dyneq band gain x 4 x 10, per assignable slot in fx_slot_index order>] F7 */
 COLD_TEXT static void send_meters_sysex(void) {
     float pk_in = 0.0f, pk_out = 0.0f;
     float c_in[FX_ASSIGNABLE_SLOTS], c_out[FX_ASSIGNABLE_SLOTS];
     float lp[3];
     float bp[FX_NUM_BLOCKS];
     uint8_t dq[DYNEQ_BANDS];
+    uint8_t dqb[FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS];
     dsp_take_peaks(&pk_in, &pk_out);
     looper_take_peaks(lp);
     dsp_take_block_peaks(bp);
     float lim_min_g = dsp_take_out_lim_min_g();
     dsp_take_dyneq_meters(dq);
-    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS] = {
+    dsp_take_dyneq_block_meters(dqb);
+    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + sizeof(dqb)] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out)
     };
     fx_take_comp_meters(&msg[7], c_in, c_out);
@@ -221,6 +226,9 @@ COLD_TEXT static void send_meters_sysex(void) {
         (uint8_t)(127u - peak_to_db7(lim_min_g));
     for (unsigned i = 0; i < DYNEQ_BANDS; i++) {
         msg[7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + i] = dq[i] & 0x7Fu;
+    }
+    for (unsigned i = 0; i < sizeof(dqb); i++) {
+        msg[7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + i] = dqb[i] & 0x7Fu;
     }
     msg[sizeof(msg) - 1u] = 0xF7;
     usb_midi_send_sysex(msg, sizeof(msg));
@@ -324,53 +332,30 @@ COLD_TEXT static void send_mtap_state(uint8_t target) {
     usb_midi_send_sysex(r, n);
 }
 
-/* Dynamic EQ wire format (32 B): 4 x <freq q gain range thr att rel flags> */
-COLD_TEXT static int dyneq_to_wire(const dyneq_cfg_t *c, uint8_t *w) {
-    int n = 0;
-    for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
-        w[n++] = c->band[k].freq_cc  & 0x7Fu;
-        w[n++] = c->band[k].q_cc     & 0x7Fu;
-        w[n++] = c->band[k].gain_cc  & 0x7Fu;
-        w[n++] = c->band[k].range_cc & 0x7Fu;
-        w[n++] = c->band[k].thr_cc   & 0x7Fu;
-        w[n++] = c->band[k].att_cc   & 0x7Fu;
-        w[n++] = c->band[k].rel_cc   & 0x7Fu;
-        w[n++] = c->band[k].flags    & 0x7Fu;
-    }
-    return n;
-}
-
-/* DYNEQ_STATE 0x4C (v1.3.61, #33): <slot|0x7F> <32 B bands> */
-COLD_TEXT static void send_dyneq_state(uint8_t target) {
+/* DYNEQ_STATE 0x4C (v1.3.61, #33): <slot|0x7F> <32 B bands> [v1.3.73+, #79: <block>]. `blk` = an
+ * FX_* block for that block's own setting, or 0x7F for the preset's (an editor before v1.3.73). */
+COLD_TEXT static void send_dyneq_state(uint8_t target, uint8_t blk) {
     dyneq_cfg_t c;
-    dsp_get_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
-    uint8_t r[7u + DYNEQ_BANDS * 8u];
+    dsp_get_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
+    uint8_t r[8u + DYNEQ_WIRE_LEN];
     uint32_t n = 0;
     r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Cu;
     r[n++] = target;
-    n += (uint32_t)dyneq_to_wire(&c, &r[n]);
+    dyneq_to_wire(&c, &r[n]);
+    n += DYNEQ_WIRE_LEN;
+    if (blk < FX_NUM_BLOCKS) r[n++] = blk;
     r[n++] = 0xF7;
     usb_midi_send_sysex(r, n);
 }
 
-COLD_TEXT static void dyneq_sysex_set(const uint8_t *p) {
+/* DYNEQ_SET 0x57: <slot|0x7F> <32 B bands> [v1.3.73+: <block>] */
+COLD_TEXT static void dyneq_sysex_set(const uint8_t *p, int plen) {
     uint8_t target = p[0] & 0x7Fu;
+    uint8_t blk = (plen >= 34) ? (uint8_t)(p[33] & 0x7Fu) : 0x7Fu;
     dyneq_cfg_t c;
-    c.magic = DYNEQ_MAGIC;
-    c.reserved = 0u;
-    for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
-        const uint8_t *q = &p[1u + k * 8u];
-        c.band[k].freq_cc  = q[0] & 0x7Fu;
-        c.band[k].q_cc     = q[1] & 0x7Fu;
-        c.band[k].gain_cc  = q[2] & 0x7Fu;
-        c.band[k].range_cc = q[3] & 0x7Fu;
-        c.band[k].thr_cc   = q[4] & 0x7Fu;
-        c.band[k].att_cc   = q[5] & 0x7Fu;
-        c.band[k].rel_cc   = q[6] & 0x7Fu;
-        c.band[k].flags    = q[7] & 0x7Fu;
-    }
-    dsp_set_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
-    send_dyneq_state(target);
+    dyneq_from_wire(&c, &p[1]);
+    dsp_set_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
+    send_dyneq_state(target, blk);
 }
 
 /* Wire helpers for per-block NAM metadata calibration (v1.3.62): 9 bytes (flags + 4 x 2x7b). */
@@ -540,10 +525,14 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
  *   dyneq since v1.3.61: <4 x 8B dyneq_band_t> (32 B), before the scalars
  *   nam_cal + eq_cut_ext since v1.3.62: <9 B nam_cal> <12 B eq_cut_ext>, before the scalars
  *   dly_duck_cc since v1.3.67: <1 B dly_duck_cc>, before the scalars
- *   frz_motion_cc since v1.3.68: <1 B frz_motion_cc>, before the scalars */
+ *   frz_motion_cc since v1.3.68: <1 B frz_motion_cc>, before the scalars
+ *   rev_ext since v1.3.71: <1 B reverb extras bits (REV_EXT_*)>, before the scalars
+ *   dyneq per block since v1.3.73 (#79): <n> n x (<FX_* block> <32 B>), every Dynamic EQ block's
+ *   own setting, before the scalars */
     uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 5
                 + 1 + FX_TIME_INSTANCES * MTAP_UNIT_WIRE + FX_NUM_BLOCKS + 2 + DYNEQ_BANDS * 8u
-                + NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN + 1 + 1 + 7 + 2];
+                + NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN + 1 + 1 + 1
+                + 1 + FX_ASSIGNABLE_SLOTS * (1 + DYNEQ_WIRE_LEN) + 7 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
     out[k++] = st->active_slot & 0x0Fu;
@@ -606,11 +595,25 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
     for (int i = 0; i < FX_NUM_BLOCKS; i++) out[k++] = st->tempo.div[i] & 0x7Fu;
     out[k++] = (uint8_t)((st->bpm_x10 >> 7) & 0x7Fu);
     out[k++] = (uint8_t)(st->bpm_x10 & 0x7Fu);
-    k += dyneq_to_wire(&st->dyneq, &out[k]);
+    dyneq_to_wire(&st->dyneq, &out[k]);
+    k += (int)DYNEQ_WIRE_LEN;
     k += nam_cal_to_wire(&st->nam_cal, &out[k]);
     k += eq_cut_ext_to_wire(&st->eq_cut_ext, &out[k]);
     out[k++] = st->fx_tone.dly_duck_cc & 0x7Fu;
     out[k++] = st->fx_tone.frz_motion_cc & 0x7Fu;
+    out[k++] = rev_ext_valid(st->rev_ext) & REV_EXT_BITS;
+    /* Each Dynamic EQ block's own setting: <n> n x (<block> <32 B>) */
+    int n_at = k++;
+    out[n_at] = 0u;
+    for (uint8_t blk = 0u; blk < FX_NUM_BLOCKS; blk++) {
+        if (!dsp_block_is_dyneq(st, blk)) continue;
+        dyneq_cfg_t c;
+        dsp_get_dyneq(scalars ? (int)(st->active_slot & 0x0Fu) : -1, (int)blk, &c);
+        out[k++] = blk;
+        dyneq_to_wire(&c, &out[k]);
+        k += (int)DYNEQ_WIRE_LEN;
+        out[n_at]++;
+    }
     if (scalars) {
         out[k++] = f_to_cc(st->gain);
         out[k++] = f_to_cc(st->bass);
@@ -1202,12 +1205,18 @@ COLD_TEXT static void persist_out_load(const openrig_persist_out_t *o) {
     usb_dev_set_audio_mode(o->usb_audio); /* before usb_role_init: it picks the device to be */
 }
 
+/* ext.reserved[0]: bit 0 the 3-second hold's action, bits 1-2 Pedal Lock (v1.3.70; older firmware
+ * reads bit 0 only and writes the rest as 0, i.e. unlocked). */
+static uint8_t persist_ext_flags(const dsp_state_t *st) {
+    return (uint8_t)((st->stomp_hold_action & 1u) | ((st->pedal_lock & 3u) << 1));
+}
+
 COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
     dsp_state_t *st = dsp_state();
     memset(x, 0, sizeof(*x));
     x->magic = PERSIST_EXT_MAGIC;
     x->count = mc;
-    x->reserved[0] = st->stomp_hold_action & 1u;
+    x->reserved[0] = persist_ext_flags(st);
     x->reserved[1] = (uint8_t)(st->stomp_lock_mask & 0xFFu);
     x->reserved[2] = (uint8_t)((st->stomp_lock_mask >> 8) & 0xFFu);
     memcpy(x->fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t));
@@ -1342,10 +1351,13 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     if (persist_ext_valid(ext, mc)) {
         memcpy(g_midi_fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
         st->stomp_hold_action = ext->reserved[0] & 1u;
+        st->pedal_lock = (uint8_t)((ext->reserved[0] >> 1) & 3u);
+        if (st->pedal_lock > 2u) st->pedal_lock = 2u;
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
     pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
+    dqs_load_flash(from_flash); /* each Dynamic EQ block's own setting (v1.3.73) */
     uint8_t target = hdr->active_slot & 0x0Fu;
     if (!dsp_select_slot((int)target)) {
         uint16_t mask = dsp_valid_slot_mask();
@@ -1456,6 +1468,17 @@ COLD_TEXT static void flash_audio_hold_leave(int was_held) {
     if (!was_held) dsp_set_output_hold(0);
 }
 
+/* A capture or IR loaded into the preset that's playing is an edit like a knob (v1.3.72): Save
+ * keeps it, and saving anything else keeps the preset's saved capture / IR (pool_keep.h). */
+static void mark_live_load_draft(uint8_t slot, int silent) {
+    if (!silent && slot == dsp_state()->active_slot) g_draft_mask |= (uint16_t)(1u << (slot & 0x0Fu));
+}
+
+/* pool_keep.h reader: saved pool bytes at a pool-relative offset. */
+COLD_TEXT static int persist_pool_read(uint32_t off, uint8_t *dst, uint32_t len) {
+    return qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, dst, len);
+}
+
 COLD_TEXT static int persist_save_to_flash(void) {
     int was_held = flash_audio_hold_enter();
     codec_pins_t pins = codec_pins_save();
@@ -1463,25 +1486,26 @@ COLD_TEXT static int persist_save_to_flash(void) {
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1) {
         /* CRITICAL SAFETY RULE: only reaches here when "ORBG" magic is confirmed in QSPI flash! */
         const uint8_t *pool = (const uint8_t *)0x20248000u;
-        /* Sector 0 (all per-slot records): slots with unsaved edits keep their flash copies. */
-        const uint8_t *sector0 = pool;
-        if (g_draft_mask != 0u && persist_flash_pool_valid()) {
-            memcpy(g_fw_sec_buf, pool, 4096u);
-            sector0 = g_fw_sec_buf;
-            for (int k = 0; k < DSP_NUM_SLOTS; k++) {
-                if ((g_draft_mask >> k) & 1u) {
-                    if (!dsp_restore_saved_slot_records(g_fw_sec_buf, QSPI_PERSIST_POOL_OFF, k)) {
-                        sector0 = pool; /* can't read the saved copy: save as before */
-                        break;
-                    }
-                }
-            }
-        }
-        uint32_t pool_crc = qspi_crc32_update(0xFFFFFFFFu, sector0, 4096u);
-        pool_crc = ~qspi_crc32_update(pool_crc, pool + 4096u, QSPI_PERSIST_POOL_LEN - 4096u);
+        /* Presets with unsaved edits keep their saved bytes (pool_keep.h): records, captures, IRs. */
+        uint16_t keep = (g_draft_mask != 0u && persist_flash_pool_valid()) ? g_draft_mask : 0u;
+        uint32_t pool_crc = 0xFFFFFFFFu;
         ok = 1;
         for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
-            if (qspi_write_sector_verified(QSPI_PERSIST_POOL_OFF + off, (off == 0u) ? sector0 : pool + off, 4096u) == 0) {
+            const uint8_t *src = pool + off;
+            if (keep != 0u) {
+                memcpy(g_fw_sec_buf, src, 4096u);
+                int touched = 0;
+                for (int k = 0; k < DSP_NUM_SLOTS && touched >= 0; k++) {
+                    if (((keep >> k) & 1u) == 0u) continue;
+                    pool_range_t r[POOL_KEEP_MAX_RANGES];
+                    int n = dsp_saved_slot_ranges(k, QSPI_PERSIST_POOL_OFF, r);
+                    int t = (n < 0) ? -1 : pool_keep_patch(g_fw_sec_buf, off, 4096u, r, n, persist_pool_read);
+                    touched = (t < 0) ? -1 : touched + t;
+                }
+                if (touched > 0) src = g_fw_sec_buf; /* -1: can't read the saved copy, save as before */
+            }
+            pool_crc = qspi_crc32_update(pool_crc, src, 4096u);
+            if (qspi_write_sector_verified(QSPI_PERSIST_POOL_OFF + off, src, 4096u) == 0) {
                 ok = 0;
                 break;
             }
@@ -1500,7 +1524,7 @@ COLD_TEXT static int persist_save_to_flash(void) {
             sec->hdr.magic           = PERSIST_HDR_MAGIC;
             sec->hdr.version         = PERSIST_HDR_VERSION;
             sec->hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
-            sec->hdr.pool_crc32      = pool_crc;
+            sec->hdr.pool_crc32      = ~pool_crc;
             sec->hdr.active_slot     = st->active_slot;
             sec->hdr.stomp_mode      = st->stomp_mode;
             sec->hdr.ab_slot_a       = st->ab_slot_a;
@@ -1534,6 +1558,7 @@ COLD_TEXT static int persist_save_to_flash(void) {
         }
         /* Per-type memory (v1.3.55) in its own sector; the presets don't depend on it. */
         if (ok) (void)pt_save_flash(g_draft_mask);
+        if (ok) (void)dqs_save_flash(g_draft_mask); /* each Dynamic EQ block's own setting (v1.3.73) */
     }
 
     codec_pins_restore(pins);
@@ -1562,7 +1587,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
         if (hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
             hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
             persist_ext_valid(&sec->ext, mc) &&
-            sec->ext.reserved[0] == (dsp_state()->stomp_hold_action & 1u) &&
+            sec->ext.reserved[0] == persist_ext_flags(dsp_state()) &&
             sec->ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
             memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
@@ -1705,6 +1730,77 @@ COLD_TEXT static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     usb_midi_flush_tx(200u);
 }
 
+/* FLASH_VCHUNK 0x2F (v1.3.70, #31): one verified 512-byte chunk of the Step 2 backup.
+ *   F0 7D 4E 32 2F <status> <pack7: off32 len16 crc32 kind val nweak {idx16 bit ones} x nweak [data]> F7
+ * status 0 ok, 1 read error, 3 too many weak bits. kind 0 = data follows, 1 = every byte is `val`
+ * (erased or zeroed flash: one byte on the wire). crc32 is over the chunk's bytes either way. The
+ * weak bits (sector-relative idx inside this chunk, bit 0xFF = the whole sector read differently
+ * during the check pass) are the ones the reads disagreed on; the data holds the voted values.
+ * Sent without draining the USB queue after it: the next sector is read while this one goes out. */
+COLD_TEXT static void send_flash_vchunk(uint32_t coff, uint32_t clen, int st) {
+    enum { RAW_MAX = 13 + FLASH_BK_WEAK_CHUNK * 4 + FLASH_BK_CHUNK, SYX_MAX = 8 + (RAW_MAX * 8 + 6) / 7 };
+    typedef char scratch_fits[(RAW_MAX + SYX_MAX <= FLASH_BK_SCRATCH) ? 1 : -1];
+    (void)sizeof(scratch_fits);
+    uint8_t *raw = flash_bk_scratch();
+    uint8_t *syx = raw + RAW_MAX;
+    uint32_t rel = coff & 4095u;
+    const uint8_t *d = flash_bk_sector() + rel;
+    uint8_t status = (st == FLASH_BK_OK) ? 0u : (st == FLASH_BK_UNSTABLE ? 3u : 1u);
+    uint32_t n = 13u;
+    if (status == 0u) {
+        uint32_t crc = qspi_crc32(d, clen);
+        uint8_t kind = 1u;
+        for (uint32_t i = 1u; i < clen; i++) {
+            if (d[i] != d[0]) { kind = 0u; break; }
+        }
+        const flash_bk_weak_t *w;
+        uint32_t nw = flash_bk_weak(&w), cnt = 0u;
+        for (uint32_t i = 0u; i < nw && cnt < FLASH_BK_WEAK_CHUNK; i++) {
+            int whole = (w[i].bit == FLASH_BK_SECTOR_DIFFERED);
+            if (!whole && (w[i].idx < rel || w[i].idx >= rel + clen)) continue;
+            raw[n++] = (uint8_t)(w[i].idx & 0xFFu);
+            raw[n++] = (uint8_t)(w[i].idx >> 8);
+            raw[n++] = w[i].bit;
+            raw[n++] = w[i].ones;
+            cnt++;
+        }
+        raw[6] = (uint8_t)crc; raw[7] = (uint8_t)(crc >> 8); raw[8] = (uint8_t)(crc >> 16); raw[9] = (uint8_t)(crc >> 24);
+        raw[10] = kind;
+        raw[11] = d[0];
+        raw[12] = (uint8_t)cnt;
+        if (kind == 0u) {
+            memcpy(raw + n, d, clen);
+            n += clen;
+        }
+    } else {
+        memset(raw + 6, 0, 7);
+    }
+    raw[0] = (uint8_t)coff; raw[1] = (uint8_t)(coff >> 8); raw[2] = (uint8_t)(coff >> 16); raw[3] = (uint8_t)(coff >> 24);
+    raw[4] = (uint8_t)clen; raw[5] = (uint8_t)(clen >> 8);
+    int o = 0;
+    syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
+    syx[o++] = 0x2Fu;
+    syx[o++] = status;
+    o += pack7_bytes(raw, (int)n, syx + o);
+    syx[o++] = 0xF7u;
+    (void)usb_midi_wait_room(o, 200u);
+    usb_midi_send_sysex(syx, o);
+    usb_midi_tx_service();
+}
+
+/* Step 2 holds the codec (SAI off, its I2C kept off the shared QSPI pins) from FLASH_RO_PREPARE
+ * until FLASH_BACKUP_DONE, or until the editor goes quiet for 3 s (the LED watchdog). */
+static uint8_t g_bk_codec_held;
+
+COLD_RODATA static const flash_bk_io_t k_flash_bk_io = { qspi_ro_read_alt, qspi_ro_pause_us, qspi_crc32 };
+
+COLD_TEXT static void backup_release_codec(void) {
+    if (g_bk_codec_held) {
+        g_bk_codec_held = 0u;
+        codec_resume_after_flash();
+    }
+}
+
 /* ── Public SysEx Controller Protocol v1 (controller_proto.h, docs/sysex-protocol.md) ──────────
  * main.c reads the pedal's state for it and sends; the session, gate and message bytes live in
  * controller_proto.c. All of it runs from SDRAM. */
@@ -1774,6 +1870,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_HP_MIX)           = ONOFF(st->hp_mix_usb);
     PV(PARAM_OUT_LIM_EN)       = ONOFF(st->out_lim_en);
     PV(PARAM_OUT_LIM_CEIL)     = st->out_lim_ceil_cc & 0x7Fu;
+    PV(PARAM_PEDAL_LOCK)       = param_pedal_lock_value(st->pedal_lock);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN];
@@ -2196,6 +2293,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             const int16_t *pcm = (const int16_t *)(g_ul_raw + 4u);
             ok = dsp_load_ir_unit_ex((int)slot, (int)unit, pcm, scale, g_ul_name, (int)silent) != 0;
         }
+        if (ok) mark_live_load_draft(slot, (int)silent);
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x56, slot, unit, (uint8_t)(ok ? 0 : 1), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
         if (!silent) {
@@ -2205,6 +2303,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         uint8_t slot = p[0] & 0x0Fu;
         uint8_t unit = p[1] & 1u;
         dsp_clear_ir_unit((int)slot, (int)unit);
+        mark_live_load_draft(slot, 0);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x57, slot, unit, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x11u && plen >= 4) { /* UPLOAD_CHUNK: <slot> <off_hi7> <off_lo7> <7-bit groups...> */
@@ -2235,6 +2334,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             ok = (res != 0);
             if (ok) {
                 dsp_state_t *st = dsp_state();
+                mark_live_load_draft(slot, (int)silent);
                 if (!silent) {
                     /* Preserve unsaved live edits (Split/Cab/FX/EQ/Tone) on the active slot without
                      * silently overwriting the stored slot's saved FX/Split settings. */
@@ -2590,7 +2690,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         else g_draft_mask &= (uint16_t)~(1u << slot);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7E, slot, (uint8_t)(p[1] & 1u), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> [<dly_duck>] [<frz_motion>] */
+    } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> [<dly_duck>] [<frz_motion>] [<rev_ext>] */
         uint8_t target = p[0] & 0x7Fu;
         fx_tone_cfg_t t;
         fx_tone_default(&t);
@@ -2605,6 +2705,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             t.frz_motion_cc = dsp_state()->fx_tone.frz_motion_cc; /* apps before v1.5.10 keep Motion */
         int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
         dsp_set_fx_tone(slot_arg, &t);
+        if (plen >= 9) dsp_set_rev_ext(slot_arg, p[8]); /* apps before v1.5.14 leave it as it is */
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x4Bu && plen >= (int)(4u + MTAP_TAPS * 5u)) {
@@ -2640,10 +2741,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         handle_slot_asset_info(p[0] & 0x0Fu);
     } else if (cmd == 0x56u && plen >= 6) { /* SLOT_ASSET_READ (v1.3.60): <slot> <kind> <off> <len> -> reply 0x1F */
         handle_slot_asset_read(p);
-    } else if (cmd == 0x57u && plen >= 33) { /* DYNEQ_SET (v1.3.61, #33): <slot|0x7F> <32 B bands> -> reply 0x4C */
-        dyneq_sysex_set(p);
-    } else if (cmd == 0x58u && plen >= 1) { /* DYNEQ_GET (v1.3.61, #33): <slot|0x7F> -> reply 0x4C */
-        send_dyneq_state(p[0] & 0x7Fu);
+    } else if (cmd == 0x57u && plen >= 33) { /* DYNEQ_SET (v1.3.61, #33): <slot|0x7F> <32 B bands> [<block>, v1.3.73] -> reply 0x4C */
+        dyneq_sysex_set(p, plen);
+    } else if (cmd == 0x58u && plen >= 1) { /* DYNEQ_GET (v1.3.61, #33): <slot|0x7F> [<block>, v1.3.73] -> reply 0x4C */
+        send_dyneq_state(p[0] & 0x7Fu, (plen >= 2) ? (uint8_t)(p[1] & 0x7Fu) : 0x7Fu);
     } else if (cmd == 0x59u && plen >= 10) { /* NAM_CAL_SET (v1.3.62): <slot|0x7F> <flags> <4 x 2x7b> -> reply 0x4D */
         nam_cal_sysex_set(p);
     } else if (cmd == 0x5Au && plen >= 1) { /* NAM_CAL_GET (v1.3.62): <slot|0x7F> -> reply 0x4D */
@@ -2796,6 +2897,109 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         syx[o++] = 0xF7u;
         usb_midi_flush_tx(100u);
         usb_midi_send_sysex(syx, o);
+    } else if (cmd == 0x2Eu && plen >= 1 && p[0] == 1u) { /* FLASH_RO_PREPARE 1: the check pass's CRCs */
+        /* Replies F0 7D 4E 32 2E 10 <part> <parts> <pack7: 128 x CRC-32 LE> F7, 128 sectors a
+         * part, so the editor checks every sector of its saved image against the check pass.
+         * Optional <first part> <count>: the editor asks a few parts at a time, as many as its
+         * MIDI input has buffers for (all 32 at once overran a 16-buffer WinMM input). */
+        const uint32_t *crcs;
+        uint32_t n = flash_bk_check_crcs(&crcs, qspi_ro_get_info()->flash_size);
+        uint32_t parts = (n + 127u) / 128u;
+        uint32_t from = 0u, to = parts;
+        if (plen >= 3) {
+            from = p[1] & 0x7Fu;
+            to = from + (p[2] & 0x7Fu);
+            if (to > parts) to = parts;
+        }
+        uint8_t *syx = flash_bk_scratch();
+        for (uint32_t part = from; part < to && part < 127u; part++) {
+            uint32_t first = part * 128u, cnt = n - first;
+            if (cnt > 128u) cnt = 128u;
+            int o = 0;
+            syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
+            syx[o++] = 0x2Eu; syx[o++] = 0x10u; syx[o++] = (uint8_t)part; syx[o++] = (uint8_t)parts;
+            o += pack7_bytes((const uint8_t *)(crcs + first), (int)(cnt * 4u), syx + o);
+            syx[o++] = 0xF7u;
+            (void)usb_midi_wait_room(o, 200u);
+            usb_midi_send_sysex(syx, o);
+            usb_midi_tx_service();
+        }
+        g_backup_led_ticks = 300u;
+    } else if (cmd == 0x2Eu) { /* FLASH_RO_PREPARE (v1.3.70, #31): read mode + check pass */
+        /* Reply F0 7D 4E 32 2E <status> <mode> <tried_mask> <probe_fail_mask> F7; status 0 ok,
+         * 1 flash not ready, 2 no backup buffers (use 0x41 + 0x43), 4 check pass failed. Progress
+         * meanwhile: 0x4A verify ticks with pass 3. With payload 1: the CRCs (above). */
+        g_backup_led_mode = 1u;
+        g_backup_led_ticks = 600u;
+        backup_led_render();
+        if (!g_bk_codec_held) {
+            codec_pause_for_flash();
+            g_bk_codec_held = 1u;
+        }
+        uint8_t status = 1u, mode = 0u, tried = 0u, probe_fail = 0u;
+        if (qspi_ensure_ready()) {
+            status = flash_bk_ready(qspi_ro_get_info()->flash_size) ? 0u : 2u;
+        }
+        if (status == 0u) {
+            /* The fastest mode whose quick double-read probe passes (as 0x41 escalates); weak
+             * cells fail every mode alike, so none passing still settles on the most careful. */
+            uint8_t start_mode = qspi_ro_get_mode();
+            const qspi_ro_info_t *qi = qspi_ro_get_info();
+            if (start_mode == QSPI_MODE_QUAD && qi->jedec_mfg == 0xEFu && qi->jedec_type == 0x70u &&
+                qi->jedec_cap == 0x18u) {
+                start_mode = QSPI_MODE_1BIT_FAST;
+            }
+            uint8_t chosen = 0xFFu, last_ok = 0xFFu;
+            for (uint8_t m = start_mode; m < QSPI_MODE_COUNT; m++) {
+                if (m != qspi_ro_get_mode()) {
+                    if (!qspi_ro_set_mode(m)) continue;
+                    qspi_save_pins();
+                }
+                tried |= (uint8_t)(1u << m);
+                last_ok = m;
+                uint32_t doff, w1, w2;
+                if (qspi_ro_quick_probe(&doff, &w1, &w2)) {
+                    chosen = m;
+                    break;
+                }
+                probe_fail |= (uint8_t)(1u << m);
+                qspi_tx_keepalive();
+            }
+            if (chosen == 0xFFu) chosen = last_ok;
+            if (chosen == 0xFFu) {
+                status = 1u;
+            } else {
+                if (chosen != qspi_ro_get_mode() && qspi_ro_set_mode(chosen)) qspi_save_pins();
+                mode = qspi_ro_get_mode();
+                sha_prog_begin(3u, mode, qi->flash_size / 4096u);
+                if (!flash_bk_check_pass(&k_flash_bk_io, qi->flash_size, qspi_tx_keepalive)) status = 4u;
+                sha_prog_end();
+            }
+        }
+        g_backup_led_mode = 2u;
+        g_backup_led_ticks = 300u; /* 3 s watchdog: the editor keeps it alive with 0x2F */
+        uint8_t ack[10] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, 0x2Eu, status, mode, tried, probe_fail, 0xF7u };
+        usb_midi_flush_tx(100u);
+        usb_midi_send_sysex(ack, (int)sizeof ack);
+    } else if (cmd == 0x2Fu && plen >= 6) { /* FLASH_RO_READ_VERIFIED (v1.3.70, #31): <off_5B> <count 1..16> */
+        uint32_t off = unpack_u32_5(p) & ~(FLASH_BK_CHUNK - 1u);
+        uint32_t cnt = p[5] & 0x7Fu;
+        if (cnt < 1u) cnt = 1u;
+        if (cnt > 16u) cnt = 16u;
+        (void)qspi_ensure_ready();
+        const qspi_ro_info_t *qi = qspi_ro_get_info();
+        g_backup_led_mode = 2u;
+        g_backup_led_ticks = 300u; /* 3s watchdog */
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t coff = off + k * FLASH_BK_CHUNK;
+            if (!qi->ready || coff >= qi->flash_size) break;
+            uint32_t clen = qi->flash_size - coff;
+            if (clen > FLASH_BK_CHUNK) clen = FLASH_BK_CHUNK;
+            int st = flash_bk_load_sector(&k_flash_bk_io, qi->flash_size, coff / FLASH_BK_SECTOR);
+            g_backup_pct = (uint8_t)((((coff + clen) >> 8) * 100u) / ((qi->flash_size >> 8) ? (qi->flash_size >> 8) : 1u));
+            backup_led_render();
+            send_flash_vchunk(coff, clen, st);
+        }
     } else if (cmd == 0x42u && plen >= 7) { /* FLASH_RO_READ_CHUNK: <off_5B> <len_hi7> <len_lo7> (up to 512B) */
         uint32_t off = unpack_u32_5(p);
         uint32_t len = ((uint32_t)(p[5] & 0x7Fu) << 7) | (uint32_t)(p[6] & 0x7Fu);
@@ -2820,6 +3024,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             send_flash_chunk_reply(coff, clen);
         }
     } else if (cmd == 0x44u && plen >= 1) { /* FLASH_BACKUP_DONE: <0=steady green done, 1=cancel/off> */
+        backup_release_codec();
         if (p[0] == 0u) {
             g_backup_led_mode = 3u;
             g_backup_led_ticks = 150u; /* 1.5s steady green confirmation */
@@ -3281,6 +3486,14 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
         break;
     case 37: case 38: case 39: case 40: case 41: apply_route_param(param, val); break;
     case 42: case 43: apply_out_lim_param(param, val); break;
+    case 44: {
+        uint8_t lock = param_pedal_lock_from_value(val);
+        if (lock != st->pedal_lock) {
+            st->pedal_lock = lock;
+            (void)persist_save_header_settings();
+        }
+        break;
+    }
     default: break;
     }
 }
@@ -3717,7 +3930,10 @@ void fw_main(void) {
      * (Freeze, NAM Align Delay, Per-Type store, QSPI verify/pad) reserve their space before
      * looper_init() claims the rest of SDRAM. */
     dsp_init();
-    if (cold_code_ready()) qspi_ro_alloc_buffers();
+    if (cold_code_ready()) {
+        qspi_ro_alloc_buffers();
+        (void)flash_bk_alloc();
+    }
     looper_init();
 
     /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
@@ -3842,7 +4058,10 @@ void fw_main(void) {
             if (g_backup_led_mode != 0u) {
                 if (g_backup_led_ticks > 0u) {
                     g_backup_led_ticks--;
-                    if (g_backup_led_ticks == 0u) g_backup_led_mode = 0u;
+                    if (g_backup_led_ticks == 0u) {
+                        g_backup_led_mode = 0u;
+                        backup_release_codec(); /* the editor went quiet mid-backup */
+                    }
                 }
                 if (g_backup_led_mode != 0u) {
                     backup_led_render();

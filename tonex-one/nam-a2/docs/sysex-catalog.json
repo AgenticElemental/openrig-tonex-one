@@ -2214,6 +2214,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 7,
+          "id": "reverb.shimmer_plate",
+          "name": "Shimmer Plate",
+          "short": "Shimmer Plate",
+          "params": [
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 100,
+              "used": true
+            },
+            {
+              "label": "Damping",
+              "short": "Damp",
+              "default": 36,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 52,
+              "used": true
+            },
+            {
+              "label": "Shimmer",
+              "short": "Shimmer",
+              "default": 84,
+              "used": true
+            }
+          ]
         }
       ]
     },

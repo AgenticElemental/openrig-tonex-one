@@ -108,4 +108,10 @@ COLD_CALL uint32_t qspi_crc32(const uint8_t *data, uint32_t len);
 /* Running CRC32: start with 0xFFFFFFFF, feed pieces, finish with ~state (= qspi_crc32 of the whole). */
 COLD_CALL uint32_t qspi_crc32_update(uint32_t state, const uint8_t *data, uint32_t len);
 
+/* qspi_ro_read with the AHB READADDROPT bit set (alt = 1) or clear: two reads of the same bytes
+ * that take different paths through the controller (the Step 2 backup's double read). */
+COLD_CALL int qspi_ro_read_alt(uint32_t offset, uint8_t *dst, uint32_t len, uint8_t alt);
+/* Busy-waits `us` microseconds (600 MHz core). */
+COLD_CALL void qspi_ro_pause_us(uint32_t us);
+
 #endif

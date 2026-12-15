@@ -7,6 +7,7 @@ mod auto_backup;
 mod controller_displays;
 mod demo_scenes;
 mod di_looper;
+mod drafts_store;
 mod file_requests;
 mod flash_backup;
 mod flash_ops;
