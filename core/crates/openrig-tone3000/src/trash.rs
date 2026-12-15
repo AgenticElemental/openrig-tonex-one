@@ -52,7 +52,7 @@ mod imp {
 
     pub fn to_bin(path: &Path) -> io::Result<()> {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("no home folder"))?;
-        super::move_into(path, &Path::new(&home).join(".Trash"))
+        super::move_into(path, &Path::new(&home).join(".Trash")).map(|_| ())
     }
 }
 
