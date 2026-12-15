@@ -86,6 +86,51 @@ typedef struct {
     uint32_t rx_crc_err;
 } ik125_parser_t;
 
+typedef struct {
+    uint32_t last_tick;
+    int8_t   last_dir;
+    uint8_t  valid;
+} ik125_enc_accel_t;
+
+static inline uint8_t ik125_param_pct_from_cc(uint8_t cc) {
+    int pct = ((int)(cc & 0x7Fu) * 100 + 63) / 127;
+    if (pct > 100) pct = 100;
+    return (uint8_t)pct;
+}
+
+static inline uint8_t ik125_param_cc_from_pct(int pct) {
+    if (pct <= 0)   return 0u;
+    if (pct >= 100) return 127u;
+    return (uint8_t)((pct * 127 + 50) / 100);
+}
+
+/* Step a 0..127 FX parameter from the PARAMETER encoder in exact 0..100% display units:
+ *   - Slow single clicks (>= 100 ms gap) or direction reversals step +/-1% (reversible, zero skipped values).
+ *   - Medium continuous turns (40..99 ms gap or |delta| == 2, same direction) step +/-2% per detent.
+ *   - Fast flicks (< 40 ms gap or |delta| >= 3, same direction) step +/-5% per detent. */
+static inline uint8_t ik125_param_step(uint8_t cur_cc, int delta, uint32_t tick_10ms,
+                                       ik125_enc_accel_t *accel) {
+    if (delta == 0) return cur_cc;
+    int dir = (delta > 0) ? 1 : -1;
+    int mag = (delta > 0) ? delta : -delta;
+    if (mag > 4) mag = 4;
+
+    int mult = 1;
+    if (accel && accel->valid && accel->last_dir == dir) {
+        uint32_t dt = tick_10ms - accel->last_tick;
+        if (dt < 4u || mag >= 3)       mult = 5;
+        else if (dt < 10u || mag >= 2) mult = 2;
+    }
+    if (accel) {
+        accel->last_tick = tick_10ms;
+        accel->last_dir  = (int8_t)dir;
+        accel->valid     = 1u;
+    }
+
+    int pct = (int)ik125_param_pct_from_cc(cur_cc) + dir * mag * mult;
+    return ik125_param_cc_from_pct(pct);
+}
+
 static inline uint16_t ik125_crc16_x25(const uint8_t *data, size_t len) {
     uint16_t crc = 0xFFFFu;
     for (size_t i = 0u; i < len; i++) {
