@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build ToneX One NAM A2-Lite USB Audio + USB MIDI firmware and boot it into RAM via FastSDP."""
-import os, re, struct, subprocess, sys, time
+import os, re, shutil, struct, subprocess, sys, time
 sys.stdout.reconfigure(line_buffering=True)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -8,14 +8,57 @@ ROOT_DIR   = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 PROBE_DIR  = os.path.join(ROOT_DIR, "probe")
 sys.path.insert(0, PROBE_DIR)
 
-GCC_BASE = os.environ.get(
-    "ARM_GCC_BASE",
-    os.path.join(os.path.expanduser("~"), ".platformio", "packages", "toolchain-gccarmnoneeabi"),
-)
-GCC      = os.path.join(GCC_BASE, "bin", "arm-none-eabi-gcc.exe")
-OBJCOPY  = os.path.join(GCC_BASE, "bin", "arm-none-eabi-objcopy.exe")
-SIZE     = os.path.join(GCC_BASE, "bin", "arm-none-eabi-size.exe")
-NM       = os.path.join(GCC_BASE, "bin", "arm-none-eabi-nm.exe")
+def _find_gcc_base() -> str:
+    env = os.environ.get("ARM_GCC_BASE")
+    if env and os.path.isdir(env):
+        return env
+    pio = os.path.join(os.path.expanduser("~"), ".platformio", "packages", "toolchain-gccarmnoneeabi")
+    if os.path.isdir(pio):
+        return pio
+    which = shutil.which("arm-none-eabi-gcc")
+    if which:
+        return os.path.dirname(os.path.dirname(os.path.abspath(which)))
+    return pio
+
+
+def _tool_path(base: str, tool: str) -> str:
+    exe = os.path.join(base, "bin", tool + (".exe" if os.name == "nt" else ""))
+    if os.path.exists(exe):
+        return exe
+    plain = os.path.join(base, "bin", tool)
+    return plain if os.path.exists(plain) else tool
+
+
+GCC_BASE = _find_gcc_base()
+GCC      = _tool_path(GCC_BASE, "arm-none-eabi-gcc")
+OBJCOPY  = _tool_path(GCC_BASE, "arm-none-eabi-objcopy")
+SIZE     = _tool_path(GCC_BASE, "arm-none-eabi-size")
+NM       = _tool_path(GCC_BASE, "arm-none-eabi-nm")
+
+
+def _toolchain_flags() -> list:
+    ver = "9.2.1"
+    try:
+        out = subprocess.check_output([GCC, "-dumpversion"], text=True, stderr=subprocess.DEVNULL).strip()
+        if out:
+            ver = out
+    except Exception:
+        pass
+    flags = []
+    for d in (
+        os.path.join(GCC_BASE, "libexec", "gcc", "arm-none-eabi", ver),
+        os.path.join(GCC_BASE, "arm-none-eabi", "bin"),
+    ):
+        if os.path.isdir(d):
+            flags += ["-B", d + os.sep]
+    for d in (
+        os.path.join(GCC_BASE, "lib", "gcc", "arm-none-eabi", ver, "include"),
+        os.path.join(GCC_BASE, "arm-none-eabi", "include"),
+    ):
+        if os.path.isdir(d):
+            flags += ["-isystem", d]
+    return flags
+
 
 BASE_ADDR     = 0x20220000
 NAMB_ADDR     = 0x2027D000
@@ -23,11 +66,7 @@ NAMB_PATH     = os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "weights", "
 FMAXF_H       = os.path.join(ROOT_DIR, "bench", "inline_fmaxf.h")
 LINK_LD       = os.path.join(SCRIPT_DIR, "link_fw.ld")
 
-COMMON_FLAGS = [
-    "-B", os.path.join(GCC_BASE, "libexec", "gcc", "arm-none-eabi", "9.2.1") + "\\",
-    "-B", os.path.join(GCC_BASE, "arm-none-eabi", "bin") + "\\",
-    "-isystem", os.path.join(GCC_BASE, "lib", "gcc", "arm-none-eabi", "9.2.1", "include"),
-    "-isystem", os.path.join(GCC_BASE, "arm-none-eabi", "include"),
+COMMON_FLAGS = _toolchain_flags() + [
     "-mcpu=cortex-m7", "-mthumb",
     "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
     "-ffreestanding", "-fno-builtin", "-fno-tree-loop-distribute-patterns",
@@ -71,6 +110,31 @@ SOURCES = [
     ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),
      ["-O3", "-ffast-math", "-include", FMAXF_H]),
 ]
+
+
+IK129_HAL_OVERRIDES = {
+    "board.c":    ("board_ik129.c",    os.path.join(SCRIPT_DIR, "board_ik129.c"),    ["-Os"]),
+    "codec.c":    ("codec_ik129.c",    os.path.join(SCRIPT_DIR, "codec_ik129.c"),    ["-Os"]),
+    "qspi_ro.c":  ("qspi_ik129.c",     os.path.join(SCRIPT_DIR, "qspi_ik129.c"),     ["-Os", "-mlong-calls"]),
+    "usb_role.c": ("usb_role_ik129.c", os.path.join(SCRIPT_DIR, "usb_role_ik129.c"), ["-Os"]),
+}
+IK129_SKIP_SOURCES = {"usb_host.c"}
+
+
+def ik129_sources():
+    out = []
+    for src_name, src_path, flags in SOURCES:
+        if src_name in IK129_SKIP_SOURCES:
+            continue
+        if src_name in IK129_HAL_OVERRIDES:
+            src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
+        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129"] + list(flags)))
+    out.append((
+        "ik125_panel_ik129.c",
+        os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),
+        ["-DTONEX_PEDAL_IK129", "-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
+    ))
+    return out
 
 
 def run(cmd):
@@ -181,7 +245,7 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
     run([SIZE, "-A", elf])
     print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {os.path.getsize(cold_path)} bytes")
-    if name == "tonex_nam_a2":
+    if name in ("tonex_nam_a2", "ik129"):
         check_dtcm_stack_headroom(elf, min_bytes=12288)
     return bin_path
 
@@ -270,6 +334,24 @@ def boot(bin_path: str):
 
 
 if __name__ == "__main__":
-    bin_path = build()
-    if "--build-only" not in sys.argv:
-        sys.exit(boot(bin_path))
+    board = "tonex-one"
+    if "--board" in sys.argv:
+        idx = sys.argv.index("--board")
+        if idx + 1 >= len(sys.argv):
+            raise SystemExit("ERROR: --board requires an argument (tonex-one | ik129)")
+        board = sys.argv[idx + 1]
+    if board == "ik129":
+        bin_path = build(sources=ik129_sources(), name="ik129")
+        if "--build-only" not in sys.argv:
+            from pathlib import Path
+            import ik129_boot
+            namb = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware" / "a2lite.namb"
+            if not namb.exists():
+                namb = Path(NAMB_PATH)
+            ik129_boot.boot_ik129(Path(bin_path), namb)
+    elif board == "tonex-one":
+        bin_path = build()
+        if "--build-only" not in sys.argv:
+            sys.exit(boot(bin_path))
+    else:
+        raise SystemExit(f"ERROR: unknown --board {board!r} (expected tonex-one or ik129)")

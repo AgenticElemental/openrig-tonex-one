@@ -40,6 +40,13 @@ void board_unexpected_isr(void);
 void board_vectors_install(void);
 void board_irq_attach(unsigned irq, void (*isr)(void), uint8_t prio);
 
+typedef void (*board_midi_cb_t)(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2);
+#ifdef TONEX_PEDAL_IK129
+void board_din_midi_poll(board_midi_cb_t cb);
+#else
+static inline void board_din_midi_poll(board_midi_cb_t cb) { (void)cb; }
+#endif
+
 static inline uint32_t board_cycles(void) {
     return *(volatile uint32_t *)0xE0001004u; /* ARM_DWT_CYCCNT */
 }

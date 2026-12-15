@@ -21,6 +21,7 @@
 #include "looper.h"
 #include "freeze.h"
 #include "pedal_ui.h"
+#include "ik125_panel.h"
 #include "tempo.h"
 #include "ptype.h"
 #include "dyneq_store.h"
@@ -1480,6 +1481,9 @@ COLD_TEXT static int persist_pool_read(uint32_t off, uint8_t *dst, uint32_t len)
 }
 
 COLD_TEXT static int persist_save_to_flash(void) {
+#ifdef TONEX_PEDAL_IK129
+    return 0;
+#endif
     int was_held = flash_audio_hold_enter();
     codec_pins_t pins = codec_pins_save();
     int ok = 0;
@@ -3322,6 +3326,58 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         out[k++] = 0xF7;
         usb_midi_send_sysex(out, k);
+#ifdef TONEX_PEDAL_IK129
+    } else if (cmd == 0x0Cu && plen >= 1) { /* IK125_DIAG: 0=status(->0x0D), 1=led, 2=disp, 3=clear */
+        uint8_t sub = p[0];
+        if (sub == 0u) {
+            const ik125_panel_state_t *ps = ik125_panel_state();
+            uint16_t btns = 0u;
+            for (unsigned b = 0u; b < IK125_NUM_BTNS; b++) {
+                if (ps->btns[b] == 0u) btns |= (uint16_t)(1u << b);
+            }
+            uint8_t out[26];
+            int k = 0;
+            out[k++] = 0xF0u; out[k++] = 0x7Du; out[k++] = 0x4Eu; out[k++] = 0x32u; out[k++] = 0x0Du;
+            out[k++] = ps->uart_idx & 0x7Fu;
+            out[k++] = ps->ready & 0x7Fu;
+            out[k++] = ps->knobs_valid & 0x7Fu;
+            out[k++] = (uint8_t)(btns & 0x7Fu);
+            out[k++] = (uint8_t)((btns >> 7) & 0x7Fu);
+            out[k++] = (uint8_t)(ps->tx_bytes & 0x7Fu);
+            out[k++] = (uint8_t)((ps->tx_bytes >> 7) & 0x7Fu);
+            out[k++] = (uint8_t)(ps->rx_bytes & 0x7Fu);
+            out[k++] = (uint8_t)((ps->rx_bytes >> 7) & 0x7Fu);
+            out[k++] = (uint8_t)(ps->rx_ok & 0x7Fu);
+            out[k++] = (uint8_t)((ps->rx_ok >> 7) & 0x7Fu);
+            out[k++] = (uint8_t)(ps->rx_crc_err & 0x7Fu);
+            out[k++] = (uint8_t)(ps->rx_overruns & 0x7Fu);
+            for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
+                int kv = (int)(ps->knobs[i] * 127.0f + 0.5f);
+                if (kv < 0) kv = 0;
+                if (kv > 127) kv = 127;
+                out[k++] = (uint8_t)kv;
+            }
+            out[k++] = ik125_panel_diag_override() & 1u;
+            out[k++] = 0xF7u;
+            usb_midi_send_sysex(out, k);
+        } else if (sub == 1u && plen >= 5) {
+            uint8_t r = (p[2] >= 127u) ? 255u : (uint8_t)(p[2] << 1);
+            uint8_t g = (p[3] >= 127u) ? 255u : (uint8_t)(p[3] << 1);
+            uint8_t b = (p[4] >= 127u) ? 255u : (uint8_t)(p[4] << 1);
+            ik125_panel_set_diag_override(1u);
+            ik125_panel_set_led(p[1], r, g, b);
+        } else if (sub == 2u && plen >= 4) {
+            char txt[IK125_DISP_CHARS + 1u];
+            int n = plen - 3;
+            if (n > (int)IK125_DISP_CHARS) n = (int)IK125_DISP_CHARS;
+            for (int i = 0; i < n; i++) txt[i] = (char)p[3 + i];
+            txt[n] = '\0';
+            ik125_panel_set_diag_override(1u);
+            ik125_panel_set_display(txt, p[1], p[2]);
+        } else if (sub == 3u) {
+            ik125_panel_set_diag_override(0u);
+        }
+#endif
     } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x53u && p[1] == 0x44u && p[2] == 0x50u) {
         /* REBOOT TO SDP ("SDP"): defer USB detach by 350 ms so WinMM closes cleanly first */
         schedule_reboot(1u);
@@ -3948,6 +4004,7 @@ void fw_main(void) {
 
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
     codec_init();
+    ik125_panel_init();
 
     /* Apply persisted HP Boost / Input Trim while still muted, then unmute. */
     {
@@ -3979,7 +4036,12 @@ void fw_main(void) {
         .autosave_chase_draw          = autosave_chase_draw,
         .send_looper_state            = looper_report_editor,
     };
+#ifdef TONEX_PEDAL_IK129
+    (void)init_ctrl;
+    ik125_panel_ui_init(&ui_host);
+#else
     pedal_ui_init(&ui_host, &init_ctrl);
+#endif
 
     uint32_t last_tick_cyc = board_cycles();
     uint32_t tick_count = 0;
@@ -3987,6 +4049,8 @@ void fw_main(void) {
     for (;;) {
         /* Pump USB continuously (0-latency Audio Isochronous + MIDI Bulk) + ~2.3 kHz RGB LED PWM */
         usb_role_poll();
+        board_din_midi_poll(on_controller_midi);
+        ik125_panel_poll();
         board_led_pwm_tick();
         fw_compare_step();
 
@@ -4080,7 +4144,11 @@ void fw_main(void) {
                 }
             }
 
+#ifdef TONEX_PEDAL_IK129
+            ik125_panel_ui_tick(&cur_ctrl, tick_count, (g_backup_led_mode != 0u || g_led_override_active) ? 1 : 0);
+#else
             pedal_ui_tick(&cur_ctrl, tick_count, (g_backup_led_mode != 0u || g_led_override_active) ? 1 : 0);
+#endif
         }
     }
 }
