@@ -153,9 +153,64 @@ static void test_rx_parser(void) {
     assert(fired == 0 && p.rx_crc_err == err_before + 1u);
 }
 
+static int ik125_char_supported(char ch) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ') return 1;
+    switch (ch) {
+    case '+': case '-': case '*': case '/': case '_':
+    case '(': case ')': case '%': case '.':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void test_tuner_display(void) {
+    char buf[9];
+
+    ik125_fmt_tuner(0, 69u, 0, buf);
+    assert(strcmp(buf, "--- ---") == 0);
+
+    /* A4 (MIDI 69) across all 7 pitch zones */
+    ik125_fmt_tuner(1, 69u,   0, buf); assert(strcmp(buf, "--)A(--") == 0);
+    ik125_fmt_tuner(1, 69u,  -4, buf); assert(strcmp(buf, "--)A(--") == 0);
+    ik125_fmt_tuner(1, 69u,   4, buf); assert(strcmp(buf, "--)A(--") == 0);
+    ik125_fmt_tuner(1, 69u,  -5, buf); assert(strcmp(buf, "--)A   ") == 0);
+    ik125_fmt_tuner(1, 69u, -15, buf); assert(strcmp(buf, "--)A   ") == 0);
+    ik125_fmt_tuner(1, 69u, -16, buf); assert(strcmp(buf, "-) A   ") == 0);
+    ik125_fmt_tuner(1, 69u, -30, buf); assert(strcmp(buf, "-) A   ") == 0);
+    ik125_fmt_tuner(1, 69u, -31, buf); assert(strcmp(buf, ")  A   ") == 0);
+    ik125_fmt_tuner(1, 69u,   5, buf); assert(strcmp(buf, "   A(--") == 0);
+    ik125_fmt_tuner(1, 69u,  15, buf); assert(strcmp(buf, "   A(--") == 0);
+    ik125_fmt_tuner(1, 69u,  16, buf); assert(strcmp(buf, "   A (-") == 0);
+    ik125_fmt_tuner(1, 69u,  30, buf); assert(strcmp(buf, "   A (-") == 0);
+    ik125_fmt_tuner(1, 69u,  31, buf); assert(strcmp(buf, "   A  (") == 0);
+
+    /* A#4 (MIDI 70) uses trailing '.' decimal-point sharp notation */
+    ik125_fmt_tuner(1, 70u,   0, buf); assert(strcmp(buf, "--)A.(--") == 0);
+    ik125_fmt_tuner(1, 70u, -40, buf); assert(strcmp(buf, ")  A.   ") == 0);
+    ik125_fmt_tuner(1, 70u,  40, buf); assert(strcmp(buf, "   A.  (") == 0);
+
+    /* Exhaustive check: every pitch class (0..11) x every cent (-50..+50) uses only supported glyphs
+     * and occupies exactly 7 visible 14-segment cells (dot merges onto note cell). */
+    for (uint8_t note = 36u; note < 48u; note++) {
+        for (int c = -50; c <= 50; c++) {
+            ik125_fmt_tuner(1, note, (int8_t)c, buf);
+            size_t len = strlen(buf);
+            assert(len == 7u || len == 8u);
+            size_t visible = 0u;
+            for (size_t i = 0u; i < len; i++) {
+                assert(ik125_char_supported(buf[i]));
+                if (buf[i] != '.') visible++;
+            }
+            assert(visible == 7u);
+        }
+    }
+}
+
 int main(void) {
     test_tx_builders();
     test_rx_parser();
+    test_tuner_display();
     printf("test_ik125_proto: PASS\n");
     return 0;
 }

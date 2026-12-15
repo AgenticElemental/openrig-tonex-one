@@ -443,4 +443,49 @@ static inline int ik125_parser_feed(ik125_parser_t *p, uint8_t byte, ik125_event
     return 0;
 }
 
+/* Format chromatic tuner readout using only glyphs supported by the ik125 14-segment display
+ * (A-Z, 0-9, space, + - * / _ ( ) % . ; < > = # render blank). Uses ')' / '(' as inward arrows
+ * and trailing '.' as the sharp decimal-point segment (e.g. "--)A.(--" in tune). */
+static inline void ik125_fmt_tuner(int locked, uint8_t midi_note, int8_t cents, char out[9]) {
+    if (!locked) {
+        out[0] = '-'; out[1] = '-'; out[2] = '-'; out[3] = ' ';
+        out[4] = '-'; out[5] = '-'; out[6] = '-'; out[7] = '\0';
+        return;
+    }
+    static const char k_letter[12] = {
+        'C', 'C', 'D', 'D', 'E', 'F', 'F', 'G', 'G', 'A', 'A', 'B'
+    };
+    static const uint8_t k_sharp[12] = {
+        0u, 1u, 0u, 1u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u
+    };
+    unsigned pc = (unsigned)(midi_note % 12u);
+    int c = (int)cents;
+    const char *left;
+    const char *right;
+    if (c >= -4 && c <= 4) {
+        left  = "--)";
+        right = "(--";
+    } else if (c < -4) {
+        if (c < -30)      left = ")  ";
+        else if (c < -15) left = "-) ";
+        else              left = "--)";
+        right = "   ";
+    } else {
+        left = "   ";
+        if (c > 30)       right = "  (";
+        else if (c > 15)  right = " (-";
+        else              right = "(--";
+    }
+    int p = 0;
+    out[p++] = left[0];
+    out[p++] = left[1];
+    out[p++] = left[2];
+    out[p++] = k_letter[pc];
+    if (k_sharp[pc]) out[p++] = '.';
+    out[p++] = right[0];
+    out[p++] = right[1];
+    out[p++] = right[2];
+    out[p] = '\0';
+}
+
 #endif /* IK125_PROTO_H */
