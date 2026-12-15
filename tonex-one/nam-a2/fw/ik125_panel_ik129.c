@@ -3,6 +3,7 @@
 #include "board.h"
 #include "cold.h"
 #include "dsp.h"
+#include "ik125_tuner_text.h"
 #include "looper.h"
 #include "param_sysex.h"
 #include "tuner.h"
@@ -340,10 +341,6 @@ COLD_RODATA static const uint8_t k_palette_rgb[8][3] = {
     {   0u,   0u,   0u }, /* 7: Off    */
 };
 
-COLD_RODATA static const char k_note_names[12][3] = {
-    "C ", "C#", "D ", "D#", "E ", "F ", "F#", "G ", "G#", "A ", "A#", "B "
-};
-
 COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk) {
     if (blk == FX_NAM1) return "AMP1";
     if (blk == FX_NAM2) return "AMP2";
@@ -465,33 +462,6 @@ COLD_TEXT static void fmt_bank_label(uint8_t bank, uint16_t ticks) {
     buf[4] = ' '; buf[5] = '0'; buf[6] = (char)('1' + (bank % 9u)); buf[7] = ' ';
     buf[8] = '\0';
     set_overlay(buf, ticks);
-}
-
-COLD_TEXT static void fmt_tuner_display(const tuner_state_t *ts, char out[9]) {
-    if (!ts->locked) {
-        memcpy(out, "-- -- --", 9u);
-        return;
-    }
-    int note = (int)ts->midi_note;
-    int pc   = note % 12;
-    int oct  = (note / 12) - 1;
-    if (oct < 0) oct = 0;
-    if (oct > 9) oct = 9;
-    int c = (int)ts->cents;
-    out[0] = (c < -15) ? '>' : ((c >= -4 && c <= 4) ? '=' : ' ');
-    out[1] = (c < -4)  ? '>' : ((c >= -4 && c <= 4) ? '=' : ' ');
-    out[2] = ' ';
-    out[3] = k_note_names[pc][0];
-    if (k_note_names[pc][1] == '#') {
-        out[4] = '#';
-        out[5] = (char)('0' + oct);
-    } else {
-        out[4] = (char)('0' + oct);
-        out[5] = ' ';
-    }
-    out[6] = (c > 4)  ? '<' : ((c >= -4 && c <= 4) ? '=' : ' ');
-    out[7] = (c > 15) ? '<' : ((c >= -4 && c <= 4) ? '=' : ' ');
-    out[8] = '\0';
 }
 
 COLD_TEXT static int knob_moved_ik129(float cur, float *prev, uint8_t *active_ticks) {
@@ -701,8 +671,8 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
 
     /* 14-Segment Display (0x0102, dirty-cached) */
     if (ts->active) {
-        char tbuf[9];
-        fmt_tuner_display(ts, tbuf);
+        char tbuf[IK125_TUNER_TEXT_LEN];
+        ik125_tuner_text(tbuf, ts->locked, (int)ts->midi_note, (int)ts->cents);
         ik125_set_display_cold(tbuf, 0u, 3u);
     } else if (g_overlay_ticks > 0u) {
         size_t len = 0u;
