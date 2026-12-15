@@ -46,7 +46,7 @@ All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lit
 ## [v1.5.12] - 2026-12-15 (Bundled Firmware v1.3.70)
 
 ### New
-- **Pedal Lock.** For a pedal you play only over MIDI: a new **Pedal Lock** row in the Hardware drawer locks the pedal's own controls. **Knobs & ALT** stops the knobs and the ALT button from changing anything; **Everything** locks the footswitch too. A locked control blinks the LEDs red. To unlock on the pedal itself, hold ALT for 3 seconds (green blink). The pedal remembers the setting; controllers can set it with CC 44 or a MIDI mapping. Needs firmware v1.3.70. (Reddit, chadt927)
+- **Pedal Lock.** For a pedal you play only over MIDI: a new **Pedal Lock** row in the Footswitch drawer locks the pedal's own controls. **Knobs & ALT** stops the knobs and the ALT button from changing anything; **Everything** locks the footswitch too. A locked control blinks the LEDs red. To unlock on the pedal itself, hold ALT for 3 seconds (green blink). The pedal remembers the setting. To set it from a MIDI controller, right-click the row and map one of the controller's buttons to it. Needs firmware v1.3.70. (Reddit, chadt927)
 - **1/16 tempo sync.** Delay times and modulation rates can follow the tempo in sixteenth notes, after 1/8t in the menu. Needs firmware v1.3.69 or newer. (#36)
 - **One Controllers panel.** MIDI controllers, Bluetooth controllers and keyboard keys now live in one panel, opened from one **Controllers** button that shows what's connected ("Controllers · APC MINI (5) · BT 1 · Keys 3"). On a phone it's one Controllers row in the ⋯ menu. Before, the MIDI list could open behind the ⋯ menu, and "BT" didn't look like a button. (Gear Forum)
 
@@ -67,7 +67,7 @@ All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lit
 ### Firmware v1.3.70
 - Verified read-only backup: `0x2E` runs a check pass (one CRC-32 per 4 KB sector, sent as a windowed table) and `0x2F` serves each sector from two more reads that must match it; on a mismatch a 512-byte chunk is read 17 times and every bit takes the majority. Uniform chunks go as one byte. Runs from SDRAM.
 - USB MIDI: the transmit-complete is taken before incoming commands are handled, so queued replies no longer wait 200 ms each or get dropped. Pipelined requests all get their replies.
-- Pedal Lock: param / CC 44 (0-42 off, 43-85 knobs and ALT, 86-127 everything), stored in the pedal's settings; older firmware reads it as unlocked. PARAMS now carries 31 values (14-44).
+- Pedal Lock: parameter 44 in OpenRig's SysEx (`SET_PARAM`; a plain CC 44 does nothing unless mapped) (0-42 off, 43-85 knobs and ALT, 86-127 everything), stored in the pedal's settings; older firmware reads it as unlocked. PARAMS now carries 31 values (14-44).
 
 ### Firmware v1.3.69
 - Tempo sync division 1/16 (`TEMPO_SIXTEENTH` = 6); older firmware reads it as Free.
