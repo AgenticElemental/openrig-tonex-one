@@ -653,11 +653,7 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
 
         /* ALT word LED pair (LED 10 left, LED 11 right) */
         if (ts->active) {
-            if (ts->locked && ts->cents >= -4 && ts->cents <= 4) {
-                ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 255u, 0u);
-            } else {
-                ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 0u, 0u);
-            }
+            ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 0u, 0u);
         } else if (st->stomp_mode == 3u) {
             ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 190u, 255u);
         } else if (st->alt_layer) {
