@@ -1,0 +1,480 @@
+#include "codec.h"
+#include "board.h"
+#include "../deps/imxrt.h"
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
+
+#define NVIC_ISER1_REG (*(volatile uint32_t *)0xE000E104u)
+#define NVIC_ICER1_REG (*(volatile uint32_t *)0xE000E184u)
+#define NVIC_ICPR1_REG (*(volatile uint32_t *)0xE000E284u)
+
+#define HW_RING_FRAMES 256u
+#define HW_RING_MASK   (HW_RING_FRAMES - 1u)
+
+#define IK129_PCM186X_ADDR 0x4Au
+#define IK129_MCP4451_ADDR 0x2Cu
+
+static int32_t  g_hw_rx_l[HW_RING_FRAMES] __attribute__((section(".dtcm")));
+static int32_t  g_hw_rx_r[HW_RING_FRAMES] __attribute__((section(".dtcm")));
+static volatile uint32_t g_hw_rx_wr __attribute__((section(".dtcm")));
+static volatile uint32_t g_hw_rx_rd __attribute__((section(".dtcm")));
+
+static int32_t  g_hw_tx_l[HW_RING_FRAMES] __attribute__((section(".dtcm")));
+static int32_t  g_hw_tx_r[HW_RING_FRAMES] __attribute__((section(".dtcm")));
+static volatile uint32_t g_hw_tx_wr __attribute__((section(".dtcm")));
+static volatile uint32_t g_hw_tx_rd __attribute__((section(".dtcm")));
+
+static codec_stats_t g_cstats __attribute__((section(".dtcm")));
+static volatile uint8_t g_test_tone_mode __attribute__((section(".dtcm")));
+static uint32_t g_isr_phase __attribute__((section(".dtcm")));
+static uint32_t g_wr_phase  __attribute__((section(".dtcm")));
+static volatile int32_t g_tx_vol_q15 __attribute__((section(".dtcm"))) = 0x8000;
+
+static float g_dc_xl1 = 0.0f, g_dc_yl1 = 0.0f;
+static float g_dc_xr1 = 0.0f, g_dc_yr1 = 0.0f;
+
+/* 0..+12.0 dB in 0.5 dB steps for OpenRig HP boost on ik129. */
+static const float k_ik129_boost_lin[25] = {
+    1.000000f, 1.059254f, 1.122018f, 1.188502f, 1.258925f,
+    1.333521f, 1.412538f, 1.496236f, 1.584893f, 1.678804f,
+    1.778279f, 1.883649f, 1.995262f, 2.113489f, 2.238721f,
+    2.371374f, 2.511886f, 2.660725f, 2.818383f, 2.985383f,
+    3.162278f, 3.349654f, 3.548134f, 3.758374f, 3.981072f
+};
+static float g_ik129_boost_gain = 1.0f;
+static uint8_t g_ik129_adc_step = 2u;
+
+static inline int32_t tx_scale(int32_t s) {
+    return (int32_t)(((int64_t)s * (int64_t)g_tx_vol_q15) >> 15);
+}
+
+static void ik129_lpi2c_cfg(IMXRT_LPI2C_t *L) {
+    L->MCR = (1u << 1);
+    L->MCR = 0u;
+    L->MCFGR1 = 6u;
+    L->MCCR0 = (5u << 24) | (10u << 16) | (10u << 8) | 20u;
+    L->MFCR = 0u;
+    L->MCR = 1u;
+}
+
+static int ik129_lpi2c_put(IMXRT_LPI2C_t *L, uint32_t w) {
+    for (uint32_t to = 0; to < 200000u; to++) {
+        if ((L->MFSR & 0x7u) < 3u) { L->MTDR = w; return 1; }
+        if (L->MSR & ((1u << 10) | (1u << 11))) return 0;
+    }
+    return 0;
+}
+
+static int ik129_lpi2c_write_reg(IMXRT_LPI2C_t *L, uint8_t addr7, uint8_t reg, uint8_t val) {
+    L->MCR |= (1u << 9) | (1u << 8);
+    L->MSR = 0x7F00u;
+    if (!ik129_lpi2c_put(L, (4u << 8) | ((uint32_t)addr7 << 1)) ||
+        !ik129_lpi2c_put(L, reg) ||
+        !ik129_lpi2c_put(L, val) ||
+        !ik129_lpi2c_put(L, (2u << 8))) {
+        L->MSR = 0x7F00u;
+        return 0;
+    }
+    for (uint32_t to = 0; !(L->MSR & ((1u << 9) | (1u << 10) | (1u << 11))) && to < 400000u; to++) {}
+    uint32_t st = L->MSR;
+    L->MSR = 0x7F00u;
+    return ((st & (1u << 9)) && !(st & ((1u << 10) | (1u << 11) | (1u << 12)))) ? 1 : 0;
+}
+
+static int ik129_lpi2c_read_reg(IMXRT_LPI2C_t *L, uint8_t addr7, uint8_t reg, uint8_t *val_out) {
+    L->MCR |= (1u << 9) | (1u << 8);
+    L->MSR = 0x7F00u;
+    if (!ik129_lpi2c_put(L, (4u << 8) | ((uint32_t)addr7 << 1)) ||
+        !ik129_lpi2c_put(L, reg) ||
+        !ik129_lpi2c_put(L, (4u << 8) | (((uint32_t)addr7 << 1) | 1u)) ||
+        !ik129_lpi2c_put(L, (1u << 8) | 0u) ||
+        !ik129_lpi2c_put(L, (2u << 8))) {
+        L->MSR = 0x7F00u;
+        return 0;
+    }
+    int got = 0;
+    uint8_t v = 0;
+    for (uint32_t to = 0; to < 400000u; to++) {
+        uint32_t st = L->MSR;
+        if (st & ((1u << 10) | (1u << 11))) { got = -1; break; }
+        if (st & (1u << 1)) { v = (uint8_t)(L->MRDR & 0xFFu); got = 1; }
+        if (st & (1u << 9)) break;
+    }
+    L->MSR = 0x7F00u;
+    if (got == 1) {
+        if (val_out) *val_out = v;
+        return 1;
+    }
+    return 0;
+}
+
+static int ik129_mcp4451_write(uint8_t ch, uint8_t val) {
+    static const uint8_t reg_map[4] = { 0u, 1u, 6u, 7u };
+    if (ch >= 4u) return 0;
+    return ik129_lpi2c_write_reg(&IMXRT_LPI2C3, IK129_MCP4451_ADDR, (uint8_t)(reg_map[ch] << 4), val);
+}
+
+static inline int32_t next_tri_440(uint32_t *phase_ptr) {
+    uint32_t ph = *phase_ptr + 39370534u;
+    *phase_ptr = ph;
+    int32_t tri = (int32_t)(ph >> 1);
+    if (ph & 0x80000000u) tri = 0x7FFFFFFF - tri;
+    tri -= 0x20000000;
+    return (tri >> 1) * 3;
+}
+
+/* SAI1 ISR for ik129 (48 kHz 2x32-bit Stereo I2S, I-cached OCRAM2):
+ * RX Slot 0 is unity high-headroom guitar input; Slot 1 is a +20.78 dB (10.943x) low-noise copy.
+ * Stored as g_hw_rx_l = Slot 1 (high-gain) and g_hw_rx_r = Slot 0 (unity) to match hdr_adc.h.
+ * TX writes all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC). */
+static void sai1_isr(void) {
+    g_cstats.isr_count++;
+    uint32_t rcsr = I2S1_RCSR;
+    g_cstats.last_rcsr = rcsr;
+    if (rcsr & (I2S_RCSR_FEF | I2S_RCSR_SEF)) {
+        I2S1_RCSR = (rcsr & 0xFFE3FFFFu) | I2S_RCSR_FEF | I2S_RCSR_SEF;
+    }
+    uint32_t tcsr = I2S1_TCSR;
+    g_cstats.last_tcsr = tcsr;
+    if (tcsr & (I2S_TCSR_FEF | I2S_TCSR_SEF)) {
+        I2S1_TCSR = (tcsr & 0xFFE3FFFFu) | I2S_TCSR_FEF | I2S_TCSR_SEF;
+    }
+
+    for (int iter = 0; iter < 16; iter++) {
+        uint32_t rfr = I2S1_RFR0;
+        uint32_t words = ((rfr >> 16) - rfr) & 0x3Fu;
+        if (words < 2u) break;
+        int32_t lo = (int32_t)I2S1_RDR0; /* Slot 0: unity high-headroom */
+        int32_t hi = (int32_t)I2S1_RDR0; /* Slot 1: +20.78 dB low-noise */
+        int32_t ahi = (hi < 0) ? -hi : hi;
+        int32_t alo = (lo < 0) ? -lo : lo;
+        if (ahi > g_cstats.last_adc_l_pk) g_cstats.last_adc_l_pk = ahi;
+        if (alo > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = alo;
+        uint32_t wr = g_hw_rx_wr;
+        if ((uint32_t)(wr - g_hw_rx_rd) < HW_RING_FRAMES) {
+            uint32_t idx = wr & HW_RING_MASK;
+            g_hw_rx_l[idx] = hi;
+            g_hw_rx_r[idx] = lo;
+            g_hw_rx_wr = wr + 1u;
+        } else {
+            g_cstats.rx_overruns++;
+        }
+        g_cstats.rx_frames++;
+    }
+
+    for (int iter = 0; iter < 12; iter++) {
+        uint32_t tfr = I2S1_TFR1;
+        uint32_t used = ((tfr >> 16) - tfr) & 0x3Fu;
+        if (used > 24u) break;
+        int32_t sl = 0, sr = 0;
+        if (g_test_tone_mode >= 3u && g_test_tone_mode <= 8u) {
+            int32_t tri = tx_scale(next_tri_440(&g_isr_phase));
+            sl = tri; sr = tri;
+            if (g_test_tone_mode == 4u || g_test_tone_mode == 8u) { sr = 0; }
+            else if (g_test_tone_mode == 7u)                      { sl = 0; }
+            else if (g_test_tone_mode == 5u)                      { sr = -tri; }
+            uint32_t rd = g_hw_tx_rd;
+            if (g_hw_tx_wr != rd) g_hw_tx_rd = rd + 1u;
+        } else {
+            uint32_t rd = g_hw_tx_rd;
+            if (g_hw_tx_wr != rd) {
+                uint32_t idx = rd & HW_RING_MASK;
+                sl = g_hw_tx_l[idx];
+                sr = g_hw_tx_r[idx];
+                g_hw_tx_rd = rd + 1u;
+            } else {
+                g_cstats.tx_underruns++;
+            }
+        }
+        uint32_t ul = (uint32_t)sl, ur = (uint32_t)sr;
+        I2S1_TDR0 = ul; I2S1_TDR1 = ul; I2S1_TDR2 = ul; I2S1_TDR3 = ul;
+        I2S1_TDR0 = ur; I2S1_TDR1 = ur; I2S1_TDR2 = ur; I2S1_TDR3 = ur;
+        g_cstats.tx_frames++;
+    }
+}
+
+int codec_init(void) {
+    memset(&g_cstats, 0, sizeof(g_cstats));
+    g_hw_rx_wr = g_hw_rx_rd = 0;
+    g_hw_tx_wr = g_hw_tx_rd = 0;
+    g_dc_xl1 = g_dc_yl1 = g_dc_xr1 = g_dc_yr1 = 0.0f;
+    g_tx_vol_q15 = 0x8000;
+    g_ik129_boost_gain = 1.0f;
+    g_ik129_adc_step = 2u;
+
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_00 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00 = 0x010B0u;
+    GPIO2_DR   &= ~(1u << 0);
+    GPIO2_GDIR |=  (1u << 0);
+
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_03 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_03 = 0x010B0u;
+    GPIO1_DR   |=  (1u << 3);
+    GPIO1_GDIR |=  (1u << 3);
+
+    CCM_CSCDR2 = (CCM_CSCDR2 & ~((0x3Fu << 19) | (1u << 18))) | (1u << 18);
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_04 = 0x12u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_04 = 0x0D8B0u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_05 = 0x12u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_05 = 0x0D8B0u;
+    IOMUXC_LPI2C2_SCL_SELECT_INPUT = 1u;
+    IOMUXC_LPI2C2_SDA_SELECT_INPUT = 1u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_07 = 0x11u; IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_07 = 0x0D8B0u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_06 = 0x11u; IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_06 = 0x0D8B0u;
+    IOMUXC_LPI2C3_SCL_SELECT_INPUT = 2u;
+    IOMUXC_LPI2C3_SDA_SELECT_INPUT = 2u;
+    ik129_lpi2c_cfg(&IMXRT_LPI2C2);
+    ik129_lpi2c_cfg(&IMXRT_LPI2C3);
+
+    /* Audio PLL4: 786.432 MHz / 64 = 12.288 MHz MCLK on GPIO_B0_13. */
+    CCM_ANALOG_PLL_AUDIO_NUM   = 768u;
+    CCM_ANALOG_PLL_AUDIO_DENOM = 1000u;
+    CCM_ANALOG_MISC2 &= ~((1u << 15) | (1u << 23));
+    CCM_ANALOG_PLL_AUDIO = CCM_ANALOG_PLL_AUDIO_ENABLE |
+                           CCM_ANALOG_PLL_AUDIO_POST_DIV_SELECT(2) |
+                           CCM_ANALOG_PLL_AUDIO_DIV_SELECT(32);
+    for (int t = 0; t < 200000; t++) {
+        if (CCM_ANALOG_PLL_AUDIO & CCM_ANALOG_PLL_AUDIO_LOCK) {
+            g_cstats.pll_locked = 1u;
+            break;
+        }
+    }
+    CCM_CSCMR1 = (CCM_CSCMR1 & ~CCM_CSCMR1_SAI1_CLK_SEL_MASK) | CCM_CSCMR1_SAI1_CLK_SEL(2);
+    CCM_CS1CDR = (CCM_CS1CDR & ~0x1FFu) | (3u << 6) | 15u;
+    IOMUXC_GPR_GPR1 |= (1u << 19);
+
+    I2S1_TCSR = 0; I2S1_RCSR = 0;
+    I2S1_TCSR = I2S_TCSR_SR | I2S_TCSR_FR;
+    I2S1_RCSR = I2S_RCSR_SR | I2S_RCSR_FR;
+    I2S1_TCSR = 0; I2S1_RCSR = 0;
+
+    const uint32_t PAD_IO = 0x10B0u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_13 = 0x03u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_13 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_14 = 0x13u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_14 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_15 = 0x13u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_15 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_00 = 0x13u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_00 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_01 = 0x03u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_01 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_12 = 0x03u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_12 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_11 = 0x03u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_11 = PAD_IO;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_10 = 0x03u; IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_10 = PAD_IO;
+    IOMUXC_SAI1_RX_BCLK_SELECT_INPUT  = 2u;
+    IOMUXC_SAI1_RX_SYNC_SELECT_INPUT  = 2u;
+    IOMUXC_SAI1_RX_DATA0_SELECT_INPUT = 2u;
+
+    I2S1_RCR1 = 3u;
+    I2S1_RCR2 = I2S_RCR2_SYNC(0) | I2S_RCR2_MSEL(1) | I2S_RCR2_BCP | I2S_RCR2_BCD | I2S_RCR2_DIV(1);
+    I2S1_RCR3 = I2S_RCR3_RCE;
+    I2S1_RCR4 = I2S_RCR4_FCONT | I2S_RCR4_FRSZ(1) | I2S_RCR4_SYWD(31) | I2S_RCR4_MF | I2S_RCR4_FSE | I2S_RCR4_FSP | I2S_RCR4_FSD;
+    I2S1_RCR5 = I2S_RCR5_WNW(31) | I2S_RCR5_W0W(31) | I2S_RCR5_FBT(31);
+    I2S1_RMR  = 0u;
+
+    I2S1_TCR1 = 16u;
+    I2S1_TCR2 = I2S_TCR2_SYNC(1) | I2S_TCR2_BCP;
+    I2S1_TCR3 = (0x0Fu << 16);
+    I2S1_TCR4 = I2S_TCR4_FCONT | I2S_TCR4_FRSZ(1) | I2S_TCR4_SYWD(31) | I2S_TCR4_MF | I2S_TCR4_FSE | I2S_TCR4_FSP;
+    I2S1_TCR5 = I2S_TCR5_WNW(31) | I2S_TCR5_W0W(31) | I2S_TCR5_FBT(31);
+    I2S1_TMR  = 0u;
+
+    /* Program PCM186x routing/format + optional MCP4451 Main Out L/R (NACK-safe on revisions without 0x2C). */
+    int ok = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x00u, 0x00u);
+    static const uint8_t k_pcm_init[][2] = {
+        { 0x05u, 0x86u }, { 0x06u, 0x50u }, { 0x07u, 0x50u },
+        { 0x08u, 0x42u }, { 0x09u, 0x42u }, { 0x0Bu, 0x44u },
+        { 0x20u, 0x01u }, { 0x70u, 0x70u },
+    };
+    for (unsigned i = 0; ok && i < sizeof(k_pcm_init) / sizeof(k_pcm_init[0]); i++) {
+        uint8_t cur = 0xFFu;
+        if (!ik129_lpi2c_read_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, k_pcm_init[i][0], &cur) ||
+            cur != k_pcm_init[i][1]) {
+            ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, k_pcm_init[i][0], k_pcm_init[i][1]);
+        }
+    }
+    ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, 0x00u);
+    ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, 0x00u);
+    (void)ik129_mcp4451_write(2u, 237u);
+    (void)ik129_mcp4451_write(3u, 237u);
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
+    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
+    g_hw_rx_wr = 0; g_hw_rx_rd = 0;
+    g_hw_tx_rd = 0; g_hw_tx_wr = 0;
+
+    board_irq_attach(IRQ_SAI1, sai1_isr, 0x20u);
+
+    for (int i = 0; i < 16; i++) {
+        I2S1_TDR0 = 0u; I2S1_TDR1 = 0u; I2S1_TDR2 = 0u; I2S1_TDR3 = 0u;
+    }
+    I2S1_TCSR = I2S_TCSR_TE;
+    I2S1_RCSR = I2S_RCSR_RE | I2S_RCSR_BCE | I2S_RCSR_FRIE;
+
+    NVIC_ICPR1_REG = (1u << (IRQ_SAI1 - 32));
+    NVIC_ISER1_REG = (1u << (IRQ_SAI1 - 32));
+    __asm__ volatile("cpsie i" ::: "memory");
+
+    int locked = 0;
+    for (int i = 0; i < 40; i++) {
+        board_delay_ms(15);
+        uint8_t st = 0u, err = 0xFFu;
+        if (ik129_lpi2c_read_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x72u, &st) &&
+            ik129_lpi2c_read_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x75u, &err) &&
+            ((st & 0x0Fu) == 0x0Fu) && err == 0x00u) {
+            locked = 1;
+            break;
+        }
+    }
+    g_cstats.i2c_ok = (uint32_t)(ok && locked);
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
+    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
+    g_hw_rx_rd = g_hw_rx_wr;
+    g_hw_tx_wr = g_hw_tx_rd + 96u;
+    g_cstats.rx_overruns = 0;
+    g_cstats.tx_underruns = 0;
+    g_cstats.last_adc_l_pk = 0;
+    g_cstats.last_adc_r_pk = 0;
+    __asm__ volatile("cpsie i" ::: "memory");
+    return (ok && locked) ? 1 : 0;
+}
+
+void codec_unmute(void) {
+    /* GPIO_B0_00 HIGH enables Main Out / PCM1789 reset release; GPIO_AD_B0_03 LOW enables Headphone Out. */
+    GPIO2_DR |=  (1u << 0);
+    GPIO1_DR &= ~(1u << 3);
+}
+
+uint32_t codec_rx_available(void) {
+    return g_hw_rx_wr - g_hw_rx_rd;
+}
+
+void codec_read_48(float out_l[48], float out_r[48]) {
+    static const float SCALE = 1.0f / 2147483648.0f;
+    uint32_t avail = g_hw_rx_wr - g_hw_rx_rd;
+    if (avail > 144u) {
+        g_hw_rx_rd = g_hw_rx_wr - 48u;
+    }
+
+    float xl1 = g_dc_xl1, yl1 = g_dc_yl1;
+    float xr1 = g_dc_xr1, yr1 = g_dc_yr1;
+    for (int i = 0; i < 48; i++) {
+        uint32_t rd = g_hw_rx_rd;
+        float fl = 0.0f, fr = 0.0f;
+        if (g_hw_rx_wr != rd) {
+            uint32_t idx = rd & HW_RING_MASK;
+            fl = (float)g_hw_rx_l[idx] * SCALE;
+            fr = (float)g_hw_rx_r[idx] * SCALE;
+            g_hw_rx_rd = rd + 1u;
+        }
+        float yl = fl - xl1 + 0.998f * yl1;
+        xl1 = fl; yl1 = yl;
+        float yr = fr - xr1 + 0.998f * yr1;
+        xr1 = fr; yr1 = yr;
+        out_l[i] = yl;
+        out_r[i] = yr;
+    }
+    g_dc_xl1 = xl1; g_dc_yl1 = yl1;
+    g_dc_xr1 = xr1; g_dc_yr1 = yr1;
+}
+
+static inline int32_t float_to_i32_dac(float x) {
+    if (x > 0.999f)  x = 0.999f;
+    if (x < -0.999f) x = -0.999f;
+    return (int32_t)(x * 2147000000.0f);
+}
+
+void codec_write_48(const float in_l[48], const float in_r[48]) {
+    uint32_t rd = g_hw_tx_rd;
+    uint32_t wr = g_hw_tx_wr;
+    uint32_t used = wr - rd;
+
+    if (used < 16u) {
+        for (int k = 0; k < 48; k++) {
+            uint32_t idx = wr & HW_RING_MASK;
+            g_hw_tx_l[idx] = 0;
+            g_hw_tx_r[idx] = 0;
+            wr++;
+        }
+        __asm__ volatile("dmb" ::: "memory");
+        g_hw_tx_wr = wr;
+        used = wr - g_hw_tx_rd;
+    }
+
+    if (used + 48u >= HW_RING_FRAMES) return;
+
+    for (int i = 0; i < 48; i++) {
+        uint32_t idx = wr & HW_RING_MASK;
+        if (g_test_tone_mode == 1u || g_test_tone_mode == 2u) {
+            int32_t tri = next_tri_440(&g_wr_phase);
+            if (g_test_tone_mode == 1u) tri >>= 2;
+            tri = tx_scale(tri);
+            g_hw_tx_l[idx] = tri;
+            g_hw_tx_r[idx] = tri;
+        } else {
+            g_hw_tx_l[idx] = float_to_i32_dac(in_l[i] * g_ik129_boost_gain);
+            g_hw_tx_r[idx] = float_to_i32_dac(in_r[i] * g_ik129_boost_gain);
+        }
+        wr++;
+    }
+    __asm__ volatile("dmb" ::: "memory");
+    g_hw_tx_wr = wr;
+}
+
+uint32_t codec_tx_buffered(void) {
+    return g_hw_tx_wr - g_hw_tx_rd;
+}
+
+void codec_set_test_tone(uint8_t mode) {
+    g_test_tone_mode = mode;
+}
+
+void codec_set_tx_volume(float v) {
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    g_tx_vol_q15 = (int32_t)(v * 32768.0f + 0.5f);
+}
+
+void codec_set_hp_boost_steps(uint8_t steps) {
+    if (steps > 24u) steps = 24u;
+    g_ik129_boost_gain = k_ik129_boost_lin[steps];
+}
+
+void codec_set_adc_gain_step(uint8_t step) {
+    /* OpenRig 0..5 (-6..+9 dB in 3 dB steps) -> PCM186x signed 7.1 PGA gain. */
+    static const uint8_t k_pcm_pga[6] = { 0xF4u, 0xFAu, 0x00u, 0x06u, 0x0Cu, 0x12u };
+    if (step > 5u) step = 5u;
+    if (step == g_ik129_adc_step) return;
+    g_ik129_adc_step = step;
+    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, k_pcm_pga[step]);
+    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, k_pcm_pga[step]);
+}
+
+int codec_i2c_write(uint8_t reg, uint8_t val) {
+    return ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, reg, val);
+}
+
+int codec_i2c_read(uint8_t reg, uint8_t *val_out) {
+    return ik129_lpi2c_read_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, reg, val_out);
+}
+
+void codec_reset_adc_peaks(void) {
+    g_cstats.last_adc_l_pk = 0;
+    g_cstats.last_adc_r_pk = 0;
+}
+
+void codec_pause_for_flash(void) {}
+void codec_resume_after_flash(void) {}
+void codec_restore_i2c_pins(void) {}
+
+void codec_shutdown(void) {
+    GPIO2_DR &= ~(1u << 0);
+    GPIO1_DR |=  (1u << 3);
+    board_delay_ms(20);
+    __asm__ volatile("cpsid i" ::: "memory");
+    NVIC_ICER1_REG = (1u << (IRQ_SAI1 - 32));
+    I2S1_TCSR = 0;
+    I2S1_RCSR = 0;
+}
+
+const codec_stats_t *codec_stats(void) {
+    return &g_cstats;
+}

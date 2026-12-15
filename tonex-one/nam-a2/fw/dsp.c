@@ -2031,6 +2031,13 @@ int dsp_set_slot_name(int slot, const char *name) {
     return 1;
 }
 
+#ifdef TONEX_PEDAL_IK129
+uint8_t dsp_slot_color(int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS || SLOTS[slot].valid != SLOT_VALID_MAGIC) return 0u;
+    return SLOTS[slot].color_idx;
+}
+#endif
+
 COLD_TEXT static int bytes_differ(const void *a, const void *b, uint32_t n) {
     const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
     while (n--) {
@@ -3633,14 +3640,22 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float ul = usb_l_blk[i], ur = usb_r_blk[i];
             float usb_mono = (fast_abs(ur) > 1e-4f) ? (0.5f * (ul + ur)) : ul;
+#ifdef TONEX_PEDAL_IK129
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_l[i], hw_r[i], IK129_HDR_ADC_GAIN, IK129_HDR_ADC_INV_GAIN, 1.0f) * trim + usb_mono;
+#else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim + usb_mono;
+#endif
         }
     } else {
         /* Dual-ADC HDR stitching (v1.3.56, hdr_adc.h): ~123 dB noise floor on quiet passages via
-         * normalized ADC1L, seamless crossfade to full-headroom ADC1R on loud transients! */
+         * normalized high-gain ADC, seamless crossfade to full-headroom unity ADC on loud transients! */
         float trim = g_dsp.in_trim_lin;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+#ifdef TONEX_PEDAL_IK129
+            in_blk[i] = hdr_adc_step_aligned(&g_hdr_adc, hw_l[i], hw_r[i], IK129_HDR_ADC_GAIN, IK129_HDR_ADC_INV_GAIN, 1.0f) * trim;
+#else
             in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim;
+#endif
         }
     }
 

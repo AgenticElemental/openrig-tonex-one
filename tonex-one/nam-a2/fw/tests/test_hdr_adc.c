@@ -106,11 +106,32 @@ static void test_dc_recovery_hold_keeps_clipped_l_out(void) {
     CHECK(fabsf(y - 0.005f) < 1e-6f);
 }
 
+static void test_ik129_zero_lag_pcm1863_hdr(void) {
+    printf("ik129 PCM1863 zero-lag HDR sweep crosses seamlessly with <1e-5 error\n");
+    hdr_adc_t s;
+    hdr_adc_reset(&s);
+    const float g = IK129_HDR_ADC_GAIN, ig = IK129_HDR_ADC_INV_GAIN;
+    float max_err = 0.0f;
+    for (int i = 0; i < 16000; i++) {
+        float env_amp = (i < 8000)
+            ? (0.005f + 0.295f * ((float)i / 8000.0f))
+            : (0.30f * expf(-4.5f * ((float)(i - 8000) / 8000.0f)));
+        float sig = env_amp * sinf(2.0f * 3.14159265f * 2000.0f * (float)i / 48000.0f);
+        float hi = clip1(sig * g); /* Slot 1 (+20.783 dB, 0-sample lag) */
+        float lo = sig;            /* Slot 0 (unity high-headroom) */
+        float y = hdr_adc_step_aligned(&s, hi, lo, g, ig, 1.0f);
+        float err = fabsf(y - sig);
+        if (err > max_err) max_err = err;
+    }
+    CHECK(max_err < 1e-5f);
+}
+
 int main(void) {
     test_quiet_uses_low_noise_adc1l();
     test_hard_strum_switches_immediately_zero_clipping();
     test_crossfade_continuity_and_1_sample_alignment();
     test_dc_recovery_hold_keeps_clipped_l_out();
+    test_ik129_zero_lag_pcm1863_hdr();
     if (g_failed) return 1;
     printf("test_hdr_adc: OK\n");
     return 0;

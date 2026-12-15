@@ -365,6 +365,9 @@ static void every_command_main_handles_passes_the_gate(void) {
     for (const char *q = src; (q = strstr(q, "cmd == 0x")) != NULL; q += 9) {
         unsigned c = (unsigned)strtoul(q + 7, NULL, 16);
         if (c >= 128u || c == PROTO_MSG_ERROR) continue;
+#ifndef TONEX_PEDAL_IK129
+        if (c == 0x0Cu) continue; /* IK125_DIAG in main.c is #ifdef TONEX_PEDAL_IK129 */
+#endif
         seen++;
         if (proto_gate((uint8_t)c, 400, PROTO_ROLE_EDITOR, 0) != 0u) {
             printf("  command 0x%02X is handled in main.c but the gate refuses it\n", c);

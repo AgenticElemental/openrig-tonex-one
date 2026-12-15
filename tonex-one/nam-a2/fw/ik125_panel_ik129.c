@@ -1,0 +1,1108 @@
+#include "ik125_panel.h"
+#include "autosave.h"
+#include "board.h"
+#include "cold.h"
+#include "dsp.h"
+#include "looper.h"
+#include "param_sysex.h"
+#include "tuner.h"
+#include "../deps/imxrt.h"
+#include <stddef.h>
+#include <string.h>
+
+#define IK125_RX_RING_SIZE 1024u
+#define IK125_RX_RING_MASK (IK125_RX_RING_SIZE - 1u)
+#define IK125_TX_RING_SIZE 2048u
+#define IK125_TX_RING_MASK (IK125_TX_RING_SIZE - 1u)
+
+#define IK125_NUM_BANKS    6u /* 16 slots = 5 banks of 3 + bank 6 (slot 16) */
+
+static ik125_panel_state_t g_panel __attribute__((section(".dtcm")));
+static ik125_parser_t      g_parser __attribute__((section(".dtcm")));
+
+static uint8_t             g_rx_ring[IK125_RX_RING_SIZE] __attribute__((section(".dtcm")));
+static volatile uint32_t   g_rx_wr __attribute__((section(".dtcm")));
+static volatile uint32_t   g_rx_rd __attribute__((section(".dtcm")));
+
+static uint8_t             g_tx_ring[IK125_TX_RING_SIZE] __attribute__((section(".dtcm")));
+static volatile uint32_t   g_tx_wr __attribute__((section(".dtcm")));
+static volatile uint32_t   g_tx_rd __attribute__((section(".dtcm")));
+
+static uint8_t             g_diag_override = 0u;
+static uint8_t             g_hw_inited     = 0u;
+static uint32_t            g_last_poll_cyc = 0u;
+
+typedef struct {
+    uint8_t r, g, b, on_t, off_t;
+    int8_t  repeat;
+    uint8_t valid;
+} ik125_led_cache_t;
+
+static ik125_led_cache_t   g_led_cache[IK125_NUM_LEDS] __attribute__((section(".dtcm")));
+static char                g_disp_cache[IK125_DISP_CHARS + 1u] __attribute__((section(".dtcm")));
+static uint8_t             g_disp_scroll_cache = 0xFFu;
+static uint8_t             g_disp_align_cache  = 0xFFu;
+
+/* Front-panel UI state (driven at 100 Hz from ik125_panel_ui_tick) */
+static pedal_ui_host_t     g_host;
+static uint8_t             g_ui_inited         = 0u;
+static uint8_t             g_knobs_seeded      = 0u;
+static uint8_t             g_knob_settle_t     = 0u;
+static float               g_prev_knobs[IK125_NUM_KNOBS];
+static uint8_t             g_knob_active[IK125_NUM_KNOBS];
+static uint8_t             g_prev_btns[IK125_NUM_BTNS];
+static uint16_t            g_btn_hold[IK125_NUM_BTNS];
+static uint8_t             g_btn_consumed[IK125_NUM_BTNS];
+static uint8_t             g_fs_chord_active   = 0u;
+static uint8_t             g_fs_chord_cd       = 0u;
+static uint8_t             g_prev_hw_fsb       = 0u;
+
+static uint8_t             g_bank              = 0u;
+static uint8_t             g_bank_preview      = 0u;
+static uint16_t            g_bank_preview_t    = 0u;
+static uint8_t             g_last_slot         = 0xFFu;
+static uint8_t             g_param_idx         = 0u;
+static uint16_t            g_edit_ticks        = 0u;
+static uint16_t            g_overlay_ticks     = 0u;
+static char                g_overlay_txt[IK125_DISP_CHARS + 1u];
+
+/* ── Zero-drop LPUART1 ISR (919,540 baud, priority 0x60 < SAI1 0x20, I-cached OCRAM2) ── */
+
+static void lpuart1_isr(void) {
+    uint32_t st = LPUART1_STAT;
+    if (st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE)) {
+        if (st & LPUART_STAT_OR) g_panel.rx_overruns++;
+        LPUART1_STAT = st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE);
+    }
+
+    while (((LPUART1_WATER >> 24) & 0x7u) != 0u || (LPUART1_STAT & LPUART_STAT_RDRF)) {
+        uint8_t b = (uint8_t)(LPUART1_DATA & 0xFFu);
+        uint32_t wr = g_rx_wr;
+        if ((uint32_t)(wr - g_rx_rd) < IK125_RX_RING_SIZE) {
+            g_rx_ring[wr & IK125_RX_RING_MASK] = b;
+            g_rx_wr = wr + 1u;
+        } else {
+            g_panel.rx_overruns++;
+        }
+        g_panel.rx_bytes++;
+    }
+
+    if (LPUART1_CTRL & LPUART_CTRL_TIE) {
+        while (g_tx_rd != g_tx_wr && (((LPUART1_WATER >> 8) & 0x7u) < 4u)) {
+            uint32_t rd = g_tx_rd;
+            LPUART1_DATA = g_tx_ring[rd & IK125_TX_RING_MASK];
+            g_tx_rd = rd + 1u;
+            g_panel.tx_bytes++;
+        }
+        if (g_tx_rd == g_tx_wr) {
+            LPUART1_CTRL &= ~LPUART_CTRL_TIE;
+        }
+    }
+}
+
+static int ik125_tx_queue(const uint8_t *data, size_t len) {
+    if (!g_hw_inited || !data || len == 0u) return 0;
+    uint32_t wr = g_tx_wr;
+    uint32_t rd = g_tx_rd;
+    uint32_t free_space = IK125_TX_RING_SIZE - (uint32_t)(wr - rd);
+    if (len > free_space) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        g_tx_ring[(wr + i) & IK125_TX_RING_MASK] = data[i];
+    }
+    __asm__ volatile("dmb" ::: "memory");
+    g_tx_wr = wr + (uint32_t)len;
+    /* Mask only IRQ_LPUART1 (never IRQ_SAI1!) around the LPUART1_CTRL RMW so lpuart1_isr
+     * cannot race clearing TIE while we set it. */
+    volatile uint32_t *icer = (volatile uint32_t *)0xE000E180u;
+    volatile uint32_t *iser = (volatile uint32_t *)0xE000E100u;
+    icer[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    LPUART1_CTRL |= LPUART_CTRL_TIE;
+    iser[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    return 1;
+}
+
+void ik125_panel_shutdown(int power_off) {
+    g_hw_inited = 0u;
+    volatile uint32_t *icer = (volatile uint32_t *)0xE000E180u;
+    icer[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    LPUART1_CTRL = 0u;
+    if (power_off) {
+        GPIO2_DR &= ~(1u << 26);
+    }
+}
+
+const ik125_panel_state_t *ik125_panel_state(void) {
+    return &g_panel;
+}
+
+uint8_t ik125_panel_diag_override(void) {
+    return g_diag_override;
+}
+
+/* ── Cold-resident protocol helpers & front-panel UI (runs in SDRAM) ── */
+
+COLD_TEXT static void ik125_invalidate_caches(void) {
+    memset(g_led_cache, 0, sizeof(g_led_cache));
+    g_disp_scroll_cache = 0xFFu;
+    g_disp_align_cache  = 0xFFu;
+    g_disp_cache[0]     = '\0';
+}
+
+COLD_TEXT static void ik125_send_query_ready(void) {
+    uint8_t buf[32];
+    size_t n = ik125_build_query_ready(buf, sizeof(buf));
+    if (n) ik125_tx_queue(buf, n);
+}
+
+COLD_TEXT static void ik125_send_set_ready(uint8_t ready) {
+    uint8_t buf[32];
+    size_t n = ik125_build_set_ready(buf, sizeof(buf), ready);
+    if (n) ik125_tx_queue(buf, n);
+}
+
+COLD_TEXT static void ik125_send_query_snapshot(void) {
+    uint8_t buf[32];
+    size_t n = ik125_build_query_snapshot(buf, sizeof(buf));
+    if (n) ik125_tx_queue(buf, n);
+}
+
+COLD_TEXT static void ik125_panel_init_cold(void) {
+    memset(&g_panel, 0, sizeof(g_panel));
+    ik125_parser_init(&g_parser);
+    ik125_invalidate_caches();
+    g_rx_wr = g_rx_rd = 0u;
+    g_tx_wr = g_tx_rd = 0u;
+    g_diag_override = 0u;
+
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) g_panel.btns[i] = 1u;
+    g_panel.knobs[IK125_KNOB_GAIN]   = 0.5f;
+    g_panel.knobs[IK125_KNOB_BASS]   = 0.5f;
+    g_panel.knobs[IK125_KNOB_MID]    = 0.5f;
+    g_panel.knobs[IK125_KNOB_TREBLE] = 0.5f;
+    g_panel.knobs[IK125_KNOB_VOLUME] = 1.0f;
+
+    /* Assert front-panel ik125 MCU enable (GPIO_B1_10 / GPIO2_IO26 -> Q11/TP79, active-HIGH). */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_10 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_10 = 0x010B0u;
+    GPIO2_DR   |=  (1u << 26);
+    GPIO2_GDIR |=  (1u << 26);
+
+    /* Ensure UART_CLK_ROOT = PLL3/6 = 80 MHz (PODF = 0). */
+    CCM_CSCDR1 &= ~0x7Fu;
+
+    /* LPUART1 on GPIO_AD_B0_12 (TX -> JP1 S18/FB20) & GPIO_AD_B0_13 (RX <- JP1 S19/FB17). */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_12 = 0x02u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_12 = 0x010B0u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_13 = 0x02u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_13 = 0x070B0u;
+
+    LPUART1_GLOBAL = LPUART_GLOBAL_RST;
+    __asm__ volatile("dsb" ::: "memory");
+    LPUART1_GLOBAL = 0u;
+    __asm__ volatile("dsb" ::: "memory");
+
+    LPUART1_CTRL  = 0u;
+    LPUART1_MODIR = 0u;
+    /* 80 MHz / ((28 + 1) * 3) = 919,540 baud (-0.223% vs 921,600), 8N1. */
+    LPUART1_BAUD  = (28u << 24) | 3u;
+    LPUART1_FIFO  = LPUART_FIFO_TXFE | LPUART_FIFO_RXFE | LPUART_FIFO_TXFLUSH | LPUART_FIFO_RXFLUSH;
+    LPUART1_WATER = LPUART_WATER_RXWATER(0) | LPUART_WATER_TXWATER(1);
+    LPUART1_STAT  = 0xC01FC000u;
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    board_irq_attach(IRQ_LPUART1, lpuart1_isr, 0x60u);
+    ((volatile uint32_t *)0xE000E280u)[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    ((volatile uint32_t *)0xE000E100u)[IRQ_LPUART1 >> 5] = (1u << (IRQ_LPUART1 & 31u));
+    LPUART1_CTRL  = LPUART_CTRL_TE | LPUART_CTRL_RE | LPUART_CTRL_RIE | LPUART_CTRL_ORIE;
+    __asm__ volatile("cpsie i" ::: "memory");
+
+    g_panel.uart_idx = 1u;
+    g_hw_inited      = 1u;
+    g_last_poll_cyc  = board_cycles();
+
+    ik125_send_query_ready();
+}
+
+COLD_TEXT static void ik125_set_led_blink_cold(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b, uint8_t on_t, uint8_t off_t) {
+    if (led_id >= IK125_NUM_LEDS) return;
+    int8_t rep = -1;
+    ik125_led_cache_t *c = &g_led_cache[led_id];
+    if (c->valid && c->r == r && c->g == g && c->b == b &&
+        c->on_t == on_t && c->off_t == off_t && c->repeat == rep) {
+        return;
+    }
+    uint8_t frame[64];
+    size_t n = ik125_build_led(frame, sizeof(frame), led_id, r, g, b, on_t, 0u, off_t, 0u, rep);
+    if (n && ik125_tx_queue(frame, n)) {
+        c->r = r; c->g = g; c->b = b; c->on_t = on_t; c->off_t = off_t; c->repeat = rep; c->valid = 1u;
+    }
+}
+
+COLD_TEXT static void ik125_set_display_cold(const char *text, uint8_t scroll_mode, uint8_t align) {
+    if (!text) text = "";
+    char norm[IK125_DISP_CHARS + 1u];
+    size_t len = 0u;
+    while (text[len] != '\0' && len < IK125_DISP_CHARS) {
+        char ch = text[len];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+        if (ch < 32 || ch > 126) ch = ' ';
+        norm[len++] = ch;
+    }
+    norm[len] = '\0';
+    if (g_disp_scroll_cache == scroll_mode && g_disp_align_cache == align &&
+        memcmp(g_disp_cache, norm, len + 1u) == 0) {
+        return;
+    }
+    uint8_t frame[IK125_MAX_FRAME];
+    size_t n = ik125_build_display(frame, sizeof(frame), norm, scroll_mode, align);
+    if (n && ik125_tx_queue(frame, n)) {
+        memcpy(g_disp_cache, norm, len + 1u);
+        g_disp_scroll_cache = scroll_mode;
+        g_disp_align_cache  = align;
+    }
+}
+
+COLD_TEXT static void ik125_set_word_rgb(uint8_t led_l, uint8_t led_r, uint8_t r, uint8_t g, uint8_t b) {
+    ik125_set_led_blink_cold(led_l, r, g, b, 0u, 0u);
+    ik125_set_led_blink_cold(led_r, r, g, b, 0u, 0u);
+}
+
+COLD_TEXT static void ik125_handle_event(const ik125_event_t *ev) {
+    switch (ev->type) {
+    case IK125_EV_READY:
+        if (ev->u8_val == 0u) {
+            ik125_invalidate_caches();
+            g_panel.knobs_valid = 0u;
+            g_knobs_seeded      = 0u;
+            g_knob_settle_t     = 0u;
+            ik125_send_set_ready(1u);
+            g_panel.ready = 1u;
+        } else if (!g_panel.ready) {
+            ik125_invalidate_caches();
+            g_panel.knobs_valid = 0u;
+            g_knobs_seeded      = 0u;
+            g_knob_settle_t     = 0u;
+            ik125_send_query_snapshot();
+            g_panel.ready = 1u;
+        }
+        break;
+    case IK125_EV_KNOB:
+        if (ev->id < IK125_NUM_KNOBS) {
+            g_panel.knobs[ev->id] = ev->f32_val;
+            g_panel.knobs_valid |= (uint8_t)(1u << ev->id);
+        }
+        break;
+    case IK125_EV_ENC:
+        if (ev->id < IK125_NUM_ENCS) {
+            int32_t acc = (int32_t)g_panel.enc_delta[ev->id] + (int32_t)ev->i8_val;
+            if (acc > 32767)  acc = 32767;
+            if (acc < -32768) acc = -32768;
+            g_panel.enc_delta[ev->id] = (int16_t)acc;
+        }
+        break;
+    case IK125_EV_BTN:
+        if (ev->id < IK125_NUM_BTNS) {
+            g_panel.btns[ev->id] = ev->u8_val;
+        }
+        break;
+    case IK125_EV_SNAPSHOT:
+        for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) g_panel.btns[i] = ev->snap_btns[i];
+        for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) g_panel.knobs[i] = ev->snap_knobs[i];
+        g_panel.knobs_valid = 0x1Fu;
+        break;
+    default:
+        break;
+    }
+}
+
+COLD_TEXT static void ik125_panel_poll_cold(void) {
+    while (g_rx_rd != g_rx_wr) {
+        uint8_t b = g_rx_ring[g_rx_rd & IK125_RX_RING_MASK];
+        g_rx_rd++;
+        ik125_event_t ev;
+        if (ik125_parser_feed(&g_parser, b, &ev)) {
+            ik125_handle_event(&ev);
+        }
+    }
+    g_panel.rx_ok      = g_parser.rx_ok;
+    g_panel.rx_crc_err = g_parser.rx_crc_err;
+
+    uint32_t now = board_cycles();
+    uint32_t interval = g_panel.ready ? 600000000u : 30000000u; /* 1 s keepalive vs 50 ms boot poll */
+    if ((uint32_t)(now - g_last_poll_cyc) >= interval) {
+        g_last_poll_cyc = now;
+        ik125_send_query_ready();
+    }
+}
+
+/* ── Display & LED formatting helpers ── */
+
+COLD_RODATA static const uint8_t k_palette_rgb[8][3] = {
+    {   0u, 255u,   0u }, /* 0: Green  */
+    {   0u,  90u, 255u }, /* 1: Blue   */
+    { 255u,   0u,   0u }, /* 2: Red    */
+    { 255u, 180u,   0u }, /* 3: Yellow */
+    {   0u, 220u, 255u }, /* 4: Cyan   */
+    { 180u,   0u, 255u }, /* 5: Purple */
+    { 255u, 255u, 255u }, /* 6: White  */
+    {   0u,   0u,   0u }, /* 7: Off    */
+};
+
+COLD_RODATA static const char k_note_names[12][3] = {
+    "C ", "C#", "D ", "D#", "E ", "F ", "F#", "G ", "G#", "A ", "A#", "B "
+};
+
+COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk) {
+    if (blk == FX_NAM1) return "AMP1";
+    if (blk == FX_NAM2) return "AMP2";
+    if (blk == FX_CAB1) return "CAB1";
+    if (blk == FX_CAB2) return "CAB2";
+    uint8_t cat = fx_effective_cat(blk, st->fx[blk].model);
+    switch (cat) {
+    case FXCAT_GATE:     return "GATE";
+    case FXCAT_COMP:     return "COMP";
+    case FXCAT_DRIVE:    return "DRV ";
+    case FXCAT_EQ:       return "EQ  ";
+    case FXCAT_FILTER:   return "FILT";
+    case FXCAT_MOD:      return "MOD1";
+    case FXCAT_MOD2:     return "MOD2";
+    case FXCAT_PITCH:    return "PTCH";
+    case FXCAT_DELAY:    return "DLY ";
+    case FXCAT_REVERB:   return "REV ";
+    case FXCAT_ACOUSTIC: return "ACOU";
+    case FXCAT_FREEZE:   return "FRZ ";
+    case FXCAT_DRIVE2:   return "BST ";
+    case FXCAT_FEEDBACK: return "FDBK";
+    case FXCAT_EXT:
+        return ((st->fx[blk].model & 0x07u) == FXEXT_DYNEQ) ? "DEQ " : "FX  ";
+    default:             return "FX  ";
+    }
+}
+
+COLD_TEXT static uint8_t default_param_for_block(const dsp_state_t *st, uint8_t blk) {
+    if (blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2) return 0u;
+    uint8_t cat = fx_effective_cat(blk, st->fx[blk].model);
+    if (cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_MOD || cat == FXCAT_MOD2) return 2u;
+    return 0u;
+}
+
+COLD_TEXT static void set_overlay(const char *s, uint16_t ticks) {
+    size_t n = 0u;
+    while (s[n] != '\0' && n < IK125_DISP_CHARS) {
+        g_overlay_txt[n] = s[n];
+        n++;
+    }
+    g_overlay_txt[n] = '\0';
+    g_overlay_ticks = ticks;
+}
+
+COLD_TEXT static void fmt_knob_0_10(const char *lbl4, float pos, uint16_t ticks) {
+    if (pos < 0.0f) pos = 0.0f;
+    if (pos > 1.0f) pos = 1.0f;
+    int x10 = (int)(pos * 100.0f + 0.5f);
+    if (x10 > 100) x10 = 100;
+    char buf[9];
+    for (int i = 0; i < 4; i++) buf[i] = lbl4[i] ? lbl4[i] : ' ';
+    if (x10 >= 100) {
+        buf[4] = '1'; buf[5] = '0'; buf[6] = '.'; buf[7] = '0';
+    } else {
+        buf[4] = ' ';
+        buf[5] = (char)('0' + (x10 / 10));
+        buf[6] = '.';
+        buf[7] = (char)('0' + (x10 % 10));
+    }
+    buf[8] = '\0';
+    set_overlay(buf, ticks);
+}
+
+COLD_TEXT static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
+    int db10 = ((int)cc - 64) * 150 / 63;
+    char sign = '+';
+    if (db10 < 0) { sign = '-'; db10 = -db10; }
+    if (db10 > 150) db10 = 150;
+    char buf[9];
+    buf[0] = 'I'; buf[1] = 'N'; buf[2] = ' ';
+    buf[3] = sign;
+    int whole = db10 / 10;
+    int frac  = db10 % 10;
+    if (whole >= 10) {
+        buf[4] = (char)('0' + (whole / 10));
+        buf[5] = (char)('0' + (whole % 10));
+        buf[6] = '.';
+        buf[7] = (char)('0' + frac);
+    } else {
+        buf[4] = ' ';
+        buf[5] = (char)('0' + whole);
+        buf[6] = '.';
+        buf[7] = (char)('0' + frac);
+    }
+    buf[8] = '\0';
+    set_overlay(buf, ticks);
+}
+
+COLD_TEXT static void fmt_block_state(const dsp_state_t *st, uint8_t blk, uint16_t ticks) {
+    const char *nm = block_short_name(st, blk);
+    int on = st->fx[blk].enabled ? 1 : 0;
+    char buf[9];
+    for (int i = 0; i < 4; i++) buf[i] = nm[i];
+    buf[4] = ' ';
+    if (on) { buf[5] = 'O'; buf[6] = 'N'; buf[7] = ' '; }
+    else    { buf[5] = 'O'; buf[6] = 'F'; buf[7] = 'F'; }
+    buf[8] = '\0';
+    set_overlay(buf, ticks);
+}
+
+COLD_TEXT static void fmt_block_param(const dsp_state_t *st, uint8_t blk, uint8_t pidx, uint16_t ticks) {
+    const char *nm = block_short_name(st, blk);
+    int pct = ((int)st->fx[blk].p[pidx & 3u] * 100 + 63) / 127;
+    if (pct > 100) pct = 100;
+    char buf[9];
+    buf[0] = nm[0]; buf[1] = nm[1]; buf[2] = nm[2];
+    buf[3] = 'P';
+    buf[4] = (char)('1' + (pidx & 3u));
+    if (pct >= 100) {
+        buf[5] = '1'; buf[6] = '0'; buf[7] = '0';
+    } else {
+        buf[5] = ' ';
+        buf[6] = (pct >= 10) ? (char)('0' + (pct / 10)) : ' ';
+        buf[7] = (char)('0' + (pct % 10));
+    }
+    buf[8] = '\0';
+    set_overlay(buf, ticks);
+}
+
+COLD_TEXT static void fmt_bank_label(uint8_t bank, uint16_t ticks) {
+    char buf[9];
+    buf[0] = 'B'; buf[1] = 'A'; buf[2] = 'N'; buf[3] = 'K';
+    buf[4] = ' '; buf[5] = '0'; buf[6] = (char)('1' + (bank % 9u)); buf[7] = ' ';
+    buf[8] = '\0';
+    set_overlay(buf, ticks);
+}
+
+COLD_TEXT static void fmt_tuner_display(const tuner_state_t *ts, char out[9]) {
+    if (!ts->locked) {
+        memcpy(out, "-- -- --", 9u);
+        return;
+    }
+    int note = (int)ts->midi_note;
+    int pc   = note % 12;
+    int oct  = (note / 12) - 1;
+    if (oct < 0) oct = 0;
+    if (oct > 9) oct = 9;
+    int c = (int)ts->cents;
+    out[0] = (c < -15) ? '>' : ((c >= -4 && c <= 4) ? '=' : ' ');
+    out[1] = (c < -4)  ? '>' : ((c >= -4 && c <= 4) ? '=' : ' ');
+    out[2] = ' ';
+    out[3] = k_note_names[pc][0];
+    if (k_note_names[pc][1] == '#') {
+        out[4] = '#';
+        out[5] = (char)('0' + oct);
+    } else {
+        out[4] = (char)('0' + oct);
+        out[5] = ' ';
+    }
+    out[6] = (c > 4)  ? '<' : ((c >= -4 && c <= 4) ? '=' : ' ');
+    out[7] = (c > 15) ? '<' : ((c >= -4 && c <= 4) ? '=' : ' ');
+    out[8] = '\0';
+}
+
+COLD_TEXT static int knob_moved_ik129(float cur, float *prev, uint8_t *active_ticks) {
+    if (*active_ticks > 0u) (*active_ticks)--;
+    float th = (*active_ticks > 0u) ? 0.0025f : 0.012f;
+    float d  = cur - *prev;
+    if (d < 0.0f) d = -d;
+    int hit_end = ((cur <= 0.001f && *prev > 0.001f) || (cur >= 0.999f && *prev < 0.999f));
+    if (d > th || hit_end) {
+        *prev = cur;
+        *active_ticks = 60u;
+        return 1;
+    }
+    return 0;
+}
+
+COLD_TEXT static int bank_has_valid_slot(uint8_t bank, uint16_t valid_mask) {
+    for (uint8_t i = 0u; i < 3u; i++) {
+        uint8_t slot = (uint8_t)(bank * 3u + i);
+        if (slot < DSP_NUM_SLOTS && ((valid_mask >> slot) & 1u)) return 1;
+    }
+    return 0;
+}
+
+COLD_TEXT static void step_bank(int dir) {
+    uint16_t mask = dsp_valid_slot_mask();
+    uint8_t cur = g_bank_preview ? g_bank : (uint8_t)(dsp_state()->active_slot / 3u);
+    for (uint8_t s = 1u; s <= IK125_NUM_BANKS; s++) {
+        uint8_t cand = (uint8_t)((cur + IK125_NUM_BANKS + (uint8_t)(dir > 0 ? s : (IK125_NUM_BANKS - s))) % IK125_NUM_BANKS);
+        if (bank_has_valid_slot(cand, mask)) {
+            g_bank = cand;
+            g_bank_preview = 1u;
+            g_bank_preview_t = 500u;
+            fmt_bank_label(cand, 500u);
+            return;
+        }
+    }
+}
+
+COLD_TEXT static void toggle_bypass(dsp_state_t *st) {
+    st->bypass ^= 1u;
+    g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
+    set_overlay(st->bypass ? " BYPASS " : " ACTIVE ", 120u);
+}
+
+COLD_TEXT static void set_tuner_on(int on) {
+    tuner_set_active(on);
+    g_host.send_param_report(PARAM_TUNER, on ? 127u : 0u);
+    if (on) g_host.send_tuner_sysex();
+}
+
+COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
+    g_host = *host;
+    g_ui_inited      = 1u;
+    g_knobs_seeded   = 0u;
+    g_knob_settle_t  = 0u;
+    g_bank           = 0u;
+    g_bank_preview   = 0u;
+    g_bank_preview_t = 0u;
+    g_last_slot      = 0xFFu;
+    g_param_idx      = 0u;
+    g_edit_ticks     = 0u;
+    g_overlay_ticks  = 0u;
+    g_fs_chord_active = 0u;
+    g_fs_chord_cd     = 0u;
+    g_prev_hw_fsb    = 0u;
+    for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
+        g_prev_knobs[i]  = 0.5f;
+        g_knob_active[i] = 0u;
+    }
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
+        g_prev_btns[i]    = 1u;
+        g_btn_hold[i]     = 0u;
+        g_btn_consumed[i] = 0u;
+    }
+}
+
+COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_count, int skip_leds) {
+    if (!g_panel.ready || g_diag_override) return;
+
+    const tuner_state_t *ts = tuner_state();
+    uint16_t valid_mask = dsp_valid_slot_mask();
+    uint8_t active_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
+
+    if (!skip_leds) {
+        if (ts->active) {
+            uint8_t r0 = 0u, g0 = 0u, b0 = 0u;
+            uint8_t r1 = 0u, g1 = 0u, b1 = 0u;
+            uint8_t r2 = 0u, g2 = 0u, b2 = 0u;
+            if (ts->locked) {
+                int c = (int)ts->cents;
+                if (c >= -4 && c <= 4) {
+                    g1 = 255u;
+                } else if (c < -4 && c >= -15) {
+                    r0 = 255u; g0 = 160u; g1 = 180u;
+                } else if (c < -15) {
+                    r0 = 255u;
+                } else if (c > 4 && c <= 15) {
+                    g1 = 180u; r2 = 255u; g2 = 160u;
+                } else {
+                    r2 = 255u;
+                }
+            } else {
+                uint8_t pulse = (uint8_t)(((tick_count & 31u) < 16u) ? (tick_count & 15u) : (31u - (tick_count & 31u)));
+                g1 = (uint8_t)(20u + pulse * 8u);
+                b1 = (uint8_t)(20u + pulse * 8u);
+            }
+            ik125_set_led_blink_cold(IK125_LED_FS_A, r0, g0, b0, 0u, 0u);
+            ik125_set_led_blink_cold(IK125_LED_FS_B, r1, g1, b1, 0u, 0u);
+            ik125_set_led_blink_cold(IK125_LED_FS_C, r2, g2, b2, 0u, 0u);
+        } else if (st->stomp_mode == 3u) {
+            uint8_t blink = (uint8_t)(((tick_count / 12u) & 1u) != 0u);
+            for (uint8_t i = 0u; i < 3u; i++) {
+                uint8_t btn_id = (uint8_t)(IK125_BTN_FS_A + i);
+                if (g_btn_hold[btn_id] >= 60u && !g_btn_consumed[btn_id]) {
+                    ik125_set_led_blink_cold(i, blink ? 255u : 0u, 0u, 0u, 0u, 0u);
+                } else if (looper_loop_on((int)i)) {
+                    ik125_set_led_blink_cold(i, 0u, 255u, 60u, 0u, 0u);
+                } else {
+                    ik125_set_led_blink_cold(i, 20u, 20u, 28u, 0u, 0u);
+                }
+            }
+        } else {
+            uint8_t blink = (uint8_t)(((tick_count / 18u) & 1u) != 0u);
+            for (uint8_t i = 0u; i < 3u; i++) {
+                uint8_t slot = (uint8_t)(active_bank * 3u + i);
+                int valid = (slot < DSP_NUM_SLOTS) && (((valid_mask >> slot) & 1u) != 0u);
+                if (!valid) {
+                    ik125_set_led_blink_cold(i, 0u, 0u, 0u, 0u, 0u);
+                } else if (g_bank_preview) {
+                    uint8_t cidx = dsp_slot_color(slot);
+                    uint8_t r = k_palette_rgb[cidx][0];
+                    uint8_t g = k_palette_rgb[cidx][1];
+                    uint8_t b = k_palette_rgb[cidx][2];
+                    if (blink) ik125_set_led_blink_cold(i, r, g, b, 0u, 0u);
+                    else       ik125_set_led_blink_cold(i, r >> 3, g >> 3, b >> 3, 0u, 0u);
+                } else if (slot == st->active_slot) {
+                    uint8_t cidx = st->color_idx & 7u;
+                    uint8_t r = k_palette_rgb[cidx][0];
+                    uint8_t g = k_palette_rgb[cidx][1];
+                    uint8_t b = k_palette_rgb[cidx][2];
+                    if (st->bypass) {
+                        if (blink) ik125_set_led_blink_cold(i, r >> 2, g >> 2, b >> 2, 0u, 0u);
+                        else       ik125_set_led_blink_cold(i, 0u, 0u, 0u, 0u, 0u);
+                    } else {
+                        ik125_set_led_blink_cold(i, r, g, b, 0u, 0u);
+                    }
+                } else {
+                    ik125_set_led_blink_cold(i, 12u, 12u, 14u, 0u, 0u);
+                }
+            }
+        }
+
+        /* AMP word LED pair (LED 5 left, LED 6 right) */
+        if (ts->active || st->bypass) {
+            ik125_set_word_rgb(IK125_LED_AMP_L, IK125_LED_AMP_R, 0u, 0u, 0u);
+        } else {
+            int a1 = (st->fx[FX_NAM1].enabled != 0u);
+            int a2 = (st->fx[FX_NAM2].enabled != 0u && st->nam2_ready != 0u);
+            if (a1 && a2) {
+                ik125_set_led_blink_cold(IK125_LED_AMP_L, 0u, 110u, 255u, 0u, 0u);
+                ik125_set_led_blink_cold(IK125_LED_AMP_R, 255u, 110u, 0u, 0u, 0u);
+            } else if (a1) {
+                ik125_set_word_rgb(IK125_LED_AMP_L, IK125_LED_AMP_R, 0u, 110u, 255u);
+            } else if (a2) {
+                ik125_set_word_rgb(IK125_LED_AMP_L, IK125_LED_AMP_R, 255u, 110u, 0u);
+            } else {
+                ik125_set_word_rgb(IK125_LED_AMP_L, IK125_LED_AMP_R, 0u, 0u, 0u);
+            }
+        }
+
+        /* CAB word LED pair (LED 15 left, LED 16 right) */
+        if (ts->active || st->bypass) {
+            ik125_set_word_rgb(IK125_LED_CAB_L, IK125_LED_CAB_R, 0u, 0u, 0u);
+        } else {
+            int c1 = (st->fx[FX_CAB1].enabled != 0u);
+            int c2 = (st->fx[FX_CAB2].enabled != 0u && !st->cab1_ir_long);
+            if (c1 && c2) {
+                ik125_set_led_blink_cold(IK125_LED_CAB_L, 0u, 170u, 255u, 0u, 0u);
+                ik125_set_led_blink_cold(IK125_LED_CAB_R, 170u, 50u, 255u, 0u, 0u);
+            } else if (c1) {
+                ik125_set_word_rgb(IK125_LED_CAB_L, IK125_LED_CAB_R, 0u, 170u, 255u);
+            } else if (c2) {
+                ik125_set_word_rgb(IK125_LED_CAB_L, IK125_LED_CAB_R, 170u, 50u, 255u);
+            } else {
+                ik125_set_word_rgb(IK125_LED_CAB_L, IK125_LED_CAB_R, 0u, 0u, 0u);
+            }
+        }
+
+        /* ALT word LED pair (LED 10 left, LED 11 right) */
+        if (ts->active) {
+            if (ts->locked && ts->cents >= -4 && ts->cents <= 4) {
+                ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 255u, 0u);
+            } else {
+                ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 0u, 0u);
+            }
+        } else if (st->stomp_mode == 3u) {
+            ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 190u, 255u);
+        } else if (st->alt_layer) {
+            ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 255u, 30u, 180u);
+        } else if (g_edit_ticks > 0u) {
+            ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 255u, 140u, 0u);
+        } else {
+            ik125_set_word_rgb(IK125_LED_ALT_L, IK125_LED_ALT_R, 0u, 0u, 0u);
+        }
+    }
+
+    /* 14-Segment Display (0x0102, dirty-cached) */
+    if (ts->active) {
+        char tbuf[9];
+        fmt_tuner_display(ts, tbuf);
+        ik125_set_display_cold(tbuf, 0u, 3u);
+    } else if (g_overlay_ticks > 0u) {
+        size_t len = 0u;
+        while (g_overlay_txt[len] != '\0' && len < IK125_DISP_CHARS) len++;
+        ik125_set_display_cold(g_overlay_txt, (len > 8u) ? 3u : 0u, (len > 8u) ? 0u : 3u);
+    } else if (st->bypass) {
+        ik125_set_display_cold(" BYPASS ", 0u, 3u);
+    } else if (st->stomp_mode == 3u) {
+        ik125_set_display_cold(" LOOPER ", 0u, 3u);
+    } else {
+        const char *nm = dsp_slot_name((int)st->active_slot);
+        char title[32];
+        int num = (int)st->active_slot + 1;
+        size_t pos = 0u;
+        title[pos++] = (char)('0' + (num / 10));
+        title[pos++] = (char)('0' + (num % 10));
+        title[pos++] = ' ';
+        while (*nm == ' ') nm++;
+        if (*nm == '\0') {
+            const char *fb = "PRESET";
+            while (*fb && pos < 28u) title[pos++] = *fb++;
+        } else {
+            while (*nm && pos < 28u) title[pos++] = *nm++;
+            while (pos > 3u && title[pos - 1u] == ' ') pos--;
+        }
+        title[pos] = '\0';
+        ik125_set_display_cold(title, (pos > 8u) ? 3u : 0u, (pos > 8u) ? 0u : 3u);
+    }
+}
+
+COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, uint32_t tick_count, int skip_leds) {
+    if (!g_ui_inited) return;
+    dsp_state_t *st = dsp_state();
+
+    if (st->active_slot != g_last_slot) {
+        g_last_slot      = st->active_slot;
+        g_bank           = (uint8_t)(st->active_slot / 3u);
+        g_bank_preview   = 0u;
+        g_bank_preview_t = 0u;
+        g_edit_ticks     = 0u;
+        g_overlay_ticks  = 0u;
+    }
+
+    if (g_overlay_ticks > 0u) g_overlay_ticks--;
+    if (g_edit_ticks > 0u)    g_edit_ticks--;
+    if (g_bank_preview_t > 0u) {
+        g_bank_preview_t--;
+        if (g_bank_preview_t == 0u) {
+            g_bank_preview = 0u;
+            g_bank = (uint8_t)(st->active_slot / 3u);
+        }
+    }
+
+    /* Periodic looper telemetry to OpenRig editor while in Looper mode (5 Hz) */
+    if (st->stomp_mode == 3u && (tick_count % 20u) == 0u && g_host.send_looper_state) {
+        g_host.send_looper_state();
+    }
+
+    /* Fallback to direct hardware FS_B pole if ik125 front panel isn't online yet */
+    if (!g_panel.ready) {
+        uint8_t cur_fsb = hw_ctrl->stomp_pressed ? 1u : 0u;
+        if (cur_fsb && !g_prev_hw_fsb) {
+            g_host.select_next_valid_slot();
+        }
+        g_prev_hw_fsb = cur_fsb;
+        return;
+    }
+
+    /* 1) 5 Analog Knobs (seeded after RT1011 initial burst settles for 150 ms) */
+    if (g_panel.knobs_valid == 0x1Fu) {
+        if (!g_knobs_seeded) {
+            for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) g_prev_knobs[i] = g_panel.knobs[i];
+            if (++g_knob_settle_t >= 15u) g_knobs_seeded = 1u;
+        } else {
+            for (unsigned k = 0u; k < IK125_NUM_KNOBS; k++) {
+                int fresh = (g_knob_active[k] == 0u);
+                if (!knob_moved_ik129(g_panel.knobs[k], &g_prev_knobs[k], &g_knob_active[k])) continue;
+                float pos = g_panel.knobs[k];
+                uint8_t v = (uint8_t)(pos * 127.0f + 0.5f);
+                if (v > 127u) v = 127u;
+
+                if (st->stomp_mode == 3u) {
+                    if (k == IK125_KNOB_GAIN) {
+                        st->gain = pos;
+                        autosave_note_edit(st->active_slot);
+                        dsp_sync_legacy_knobs_to_fx();
+                        g_host.send_param_report(PARAM_GAIN, v);
+                        fmt_knob_0_10("GAIN", pos, 150u);
+                    } else if (k >= IK125_KNOB_BASS && k <= IK125_KNOB_TREBLE) {
+                        looper_tone_knob((int)(k - IK125_KNOB_BASS), pos);
+                        COLD_RODATA static const char k_l[3][5] = { "LBAS", "LMID", "LTRB" };
+                        fmt_knob_0_10(k_l[k - IK125_KNOB_BASS], pos, 150u);
+                    } else {
+                        looper_sel_knob(pos);
+                        fmt_knob_0_10("LLVL", pos, 150u);
+                    }
+                    continue;
+                }
+
+                if (k == IK125_KNOB_GAIN) {
+                    if (!st->alt_layer) {
+                        st->gain = pos;
+                        autosave_note_edit(st->active_slot);
+                        dsp_sync_legacy_knobs_to_fx();
+                        g_host.send_param_report(PARAM_GAIN, v);
+                        fmt_knob_0_10("GAIN", pos, 150u);
+                    } else {
+                        dsp_set_input_trim_cc(v);
+                        g_host.send_param_report(PARAM_INPUT_TRIM, v);
+                        fmt_trim_db(v, 150u);
+                    }
+                } else if (k == IK125_KNOB_VOLUME && st->alt_layer && st->stomp_mode != 4u &&
+                           knob_map_get(&st->knobs, 1u, 3u).block == KNOB_BUILTIN) {
+                    autosave_note_edit(st->active_slot);
+                    dsp_set_fx_enable(FX_DELAY, (v > 2u) ? 1u : 0u);
+                    dsp_set_fx_param(FX_DELAY, 2u, v);
+                    g_host.send_fx_state_reply();
+                    fmt_knob_0_10("DLY ", pos, 150u);
+                } else {
+                    uint8_t ui_knob = (uint8_t)(k - 1u); /* 0=Bass, 1=Mid, 2=Treble, 3=Volume */
+                    g_host.knob_turned(st, ui_knob, pos, fresh);
+                    COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "VOL " };
+                    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "VOL " };
+                    fmt_knob_0_10(st->alt_layer ? k_alt_lbl[ui_knob] : k_main_lbl[ui_knob], pos, 150u);
+                }
+            }
+        }
+    }
+
+    /* 2) 3 Endless Encoders (MODEL, PRESET, PARAMETER) */
+    {
+        int d_preset = ik125_panel_take_enc_delta(IK125_ENC_PRESET);
+        if (d_preset != 0) {
+            if (tuner_state()->active) set_tuner_on(0);
+            int steps = (d_preset > 0) ? d_preset : -d_preset;
+            if (steps > 4) steps = 4;
+            for (int s = 0; s < steps; s++) {
+                if (d_preset > 0) g_host.select_next_valid_slot();
+                else              g_host.select_prev_valid_slot();
+            }
+        }
+
+        int d_model = ik125_panel_take_enc_delta(IK125_ENC_MODEL);
+        if (d_model != 0) {
+            if (tuner_state()->active) set_tuner_on(0);
+            int cur_pos = 0;
+            for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+                if (st->chain_order[i] == st->pb_focus) { cur_pos = i; break; }
+            }
+            int next_pos = (cur_pos + d_model) % FX_NUM_BLOCKS;
+            if (next_pos < 0) next_pos += FX_NUM_BLOCKS;
+            st->pb_focus = st->chain_order[next_pos];
+            g_param_idx  = default_param_for_block(st, st->pb_focus);
+            g_edit_ticks = 400u;
+            fmt_block_state(st, st->pb_focus, 400u);
+        }
+
+        int d_param = ik125_panel_take_enc_delta(IK125_ENC_PARAM);
+        if (d_param != 0) {
+            if (tuner_state()->active) set_tuner_on(0);
+            uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+            int cur = (int)st->fx[blk].p[g_param_idx & 3u];
+            cur += d_param * 3;
+            if (cur < 0)   cur = 0;
+            if (cur > 127) cur = 127;
+            autosave_note_edit(st->active_slot);
+            dsp_set_fx_param(blk, g_param_idx & 3u, (uint8_t)cur);
+            g_host.send_fx_state_reply();
+            g_edit_ticks = 400u;
+            fmt_block_param(st, blk, g_param_idx & 3u, 400u);
+        }
+    }
+
+    /* 3) 3 Encoder Push Buttons + 3 Footswitches (0 = pressed, 1 = released) */
+    uint8_t cur_btns[IK125_NUM_BTNS];
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) cur_btns[i] = g_panel.btns[i];
+
+    if (g_fs_chord_cd > 0u) g_fs_chord_cd--;
+
+    /* Reset per-button edge latches BEFORE chord detection so a newly pressed second
+     * footswitch does not clear g_btn_consumed on the same tick and double-step banks. */
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
+        int pressed = (cur_btns[i] == 0u);
+        int prev    = (g_prev_btns[i] == 0u);
+        if (pressed && !prev) {
+            g_btn_hold[i]     = 0u;
+            g_btn_consumed[i] = 0u;
+        }
+    }
+
+    int fs_a = (cur_btns[IK125_BTN_FS_A] == 0u);
+    int fs_b = (cur_btns[IK125_BTN_FS_B] == 0u);
+    int fs_c = (cur_btns[IK125_BTN_FS_C] == 0u);
+    int chord_ab = fs_a && fs_b && !fs_c;
+    int chord_bc = fs_b && fs_c && !fs_a;
+
+    if (chord_ab || chord_bc) {
+        if (fs_a) g_btn_consumed[IK125_BTN_FS_A] = 1u;
+        if (fs_b) g_btn_consumed[IK125_BTN_FS_B] = 1u;
+        if (fs_c) g_btn_consumed[IK125_BTN_FS_C] = 1u;
+        if (!g_fs_chord_active && g_fs_chord_cd == 0u) {
+            g_fs_chord_active = 1u;
+            g_fs_chord_cd     = 20u; /* 200 ms bounce guard */
+            if (tuner_state()->active) {
+                set_tuner_on(0);
+            } else if (chord_ab) {
+                if (st->stomp_mode != 3u) step_bank(-1);
+            } else if (st->stomp_mode == 3u) {
+                looper_cmd(4u, 0u, 0u, tick_count);
+                if (g_host.send_looper_state) g_host.send_looper_state();
+                set_overlay("STOP ALL", 120u);
+            } else {
+                step_bank(+1);
+            }
+        }
+    } else if (!fs_a && !fs_b && !fs_c) {
+        g_fs_chord_active = 0u;
+    }
+
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
+        int pressed = (cur_btns[i] == 0u);
+        int prev    = (g_prev_btns[i] == 0u);
+
+        if (pressed && !prev) {
+            if (!g_btn_consumed[i] && st->stomp_mode == 3u && i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C && !tuner_state()->active) {
+                uint8_t loop_idx = (uint8_t)(i - IK125_BTN_FS_A);
+                looper_cmd(9u, loop_idx, 0u, tick_count);
+                if (g_host.send_looper_state) g_host.send_looper_state();
+                char lb[9] = { 'L', 'O', 'O', 'P', ' ', (char)('1' + loop_idx), ' ', ' ', '\0' };
+                set_overlay(lb, 120u);
+            }
+        } else if (pressed) {
+            if (g_btn_hold[i] < 1000u) g_btn_hold[i]++;
+
+            if (!g_btn_consumed[i]) {
+                if (i == IK125_BTN_PRESET && g_btn_hold[i] == 80u) {
+                    g_btn_consumed[i] = 1u;
+                    set_tuner_on(!tuner_state()->active);
+                } else if (i == IK125_BTN_MODEL && g_btn_hold[i] == 80u) {
+                    g_btn_consumed[i] = 1u;
+                    if (tuner_state()->active) set_tuner_on(0);
+                    st->stomp_mode = (st->stomp_mode == 3u) ? 0u : 3u;
+                    g_host.send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
+                    set_overlay((st->stomp_mode == 3u) ? "MODE LOOP" : "MODE PRST", 150u);
+                } else if (i == IK125_BTN_PARAM && g_btn_hold[i] == 60u) {
+                    g_btn_consumed[i] = 1u;
+                    uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+                    g_param_idx = (uint8_t)((g_param_idx + 1u) & 3u);
+                    g_edit_ticks = 400u;
+                    fmt_block_param(st, blk, g_param_idx, 400u);
+                } else if (i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C) {
+                    if (st->stomp_mode == 3u) {
+                        if (g_btn_hold[i] == 100u) {
+                            g_btn_consumed[i] = 1u;
+                            uint8_t loop_idx = (uint8_t)(i - IK125_BTN_FS_A);
+                            looper_cmd(10u, loop_idx, 0u, tick_count);
+                            if (g_host.send_looper_state) g_host.send_looper_state();
+                            char cl[9] = { 'C', 'L', 'R', ' ', 'L', (char)('1' + loop_idx), ' ', ' ', '\0' };
+                            set_overlay(cl, 120u);
+                        }
+                    } else if (g_btn_hold[i] == 120u) {
+                        g_btn_consumed[i] = 1u;
+                        if (i == IK125_BTN_FS_C) {
+                            set_tuner_on(!tuner_state()->active);
+                        } else if (i == IK125_BTN_FS_A) {
+                            toggle_bypass(st);
+                        } else {
+                            if (st->stomp_hold_action == 1u) toggle_bypass(st);
+                            else set_tuner_on(!tuner_state()->active);
+                        }
+                    }
+                }
+            }
+        } else if (!pressed && prev) {
+            if (!g_btn_consumed[i]) {
+                if (i == IK125_BTN_PRESET) {
+                    if (tuner_state()->active) {
+                        set_tuner_on(0);
+                    } else if (g_edit_ticks > 0u || g_bank_preview) {
+                        g_edit_ticks = 0u;
+                        g_overlay_ticks = 0u;
+                        g_bank_preview = 0u;
+                        g_bank_preview_t = 0u;
+                    } else {
+                        toggle_bypass(st);
+                    }
+                } else if (i == IK125_BTN_MODEL) {
+                    if (tuner_state()->active) {
+                        set_tuner_on(0);
+                    } else {
+                        uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+                        autosave_note_edit(st->active_slot);
+                        dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
+                        g_host.send_fx_state_reply();
+                        g_edit_ticks = 400u;
+                        fmt_block_state(st, blk, 400u);
+                    }
+                } else if (i == IK125_BTN_PARAM) {
+                    if (tuner_state()->active) {
+                        set_tuner_on(0);
+                    } else {
+                        st->alt_layer ^= 1u;
+                        set_overlay(st->alt_layer ? "ALT  ON " : "ALT OFF ", 150u);
+                    }
+                } else if (i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C) {
+                    if (tuner_state()->active) {
+                        set_tuner_on(0);
+                    } else if (st->stomp_mode != 3u) {
+                        uint8_t idx = (uint8_t)(i - IK125_BTN_FS_A);
+                        uint8_t target_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
+                        uint8_t slot = (uint8_t)(target_bank * 3u + idx);
+                        uint16_t mask = dsp_valid_slot_mask();
+                        if (slot < DSP_NUM_SLOTS && ((mask >> slot) & 1u)) {
+                            if (!g_bank_preview && slot == st->active_slot) {
+                                toggle_bypass(st);
+                            } else {
+                                g_bank_preview = 0u;
+                                g_bank_preview_t = 0u;
+                                g_host.select_slot_and_notify((int)slot);
+                            }
+                        } else {
+                            set_overlay(" EMPTY  ", 100u);
+                        }
+                    }
+                }
+            }
+            g_btn_hold[i]     = 0u;
+            g_btn_consumed[i] = 0u;
+        }
+        g_prev_btns[i] = cur_btns[i];
+    }
+
+    update_leds_and_display(st, tick_count, skip_leds);
+}
+
+/* ── Thin OCRAM entry trampolines (safe even if SDRAM cold code isn't ready) ── */
+
+void ik125_panel_init(void) {
+    if (!cold_code_ready()) return;
+    ik125_panel_init_cold();
+}
+
+void ik125_panel_poll(void) {
+    if (!g_hw_inited || !cold_code_ready()) return;
+    ik125_panel_poll_cold();
+}
+
+void ik125_panel_ui_init(const pedal_ui_host_t *host) {
+    if (!cold_code_ready()) return;
+    ik125_panel_ui_init_cold(host);
+}
+
+void ik125_panel_ui_tick(const board_controls_t *hw_ctrl, uint32_t tick_count, int skip_leds) {
+    if (!cold_code_ready()) return;
+    ik125_panel_ui_tick_cold(hw_ctrl, tick_count, skip_leds);
+}
+
+void ik125_panel_set_led_blink(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b, uint8_t on_t, uint8_t off_t) {
+    if (!cold_code_ready()) return;
+    ik125_set_led_blink_cold(led_id, r, g, b, on_t, off_t);
+}
+
+void ik125_panel_set_led(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b) {
+    if (!cold_code_ready()) return;
+    ik125_set_led_blink_cold(led_id, r, g, b, 0u, 0u);
+}
+
+void ik125_panel_clear_leds(void) {
+    if (!cold_code_ready()) return;
+    for (uint8_t i = 0u; i < IK125_NUM_LEDS; i++) {
+        ik125_set_led_blink_cold(i, 0u, 0u, 0u, 0u, 0u);
+    }
+}
+
+void ik125_panel_set_display(const char *text, uint8_t scroll_mode, uint8_t align) {
+    if (!cold_code_ready()) return;
+    ik125_set_display_cold(text, scroll_mode, align);
+}
+
+int ik125_panel_take_enc_delta(uint8_t enc_id) {
+    if (enc_id >= IK125_NUM_ENCS) return 0;
+    int d = (int)g_panel.enc_delta[enc_id];
+    g_panel.enc_delta[enc_id] = 0;
+    return d;
+}
+
+void ik125_panel_set_diag_override(uint8_t active) {
+    g_diag_override = active ? 1u : 0u;
+    if (!g_diag_override && cold_code_ready()) ik125_invalidate_caches();
+}

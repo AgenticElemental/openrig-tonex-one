@@ -51,6 +51,14 @@
 #endif
 
 #define HDR_ADC_INV_GAIN (1.0f / HDR_ADC_GAIN)
+/* Empirically measured on live full-size TONEX Pedal (ik129, TI PCM1863 Stereo I2S @ 0 dB PGA,
+ * 1,000,000 linear guitar samples):
+ *   - Slot 1 (high-gain, low-noise) / Slot 0 (unity, high-headroom): G = 10.943 (+20.783 dB,
+ *     OLS +10.94300 vs RMS 10.94327)
+ *   - Polarity: +1.0f (in-phase), sample alignment: 0-sample lag (r(0) = +0.999976 vs
+ *     r(-1) = +0.996431, r(+1) = +0.997136) -> use hdr_adc_step_aligned() (no r_prev lag). */
+#define IK129_HDR_ADC_GAIN     10.943f
+#define IK129_HDR_ADC_INV_GAIN (1.0f / IK129_HDR_ADC_GAIN)
 #define HDR_ADC_LO       0.65f          /* 100% normalized ADC2 (L) below this peak level */
 #define HDR_ADC_HI       0.90f          /* 100% aligned ADC1 (R) above this peak level (below 0.97 linear ceiling) */
 #define HDR_ADC_ENV_CAP  1.65f          /* caps release hold to ~25 ms after a full-scale transient */
@@ -66,15 +74,14 @@ static inline void hdr_adc_reset(hdr_adc_t *s) {
     s->r_prev = 0.0f;
 }
 
-static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
-                                     float gain, float inv_gain, float polarity) {
-    float r = s->r_prev;
-    s->r_prev = r_in;
-
-    float al = (l < 0.0f) ? -l : l;
-    float ar = (r < 0.0f) ? -r : r;
-    float ar_scaled = ar * gain;
-    float m = (al > ar_scaled) ? al : ar_scaled;
+/* Zero-lag Dual-ADC HDR stitcher for simultaneously aligned stereo I2S ADCs (e.g., ik129 PCM1863):
+ * `hi` = boosted low-noise channel, `lo` = unity high-headroom channel. */
+static inline float hdr_adc_step_aligned(hdr_adc_t *s, float hi, float lo,
+                                         float gain, float inv_gain, float polarity) {
+    float ah = (hi < 0.0f) ? -hi : hi;
+    float al = (lo < 0.0f) ? -lo : lo;
+    float al_scaled = al * gain;
+    float m = (ah > al_scaled) ? ah : al_scaled;
 
     float env = s->env * HDR_ADC_RELEASE;
     if (m > env) env = m;
@@ -82,13 +89,20 @@ static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
     else if (env < 1e-7f) env = 0.0f;
     s->env = env;
 
-    float l_norm = (polarity * l) * inv_gain;
-    if (env <= HDR_ADC_LO) return l_norm;
-    if (env >= HDR_ADC_HI) return r;
+    float hi_norm = (polarity * hi) * inv_gain;
+    if (env <= HDR_ADC_LO) return hi_norm;
+    if (env >= HDR_ADC_HI) return lo;
 
     float t = (env - HDR_ADC_LO) * (1.0f / (HDR_ADC_HI - HDR_ADC_LO));
     float w = t * t * (3.0f - 2.0f * t);
-    return l_norm + w * (r - l_norm);
+    return hi_norm + w * (lo - hi_norm);
+}
+
+static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
+                                     float gain, float inv_gain, float polarity) {
+    float r = s->r_prev;
+    s->r_prev = r_in;
+    return hdr_adc_step_aligned(s, l, r, gain, inv_gain, polarity);
 }
 
 static inline float hdr_adc_step(hdr_adc_t *s, float l, float r_in) {
