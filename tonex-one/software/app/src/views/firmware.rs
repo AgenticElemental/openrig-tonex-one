@@ -342,6 +342,7 @@ fn backup_file_strip(
     monospace: bool,
     hover_tip: Option<&str>,
     file: Option<&std::path::Path>,
+    actions: bool,
     out: &mut Vec<Intent>,
 ) {
     let strip_w = ui.available_width();
@@ -358,7 +359,7 @@ fn backup_file_strip(
                 ui.set_min_width(inner_w);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if has_backup {
+                    if has_backup && actions {
                         if ui
                             .add_enabled(!busy, egui::Button::new("Save Copy…").small())
                             .on_hover_text(
@@ -369,7 +370,8 @@ fn backup_file_strip(
                             out.push(Intent::FirmwareExportBackupCopy);
                         }
                     }
-                    if ui
+                    if actions
+                        && ui
                         .add_enabled(!busy, egui::Button::new("Load…").small())
                         .on_hover_text(
                             "Load and verify an existing OpenRig stock backup (.bin + .sha256)",
@@ -458,6 +460,123 @@ fn render_flash_op_status(
         }
         _ => {}
     }
+}
+
+/// The backup's live state: progress with Cancel, the verified file, weak bits waiting for an OK,
+/// or the error. False when there is nothing to show (idle, no backup waiting), so the caller shows
+/// its own idle line. `actions` adds Save Copy / Load… to the file strip (ToneX One only).
+fn backup_status_view(
+    ui: &mut egui::Ui,
+    backup_st: &BackupStatus,
+    pending: Option<&std::path::Path>,
+    busy: bool,
+    actions: bool,
+    out: &mut Vec<Intent>,
+) -> bool {
+    match backup_st {
+            BackupStatus::Running { fraction, headline, detail } => {
+                ui.add(
+                    egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                        .text(headline),
+                );
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Cancel").clicked() {
+                            out.push(Intent::FirmwareCancelBackup);
+                        }
+                        ui.with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(detail)
+                                            .size(11.0)
+                                            .color(theme::CYAN),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    });
+                });
+            }
+            BackupStatus::Verified { path, sha256_hex, chip_summary, elapsed_s, .. } => {
+                let tip = format!(
+                    "{}\n{chip_summary} · {elapsed_s:.1}s\nSHA-256: {sha256_hex}",
+                    path.display()
+                );
+                let summary = format!(
+                    "{chip_summary} ({elapsed_s:.1}s) · {}",
+                    &sha256_hex[..sha256_hex.len().min(10)]
+                );
+                backup_file_strip(ui, busy, true, &summary, theme::OK, true, Some(&tip), Some(path.as_path()), actions, out);
+            }
+            BackupStatus::NeedsOk { path, notes } => {
+                pending_backup_card(ui, busy, path, notes, out);
+            }
+            BackupStatus::Idle if pending.is_some() => {
+                if let Some(path) = pending {
+                    let notes = pod_midi::tonex_flash::pending_backup_notes(path).unwrap_or_default();
+                    pending_backup_card(ui, busy, path, &notes, out);
+                }
+            }
+            BackupStatus::Failed(err) => {
+                inline_callout(ui, theme::ERR, err);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Copy error details").clicked() {
+                        ui.ctx().copy_text(err.clone());
+                    }
+                });
+            }
+        BackupStatus::Idle => return false,
+    }
+    true
+}
+
+/// Step 2 on the full-size TONEX Pedal: a read-only backup of its boot flash (IK's firmware), so a
+/// later install or restore has it. No Load, Save Copy or Restore: a TONEX Pedal backup is never
+/// offered to a ToneX One (its sidecar names the pedal). `can_back_up`: connected, and running
+/// the pedal build that reads flash.
+fn pedal_backup_step(
+    ui: &mut egui::Ui,
+    backup_st: &BackupStatus,
+    fw: &FirmwareBootState,
+    busy: bool,
+    can_back_up: bool,
+    fw_label: &str,
+    out: &mut Vec<Intent>,
+) {
+    let done = matches!(backup_st, BackupStatus::Verified { .. });
+    let tone = if done { CardTone::Done } else { CardTone::ActiveCyan };
+    step_card(ui, tone, |ui| {
+        let (badge, badge_col) = if done { ("VERIFIED", theme::OK) } else { ("READ-ONLY", theme::CYAN) };
+        step_header(ui, "2", tone, "Stock Firmware Backup", theme::TEXT, badge, badge_col);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Reads the pedal's boot flash (IK's firmware, 16 MB) into a verified file on this computer, \
+                     about 1½ minutes. Nothing is written to the pedal.",
+                )
+                .size(11.5)
+                .color(theme::MUTED),
+            )
+            .wrap(),
+        );
+        if backup_status_view(ui, backup_st, fw.pending_backup_path.as_deref(), busy, false, out) {
+            ui.add_space(4.0);
+        }
+        let running = matches!(backup_st, BackupStatus::Running { .. });
+        let label = if running { "Backing Up…" } else { "Backup Now" };
+        let style = if done { BtnStyle::Secondary } else { BtnStyle::PrimaryCyan };
+        let resp = action_button(ui, ui.available_width(), label, can_back_up && !busy, style);
+        if resp.clicked() {
+            out.push(Intent::FirmwareBackupStock);
+        }
+        if !can_back_up {
+            resp.on_disabled_hover_text(format!("Boot {fw_label} in Step 1 first."));
+        }
+    });
 }
 
 /// The window's last row: this app's version and bundled firmware, and Close. True when clicked.
@@ -764,15 +883,18 @@ pub fn show(
                 }
             });
 
-            // The full-size TONEX Pedal runs OpenRig from RAM only: no backup, install or restore.
+            // The full-size TONEX Pedal runs OpenRig from RAM only: a read-only backup, no install or
+            // restore.
             if ram_only {
+                step_connector(ui, fw_ready_v24);
+                pedal_backup_step(ui, &backup_st, fw, busy, connected && tonex.supports_flash_backup(), fw_label, out);
                 ui.add_space(6.0);
                 inline_callout(
                     ui,
                     theme::CYAN,
-                    "ToneX Pedal test build: presets and settings last until the pedal powers off. Backup, \
-                     install and restore don't exist for this pedal, so its flash and IK's presets are never touched. \
-                     Please report what works and what doesn't in GitHub issue #32.",
+                    "ToneX Pedal test build: presets and settings last until the pedal powers off. Nothing is \
+                     ever written to this pedal: no install or restore yet, so its flash and IK's presets are never \
+                     touched. Please report what works and what doesn't in GitHub issue #32.",
                 );
                 close_clicked |= window_footer(ui, fw_label);
                 return;
@@ -818,73 +940,7 @@ pub fn show(
                     .wrap(),
                 );
 
-                match &backup_st {
-                    BackupStatus::Running { fraction, headline, detail } => {
-                        ui.add(
-                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                                .text(headline),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Cancel").clicked() {
-                                    out.push(Intent::FirmwareCancelBackup);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(detail)
-                                                    .size(11.0)
-                                                    .color(theme::CYAN),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                    }
-                    BackupStatus::Verified { path, sha256_hex, chip_summary, elapsed_s, .. } => {
-                        let tip = format!(
-                            "{}\n{chip_summary} · {elapsed_s:.1}s\nSHA-256: {sha256_hex}",
-                            path.display()
-                        );
-                        let summary = format!(
-                            "{chip_summary} ({elapsed_s:.1}s) · {}",
-                            &sha256_hex[..sha256_hex.len().min(10)]
-                        );
-                        backup_file_strip(
-                            ui,
-                            busy,
-                            true,
-                            &summary,
-                            theme::OK,
-                            true,
-                            Some(&tip),
-                            Some(path.as_path()),
-                            out,
-                        );
-                    }
-                    BackupStatus::NeedsOk { path, notes } => {
-                        pending_backup_card(ui, busy, path, notes, out);
-                    }
-                    BackupStatus::Idle if fw.pending_backup_path.is_some() => {
-                        if let Some(path) = &fw.pending_backup_path {
-                            let notes = pod_midi::tonex_flash::pending_backup_notes(path).unwrap_or_default();
-                            pending_backup_card(ui, busy, path, &notes, out);
-                        }
-                    }
-                    BackupStatus::Failed(err) => {
-                        inline_callout(ui, theme::ERR, err);
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Copy error details").clicked() {
-                                ui.ctx().copy_text(err.clone());
-                            }
-                        });
-                    }
-                    BackupStatus::Idle => {
+                if !backup_status_view(ui, &backup_st, fw.pending_backup_path.as_deref(), busy, true, out) {
                         if let Some(path) = &fw.verified_backup_path {
                             let fname = path
                                 .file_name()
@@ -900,6 +956,7 @@ pub fn show(
                                 true,
                                 Some(&tip),
                                 Some(path.as_path()),
+                                true,
                                 out,
                             );
                         } else {
@@ -917,11 +974,11 @@ pub fn show(
                                 false,
                                 None,
                                 None,
+                                true,
                                 out,
                             );
                         }
                     }
-                }
 
                 render_flash_op_status(ui, &flash_st, false, out);
 

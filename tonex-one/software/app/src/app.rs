@@ -158,10 +158,13 @@ impl RigModule for TonexOneRig {
         if shell.demo_mode {
             crate::demo_scenes::maintain(&mut self.tonex);
         }
+        // A new ToneX One backup becomes Step 2's verified one. A TONEX Pedal backup never does (its
+        // sidecar names the pedal), so it must not start a re-scan of the folder every frame.
         if matches!(
             self.tonex.backup_status(),
             crate::flash_backup::BackupStatus::Verified { .. }
         ) && self.fw_boot.verified_backup_path.is_none()
+            && !self.tonex.ram_only_board()
         {
             self.fw_boot.refresh_backup_status();
         }

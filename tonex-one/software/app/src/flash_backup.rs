@@ -3,8 +3,7 @@
 //! Runs [`pod_midi::tonex_flash::run_backup`] on a dedicated zero-frame-wait background thread,
 //! temporarily borrowing `TonexMidi` and returning it cleanly on finish/cancel.
 
-use crate::sdp::{BUNDLED_FW_VER, BUNDLED_FW_VERSION};
-use pod_midi::tonex::TonexMidi;
+use pod_midi::tonex::{Board, TonexMidi};
 use pod_midi::tonex_flash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +45,12 @@ pub struct StockBackupJob {
 }
 
 impl StockBackupJob {
+    /// `image` is the bundled firmware for `board`: its version is what the backup reports and
+    /// checks the running firmware against.
     pub fn start(
         mut dev: TonexMidi,
+        board: Board,
+        image: &'static tonex_sdp::FirmwareImage,
         running_fw: Option<(u8, u8, u8)>,
         ctx: eframe::egui::Context,
     ) -> Self {
@@ -76,10 +79,11 @@ impl StockBackupJob {
             let backups_dir = pod_store::data_dir().join("backups");
             let result = tonex_flash::run_backup(
                 &mut dev,
+                board,
                 &backups_dir,
                 running_fw,
-                BUNDLED_FW_VERSION,
-                BUNDLED_FW_VER,
+                image.version,
+                image.ver,
                 &cancel_bg,
                 &mut |p| {
                     let now = Instant::now();

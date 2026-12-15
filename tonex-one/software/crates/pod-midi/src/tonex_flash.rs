@@ -5,7 +5,7 @@
 //! (`app/src/flash_backup.rs`, `app/src/flash_ops.rs`) and `openrig-driver-tonex-one`.
 
 use crate::tonex::{
-    crc32_ieee, sha256_bytes, sha256_hex, PedalErrorCode, TonexEvent, TonexFlashInfo, TonexMidi,
+    crc32_ieee, sha256_bytes, sha256_hex, Board, PedalErrorCode, TonexEvent, TonexFlashInfo, TonexMidi,
 };
 use crate::tonex_backup::{self, WeakBit};
 use std::path::{Path, PathBuf};
@@ -265,8 +265,12 @@ pub const VERIFIED_SECTORS: &str =
 const AWAITING_OK: &str = "# Awaiting your OK:";
 const WEAK_LIST_MAX: usize = 64;
 
+/// Writes the backup and its sidecar. The sidecar's `# Device:` line names the pedal: only a
+/// "ToneX One" backup passes [`parse_openrig_sidecar`], so no ToneX One restore, scan or import
+/// can ever take another pedal's backup.
 fn save_verified_backup(
     dir: &Path,
+    board: Board,
     info: TonexFlashInfo,
     data: &[u8],
     sha_hex: &str,
@@ -276,7 +280,8 @@ fn save_verified_backup(
     std::fs::create_dir_all(dir)?;
     let mb = info.flash_size / (1024 * 1024);
     let stem = format!(
-        "tonex_one_stock_{}_{}MB_{}",
+        "{}_stock_{}_{}MB_{}",
+        board.backup_stem(),
         info.jedec_hex(),
         mb,
         &sha_hex[..8]
@@ -290,11 +295,12 @@ fn save_verified_backup(
 
     let mut sha_text = format!(
         "{sha_hex}  {stem}.bin\n\
-         # Device: ToneX One (MIMXRT1061)\n\
+         # Device: {} (MIMXRT1061)\n\
          # Flash: {}\n\
          # Size: {} bytes\n\
          # ROM API: 0x{:08X}\n\
          {verified_line}\n",
+        board.usb_name(),
         info.summary(),
         info.flash_size,
         info.rom_version,
@@ -323,6 +329,7 @@ fn save_verified_backup(
 /// Sends `send_flash_backup_done(true)` on success and `send_flash_backup_done(false)` on failure.
 pub fn run_backup(
     dev: &mut TonexMidi,
+    board: Board,
     backups_dir: &Path,
     running_fw: Option<(u8, u8, u8)>,
     bundled_fw_version: &str,
@@ -332,6 +339,7 @@ pub fn run_backup(
 ) -> Result<BackupOutcome, String> {
     let res = run_backup_inner(
         dev,
+        board,
         backups_dir,
         running_fw,
         bundled_fw_version,
@@ -345,6 +353,7 @@ pub fn run_backup(
 
 fn run_backup_inner(
     dev: &mut TonexMidi,
+    board: Board,
     backups_dir: &Path,
     running_fw: Option<(u8, u8, u8)>,
     bundled_fw_version: &str,
@@ -371,7 +380,7 @@ fn run_backup_inner(
         ),
     };
     let hex = sha256_hex(&sha256_bytes(&data));
-    let path = save_verified_backup(backups_dir, info, &data, &hex, verified_line, &weak)
+    let path = save_verified_backup(backups_dir, board, info, &data, &hex, verified_line, &weak)
         .map_err(|e| format!("Failed to save backup file: {e}"))?;
     Ok(BackupOutcome {
         path,
@@ -1487,15 +1496,30 @@ mod backup_file_tests {
     }
 
     #[test]
+    fn a_tonex_pedal_backup_is_saved_but_never_taken_for_a_tonex_one_backup() {
+        let d = dir("pedal");
+        let data = image();
+        let hex = sha256_hex(&sha256_bytes(&data));
+        let p = save_verified_backup(&d, Board::ToneXPedal, info(), &data, &hex, VERIFIED_SECTORS, &[]).unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("tonex_pedal_stock_"), "{name}");
+        let sidecar = std::fs::read_to_string(p.with_extension("sha256")).unwrap();
+        assert!(sidecar.contains("# Device: ToneX Pedal (MIMXRT1061)"));
+        assert!(validate_stock_backup_file(&p).is_err(), "a ToneX One restore must refuse it");
+        assert_eq!(find_latest_verified_backup(&d), None, "nor may the ToneX One's scan pick it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_clean_verified_backup_is_usable_at_once_and_older_backups_still_are() {
         let d = dir("clean");
         let data = image();
         let hex = sha256_hex(&sha256_bytes(&data));
-        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &[]).unwrap();
+        let p = save_verified_backup(&d, Board::ToneXOne, info(), &data, &hex, VERIFIED_SECTORS, &[]).unwrap();
         assert!(validate_stock_backup_file(&p).is_ok());
         assert!(pending_backup_notes(&p).is_none());
         assert_eq!(find_latest_verified_backup(&d), Some(p.clone()));
-        let old = save_verified_backup(&dir("legacy"), info(), &data, &hex, VERIFIED_SHA, &[]).unwrap();
+        let old = save_verified_backup(&dir("legacy"), Board::ToneXOne, info(), &data, &hex, VERIFIED_SHA, &[]).unwrap();
         assert!(validate_stock_backup_file(&old).is_ok(), "a backup made the SHA-256 way");
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(old.parent().unwrap());
@@ -1511,7 +1535,7 @@ mod backup_file_tests {
             WeakBit { offset: 0x2748C8, bit: Some(3), ones: 5 },
             WeakBit { offset: 0x274000, bit: None, ones: 0 },
         ];
-        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
+        let p = save_verified_backup(&d, Board::ToneXOne, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
         let err = validate_stock_backup_file(&p).err().unwrap();
         assert!(err.contains("waiting for your OK"), "{err}");
         assert_eq!(find_latest_verified_backup(&d), None, "Restore doesn't pick it");
@@ -1537,7 +1561,7 @@ mod backup_file_tests {
         let data = image();
         let hex = sha256_hex(&sha256_bytes(&data));
         let weak = vec![WeakBit { offset: 16, bit: Some(0), ones: 9 }];
-        let p = save_verified_backup(&d, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
+        let p = save_verified_backup(&d, Board::ToneXOne, info(), &data, &hex, VERIFIED_SECTORS, &weak).unwrap();
         discard_backup(&p).unwrap();
         assert!(!p.exists() && !p.with_extension("sha256").exists());
         let _ = std::fs::remove_dir_all(&d);

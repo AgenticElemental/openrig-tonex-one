@@ -52,6 +52,7 @@ pub fn run_backup(
 ) -> Result<FlashOutcome, String> {
     let out = shared::run_backup(
         dev,
+        pod_midi::tonex::Board::ToneXOne,
         backups_dir,
         None,
         BUNDLED_FW_VERSION,

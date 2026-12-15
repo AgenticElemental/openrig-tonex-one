@@ -61,9 +61,29 @@ impl Board {
     }
 
     /// The firmware can never install itself or save to flash on this pedal: everything that
-    /// writes flash (install, backup and restore, preset saves, auto-save) is off for it.
+    /// writes flash (install, restore, preset saves, auto-save) is off for it.
     pub const fn ram_only(self) -> bool {
         !matches!(self, Board::ToneXOne)
+    }
+
+    /// Can its firmware read the boot flash for a stock backup? The TONEX Pedal's can from
+    /// board build 2 (v1.3.74-pedal.2): read-only, with no erase or program code in it.
+    pub const fn can_back_up(self, board_build: u8) -> bool {
+        match self {
+            Board::ToneXOne => true,
+            Board::ToneXPedal => board_build >= 2,
+            Board::ToneXOnePlus | Board::Other(_) => false,
+        }
+    }
+
+    /// Its stock backups' file names start with this (`tonex_one_stock_EF4018_16MB_…`).
+    pub const fn backup_stem(self) -> &'static str {
+        match self {
+            Board::ToneXOne => "tonex_one",
+            Board::ToneXPedal => "tonex_pedal",
+            Board::ToneXOnePlus => "tonex_one_plus",
+            Board::Other(_) => "tonex",
+        }
     }
 }
 

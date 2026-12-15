@@ -37,9 +37,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How the app names itself to the pedal in HELLO (at most 16 characters).
+/// How the app names itself to the pedal in HELLO (at most 16 characters): "OpenRig 1.5.16", and
+/// a pre-release shortened to fit ("1.5.16-pedal.2" -> "OpenRig 1.5.16p2").
 fn editor_name() -> String {
-    format!("OpenRig {}", env!("CARGO_PKG_VERSION"))
+    editor_name_for(env!("CARGO_PKG_VERSION"))
+}
+
+fn editor_name_for(version: &str) -> String {
+    let max = pod_midi::tonex_proto::HELLO_NAME_MAX;
+    let mut name = format!("OpenRig {version}");
+    if name.len() > max {
+        if let Some((base, pre)) = version.split_once('-') {
+            let tag = pre.chars().next().unwrap_or('p');
+            let n: String = pre.chars().filter(char::is_ascii_digit).collect();
+            name = format!("OpenRig {base}{tag}{n}");
+        }
+    }
+    name.truncate(max);
+    name
 }
 
 fn default_chain_order() -> [u8; FX_NUM_BLOCKS] {
@@ -3468,7 +3483,7 @@ impl TonexManager {
     fn ram_only_refusal(&self) -> Option<String> {
         self.ram_only_board().then(|| {
             format!(
-                "The {} runs OpenRig from RAM only: nothing is ever installed, backed up or restored on it.",
+                "The {} runs OpenRig from RAM only: nothing is ever installed on it or restored to it.",
                 self.board.unwrap_or_default().usb_name()
             )
         })
@@ -3485,7 +3500,8 @@ impl TonexManager {
 
     pub fn supports_flash_backup(&self) -> bool {
         if self.ram_only_board() {
-            return false;
+            // Its own firmware, from the build that reads flash (read-only) on.
+            return self.board.is_some_and(|b| b.can_back_up(self.board_build));
         }
         match self.fw_ver {
             Some(v) if v == crate::sdp::BUNDLED_FW_VER => true,
@@ -3497,22 +3513,23 @@ impl TonexManager {
     }
 
     pub fn start_stock_backup(&mut self) -> Result<(), String> {
-        if let Some(msg) = self.ram_only_refusal() {
-            return Err(msg);
-        }
         let Some(label) = self.fw_version_label() else {
             return Err("OpenRig Firmware is not connected. Run Step 1 first.".into());
+        };
+        let board = self.board.unwrap_or_default();
+        let Some(image) = self.bundled_fw() else {
+            return Err(format!("This app carries no firmware for the {}.", board.usb_name()));
         };
         if !self.supports_flash_backup() {
             return Err(format!(
                 "Pedal is running {label}. Click Step 1 ('Reload {} in RAM') first.",
-                crate::sdp::BUNDLED_FW_VERSION
+                image.version
             ));
         }
         let Some(dev) = self.device.take() else {
             return Err("ToneX One MIDI device is busy or not connected.".into());
         };
-        let job = crate::flash_backup::StockBackupJob::start(dev, self.fw_ver, self.ctx.clone());
+        let job = crate::flash_backup::StockBackupJob::start(dev, board, image, self.fw_ver, self.ctx.clone());
         self.backup_job = Some(job);
         Ok(())
     }
@@ -10250,6 +10267,9 @@ mod editor_name_tests {
         assert!(name.starts_with("OpenRig "));
         assert!(name.len() <= pod_midi::tonex_proto::HELLO_NAME_MAX, "{name}");
         assert!(name.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+        assert_eq!(editor_name_for("1.5.15"), "OpenRig 1.5.15");
+        assert_eq!(editor_name_for("1.5.16-pedal.2"), "OpenRig 1.5.16p2");
+        assert!(editor_name_for("10.10.10-pedal.12").len() <= pod_midi::tonex_proto::HELLO_NAME_MAX);
     }
 }
 

@@ -115,7 +115,8 @@ SOURCES = [
 IK129_HAL_OVERRIDES = {
     "board.c":    ("board_ik129.c",    os.path.join(SCRIPT_DIR, "board_ik129.c"),    ["-Os"]),
     "codec.c":    ("codec_ik129.c",    os.path.join(SCRIPT_DIR, "codec_ik129.c"),    ["-Os"]),
-    "qspi_ro.c":  ("qspi_ik129.c",     os.path.join(SCRIPT_DIR, "qspi_ik129.c"),     ["-Os", "-mlong-calls"]),
+    # The ToneX One's flash reader (same W25Q128JV boot flash, #32), built read-only: no erase or program code.
+    "qspi_ro.c":  ("qspi_ro.c",        os.path.join(SCRIPT_DIR, "qspi_ro.c"),        ["-Os", "-mlong-calls", "-DQSPI_READ_ONLY"]),
     "usb_role.c": ("usb_role_ik129.c", os.path.join(SCRIPT_DIR, "usb_role_ik129.c"), ["-Os"]),
 }
 IK129_SKIP_SOURCES = {"usb_host.c"}

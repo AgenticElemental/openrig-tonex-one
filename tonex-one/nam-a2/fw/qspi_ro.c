@@ -95,7 +95,9 @@ void rom_enter_serial_downloader(void) {
 static rom_flexspi_nor_cfg_t g_rom_fcb __attribute__((aligned(4)));
 static rom_flexspi_nor_cfg_t g_nor_cfg __attribute__((aligned(4)));
 static qspi_ro_info_t        g_info;
+#ifndef QSPI_READ_ONLY
 static uint8_t               g_writes_allowed = 0u; /* qspi_ro_allow_writes (v1.3.74) */
+#endif
 static uint8_t               g_read_mode = QSPI_MODE_QUAD;
 static uint8_t               g_sr[3] = { 0xFFu, 0xFFu, 0xFFu };
 /* Two 4 KB QSPI scratch/verify sector buffers allocated in external SDRAM via qspi_ro_alloc_buffers()
@@ -530,6 +532,16 @@ void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_
     put_u32_le(out32 + 28, FLEXSPI_AHBCR);
 }
 
+#ifdef QSPI_READ_ONLY
+/* Read-only build (the TONEX Pedal's, v1.3.74-pedal.2): reads for the stock backup only. No erase or
+ * program code is compiled in at all, whatever main.c asks, so this firmware cannot change its flash. */
+void qspi_ro_allow_writes(int allow) { (void)allow; }
+
+int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len) {
+    (void)offset; (void)data; (void)len;
+    return 0;
+}
+#else
 void qspi_ro_allow_writes(int allow) {
     g_writes_allowed = allow ? 1u : 0u;
 }
@@ -591,6 +603,7 @@ int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t le
     }
     return 1;
 }
+#endif /* QSPI_READ_ONLY */
 
 /* ── Compact FIPS 180-4 SHA-256 ──────────────────────────────────────────── */
 
