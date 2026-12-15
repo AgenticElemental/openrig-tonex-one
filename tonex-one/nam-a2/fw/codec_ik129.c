@@ -147,15 +147,16 @@ static void sai1_isr(void) {
         uint32_t words = ((rfr >> 16) - rfr) & 0x3Fu;
         if (words < 2u) break;
         int32_t l = (int32_t)I2S1_RDR0;
-        (void)I2S1_RDR0;
-        int32_t al = (l < 0) ? -l : l;
+        int32_t r = (int32_t)I2S1_RDR0;
+        int32_t al = (l < 0) ? ~l : l;
+        int32_t ar = (r < 0) ? ~r : r;
         if (al > g_cstats.last_adc_l_pk) g_cstats.last_adc_l_pk = al;
-        if (al > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = al;
+        if (ar > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = ar;
         uint32_t wr = g_hw_rx_wr;
         if ((uint32_t)(wr - g_hw_rx_rd) < HW_RING_FRAMES) {
             uint32_t idx = wr & HW_RING_MASK;
             g_hw_rx_l[idx] = l;
-            g_hw_rx_r[idx] = l;
+            g_hw_rx_r[idx] = r;
             g_hw_rx_wr = wr + 1u;
         } else {
             g_cstats.rx_overruns++;
