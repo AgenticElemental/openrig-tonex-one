@@ -1,5 +1,6 @@
 #include "codec.h"
 #include "board.h"
+#include "ik129_dualgain.h"
 #include "../deps/imxrt.h"
 #include <stddef.h>
 
@@ -33,6 +34,7 @@ static volatile int32_t g_tx_vol_q15 __attribute__((section(".dtcm"))) = 0x8000;
 
 static float g_dc_xl1 = 0.0f, g_dc_yl1 = 0.0f;
 static float g_dc_xr1 = 0.0f, g_dc_yr1 = 0.0f;
+static ik129_dualgain_t g_dualgain;
 
 /* 0..+12.0 dB in 0.5 dB steps for OpenRig HP boost on ik129. */
 static const float k_ik129_boost_lin[25] = {
@@ -127,7 +129,7 @@ static inline int32_t next_tri_440(uint32_t *phase_ptr) {
 }
 
 /* SAI1 ISR for ik129 (48 kHz 2x32-bit Stereo I2S, I-cached OCRAM2):
- * RX Slot 0 is unity guitar input; Slot 1 is a +16.5 dB boosted copy.
+ * RX Slot 0 is the low-gain guitar input; Slot 1 is the same signal hotter (+20.8 dB measured on one unit).
  * TX writes all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC). */
 static void sai1_isr(void) {
     g_cstats.isr_count++;
@@ -147,15 +149,16 @@ static void sai1_isr(void) {
         uint32_t words = ((rfr >> 16) - rfr) & 0x3Fu;
         if (words < 2u) break;
         int32_t l = (int32_t)I2S1_RDR0;
-        (void)I2S1_RDR0;
+        int32_t r = (int32_t)I2S1_RDR0;
         int32_t al = (l < 0) ? -l : l;
+        int32_t ar = (r < 0) ? ~r : r; /* ~r: this channel does clip, and -INT32_MIN overflows */
         if (al > g_cstats.last_adc_l_pk) g_cstats.last_adc_l_pk = al;
-        if (al > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = al;
+        if (ar > g_cstats.last_adc_r_pk) g_cstats.last_adc_r_pk = ar;
         uint32_t wr = g_hw_rx_wr;
         if ((uint32_t)(wr - g_hw_rx_rd) < HW_RING_FRAMES) {
             uint32_t idx = wr & HW_RING_MASK;
             g_hw_rx_l[idx] = l;
-            g_hw_rx_r[idx] = l;
+            g_hw_rx_r[idx] = r;
             g_hw_rx_wr = wr + 1u;
         } else {
             g_cstats.rx_overruns++;
@@ -199,6 +202,7 @@ int codec_init(void) {
     g_hw_rx_wr = g_hw_rx_rd = 0;
     g_hw_tx_wr = g_hw_tx_rd = 0;
     g_dc_xl1 = g_dc_yl1 = g_dc_xr1 = g_dc_yr1 = 0.0f;
+    ik129_dualgain_reset(&g_dualgain);
     g_tx_vol_q15 = 0x8000;
     g_ik129_boost_gain = 1.0f;
     g_ik129_adc_step = 2u;
@@ -386,8 +390,7 @@ void codec_read_48(float out_l[48], float out_r[48]) {
         xl1 = fl; yl1 = yl;
         float yr = fr - xr1 + 0.998f * yr1;
         xr1 = fr; yr1 = yr;
-        out_l[i] = yl;
-        out_r[i] = yr;
+        out_l[i] = out_r[i] = ik129_dualgain_step(&g_dualgain, yl, yr);
     }
     g_dc_xl1 = xl1; g_dc_yl1 = yl1;
     g_dc_xr1 = xr1; g_dc_yr1 = yr1;
