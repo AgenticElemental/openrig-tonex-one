@@ -20,6 +20,9 @@ typedef struct {
 /* Initialize Audio PLL4 (12.288 MHz MCLK on B0_13), AK4619VN over LPI2C2 (SD_B1_11/10, PDN=B1_04),
  * and full-duplex 48 kHz 24-bit Stereo I2S on SAI1 (B0_14/15 clocks, B1_00 RX, B1_01 TX) with NVIC IRQ. */
 int  codec_init(void);
+/* 1 once codec_init found this build's own codec (the board it was built for); 0 on another pedal.
+ * main.c allows flash writes only when it is 1 (qspi_ro_allow_writes). */
+int  codec_board_confirmed(void);
 void codec_unmute(void);
 
 /* Number of full stereo frames currently buffered from AK4619VN ADC */

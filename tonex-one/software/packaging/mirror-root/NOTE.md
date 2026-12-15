@@ -31,6 +31,10 @@ Edit the README **here**, never only in a clone of the public repo, or the next 
    and `tonex-one/CHANGELOG.md` (also copied to the root `CHANGELOG.md`).
 3. Before committing, scan the staged tree: no local paths (workspace, user folder), no `*.key`,
    `.env`, `.pem` or `.p12`, and `cargo check --workspace` plus the core tests pass on Linux.
+   Type-check macOS too, from Windows, before tagging: `cargo check -p tonex-one-software --tests
+   --target aarch64-apple-darwin` (and `--tests` for the core crates). macOS-only code never builds on
+   Windows or Android, so a Mac-only break is otherwise first seen by the tag's macOS build: v1.5.14's
+   `trash.rs` broke v1.5.15's Mac files, which then had to be built from `main` and uploaded by hand.
    Archive with `core.autocrlf=false` or every file comes out CRLF; a few files are committed with
    CRLF anyway (TONE3000 views and crypto, openrig-nam `nn/activation.rs`): strip it in the stage.
 4. Replace the clone's tree with the staged one (keep `.git`), commit, push `main`.

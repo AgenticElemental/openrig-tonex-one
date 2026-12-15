@@ -19,7 +19,7 @@ use anyhow::Result;
 use openrig_device::{
     Capabilities, Candidate, Driver, DriverInfo, PortSnapshot, RigState, Session, WakeFn,
 };
-use pod_midi::tonex::PORT_MATCH;
+use pod_midi::tonex::{pedal_of_port, Board};
 use tonex_sdp::{BUNDLED_FW_VER, SDP_PID, SDP_VID};
 
 pub use caps::tonex_capabilities;
@@ -74,10 +74,12 @@ impl Driver for TonexOneDriver {
         let mut found = Vec::new();
         let mut seen_midi = false;
 
-        // 1. Live Open Firmware ToneX One exposes a USB-MIDI port matching "ToneX One".
+        // 1. Live Open Firmware ToneX One exposes a USB-MIDI port matching "ToneX One". The
+        //    full-size TONEX Pedal's RAM build ("ToneX Pedal") isn't driven here yet: the
+        //    standalone OpenRig for ToneX One app runs it (core/ADOPTION.md).
         for name in &ports.midi_in {
-            if name.contains(PORT_MATCH) {
-                let has_out = ports.midi_out.iter().any(|o| o.contains(PORT_MATCH));
+            if pedal_of_port(name) == Some(Board::ToneXOne) {
+                let has_out = ports.midi_out.iter().any(|o| pedal_of_port(o) == Some(Board::ToneXOne));
                 if has_out || ports.midi_out.is_empty() {
                     seen_midi = true;
                     found.push(Candidate {

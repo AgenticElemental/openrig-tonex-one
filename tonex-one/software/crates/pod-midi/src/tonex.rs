@@ -1,4 +1,5 @@
-//! Live control and capture upload for a ToneX One running the open NAM A2-Lite firmware.
+//! Live control and capture upload for a ToneX One, or a full-size TONEX Pedal ([`Board`]), running
+//! the open NAM A2-Lite firmware.
 //!
 //! Speaks standard USB MIDI (Program Change + CC + 7-bit SysEx `F0 7D 4E 32 ... F7`) over `midir`,
 //! so it works natively in Windows alongside DAWs and the existing APC mini MIDI surface.
@@ -20,7 +21,65 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PORT_MATCH: &str = "ToneX One";
+/// Which pedal the Open Firmware runs on: PING reply byte 23 (the firmware's `board.h` `BOARD_ID_*`),
+/// and the name it enumerates under over USB (MIDI ports, audio devices).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Board {
+    /// ToneX One (id 1). Also every firmware older than the board byte: only the ToneX One ran it.
+    #[default]
+    ToneXOne,
+    /// The full-size TONEX Pedal (id 2): RAM-only, never installs or saves to flash.
+    ToneXPedal,
+    /// ToneX One+ (id 3): reserved, no firmware yet.
+    ToneXOnePlus,
+    /// An id this app doesn't know (a newer firmware's board): treated as RAM-only.
+    Other(u8),
+}
+
+impl Board {
+    /// Every board with a USB name, for port matching.
+    pub const KNOWN: [Board; 3] = [Board::ToneXOne, Board::ToneXPedal, Board::ToneXOnePlus];
+
+    /// The board for PING byte 23; `None` (firmware without the byte) is the ToneX One.
+    pub fn from_id(id: Option<u8>) -> Self {
+        match id {
+            None | Some(1) => Board::ToneXOne,
+            Some(2) => Board::ToneXPedal,
+            Some(3) => Board::ToneXOnePlus,
+            Some(n) => Board::Other(n),
+        }
+    }
+
+    /// Its USB product name: what MIDI ports, audio devices and the OS show.
+    pub const fn usb_name(self) -> &'static str {
+        match self {
+            Board::ToneXOne => "ToneX One",
+            Board::ToneXPedal => "ToneX Pedal",
+            Board::ToneXOnePlus => "ToneX One+",
+            Board::Other(_) => "ToneX",
+        }
+    }
+
+    /// The firmware can never install itself or save to flash on this pedal: everything that
+    /// writes flash (install, backup and restore, preset saves, auto-save) is off for it.
+    pub const fn ram_only(self) -> bool {
+        !matches!(self, Board::ToneXOne)
+    }
+}
+
+/// The pedal a MIDI port or audio device belongs to, by the USB name in it ([`Board::usb_name`],
+/// case-sensitive): the longest match, so "ToneX One+" is never taken for a "ToneX One".
+pub fn pedal_of_port(name: &str) -> Option<Board> {
+    Board::KNOWN.into_iter().filter(|b| name.contains(b.usb_name())).max_by_key(|b| b.usb_name().len())
+}
+
+/// Length of the codec diagnostic reply that carries the board check (Firmware v1.3.74+).
+const BOARD_CHECK_REPLY_LEN: usize = 138;
+
+/// Is this MIDI port or audio device one of the pedal's (any [`Board`])?
+pub fn is_pedal_port(name: &str) -> bool {
+    pedal_of_port(name).is_some()
+}
 pub const NUM_SLOTS: usize = 16;
 pub const A2LITE_WEIGHT_COUNT: usize = 1871;
 /// The app's own MIDI client names for the pedal connection (ALSA lists them as ports too).
@@ -1925,6 +1984,8 @@ pub const PARAM_IDS: std::ops::RangeInclusive<u8> = CC_GAIN..=CC_KILL_DRY;
 pub const CC_PEDAL_LOCK: u8 = 44;
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
+/// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
+pub const BOARD_CHECK_FW: (u8, u8, u8) = (1, 3, 74);
 /// Reverb type 7 Shimmer Plate and its interval (the reverb extras byte of `0x3F` / the dump).
 /// Older firmware plays type 7 as Hall.
 pub const SHIMMER_PLATE_FW: (u8, u8, u8) = (1, 3, 71);
@@ -2012,6 +2073,13 @@ pub struct TonexTelemetry {
     pub color_idx: u8,
     /// Firmware v1.2.13+: started from flash (it is the installed firmware) or loaded into RAM.
     pub booted_from_flash: Option<bool>,
+    /// The pedal it runs on (PING byte 23; absent before `exp/tonex-pedal` = ToneX One).
+    #[serde(default)]
+    pub board: Board,
+    /// The board's own test build (PING byte 24): 0 = a regular release; 1 on a TONEX Pedal running
+    /// v1.3.74 is "v1.3.74-pedal.1".
+    #[serde(default)]
+    pub board_build: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2113,6 +2181,10 @@ impl FlashVChunk {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
+    /// The firmware's board check ([`TonexMidi::request_board_check`], Firmware v1.3.74+): its own
+    /// audio chip answered, so it runs on the pedal it was built for. `false` = the wrong pedal for
+    /// this build: it stays silent and never writes flash.
+    BoardCheck { confirmed: bool },
     FxState(TonexFxState),
     /// Live levels, 25 times a second. `comp`: the compressor meters of each assignable slot
     /// (fx_slot_index order: Gate, Comp, Drive, EQ, Mod, Delay, Reverb, Pitch, Filter, Mod 2
@@ -2711,7 +2783,7 @@ fn pace_us(us: u64) {
 }
 
 impl TonexMidi {
-    /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports and opens the editor
+    /// Finds and opens one pedal's USB MIDI IN + OUT ports (both of the same pedal: [`pedal_of_port`]) and opens the editor
     /// session: the first things the pedal hears are HELLO (role editor, named `editor_name`, e.g.
     /// "OpenRig 1.4.66") and PING (see [`proto::editor_opening`]). Opening the ports blocks on a
     /// wedged driver: call this off the UI thread.
@@ -2722,26 +2794,28 @@ impl TonexMidi {
         Self::connect_via(&mut openrig_midi::OsBackend::new(MIDI_IN_CLIENT), waker, editor_name)
     }
 
-    /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports and opens the editor
+    /// Finds and opens one pedal's USB MIDI IN + OUT ports (both of the same pedal: [`pedal_of_port`]) and opens the editor
     /// session: the first things the pedal hears are HELLO (role editor, named `editor_name`, e.g.
     /// "OpenRig 1.4.66") and PING (see [`proto::editor_opening`]). Opening the ports blocks on a
     /// wedged driver: call this off the UI thread.
     #[cfg(not(target_os = "android"))]
     pub fn connect(waker: Waker, editor_name: &str) -> Result<Self> {
         let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
-        let in_port = midi_in
+        let (in_port, port_name, board) = midi_in
             .ports()
             .into_iter()
-            .find(|p| midi_in.port_name(p).is_ok_and(|n| n.contains(PORT_MATCH)))
-            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
-        let port_name = midi_in.port_name(&in_port).unwrap_or_else(|_| PORT_MATCH.to_string());
+            .find_map(|p| {
+                let name = midi_in.port_name(&p).ok()?;
+                pedal_of_port(&name).map(|b| (p, name, b))
+            })
+            .ok_or_else(|| anyhow!("OpenRig pedal MIDI input not found"))?;
 
         let midi_out = MidiOutput::new(MIDI_OUT_CLIENT)?;
         let out_port = midi_out
             .ports()
             .into_iter()
-            .find(|p| midi_out.port_name(p).is_ok_and(|n| n.contains(PORT_MATCH)))
-            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
+            .find(|p| midi_out.port_name(p).is_ok_and(|n| pedal_of_port(&n) == Some(board)))
+            .ok_or_else(|| anyhow!("{} MIDI output not found", board.usb_name()))?;
 
         let opening = proto::editor_opening(editor_name);
         let (ev_tx, ev_rx) = channel();
@@ -2765,20 +2839,20 @@ impl TonexMidi {
         Ok(Self::open_session(port_name, Some(Box::new(input)), output, ev_rx, redeclare_tx, opening))
     }
 
-    /// [`Self::connect`] through any `openrig_midi` port layer: the first input and output port
-    /// whose name contains [`PORT_MATCH`]. The layer must hand over whole messages, one per call
+    /// [`Self::connect`] through any `openrig_midi` port layer: the first pedal input port
+    /// ([`pedal_of_port`]) and that same pedal's output. The layer must hand over whole messages, one per call
     /// (every `openrig_midi` backend does). Blocks while the ports open: off the UI thread.
     pub fn connect_via<B: openrig_midi::Backend>(backend: &mut B, waker: Waker, editor_name: &str) -> Result<Self> {
-        let (in_key, port_name) = backend
+        let (in_key, port_name, board) = backend
             .inputs()
             .into_iter()
-            .find(|(_, name)| name.contains(PORT_MATCH))
-            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
+            .find_map(|(key, name)| pedal_of_port(&name).map(|b| (key, name, b)))
+            .ok_or_else(|| anyhow!("OpenRig pedal MIDI input not found"))?;
         let (out_key, _) = backend
             .outputs()
             .into_iter()
-            .find(|(_, name)| name.contains(PORT_MATCH))
-            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
+            .find(|(_, name)| pedal_of_port(name) == Some(board))
+            .ok_or_else(|| anyhow!("{} MIDI output not found", board.usb_name()))?;
 
         let opening = proto::editor_opening(editor_name);
         let (ev_tx, ev_rx) = channel();
@@ -3212,6 +3286,12 @@ impl TonexMidi {
 
     /// Asks whether the firmware installed in flash is the one running (Firmware v1.2.14+; the
     /// pedal compares in slices so audio keeps running) -> [`TonexEvent::InstalledFirmware`].
+    /// The firmware's codec diagnostic (`0x02`); from v1.3.74 its reply ends with the board check
+    /// ([`TonexEvent::BoardCheck`]).
+    pub fn request_board_check(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x02, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
     pub fn request_installed_match(&mut self) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x4A, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
@@ -4287,7 +4367,16 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     route_mode: bytes[19],
                     color_idx: bytes[20],
                     booted_from_flash: (bytes.len() >= 24 && bytes[21] != 0xF7 && bytes[22] != 0xF7).then(|| bytes[22] & 1 == 1),
+                    board: Board::from_id(
+                        (bytes.len() >= 26 && bytes[21..24].iter().all(|&b| b != 0xF7)).then(|| bytes[23] & 0x7F),
+                    ),
+                    board_build: if bytes.len() >= 26 && bytes[21..25].iter().all(|&b| b != 0xF7) { bytes[24] & 0x7F } else { 0 },
                 }));
+            }
+            // CODEC_DIAG: tx_buf, 11 nibble-coded words, 21 nibble-coded registers, then (v1.3.74+)
+            // the board check at byte 136: 138 bytes in all. Older firmware ends at 137.
+            0x43 if bytes.len() >= BOARD_CHECK_REPLY_LEN && bytes[136] != 0xF7 => {
+                return Some(TonexEvent::BoardCheck { confirmed: bytes[136] == 1 });
             }
             0x6F if bytes.len() >= 7 => {
                 return Some(TonexEvent::InstalledFirmware(match bytes[5] {
@@ -7280,5 +7369,65 @@ mod session_tests {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod board_tests {
+    use super::*;
+
+    fn ping(tail: &[u8]) -> Vec<u8> {
+        let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x41, 1, 3, 16, 2, 30, 0x7F, 0x7F, 0x03, 64, 64, 64, 64, 64, 0, 0, 1];
+        m.extend_from_slice(tail);
+        m.push(0xF7);
+        m
+    }
+
+    fn telemetry(bytes: &[u8]) -> TonexTelemetry {
+        match parse_incoming(bytes) {
+            Some(TonexEvent::Telemetry(t)) => t,
+            other => panic!("not telemetry: {other:?}"),
+        }
+    }
+
+    /// Firmware without the board bytes (every release before exp/tonex-pedal) is a ToneX One; the
+    /// TONEX Pedal build says board 2 and its test build.
+    #[test]
+    fn ping_reports_the_board() {
+        let old = telemetry(&ping(&[73, 1]));
+        assert_eq!((old.board, old.board_build, old.booted_from_flash), (Board::ToneXOne, 0, Some(true)));
+        let one = telemetry(&ping(&[74, 0, 1, 0]));
+        assert_eq!((one.board, one.board_build), (Board::ToneXOne, 0));
+        let pedal = telemetry(&ping(&[74, 0, 2, 1]));
+        assert_eq!((pedal.fw_patch, pedal.board, pedal.board_build), (74, Board::ToneXPedal, 1));
+        assert!(pedal.board.ram_only() && !one.board.ram_only());
+        assert_eq!(telemetry(&ping(&[74, 0, 9, 0])).board, Board::Other(9));
+    }
+
+    /// Ports and audio devices go to the pedal whose name they carry, the longest name first.
+    #[test]
+    fn ports_belong_to_their_pedal() {
+        assert_eq!(pedal_of_port("ToneX One"), Some(Board::ToneXOne));
+        assert_eq!(pedal_of_port("ToneX One:ToneX One MIDI 1 32:0"), Some(Board::ToneXOne));
+        assert_eq!(pedal_of_port("3 - ToneX Pedal [0]"), Some(Board::ToneXPedal));
+        assert_eq!(pedal_of_port("Line (ToneX Pedal)"), Some(Board::ToneXPedal));
+        assert_eq!(pedal_of_port("ToneX One+ MIDI"), Some(Board::ToneXOnePlus));
+        assert_eq!(pedal_of_port("APC MINI"), None);
+    }
+
+    /// The board check rides at the end of the codec diagnostic from v1.3.74; older replies give none.
+    #[test]
+    fn board_check_reply() {
+        let mut r = vec![0xF0, 0x7D, 0x4E, 0x32, 0x43];
+        r.extend(std::iter::repeat_n(0u8, 131));
+        let mut old = r.clone();
+        old.push(0xF7);
+        assert_eq!(old.len(), 137);
+        assert!(parse_incoming(&old).is_none());
+        for (byte, confirmed) in [(1u8, true), (0u8, false)] {
+            let mut new = r.clone();
+            new.extend([byte, 0xF7]);
+            assert!(matches!(parse_incoming(&new), Some(TonexEvent::BoardCheck { confirmed: c }) if c == confirmed));
+        }
     }
 }

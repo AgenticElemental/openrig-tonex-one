@@ -95,6 +95,7 @@ void rom_enter_serial_downloader(void) {
 static rom_flexspi_nor_cfg_t g_rom_fcb __attribute__((aligned(4)));
 static rom_flexspi_nor_cfg_t g_nor_cfg __attribute__((aligned(4)));
 static qspi_ro_info_t        g_info;
+static uint8_t               g_writes_allowed = 0u; /* qspi_ro_allow_writes (v1.3.74) */
 static uint8_t               g_read_mode = QSPI_MODE_QUAD;
 static uint8_t               g_sr[3] = { 0xFFu, 0xFFu, 0xFFu };
 /* Two 4 KB QSPI scratch/verify sector buffers allocated in external SDRAM via qspi_ro_alloc_buffers()
@@ -529,7 +530,12 @@ void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_
     put_u32_le(out32 + 28, FLEXSPI_AHBCR);
 }
 
+void qspi_ro_allow_writes(int allow) {
+    g_writes_allowed = allow ? 1u : 0u;
+}
+
 int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len) {
+    if (!g_writes_allowed) return 0; /* not confirmed on its own pedal (qspi_ro_allow_writes) */
     if (!g_info.ready || !data || len == 0u || len > 4096u || !g_verify_sec || !g_pad_sec) return 0;
     if ((offset & 0xFFFu) != 0u) return 0; /* must be 4 KB sector aligned */
     if (offset >= g_info.flash_size || (g_info.flash_size - offset) < 4096u) return 0;

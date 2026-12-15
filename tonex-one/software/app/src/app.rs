@@ -166,6 +166,7 @@ impl RigModule for TonexOneRig {
             self.fw_boot.refresh_backup_status();
         }
         self.fw_boot.poll_sdp(self.tonex.is_connected());
+        self.fw_boot.note_board(self.tonex.board);
         ctx.request_repaint_after(Duration::from_millis(500));
 
         if let Some(m) = self.midi.as_mut() {
@@ -845,17 +846,23 @@ impl TonexOneRig {
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();
-                if was_connected && !self.tonex.can_reboot_to_sdp() {
-                    let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());
-                    self.fw_boot.fail(format!(
-                        "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
-                    ));
-                } else {
-                    self.tonex.create_auto_backup("pre-fw-boot");
-                    if was_connected {
-                        self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                // The connected pedal says which it is; in loader mode the user picked it.
+                let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
+                match crate::sdp::bundled_image(board) {
+                    None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
+                    Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {
+                        let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());
+                        self.fw_boot.fail(format!(
+                            "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
+                        ));
                     }
-                    self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected);
+                    Some(image) => {
+                        self.tonex.create_auto_backup("pre-fw-boot");
+                        if was_connected {
+                            self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                        }
+                        self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected, image);
+                    }
                 }
             }
             Intent::FirmwareBackupStock => {

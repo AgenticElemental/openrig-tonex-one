@@ -114,27 +114,50 @@ def find_ik129_com() -> str | None:
     return None
 
 
+BOARD_ID_TONEX_PEDAL = 2  # board.h; PING reply byte 23
+
+
+def find_tonex_pedal_midi(t):
+    """Windows MIDI out / in ids of a port named "ToneX Pedal" (never "ToneX One"), else (None, None)."""
+    import ctypes
+    mo = mi = None
+    for i in range(t.winmm.midiOutGetNumDevs()):
+        c = t.MIDIOUTCAPSW(); t.winmm.midiOutGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+        if "ToneX Pedal" in c.szPname: mo = i
+    for i in range(t.winmm.midiInGetNumDevs()):
+        c = t.MIDIINCAPSW(); t.winmm.midiInGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+        if "ToneX Pedal" in c.szPname: mi = i
+    return mo, mi
+
+
 def enter_sdp_if_needed(timeout_s: float = 12.0) -> None:
     if sdp_present():
         return
-    # 1) Try OpenRig MIDI SysEx PING + REBOOT_TO_SDP if OpenRig is already running
+    # 1) OpenRig already running on a TONEX Pedal: only a MIDI port named "ToneX Pedal" whose PING
+    #    reply says BOARD_ID_TONEX_PEDAL is rebooted. A ToneX One ("ToneX One", board 1 or no board
+    #    byte) is never touched, so this script can't load the TONEX Pedal build onto it.
     try:
         fw_dir = Path(__file__).resolve().parent
         sys.path.insert(0, str(fw_dir))
         import test_usb_audio_midi as t
-        _, _, mo, mi = t.find_devices()
+        mo, mi = find_tonex_pedal_midi(t)
         if mo is not None and mi is not None:
-            print("OpenRig already running -> sending MIDI SysEx PING + REBOOT_TO_SDP...")
             m = t.MidiSession(mo, mi)
             m.send_sysex(b"\xF0\x7D\x4E\x32\x01\xF7")
-            time.sleep(0.05)
-            m.send_sysex(b"\xF0\x7D\x4E\x32\x7F\x53\x44\x50\xF7")
+            pong = m.wait_sysex(0x41, 1.0)
+            board = pong[23] if pong is not None and len(pong) >= 26 and pong[23] != 0xF7 else None
+            if board == BOARD_ID_TONEX_PEDAL:
+                print("OpenRig running on the TONEX Pedal -> sending REBOOT_TO_SDP...")
+                m.send_sysex(b"\xF0\x7D\x4E\x32\x7F\x53\x44\x50\xF7")
+            else:
+                print(f"'ToneX Pedal' MIDI port answered with board {board!r}, not the TONEX Pedal: leaving it alone.")
             m.close()
-            deadline = time.monotonic() + 6.0
-            while time.monotonic() < deadline:
-                if sdp_present():
-                    return
-                time.sleep(0.2)
+            if board == BOARD_ID_TONEX_PEDAL:
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if sdp_present():
+                        return
+                    time.sleep(0.2)
     except Exception:
         pass
 

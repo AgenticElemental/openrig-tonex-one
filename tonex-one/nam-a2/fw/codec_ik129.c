@@ -44,6 +44,8 @@ static const float k_ik129_boost_lin[25] = {
 };
 static float g_ik129_boost_gain = 1.0f;
 static uint8_t g_ik129_adc_step = 2u;
+/* Set once the PCM1863 answered on LPI2C2: this build runs on a TONEX Pedal (codec_board_confirmed). */
+static uint8_t g_board_confirmed = 0u;
 
 static inline int32_t tx_scale(int32_t s) {
     return (int32_t)(((int64_t)s * (int64_t)g_tx_vol_q15) >> 15);
@@ -201,11 +203,8 @@ int codec_init(void) {
     g_ik129_boost_gain = 1.0f;
     g_ik129_adc_step = 2u;
 
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_00 = 0x15u;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00 = 0x010B0u;
-    GPIO2_DR   &= ~(1u << 0);
-    GPIO2_GDIR |=  (1u << 0);
-
+    /* GPIO_B0_00 (Main Out / PCM1789 reset) stays undriven here: its board pull-down keeps it muted
+     * until codec_unmute, which drives it only on a confirmed TONEX Pedal. */
     IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_03 = 0x15u;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_03 = 0x010B0u;
     GPIO1_DR   |=  (1u << 3);
@@ -288,8 +287,20 @@ int codec_init(void) {
     }
     ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, 0x00u);
     ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, 0x00u);
-    (void)ik129_mcp4451_write(2u, 237u);
-    (void)ik129_mcp4451_write(3u, 237u);
+
+    /* Board check: the PCM1863 reads back its page register (0) at 0x4A. The hardware LPI2C reports a
+     * NACK or a stuck bus as a failed transfer, so on any other pedal this stays 0: no unmute, no
+     * MCP4451, no front panel, no DIN MIDI, no flash writes (main.c, board_ik129.c). */
+    {
+        uint8_t page = 0xFFu;
+        if (ik129_lpi2c_read_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x00u, &page) && page == 0x00u) {
+            g_board_confirmed = 1u;
+        }
+    }
+    if (g_board_confirmed) {
+        (void)ik129_mcp4451_write(2u, 237u);
+        (void)ik129_mcp4451_write(3u, 237u);
+    }
 
     __asm__ volatile("cpsid i" ::: "memory");
     memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
@@ -336,9 +347,17 @@ int codec_init(void) {
 }
 
 void codec_unmute(void) {
+    if (!g_board_confirmed) return; /* not a TONEX Pedal: stay muted, drive nothing */
     /* GPIO_B0_00 HIGH enables Main Out / PCM1789 reset release; GPIO_AD_B0_03 LOW enables Headphone Out. */
-    GPIO2_DR |=  (1u << 0);
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_00 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00 = 0x010B0u;
+    GPIO2_DR   |=  (1u << 0);
+    GPIO2_GDIR |=  (1u << 0);
     GPIO1_DR &= ~(1u << 3);
+}
+
+int codec_board_confirmed(void) {
+    return g_board_confirmed ? 1 : 0;
 }
 
 uint32_t codec_rx_available(void) {

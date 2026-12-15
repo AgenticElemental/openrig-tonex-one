@@ -303,11 +303,18 @@ static void handle_setup(void) {
                     usb_ep0_send(g_ep0_buf, make_str_desc("OpenToneX"), wLength);
                     return;
                 } else if (didx == 2u) {
-                    usb_ep0_send(g_ep0_buf, make_str_desc("ToneX One"), wLength);
+                    usb_ep0_send(g_ep0_buf, make_str_desc(board_info()->usb_product), wLength);
                     return;
                 } else if (didx == 3u) {
-                    /* Its own serial in UAC2 mode: the host keeps the two devices apart. */
-                    usb_ep0_send(g_ep0_buf, make_str_desc(uac2_now() ? "TONEX-0002-U2" : "TONEX-0002"), wLength);
+                    /* The board's own serial (two pedals never share one), plus "-U2" in UAC2 mode
+                     * so the host keeps the UAC1 and UAC2 devices apart too. */
+                    char serial[24];
+                    const char *s = board_info()->usb_serial;
+                    unsigned n = 0u;
+                    while (s[n] != '\0' && n < sizeof(serial) - 4u) { serial[n] = s[n]; n++; }
+                    if (uac2_now()) { serial[n++] = '-'; serial[n++] = 'U'; serial[n++] = '2'; }
+                    serial[n] = '\0';
+                    usb_ep0_send(g_ep0_buf, make_str_desc(serial), wLength);
                     return;
                 }
             }

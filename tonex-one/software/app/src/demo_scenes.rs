@@ -135,7 +135,7 @@ pub fn apply(
     // Default: hide welcome card so non-welcome scenes stay clean.
     support.set_demo_state(true, false, None, false, false);
     // `offline-cpu`: no pedal, so the top bar shows the CPU estimate (r/tonex #114)
-    if scene != "offline-cpu" {
+    if scene != "offline-cpu" && scene != "fw-loader" {
         ensure_connected_visuals(tonex);
     }
 
@@ -253,6 +253,17 @@ pub fn apply(
         "fw-ram" => {
             fw_boot.open = true;
             fw_ram(tonex);
+        }
+        // Loader mode with no pedal connected: the "which pedal?" picker, ToneX Pedal picked.
+        "fw-loader" => {
+            fw_boot.open = true;
+            fw_boot.sdp_present = true;
+            fw_boot.loader_board = pod_midi::tonex::Board::ToneXPedal;
+        }
+        // The full-size TONEX Pedal running its RAM-only test build (pinned in `maintain`).
+        "fw-pedal" => {
+            fw_boot.open = true;
+            fw_pedal(tonex);
         }
         "fw-clickwrap" => {
             fw_boot.open = true;
@@ -772,6 +783,13 @@ fn looper_old_fw(tonex: &mut TonexManager) {
 
 /// "fw-ram": the Firmware window while OpenRig runs from RAM over an installed OpenRig, with the
 /// way back to it.
+fn fw_pedal(tonex: &mut TonexManager) {
+    tonex.fw_ver = Some(crate::sdp::TONEX_PEDAL_FW.ver);
+    tonex.board = Some(pod_midi::tonex::Board::ToneXPedal);
+    tonex.board_build = crate::sdp::TONEX_PEDAL_FW.board_build;
+    tonex.fw_from_flash = Some(false);
+}
+
 fn fw_ram(tonex: &mut TonexManager) {
     tonex.fw_from_flash = Some(false);
     tonex.fw_installed = Some(pod_midi::tonex::InstalledFirmware::Different);
@@ -782,10 +800,11 @@ fn fw_ram(tonex: &mut TonexManager) {
 /// Only ever called when `OPENRIG_SHOT` is set.
 pub fn maintain(tonex: &mut TonexManager) {
     let Some(scene) = active_scene() else { return };
-    if scene != "offline-cpu" {
+    if scene != "offline-cpu" && scene != "fw-loader" {
         ensure_connected_visuals(tonex);
     }
     match scene.as_str() {
+        "fw-pedal" => fw_pedal(tonex),
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;

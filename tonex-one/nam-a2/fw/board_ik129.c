@@ -5,6 +5,12 @@
 #include "../deps/imxrt.h"
 
 static din_midi_parser_t g_din_midi;
+static uint8_t           g_din_midi_ready = 0u;
+
+const board_info_t *board_info(void) {
+    static const board_info_t k_info = { BOARD_ID_TONEX_PEDAL, 1u, "ToneX Pedal", "TONEX-0129" };
+    return &k_info;
+}
 
 static void disable_watchdogs(void) {
     if (WDOG1_WCR & WDOG_WCR_WDE) WDOG1_WCR &= ~WDOG_WCR_WDE;
@@ -61,10 +67,8 @@ static void ik129_din_midi_init(void) {
     /* Ensure UART_CLK_ROOT = PLL3/6 = 80 MHz (PODF=0) for crisp 31,250 & 921,600 baud timing. */
     CCM_CSCDR1 &= ~0x7Fu;
 
-    /* LPUART8 31,250 baud DIN MIDI on SD_B0_04 (TX) / SD_B0_05 (RX). */
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B0_04 = 2u;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B0_04 = 0x010B0u;
-    IOMUXC_LPUART8_TX_SELECT_INPUT = 0u;
+    /* LPUART8 31,250 baud DIN MIDI IN on SD_B0_05 (RX). The pedal has no DIN out, so SD_B0_04 (TX)
+     * stays untouched: this build drives no pin it doesn't need. */
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B0_05 = 2u;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B0_05 = 0x070B0u;
     IOMUXC_LPUART8_RX_SELECT_INPUT = 0u;
@@ -77,11 +81,18 @@ static void ik129_din_midi_init(void) {
     LPUART8_CTRL = 0u;
     LPUART8_BAUD = (15u << 24) | (sbr & 0x1FFFu);
     LPUART8_STAT = 0xC01FC000u;
-    LPUART8_CTRL = LPUART_CTRL_TE | LPUART_CTRL_RE;
+    LPUART8_CTRL = LPUART_CTRL_RE;
     din_midi_reset(&g_din_midi);
+    g_din_midi_ready = 1u;
 }
 
 void board_din_midi_poll(board_midi_cb_t cb) {
+    if (!g_din_midi_ready) {
+        /* Set up on the first poll after codec_init confirmed this is a TONEX Pedal (never on
+         * another pedal this build was booted onto by mistake). */
+        if (!codec_board_confirmed()) return;
+        ik129_din_midi_init();
+    }
     uint32_t st = LPUART8_STAT;
     if (st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF)) {
         LPUART8_STAT = LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF;
@@ -96,13 +107,11 @@ void board_init_io(void) {
     IOMUXC_GPR_GPR26 = 0; IOMUXC_GPR_GPR27 = 0; IOMUXC_GPR_GPR28 = 0; IOMUXC_GPR_GPR29 = 0;
 
     /* Hold analog outputs muted during boot:
-     *   GPIO_B0_00    (GPIO2_IO00) = LOW  -> Main Out muted / PCM1789 held in reset (active-HIGH unmute)
-     *   GPIO_AD_B0_03 (GPIO1_IO03) = HIGH -> Headphone Out muted (active-LOW unmute) */
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_00 = 0x15u;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00 = 0x010B0u;
-    GPIO2_DR   &= ~(1u << 0);
-    GPIO2_GDIR |=  (1u << 0);
-
+     *   GPIO_B0_00    (GPIO2_IO00): Main Out / PCM1789 reset, active-HIGH unmute. Its board pull-down
+     *                 (#32 probe) keeps it muted undriven; codec_ik129.c drives it only once the
+     *                 board check passed.
+     *   GPIO_AD_B0_03 (GPIO1_IO03) = HIGH -> Headphone Out muted (active-LOW unmute; the ToneX One's
+     *                 output mute is the same pin and polarity, so this is safe on either pedal). */
     IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_03 = 0x15u;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_03 = 0x010B0u;
     GPIO1_DR   |=  (1u << 3);
@@ -118,14 +127,8 @@ void board_init_io(void) {
     IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_04 = 0x030B0u;
     GPIO1_GDIR &= ~(1u << 4);
 
-    /* Enable ik125 (MIMXRT1011) front-panel MCU early via Q11/TP79 (GPIO_B1_10 = GPIO2_IO26, active-HIGH)
-     * so it boots in parallel with SDRAM + codec initialization. */
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_10 = 0x15u;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_10 = 0x010B0u;
-    GPIO2_DR   |=  (1u << 26);
-    GPIO2_GDIR |=  (1u << 26);
-
-    ik129_din_midi_init();
+    /* The ik125 front panel (GPIO_B1_10 enable) and DIN MIDI start only after codec_init confirmed
+     * this is a TONEX Pedal: ik125_panel_init (main.c) and board_din_midi_poll. */
     board_delay_ms(10);
 }
 

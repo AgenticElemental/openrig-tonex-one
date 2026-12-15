@@ -83,8 +83,13 @@ COLD_CALL int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len);
 /* Verified 4 KB sector write with smart identical-sector skip (zero wear if unchanged!):
  *   Returns 2 if existing flash sector already matches (skipped),
  *           1 if erased + programmed + read-back verified bit-exact,
- *           0 on error. */
+ *           0 on error, and while writes are not allowed (below). */
 COLD_CALL int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len);
+
+/* Flash writes stay refused until the firmware has confirmed it runs on the pedal it was built for
+ * (v1.3.74: main.c passes codec_board_confirmed() after codec_init). A build RAM-booted onto
+ * another pedal can then never overwrite that pedal's flash. */
+COLD_CALL void qspi_ro_allow_writes(int allow);
 
 /* Computes FIPS 180-4 SHA-256 over QSPI flash range `[start .. start + len)`. */
 COLD_CALL int qspi_sha256_range(uint32_t start, uint32_t len, uint8_t out_digest[32], void (*keepalive_cb)(void));

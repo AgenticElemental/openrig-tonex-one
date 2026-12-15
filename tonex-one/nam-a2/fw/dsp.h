@@ -208,7 +208,7 @@ typedef struct {
     float      out_peak;        /* 0.0 .. 1.0 decaying peak meter */
     uint32_t   usb_rx_frames;
     uint32_t   usb_rx_peak16;
-    uint8_t    pedal_lock;      /* v1.3.70: 0 off, 1 knobs + ALT do nothing, 2 also the footswitch (CC 44, persisted) */
+    uint8_t    pedal_lock;      /* v1.3.74: 1 = the 4 knobs do nothing (param 44, hold ALT 3 s; persisted) */
     uint8_t    rev_ext;         /* v1.3.71: active preset's reverb extras (REV_EXT_*: Shimmer Plate interval) */
 } dsp_state_t;
 

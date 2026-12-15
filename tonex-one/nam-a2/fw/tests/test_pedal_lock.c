@@ -1,8 +1,10 @@
-/* Host unit tests for Pedal Lock (fw/pedal_ui.c, v1.3.70, chadt927), built with the host gcc:
+/* Host unit tests for the knob lock (Pedal Lock, fw/pedal_ui.c; v1.3.70 chadt927, v1.3.74 knobs
+ * only), built with the host gcc:
  *   sh fw/tests/run_host_tests.sh
- * With the lock on, the knobs and ALT do nothing, and at level 2 the footswitch neither; a touched
- * control blinks the lights red; holding ALT 3 s unlocks (reported to OpenRig, saved); nothing held
- * through a change of the lock acts when let go, and the knobs act from where they are after it. */
+ * With the lock on, the 4 knobs do nothing and a turned knob blinks the lights red; ALT and the
+ * footswitch work as usual. Holding ALT 3 s with nothing else touched turns it on or off (reported
+ * to OpenRig, saved). Every change shows: red on, green off, red at a locked power-up. Unlocked, the
+ * knobs act from where they are. */
 #include <stdio.h>
 #include <string.h>
 
@@ -94,64 +96,82 @@ static void unlocked_the_controls_work_as_before(void) {
     CHECK(g_st.bypass == 1u);
 }
 
-static void level_1_locks_knobs_and_alt_not_the_footswitch(void) {
-    printf("level_1_locks_knobs_and_alt_not_the_footswitch\n");
+static void locked_only_the_knobs_do_nothing(void) {
+    printf("locked_only_the_knobs_do_nothing\n");
     reset(1u, 1u);
     turn_bass(0.9f);
     CHECK(g_knob_calls == 0);
-    CHECK(blinks(2u, 20));          /* touched: red */
+    CHECK(blinks(2u, 20));          /* turned: red */
     run(60);
     tap_alt();
-    CHECK(g_st.alt_layer == 0u);
+    CHECK(g_st.alt_layer == 1u);    /* ALT works */
     tap_stomp();
-    CHECK(g_st.bypass == 1u);       /* the footswitch still works */
-    /* ALT + footswitch would switch the footswitch mode: not while ALT is locked */
-    g_ctrl.alt_pressed = 1; run(5); tap_stomp(); g_ctrl.alt_pressed = 0; run(20);
-    CHECK(g_st.stomp_mode == 1u);
-    CHECK(g_st.bypass == 0u);       /* that tap was an ordinary tap */
+    CHECK(g_st.bypass == 1u);       /* the footswitch works */
+    /* ALT + footswitch still changes the footswitch mode */
+    g_ctrl.alt_pressed = 1; run(30); tap_stomp(); g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_st.stomp_mode == 2u);
+    CHECK(g_st.pedal_lock == 1u);
 }
 
-static void level_2_locks_the_footswitch_too(void) {
-    printf("level_2_locks_the_footswitch_too\n");
-    reset(1u, 2u);
-    tap_stomp();
-    CHECK(g_st.bypass == 0u);
-    g_ctrl.stomp_pressed = 1; run(320); g_ctrl.stomp_pressed = 0; run(10); /* nor the 3 s hold */
-    CHECK(g_st.bypass == 0u);
-    g_ctrl.stomp_pressed = 1;
-    CHECK(blinks(2u, 20));
-    g_ctrl.stomp_pressed = 0; run(10);
-}
-
-static void holding_alt_3s_unlocks_reports_and_saves(void) {
-    printf("holding_alt_3s_unlocks_reports_and_saves\n");
-    reset(1u, 2u);
+static void holding_alt_3s_locks_reports_and_saves(void) {
+    printf("holding_alt_3s_locks_reports_and_saves\n");
+    reset(1u, 0u);
     g_ctrl.alt_pressed = 1;
-    run(150);
-    CHECK(g_st.pedal_lock == 2u);
-    CHECK(all_red() || blinks(2u, 20)); /* red while held */
-    run(160);
+    run(250);
+    CHECK(g_st.pedal_lock == 0u);
+    run(60);
+    CHECK(g_st.pedal_lock == 1u);
+    CHECK(g_lock_reports == 1 && g_last_lock_report == 64);
+    CHECK(g_saves == 1);
+    CHECK(blinks(2u, 20));          /* red */
+    run(400);                        /* held on: flips once only */
+    CHECK(g_st.pedal_lock == 1u && g_lock_reports == 1);
+    g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_st.alt_layer == 0u);    /* letting go isn't a tap */
+    turn_bass(0.9f);
+    CHECK(g_knob_calls == 0);
+}
+
+static void holding_alt_3s_again_unlocks(void) {
+    printf("holding_alt_3s_again_unlocks\n");
+    reset(1u, 1u);
+    g_ctrl.alt_pressed = 1;
+    run(310);
     CHECK(g_st.pedal_lock == 0u);
     CHECK(g_lock_reports == 1 && g_last_lock_report == 0);
     CHECK(g_saves == 1);
-    CHECK(blinks(0u, 20));              /* green */
-    /* still held after unlocking: no MIDI learn, no layer switch when let go */
-    run(100);
-    CHECK(g_alt_learn_mode == 0u && g_alt_show_mode == 0u);
+    CHECK(blinks(0u, 20));          /* green */
     g_ctrl.alt_pressed = 0; run(20);
     CHECK(g_st.alt_layer == 0u);
-    tap_alt();
-    CHECK(g_st.alt_layer == 1u);        /* and ALT works again */
-    tap_stomp();
-    CHECK(g_st.bypass == 1u);
+    turn_bass(0.9f);
+    CHECK(g_knob_calls > 0);
 }
 
-static void a_short_alt_hold_does_not_unlock(void) {
-    printf("a_short_alt_hold_does_not_unlock\n");
-    reset(0u, 1u);
-    for (int k = 0; k < 4; k++) { g_ctrl.alt_pressed = 1; run(250); g_ctrl.alt_pressed = 0; run(30); }
-    CHECK(g_st.pedal_lock == 1u);
+static void a_shorter_hold_does_not_toggle(void) {
+    printf("a_shorter_hold_does_not_toggle\n");
+    reset(0u, 0u);
+    for (int k = 0; k < 4; k++) { g_ctrl.alt_pressed = 1; run(280); g_ctrl.alt_pressed = 0; run(30); }
+    CHECK(g_st.pedal_lock == 0u);
     CHECK(g_lock_reports == 0 && g_saves == 0);
+}
+
+static void a_hold_that_changes_the_footswitch_mode_does_not_toggle(void) {
+    printf("a_hold_that_changes_the_footswitch_mode_does_not_toggle\n");
+    reset(1u, 0u);
+    g_ctrl.alt_pressed = 1; run(30); tap_stomp(); run(400); g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_st.stomp_mode == 2u);
+    CHECK(g_st.pedal_lock == 0u && g_lock_reports == 0);
+}
+
+static void a_hold_with_a_knob_turned_does_not_toggle(void) {
+    printf("a_hold_with_a_knob_turned_does_not_toggle\n");
+    reset(0u, 0u);
+    g_ctrl.alt_pressed = 1; run(30); turn_bass(0.9f); run(400); g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_st.pedal_lock == 0u && g_lock_reports == 0);
+    /* locked: turning a knob while holding ALT doesn't unlock either */
+    reset(0u, 1u);
+    g_ctrl.alt_pressed = 1; run(30); turn_bass(0.1f); run(400); g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_st.pedal_lock == 1u && g_lock_reports == 0);
 }
 
 static void knobs_act_from_where_they_are_after_unlocking(void) {
@@ -159,45 +179,56 @@ static void knobs_act_from_where_they_are_after_unlocking(void) {
     reset(0u, 1u);
     turn_bass(0.1f);                 /* moved while locked */
     CHECK(g_knob_calls == 0);
-    g_st.pedal_lock = 0u;            /* unlocked by OpenRig or CC 44 */
+    g_st.pedal_lock = 0u;            /* unlocked by OpenRig or MIDI */
     run(5);
     CHECK(g_knob_calls == 0);        /* no jump from the old position */
     turn_bass(0.4f);
     CHECK(g_knob_calls > 0);
 }
 
-static void a_press_held_through_a_lock_change_does_nothing_when_let_go(void) {
-    printf("a_press_held_through_a_lock_change_does_nothing_when_let_go\n");
-    /* footswitch held while the lock comes on (level 2), let go while locked */
-    reset(1u, 0u);
-    g_ctrl.stomp_pressed = 1; run(5);
-    g_st.pedal_lock = 2u; run(5);
-    g_ctrl.stomp_pressed = 0; run(10);
-    CHECK(g_st.bypass == 0u);
-    /* held while it goes off, let go after */
-    reset(1u, 2u);
-    g_ctrl.stomp_pressed = 1; run(5);
-    g_st.pedal_lock = 0u; run(5);
-    g_ctrl.stomp_pressed = 0; run(10);
-    CHECK(g_st.bypass == 0u);
-    tap_stomp();
-    CHECK(g_st.bypass == 1u);
-    /* ALT held while the lock comes on: no layer switch when let go */
+static void a_lock_change_from_midi_shows_on_the_lights(void) {
+    printf("a_lock_change_from_midi_shows_on_the_lights\n");
     reset(0u, 0u);
-    g_ctrl.alt_pressed = 1; run(5);
-    g_st.pedal_lock = 1u; run(5);
-    g_ctrl.alt_pressed = 0; run(10);
-    CHECK(g_st.alt_layer == 0u);
+    g_st.pedal_lock = 1u;            /* OpenRig or a mapped MIDI button */
+    CHECK(blinks(2u, 20));           /* red */
+    run(60);
+    g_st.pedal_lock = 0u;
+    CHECK(blinks(0u, 20));           /* green */
+    CHECK(g_lock_reports == 0 && g_saves == 0); /* a change from outside isn't echoed or saved here */
+}
+
+static void powering_up_locked_blinks_red(void) {
+    printf("powering_up_locked_blinks_red\n");
+    reset(0u, 0u);                   /* the lock as last seen: off, as at power-up */
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none };
+    g_st.pedal_lock = 1u;            /* read from the saved settings */
+    pedal_ui_init(&h, &g_ctrl);
+    CHECK(blinks(2u, 20));
+    reset(0u, 0u);                   /* unlocked at power-up: no cue */
+    pedal_ui_init(&h, &g_ctrl);
+    CHECK(!blinks(2u, 60) && !blinks(0u, 60));
+}
+
+static void older_values_read_as_the_knob_lock(void) {
+    printf("older_values_read_as_the_knob_lock\n");
+    CHECK(param_pedal_lock_from_value(0u) == 0u && param_pedal_lock_from_value(42u) == 0u);
+    CHECK(param_pedal_lock_from_value(43u) == 1u && param_pedal_lock_from_value(64u) == 1u);
+    CHECK(param_pedal_lock_from_value(127u) == 1u); /* v1.3.70-73 "everything" */
+    CHECK(param_pedal_lock_value(0u) == 0u && param_pedal_lock_value(1u) == 64u);
 }
 
 int main(void) {
     unlocked_the_controls_work_as_before();
-    level_1_locks_knobs_and_alt_not_the_footswitch();
-    level_2_locks_the_footswitch_too();
-    holding_alt_3s_unlocks_reports_and_saves();
-    a_short_alt_hold_does_not_unlock();
+    locked_only_the_knobs_do_nothing();
+    holding_alt_3s_locks_reports_and_saves();
+    holding_alt_3s_again_unlocks();
+    a_shorter_hold_does_not_toggle();
+    a_hold_that_changes_the_footswitch_mode_does_not_toggle();
+    a_hold_with_a_knob_turned_does_not_toggle();
     knobs_act_from_where_they_are_after_unlocking();
-    a_press_held_through_a_lock_change_does_nothing_when_let_go();
+    a_lock_change_from_midi_shows_on_the_lights();
+    powering_up_locked_blinks_red();
+    older_values_read_as_the_knob_lock();
     printf(g_failed ? "test_pedal_lock: FAILED\n" : "test_pedal_lock: all passed\n");
     return g_failed;
 }

@@ -1360,8 +1360,7 @@ impl TonexSession {
                         let wake_p = Arc::clone(&wake);
                         let id_p = id.clone();
                         let res = tonex_sdp::boot_ram_firmware_with_timeout(
-                            tonex_sdp::BUNDLED_FW_BIN,
-                            tonex_sdp::BUNDLED_NAMB_BIN,
+                            &tonex_sdp::TONEX_ONE_FW,
                             Duration::from_secs(12),
                             &move |frac, stage| {
                                 let _ = tx_p.send(DeviceEvent::JobProgress(openrig_device::JobProgress {

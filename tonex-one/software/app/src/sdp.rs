@@ -1,5 +1,7 @@
 //! Firmware view state for Step 1 (RAM boot) on top of the `tonex-sdp` crate, which holds the
-//! NXP SDP protocol, the per-OS USB HID transports and the bundled firmware images.
+//! NXP SDP protocol, the per-OS USB HID transports and the bundled firmware images: one per pedal
+//! ([`bundled_image`]). Both pedals' loaders look the same over USB, so in loader mode the user
+//! says which pedal it is ([`FirmwareBootState::loader_board`], the last one seen preselected).
 //!
 //! SAFETY: Step 1 only ever uploads to volatile OCRAM and jumps. Zero QSPI flash or OTP fuse
 //! writes!
@@ -7,10 +9,33 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use pod_midi::tonex::Board;
 pub use tonex_sdp::{
-    boot_ram_firmware_with_timeout, is_sdp_present, BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN, BUNDLED_FW_BIN,
-    BUNDLED_FW_VER, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN,
+    boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN,
+    BUNDLED_FW_BIN, BUNDLED_FW_VER, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN, TONEX_ONE_FW, TONEX_PEDAL_FW,
 };
+
+/// The firmware this app carries for `board`; `None` for a board it has none for (ToneX One+).
+pub fn bundled_image(board: Board) -> Option<&'static FirmwareImage> {
+    match board {
+        Board::ToneXOne => Some(&TONEX_ONE_FW),
+        Board::ToneXPedal => Some(&TONEX_PEDAL_FW),
+        Board::ToneXOnePlus | Board::Other(_) => None,
+    }
+}
+
+/// The pedals a loader-mode boot can be for, in the order the picker shows them.
+pub const LOADER_BOARDS: [Board; 2] = [Board::ToneXOne, Board::ToneXPedal];
+
+/// The file keeping the last pedal OpenRig saw (`ToneX One` / `ToneX Pedal`), for the loader picker.
+fn last_board_path() -> std::path::PathBuf {
+    pod_store::data_dir().join("last_pedal.txt")
+}
+
+fn read_last_board() -> Option<Board> {
+    let text = pod_store::read_text(&last_board_path())?;
+    LOADER_BOARDS.into_iter().find(|b| b.usb_name() == text.trim())
+}
 
 #[derive(Debug, Clone)]
 pub struct BootProgress {
@@ -54,12 +79,16 @@ pub struct FirmwareBootState {
     /// "Upgrade" was clicked: once the new firmware runs from RAM (Step 1), open the install
     /// confirmation (Step 3).
     pub pending_upgrade: bool,
+    /// The pedal a loader-mode boot is for: the user's pick, else the last pedal OpenRig saw.
+    pub loader_board: Board,
 }
 
-/// The stock backups found in the backups folder.
+/// The stock backups found in the backups folder, and the last pedal seen (read on the same
+/// background pass, so start-up never waits on the disk).
 struct BackupScan {
     verified: Option<std::path::PathBuf>,
     pending: Option<std::path::PathBuf>,
+    last_board: Option<Board>,
 }
 
 impl FirmwareBootState {
@@ -80,6 +109,7 @@ impl FirmwareBootState {
             confirm_restore: false,
             risk_accepted: false,
             pending_upgrade: false,
+            loader_board: Board::ToneXOne,
         };
         // Hash 16 MB stock backups on a background thread so startup renders immediately.
         s.refresh_backup_status_async();
@@ -98,7 +128,7 @@ impl FirmwareBootState {
         });
         let pending = pod_midi::tonex_flash::find_pending_backup(&dir)
             .filter(|p| verified.as_ref().is_none_or(|v| modified(p) > modified(v)));
-        BackupScan { verified, pending }
+        BackupScan { verified, pending, last_board: read_last_board() }
     }
 
     pub fn refresh_backup_status_async(&mut self) {
@@ -123,6 +153,22 @@ impl FirmwareBootState {
     fn set_scan(&mut self, scan: BackupScan) {
         self.verified_backup_path = scan.verified;
         self.pending_backup_path = scan.pending;
+        if let Some(b) = scan.last_board {
+            self.loader_board = b;
+        }
+    }
+
+    /// The pedal OpenRig is connected to now: preselects it for the next loader-mode boot and keeps
+    /// it for the next start (written only when it changes, off the UI thread).
+    pub fn note_board(&mut self, board: Option<Board>) {
+        let Some(board) = board.filter(|b| LOADER_BOARDS.contains(b)) else { return };
+        if board == self.loader_board {
+            return;
+        }
+        self.loader_board = board;
+        std::thread::spawn(move || {
+            let _ = pod_store::write_atomic(&last_board_path(), board.usb_name().as_bytes());
+        });
     }
 
     pub fn poll_sdp(&mut self, connected_open_fw: bool) {
@@ -169,7 +215,14 @@ impl FirmwareBootState {
         self.progress.lock().map(|p| p.running).unwrap_or(false)
     }
 
-    pub fn start_ram_boot(&mut self, ctx: eframe::egui::Context, already_running_open_fw: bool) {
+    /// Boots `image` into RAM: through the running Open Firmware's reboot to the loader when
+    /// `already_running_open_fw`, else on a pedal already in loader mode.
+    pub fn start_ram_boot(
+        &mut self,
+        ctx: eframe::egui::Context,
+        already_running_open_fw: bool,
+        image: &'static FirmwareImage,
+    ) {
         {
             let Ok(mut p) = self.progress.lock() else { return };
             if p.running {
@@ -178,9 +231,9 @@ impl FirmwareBootState {
             p.running = true;
             p.fraction = 0.02;
             p.message = if already_running_open_fw {
-                "Rebooting ToneX One into SDP loader mode…".into()
+                format!("Rebooting the {} into SDP loader mode…", image.pedal)
             } else {
-                "Looking for ToneX One in NXP SDP mode (1FC9:0135)…".into()
+                format!("Looking for the {} in NXP SDP mode (1FC9:0135)…", image.pedal)
             };
             p.last_ok = None;
             p.last_err = None;
@@ -200,7 +253,7 @@ impl FirmwareBootState {
             } else {
                 Duration::from_secs(3)
             };
-            let res = boot_ram_firmware_with_timeout(BUNDLED_FW_BIN, BUNDLED_NAMB_BIN, timeout, &update);
+            let res = boot_ram_firmware_with_timeout(image, timeout, &update);
             if let Ok(mut p) = shared.lock() {
                 p.running = false;
                 match res {
@@ -208,7 +261,8 @@ impl FirmwareBootState {
                         p.fraction = 1.0;
                         p.message = "Booted into RAM! Waiting for USB Audio + MIDI…".into();
                         p.last_ok = Some(format!(
-                            "Open Firmware {BUNDLED_FW_VERSION} booted to RAM (HAB 0x{hab:08X}, zero flash writes)."
+                            "Open Firmware {} for the {} booted to RAM (HAB 0x{hab:08X}, zero flash writes).",
+                            image.version, image.pedal
                         ));
                         p.finished_ok_at = Some(Instant::now());
                     }

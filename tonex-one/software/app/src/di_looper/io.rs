@@ -31,7 +31,6 @@ pub const MUTED_NOTE: &str = "Muted in Android: the loop is silent";
 #[cfg(not(any(windows, target_os = "android")))]
 pub const MUTED_NOTE: &str = "Muted in macOS: the loop is silent";
 
-const TONEX_NAME_NEEDLE: &str = "ToneX One";
 
 #[cfg(windows)]
 mod platform {
@@ -41,7 +40,7 @@ mod platform {
         pod_device::wasapi::devices(flow)
             .ok()?
             .into_iter()
-            .find(|d| d.name.contains(super::TONEX_NAME_NEEDLE))
+            .find(|d| pod_midi::tonex::is_pedal_port(&d.name))
             .map(|d| d.id)
     }
 
@@ -68,7 +67,7 @@ mod platform {
         openrig_audio::list_endpoints(flow)
             .ok()?
             .into_iter()
-            .find(|d| d.name.contains(super::TONEX_NAME_NEEDLE))
+            .find(|d| pod_midi::tonex::is_pedal_port(&d.name))
             .map(|d| d.id)
     }
 

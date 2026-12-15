@@ -69,7 +69,7 @@ impl Displays {
     fn out(&mut self) -> &MidiOut {
         let waker = self.waker.clone();
         // The pedal's own port belongs to the app's pedal connection.
-        self.out.get_or_insert_with(|| MidiOut::start("openrig-displays", PortFilter::default().exclude_containing("ToneX One"), waker))
+        self.out.get_or_insert_with(|| MidiOut::start("openrig-displays", PortFilter::default().exclude_containing("ToneX One").exclude_containing("ToneX Pedal"), waker))
     }
 
     /// Whether any output is enabled (so the caller skips cloning display strings every frame when idle).

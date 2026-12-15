@@ -1676,6 +1676,14 @@ pub struct TonexManager {
     /// The running firmware was started from flash (installed) or loaded into RAM; `None` when
     /// unknown (firmware before v1.2.13).
     pub fw_from_flash: Option<bool>,
+    /// The pedal the firmware runs on (PING), `None` until it answered. A full-size TONEX Pedal
+    /// runs a RAM-only test build: nothing the app does may write its flash ([`Self::ram_only_board`]).
+    pub board: Option<tonex::Board>,
+    /// The board's own test build on top of `fw_ver` (0 on a regular release).
+    pub board_build: u8,
+    /// The firmware's board check (v1.3.74+): `Some(false)` = this build runs on the wrong pedal
+    /// (picked wrong in loader mode), so it stays silent; `None` = not asked or older firmware.
+    pub board_confirmed: Option<bool>,
     /// The installed (flash) firmware compared with the running one: known when the running one
     /// started from flash, else asked once per connection (firmware v1.2.14+).
     pub fw_installed: Option<tonex::InstalledFirmware>,
@@ -2089,6 +2097,9 @@ impl TonexManager {
             cpu_pct: 0,
             fw_ver: None,
             fw_from_flash: None,
+            board: None,
+            board_build: 0,
+            board_confirmed: None,
             fw_installed: None,
             usb_audio: None,
             usb_switch: None,
@@ -3380,6 +3391,9 @@ impl TonexManager {
 
     /// What is installed on the pedal while OpenRig runs from RAM, for "back to ...".
     pub fn installed_fw_phrase(&self) -> &'static str {
+        if self.ram_only_board() {
+            return "the stock TONEX Pedal firmware";
+        }
         match self.fw_installed {
             Some(tonex::InstalledFirmware::Same) | Some(tonex::InstalledFirmware::Different) => "the installed OpenRig",
             Some(tonex::InstalledFirmware::NotInstalled) => "the stock ToneX firmware",
@@ -3404,17 +3418,38 @@ impl TonexManager {
         self.fw_ver.map(|(maj, min, pat)| {
             if maj == 2 && pat == 0 {
                 format!("v{maj}.{min}")
+            } else if self.board_build > 0 {
+                format!("v{maj}.{min}.{pat}-pedal.{}", self.board_build)
             } else {
                 format!("v{maj}.{min}.{pat}")
             }
         })
     }
 
+    /// The connected pedal runs a RAM-only build (the full-size TONEX Pedal): install, backup,
+    /// restore, auto-save and every flash save are off, whatever its version says.
+    pub fn ram_only_board(&self) -> bool {
+        self.board.is_some_and(tonex::Board::ram_only)
+    }
+
+    /// The firmware this app carries for the connected pedal (the ToneX One's before it answered);
+    /// `None` for a pedal it carries none for.
+    pub fn bundled_fw(&self) -> Option<&'static crate::sdp::FirmwareImage> {
+        crate::sdp::bundled_image(self.board.unwrap_or_default())
+    }
+
+    /// The running build against this app's build for the same pedal: version, then the board's own
+    /// test build. `None` when not connected or the app carries nothing for this pedal.
+    fn fw_vs_bundled(&self) -> Option<std::cmp::Ordering> {
+        let img = self.bundled_fw()?;
+        Some((self.fw_ver?, self.board_build).cmp(&(img.ver, img.board_build)))
+    }
+
     /// The pedal runs older OpenRig firmware than the one bundled with this app.
     pub fn fw_update_available(&self) -> bool {
         match self.fw_ver {
-            Some((2, _, _)) => true, // legacy v2.x numbering (before the 1.2.x line)
-            Some(v) => v < crate::sdp::BUNDLED_FW_VER,
+            Some((2, _, _)) => !self.ram_only_board(), // legacy v2.x numbering (before the 1.2.x line)
+            Some(_) => self.fw_vs_bundled() == Some(std::cmp::Ordering::Less),
             None => false,
         }
     }
@@ -3422,14 +3457,36 @@ impl TonexManager {
     /// The pedal runs newer OpenRig firmware than the one bundled with this app (installed by a newer
     /// OpenRig, or a developer build): nothing to update from here.
     pub fn fw_newer_than_bundled(&self) -> bool {
-        matches!(self.fw_ver, Some(v) if v.0 == 1 && v > crate::sdp::BUNDLED_FW_VER)
+        matches!(self.fw_ver, Some(v) if v.0 == 1) && self.fw_vs_bundled() == Some(std::cmp::Ordering::Greater)
     }
 
     pub fn is_fw_current(&self) -> bool {
-        self.fw_ver == Some(crate::sdp::BUNDLED_FW_VER)
+        self.fw_vs_bundled() == Some(std::cmp::Ordering::Equal)
+    }
+
+    /// Why nothing that writes the pedal's flash may start: the RAM-only TONEX Pedal build.
+    fn ram_only_refusal(&self) -> Option<String> {
+        self.ram_only_board().then(|| {
+            format!(
+                "The {} runs OpenRig from RAM only: nothing is ever installed, backed up or restored on it.",
+                self.board.unwrap_or_default().usb_name()
+            )
+        })
+    }
+
+    /// Where an edit lives while OpenRig runs from RAM, for status lines.
+    fn ram_persist_note(&self) -> &'static str {
+        if self.ram_only_board() {
+            " (RAM only - the ToneX Pedal test build keeps it until power-off)"
+        } else {
+            " (RAM only - install firmware in Step 3 to keep across power-off)"
+        }
     }
 
     pub fn supports_flash_backup(&self) -> bool {
+        if self.ram_only_board() {
+            return false;
+        }
         match self.fw_ver {
             Some(v) if v == crate::sdp::BUNDLED_FW_VER => true,
             Some((2, min, _)) if min >= 3 => true, // legacy v2.3 / v2.4
@@ -3440,6 +3497,9 @@ impl TonexManager {
     }
 
     pub fn start_stock_backup(&mut self) -> Result<(), String> {
+        if let Some(msg) = self.ram_only_refusal() {
+            return Err(msg);
+        }
         let Some(label) = self.fw_version_label() else {
             return Err("OpenRig Firmware is not connected. Run Step 1 first.".into());
         };
@@ -3465,6 +3525,10 @@ impl TonexManager {
 
     pub fn start_install_openrig(&mut self) -> Result<(), String> {
         let kind = crate::flash_ops::FlashOpKind::InstallOpenRig;
+        if let Some(msg) = self.ram_only_refusal() {
+            self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
+            return Err(msg);
+        }
         if self.fw_ver.is_none() {
             let msg = "OpenRig Firmware is not connected. Run Step 1 first.".to_string();
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
@@ -3500,6 +3564,10 @@ impl TonexManager {
 
     pub fn start_restore_stock(&mut self, bin_path: PathBuf) -> Result<(), String> {
         let kind = crate::flash_ops::FlashOpKind::RestoreStock(bin_path);
+        if let Some(msg) = self.ram_only_refusal() {
+            self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
+            return Err(msg);
+        }
         if self.fw_ver.is_none() {
             let msg = "OpenRig Firmware is not connected. Run Step 1 first.".to_string();
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
@@ -3852,14 +3920,25 @@ impl TonexManager {
                 TonexEvent::FxState(fx) => self.apply_fx_state(fx),
                 TonexEvent::AutosaveState(a) => self.on_autosave_state(a),
                 TonexEvent::SlotState { slot, state } => self.on_stored_preset(slot, state.as_deref()),
+                TonexEvent::BoardCheck { confirmed } => {
+                    self.board_confirmed = Some(confirmed);
+                    if !confirmed {
+                        let pedal = self.board.unwrap_or_default().usb_name();
+                        self.error = Some(format!(
+                            "This firmware is for the {pedal}, and this pedal isn't one: its audio chip didn't answer. \
+                             It stays silent and writes nothing. Unplug the pedal (or use Back to the installed \
+                             firmware), then pick the right pedal in loader mode."
+                        ));
+                    }
+                }
                 TonexEvent::FlushPersistAck { status } => match status {
                     1 => {
-                        self.status = Some(
-                            "Pushed to ToneX One (RAM only - install firmware in Step 3 to keep across power-off)".into(),
-                        );
+                        let pedal = self.board.unwrap_or_default().usb_name();
+                        self.status = Some(format!("Pushed to {pedal}{}", self.ram_persist_note()));
                     }
                     2 => {
-                        self.error = Some("ToneX One could not write presets to flash (kept in RAM until power-off).".into());
+                        let pedal = self.board.unwrap_or_default().usb_name();
+                        self.error = Some(format!("{pedal} could not write presets to flash (kept in RAM until power-off)."));
                     }
                     _ => {}
                 },
@@ -4087,6 +4166,9 @@ impl TonexManager {
         self.pedal_session.reset();
         self.fw_ver = None;
         self.fw_from_flash = None;
+        self.board = None;
+        self.board_build = 0;
+        self.board_confirmed = None;
         self.fw_installed = None;
         self.fw_installed_asked = false;
         self.usb_audio = None;
@@ -4094,9 +4176,14 @@ impl TonexManager {
 
     fn apply_telemetry(&mut self, t: TonexTelemetry) {
         let next_ver = Some((t.fw_major, t.fw_minor, t.fw_patch));
-        let boot_changed = self.fw_ver != next_ver || self.fw_from_flash != t.booted_from_flash;
+        let boot_changed = self.fw_ver != next_ver
+            || self.fw_from_flash != t.booted_from_flash
+            || self.board != Some(t.board)
+            || self.board_build != t.board_build;
         self.fw_ver = next_ver;
         self.fw_from_flash = t.booted_from_flash;
+        self.board = Some(t.board);
+        self.board_build = t.board_build;
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
             if boot_changed && tonex::PedalFw(next_ver).out_modes() {
@@ -4105,15 +4192,24 @@ impl TonexManager {
             if boot_changed && tonex::PedalFw(next_ver).usb_audio_modes() {
                 let _ = dev.request_usb_audio();
             }
+            if boot_changed && next_ver >= Some(tonex::BOARD_CHECK_FW) {
+                let _ = dev.request_board_check();
+            }
         }
         if boot_changed {
             self.fw_installed = None;
             self.fw_installed_asked = false;
+            self.board_confirmed = None;
         }
         match t.booted_from_flash {
             Some(true) => self.fw_installed = Some(tonex::InstalledFirmware::Same),
-            // Loaded into RAM (e.g. a Step 1 test): ask the pedal what's in flash, once.
-            Some(false) if !self.fw_installed_asked && (t.fw_major, t.fw_minor, t.fw_patch) >= (1, 2, 14) => {
+            // Loaded into RAM (e.g. a Step 1 test): ask the pedal what's in flash, once. A RAM-only
+            // board has IK's firmware in flash and never reads it.
+            Some(false)
+                if !self.fw_installed_asked
+                    && !t.board.ram_only()
+                    && (t.fw_major, t.fw_minor, t.fw_patch) >= (1, 2, 14) =>
+            {
                 self.fw_installed_asked = true;
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.request_installed_match();
@@ -4203,7 +4299,15 @@ impl TonexManager {
                 }
             }
             if t.booted_from_flash == Some(false) && self.status.is_none() {
-                self.status = Some("Connected (RAM boot) - live pedal state read; use \"Push to Pedal\" to upload setlist".into());
+                self.status = Some(if t.board.ram_only() {
+                    format!(
+                        "Connected to the {} (RAM test build {}) - changes last until it powers off",
+                        t.board.usb_name(),
+                        self.fw_version_label().unwrap_or_default()
+                    )
+                } else {
+                    "Connected (RAM boot) - live pedal state read; use \"Push to Pedal\" to upload setlist".into()
+                });
             }
         }
     }
@@ -6558,7 +6662,7 @@ impl TonexManager {
                         let _ = dev.request_slot_state(slot);
                     }
                     let persist_note = match self.fw_from_flash {
-                        Some(false) => " (RAM only - install firmware in Step 3 to keep across power-off)",
+                        Some(false) => self.ram_persist_note(),
                         Some(true) if flush_persist => " (saved to pedal flash)",
                         _ => "",
                     };
@@ -8039,7 +8143,7 @@ impl TonexManager {
             let _ = dev.request_slot_state(slot);
         }
         let persist_note = match self.fw_from_flash {
-            Some(false) => " (RAM only - install firmware in Step 3 to keep across power-off)",
+            Some(false) => self.ram_persist_note(),
             Some(true) if pushed > 0 && flush_persist => " (saved to pedal flash)",
             _ => "",
         };
@@ -9174,6 +9278,8 @@ mod preset_data_tests {
             fw_minor: 3,
             fw_patch: 18,
             booted_from_flash: Some(true),
+            board: Default::default(),
+            board_build: 0,
         };
         assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t), Some(1));
 
@@ -9471,6 +9577,8 @@ mod preset_data_tests {
             bypass: false,
             cpu_pct: 40,
             booted_from_flash: Some(true),
+            board: Default::default(),
+            board_build: 0,
         };
         let mut failures = Vec::new();
         let mut tried = 0;
@@ -9652,6 +9760,8 @@ mod preset_data_tests {
             bypass: false,
             cpu_pct: 40,
             booted_from_flash: Some(false),
+            board: Default::default(),
+            board_build: 0,
         });
         // Duplicate stale 0x73 arrives right after replay!
         mgr.apply_fx_state(stored_fx0);
@@ -10056,6 +10166,8 @@ mod preset_data_tests {
             route_mode: 0,
             color_idx: 0,
             booted_from_flash: Some(from_flash),
+            board: Default::default(),
+            board_build: 0,
         };
 
         // 1. Pedal boots from flash on older v1.3.33 -> fw_installed is Same (for v1.3.33).
@@ -10491,6 +10603,8 @@ mod undo_tests {
             bypass: false,
             cpu_pct: 40,
             booted_from_flash: Some(true),
+            board: Default::default(),
+            board_build: 0,
         });
         assert!(next.unsaved_drafts[idx].is_some(), "a new connection keeps the kept edits");
         let st = next.known_state_for_test();

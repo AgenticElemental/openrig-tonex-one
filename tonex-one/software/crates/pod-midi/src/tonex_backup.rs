@@ -702,10 +702,10 @@ mod tests {
         struct Ports(Shared);
         impl Backend for Ports {
             fn inputs(&mut self) -> Vec<(String, String)> {
-                vec![("in".into(), crate::tonex::PORT_MATCH.into())]
+                vec![("in".into(), crate::tonex::Board::ToneXOne.usb_name().into())]
             }
             fn outputs(&mut self) -> Vec<(String, String)> {
-                vec![("out".into(), crate::tonex::PORT_MATCH.into())]
+                vec![("out".into(), crate::tonex::Board::ToneXOne.usb_name().into())]
             }
             fn open_input(&mut self, _: &str, sink: InputSink) -> Result<InputConnection, String> {
                 self.0.lock().unwrap().sink = Some(sink);

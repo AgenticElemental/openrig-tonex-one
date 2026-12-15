@@ -61,17 +61,20 @@ enum {
     /* v1.3.60 global Output Limiter (GitHub #46): stereo-linked peak limiter before output clip */
     PARAM_OUT_LIM_EN = 42,      /* >= 64: enabled (global, persisted in header sector) */
     PARAM_OUT_LIM_CEIL = 43,    /* 0..127 -> -12.7..0.0 dBFS in 0.1 dB steps (default 117 = -1.0 dB) */
-    /* v1.3.70 Pedal Lock (chadt927): the pedal's own controls do nothing, for a pedal run from MIDI */
-    PARAM_PEDAL_LOCK = 44,      /* < 43 off, < 86 knobs + ALT, else knobs + ALT + footswitch (persisted) */
+    /* v1.3.70 Pedal Lock (chadt927), v1.3.74 a knob lock: the 4 knobs do nothing (ALT and the
+     * footswitch work), for a pedal run from MIDI; hold ALT 3 s on the pedal toggles it */
+    PARAM_PEDAL_LOCK = 44,      /* < 43 off, else knobs locked (persisted); reported 0 / 64 */
     PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_PEDAL_LOCK
 };
 
-/* Pedal Lock 0..2 <-> PARAM_PEDAL_LOCK value (the value reported reads back as the same level). */
+/* Knob lock 0 / 1 <-> PARAM_PEDAL_LOCK value. v1.3.70-73 had a third level at 86-127 (the footswitch
+ * too); it reads as locked now. On is reported as 64, which those firmwares and their apps read as
+ * the knob level, and which an app sends to lock knobs on either. */
 static inline uint8_t param_pedal_lock_from_value(uint8_t v) {
-    return (v < 43u) ? 0u : ((v < 86u) ? 1u : 2u);
+    return (v < 43u) ? 0u : 1u;
 }
 static inline uint8_t param_pedal_lock_value(uint8_t lock) {
-    return (lock == 0u) ? 0u : ((lock == 1u) ? 64u : 127u);
+    return lock ? 64u : 0u;
 }
 
 /* Footswitch mode 0..4 (A/B, Stomp, Extended Cycle, Looper, Pedalboard) <-> PARAM_STOMP_MODE value.

@@ -261,7 +261,7 @@ COLD_TEXT static void send_ping_reply(void) {
     uint16_t mask = dsp_valid_slot_mask();
     uint8_t cpu_pct = (uint8_t)((st->cpu_pct_x10 + 5u) / 10u);
     if (cpu_pct > 127u) cpu_pct = 127u;
-    uint8_t msg[24] = {
+    uint8_t msg[26] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x41,
         FW_VERSION_MAJOR, FW_VERSION_MINOR,    /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
         DSP_NUM_SLOTS,
@@ -280,6 +280,8 @@ COLD_TEXT static void send_ping_reply(void) {
         st->color_idx & 7u,
         FW_VERSION_PATCH,                      /* patch (fw_version.h): 46 -> v1.3.46 delay lines cleared at start-up (no power-on noise); see CHANGELOG */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
+        board_info()->id & 0x7Fu,              /* exp/tonex-pedal: BOARD_ID_* (board.h); absent = ToneX One */
+        FW_BOARD_BUILD & 0x7Fu,                /* exp/tonex-pedal: the board's own test build (fw_version.h) */
         0xF7
     };
     usb_midi_send_sysex(msg, sizeof(msg));
@@ -1206,8 +1208,8 @@ COLD_TEXT static void persist_out_load(const openrig_persist_out_t *o) {
     usb_dev_set_audio_mode(o->usb_audio); /* before usb_role_init: it picks the device to be */
 }
 
-/* ext.reserved[0]: bit 0 the 3-second hold's action, bits 1-2 Pedal Lock (v1.3.70; older firmware
- * reads bit 0 only and writes the rest as 0, i.e. unlocked). */
+/* ext.reserved[0]: bit 0 the 3-second hold's action, bits 1-2 Pedal Lock (v1.3.70; v1.3.74 the knob
+ * lock, 0 / 1; older firmware reads bit 0 only and writes the rest as 0, i.e. unlocked). */
 static uint8_t persist_ext_flags(const dsp_state_t *st) {
     return (uint8_t)((st->stomp_hold_action & 1u) | ((st->pedal_lock & 3u) << 1));
 }
@@ -1352,8 +1354,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     if (persist_ext_valid(ext, mc)) {
         memcpy(g_midi_fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
         st->stomp_hold_action = ext->reserved[0] & 1u;
-        st->pedal_lock = (uint8_t)((ext->reserved[0] >> 1) & 3u);
-        if (st->pedal_lock > 2u) st->pedal_lock = 2u;
+        st->pedal_lock = (uint8_t)(((ext->reserved[0] >> 1) & 3u) != 0u); /* v1.3.70-73 level 2: locked */
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
@@ -2225,6 +2226,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             out[k++] = (uint8_t)((rv >> 4) & 0x0Fu);
             out[k++] = (uint8_t)(rv & 0x0Fu);
         }
+        out[k++] = (uint8_t)(codec_board_confirmed() ? 1u : 0u); /* v1.3.74: on its own pedal, flash writes allowed */
         out[k++] = 0xF7;
         codec_reset_adc_peaks();
         usb_midi_send_sysex(out, k);
@@ -3562,7 +3564,7 @@ static int mm_by_value(const midi_map_entry_t *e) {
     switch (e->action) {
     case MM_ACT_TOGGLE_BYPASS: case MM_ACT_TOGGLE_TUNER: case MM_ACT_TOGGLE_TRAILS: case MM_ACT_TOGGLE_FX:
     case MM_ACT_TOGGLE_SPLIT: case MM_ACT_TOGGLE_KILL_DRY: case MM_ACT_TOGGLE_AUTOSAVE:
-    case MM_ACT_LOOPER_REVERSE: case MM_ACT_LOOPER_HALF:
+    case MM_ACT_LOOPER_REVERSE: case MM_ACT_LOOPER_HALF: case MM_ACT_TOGGLE_KNOB_LOCK:
         return (e->arg1 & MM_ARG1_BY_VALUE) != 0u;
     default:
         return 0;
@@ -3684,6 +3686,11 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         return;
     case MM_ACT_TAP_TEMPO:
         tempo_tap_now();
+        return;
+    case MM_ACT_TOGGLE_KNOB_LOCK: /* the lights show it (pedal_ui.c) */
+        st->pedal_lock = st->pedal_lock ? 0u : 1u;
+        send_param_report(PARAM_PEDAL_LOCK, param_pedal_lock_value(st->pedal_lock));
+        (void)persist_save_header_settings();
         return;
     case MM_ACT_SET_BLOCK_TYPE: {
         int r = pt_switch_type(MM_ARG1_BLOCK(e->arg1), e->arg0 & 0x7Fu, 0u, 0);
@@ -3841,6 +3848,7 @@ static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_LOOPER_REVERSE: return looper_mode_on((int)e->arg0, 0) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 0));
     case MM_ACT_LOOPER_HALF:    return looper_mode_on((int)e->arg0, 1) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 1));
     case MM_ACT_TOGGLE_AUTOSAVE: return autosave_enabled() != 0;
+    case MM_ACT_TOGGLE_KNOB_LOCK: return st->pedal_lock != 0u;
     case MM_ACT_SET_BLOCK_TYPE: return cold_code_ready() ? pt_plays_type(MM_ARG1_BLOCK(e->arg1), e->arg0) : -1;
     default:                   return -1;
     }
@@ -4004,7 +4012,12 @@ void fw_main(void) {
 
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
     codec_init();
-    ik125_panel_init();
+    /* Flash writes only on the pedal this build is for (v1.3.74): RAM-booted onto another pedal
+     * (e.g. the full-size TONEX Pedal), presets, installs and backups can never touch its flash. */
+    qspi_ro_allow_writes(codec_board_confirmed());
+    /* The full-size TONEX Pedal's front panel (a no-op in ToneX One builds): its pins are only driven
+     * once this build's own codec answered, never on another pedal. */
+    if (codec_board_confirmed()) ik125_panel_init();
 
     /* Apply persisted HP Boost / Input Trim while still muted, then unmute. */
     {

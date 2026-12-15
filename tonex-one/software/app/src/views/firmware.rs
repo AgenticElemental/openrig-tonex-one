@@ -460,6 +460,27 @@ fn render_flash_op_status(
     }
 }
 
+/// The window's last row: this app's version and bundled firmware, and Close. True when clicked.
+fn window_footer(ui: &mut egui::Ui, fw_label: &str) -> bool {
+    let mut clicked = false;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.set_min_width(modal_w(ui.ctx()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close_btn = egui::Button::new(RichText::new("Close").size(12.0)).min_size(Vec2::new(76.0, 28.0));
+            clicked = ui.add(close_btn).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("OpenRig v{} · Bundled FW {fw_label}", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            });
+        });
+    });
+    clicked
+}
+
 pub fn show(
     ctx: &egui::Context,
     tonex: &TonexManager,
@@ -471,6 +492,10 @@ pub fn show(
     }
 
     let connected = tonex.is_connected();
+    // The pedal this window is about: the connected one says, in loader mode the user picks.
+    let board = if connected { tonex.board.unwrap_or_default() } else { fw.loader_board };
+    let ram_only = board.ram_only();
+    let fw_label: &str = crate::sdp::bundled_image(board).map_or(BUNDLED_FW_VERSION, |i| i.version);
     let fw_ready_v24 = connected && tonex.is_fw_current();
     let fw_newer = connected && tonex.fw_newer_than_bundled();
     let needs_v24_update = connected && !tonex.is_fw_current() && !fw_newer;
@@ -523,7 +548,7 @@ pub fn show(
     let mut open = fw.open;
     let mut close_clicked = false;
 
-    openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new(format!("OpenRig Firmware ({BUNDLED_FW_VERSION})"))
+    openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new("OpenRig Firmware").id(egui::Id::new("openrig_firmware"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -554,7 +579,7 @@ pub fn show(
                 match (tonex.fw_from_flash, tonex.fw_installed) {
                     (Some(true), _) => Some(("INSTALLED ON FLASH".into(), theme::OK)),
                     (Some(false), Some(InstalledFirmware::Same)) => {
-                        Some((format!("RAM · FLASH: {BUNDLED_FW_VERSION}"), theme::OK))
+                        Some((format!("RAM · FLASH: {fw_label}"), theme::OK))
                     }
                     (Some(false), Some(InstalledFirmware::Different)) => {
                         Some(("RAM · FLASH: OTHER VER".into(), theme::WARN))
@@ -570,7 +595,7 @@ pub fn show(
             let (dot_col, headline, subline): (Color32, String, Option<String>) = if fw_ready_v24 {
                 let ver = tonex
                     .fw_version_label()
-                    .unwrap_or_else(|| BUNDLED_FW_VERSION.into());
+                    .unwrap_or_else(|| fw_label.into());
                 (theme::OK, format!("OpenRig {ver} connected"), None)
             } else if fw_newer {
                 let ver = tonex.fw_version_label().unwrap_or_default();
@@ -578,7 +603,7 @@ pub fn show(
                     theme::OK,
                     format!("OpenRig {ver} connected"),
                     Some(format!(
-                        "Newer than this app's {BUNDLED_FW_VERSION} — nothing to update."
+                        "Newer than this app's {fw_label} — nothing to update."
                     )),
                 )
             } else if needs_v24_update && tonex.fw_update_available() {
@@ -587,7 +612,7 @@ pub fn show(
                     .unwrap_or_else(|| "older".into());
                 (
                     theme::WARN,
-                    format!("OpenRig {ver} → {BUNDLED_FW_VERSION} update available"),
+                    format!("OpenRig {ver} → {fw_label} update available"),
                     Some("Run Step 1 to test in RAM, or click Upgrade in Step 3.".into()),
                 )
             } else if needs_v24_update {
@@ -597,12 +622,12 @@ pub fn show(
                 (
                     theme::WARN,
                     format!("Connected ({ver})"),
-                    Some(format!("Load {BUNDLED_FW_VERSION} in Step 1 first.")),
+                    Some(format!("Load {fw_label} in Step 1 first.")),
                 )
             } else if reconnecting {
                 (
                     theme::CYAN,
-                    format!("Booted {BUNDLED_FW_VERSION} to RAM"),
+                    format!("Booted {fw_label} to RAM"),
                     Some("Waiting for USB MIDI reconnection…".into()),
                 )
             } else if fw.sdp_present {
@@ -610,6 +635,12 @@ pub fn show(
                     theme::CYAN,
                     "Pedal detected in SDP recovery mode".into(),
                     Some("Click Step 1 below to boot OpenRig into RAM.".into()),
+                )
+            } else if ram_only {
+                (
+                    theme::WARN,
+                    "Waiting for the ToneX Pedal".into(),
+                    Some("Unplug its power, hold footswitch B, plug the power back in, then release it.".into()),
                 )
             } else {
                 (
@@ -628,6 +659,19 @@ pub fn show(
             );
 
             ui.add_space(6.0);
+
+            // Both pedals' loaders look the same over USB, and a stock pedal isn't seen at all: with
+            // no pedal connected the user says which one it is, so the loader-mode steps fit it.
+            if !connected {
+                ui.horizontal(|ui| {
+                    let prompt = if fw.sdp_present { "Pedal in loader mode:" } else { "Your pedal:" };
+                    ui.label(RichText::new(prompt).size(12.0).color(theme::MUTED));
+                    for b in crate::sdp::LOADER_BOARDS {
+                        ui.radio_value(&mut fw.loader_board, b, b.usb_name());
+                    }
+                });
+                ui.add_space(4.0);
+            }
 
             // ── STEP 1: Test Firmware in RAM ──────────────────────────────────
             let s1_tone = if fw_ready_v24 || fw_newer {
@@ -650,7 +694,9 @@ pub fn show(
                 };
                 step_header(ui, "1", s1_tone, "Test Firmware in RAM", theme::TEXT, badge, badge_col);
 
-                let s1_desc = if already_installed {
+                let s1_desc = if ram_only {
+                    "Runs in RAM only, the only way OpenRig runs on the ToneX Pedal for now. Nothing is written to it: unplugging its power brings back IK's firmware and presets."
+                } else if already_installed {
                     "Loads into RAM for testing or reflashing — does not write to flash."
                 } else if tonex.openrig_installed() {
                     "Runs in RAM only. Unplugging returns to the installed OpenRig; PC presets stay safe."
@@ -660,17 +706,19 @@ pub fn show(
                 ui.add(egui::Label::new(RichText::new(s1_desc).size(11.5).color(theme::MUTED)).wrap());
 
                 let btn_label = if prog.running {
-                    format!("Booting {BUNDLED_FW_VERSION} to RAM…")
+                    format!("Booting {fw_label} to RAM…")
                 } else if reconnecting {
                     "Connecting over USB…".to_string()
                 } else if fw_newer {
-                    format!("Load this app's older {BUNDLED_FW_VERSION} in RAM")
+                    format!("Load this app's older {fw_label} in RAM")
                 } else if needs_v24_update {
-                    format!("Load {BUNDLED_FW_VERSION} in RAM (Required First)")
+                    format!("Load {fw_label} in RAM (Required First)")
                 } else if fw_ready_v24 {
-                    format!("Reload {BUNDLED_FW_VERSION} in RAM")
+                    format!("Reload {fw_label} in RAM")
                 } else if fw.sdp_present {
-                    format!("Boot {BUNDLED_FW_VERSION} to RAM")
+                    format!("Boot {fw_label} to RAM")
+                } else if ram_only {
+                    "Hold Footswitch B + Plug Power to Enable".to_string()
                 } else {
                     "Hold Stomp + Plug USB-C to Enable".to_string()
                 };
@@ -715,6 +763,20 @@ pub fn show(
                     }
                 }
             });
+
+            // The full-size TONEX Pedal runs OpenRig from RAM only: no backup, install or restore.
+            if ram_only {
+                ui.add_space(6.0);
+                inline_callout(
+                    ui,
+                    theme::CYAN,
+                    "ToneX Pedal test build: presets and settings last until the pedal powers off. Backup, \
+                     install and restore don't exist for this pedal, so its flash and IK's presets are never touched. \
+                     Please report what works and what doesn't in GitHub issue #32.",
+                );
+                close_clicked |= window_footer(ui, fw_label);
+                return;
+            }
 
             step_connector(ui, fw_ready_v24 || fw_newer);
 
@@ -896,7 +958,7 @@ pub fn show(
                         let tip = if !has_backup {
                             "Create or load a verified stock backup first.".to_string()
                         } else {
-                            format!("Load OpenRig {BUNDLED_FW_VERSION} in Step 1 first.")
+                            format!("Load OpenRig {fw_label} in Step 1 first.")
                         };
                         r_resp.on_disabled_hover_text(tip);
                     }
@@ -955,24 +1017,24 @@ pub fn show(
                 render_flash_op_status(ui, &flash_st, true, out);
 
                 let f_lbl = if install_running {
-                    format!("Installing OpenRig {BUNDLED_FW_VERSION}…")
+                    format!("Installing OpenRig {fw_label}…")
                 } else if rescue {
-                    format!("Rescue Install {BUNDLED_FW_VERSION} (no backup)")
+                    format!("Rescue Install {fw_label} (no backup)")
                 } else if !install_unlocked {
                     "Complete Step 2 Backup First".to_string()
                 } else if fw.pending_upgrade {
-                    format!("Upgrading: loading {BUNDLED_FW_VERSION} in RAM…")
+                    format!("Upgrading: loading {fw_label} in RAM…")
                 } else if upgrade {
                     let ver = tonex.fw_version_label().unwrap_or_else(|| "older".into());
-                    format!("Upgrade {ver} → {BUNDLED_FW_VERSION}")
+                    format!("Upgrade {ver} → {fw_label}")
                 } else if !fw_ready_v24 {
-                    format!("Complete Step 1 ({BUNDLED_FW_VERSION}) First")
+                    format!("Complete Step 1 ({fw_label}) First")
                 } else if already_installed {
-                    format!("Reinstall OpenRig {BUNDLED_FW_VERSION}")
+                    format!("Reinstall OpenRig {fw_label}")
                 } else if tonex.fw_installed == Some(InstalledFirmware::Different) {
-                    format!("Update Flash to OpenRig {BUNDLED_FW_VERSION}")
+                    format!("Update Flash to OpenRig {fw_label}")
                 } else {
-                    format!("Install OpenRig {BUNDLED_FW_VERSION} to Pedal")
+                    format!("Install OpenRig {fw_label} to Pedal")
                 };
                 let f_style = if already_installed && !upgrade && !rescue {
                     BtnStyle::Secondary
@@ -996,40 +1058,20 @@ pub fn show(
             });
 
             // ── Footer ────────────────────────────────────────────────────────
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.set_min_width(modal_w(ui.ctx()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close_btn = egui::Button::new(RichText::new("Close").size(12.0))
-                        .min_size(Vec2::new(76.0, 28.0));
-                    if ui.add(close_btn).clicked() {
-                        close_clicked = true;
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "OpenRig v{} · Bundled FW {BUNDLED_FW_VERSION}",
-                                env!("CARGO_PKG_VERSION")
-                            ))
-                            .size(11.0)
-                            .color(theme::MUTED),
-                        );
-                    });
-                });
-            });
+            close_clicked |= window_footer(ui, fw_label);
         });
 
     // ── Clickwrap Risk & Responsibility Confirmation Modal ────────────────────────
     if (fw.confirm_install || (fw.confirm_restore && has_backup)) && fw_ready_v24 && !busy {
         let is_install = fw.confirm_install;
         let title = if is_install {
-            format!("Confirm Install OpenRig {BUNDLED_FW_VERSION}")
+            format!("Confirm Install OpenRig {fw_label}")
         } else {
             "Confirm Restore Stock Firmware".to_string()
         };
         let action_desc = if is_install {
             format!(
-                "This writes OpenRig {BUNDLED_FW_VERSION} and your current 16 slots to the pedal's internal QSPI flash."
+                "This writes OpenRig {fw_label} and your current 16 slots to the pedal's internal QSPI flash."
             )
         } else {
             "This writes your verified stock firmware backup back to the pedal's internal QSPI flash."

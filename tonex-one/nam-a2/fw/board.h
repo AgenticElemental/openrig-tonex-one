@@ -19,6 +19,22 @@ typedef struct {
     int   alt_pressed;   /* 1 when physical ALT button (SD_B1_04) is held down */
 } board_controls_t;
 
+/* Which pedal a build is for (exp/tonex-pedal). Each board file (board.c, board_ik129.c) describes
+ * its own; PING reports the id (byte 23) and USB enumerates with the board's names, so the app,
+ * the boot tools and the OS never mistake one pedal for the other. */
+#define BOARD_ID_TONEX_ONE       1u
+#define BOARD_ID_TONEX_PEDAL     2u  /* full-size TONEX Pedal (ik129), RAM-only */
+#define BOARD_ID_TONEX_ONE_PLUS  3u  /* reserved: ToneX One+ (#36), not built yet */
+
+typedef struct {
+    uint8_t     id;           /* BOARD_ID_* */
+    uint8_t     ram_only;     /* 1: never installs to flash, never saves (the app greys those out) */
+    const char *usb_product;  /* USB product string: what Windows, macOS and DAWs show */
+    const char *usb_serial;   /* USB serial (UAC1); UAC2 appends "-U2" (usb_dev.c) */
+} board_info_t;
+
+const board_info_t *board_info(void);
+
 void board_init_clocks_600mhz(void);
 void board_init_io(void);
 void board_led_set(int led, int r, int g, int b);

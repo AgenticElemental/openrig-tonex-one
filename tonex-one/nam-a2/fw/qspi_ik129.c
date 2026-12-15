@@ -45,6 +45,8 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) { (void)offset; (v
 int qspi_ro_read_alt(uint32_t offset, uint8_t *dst, uint32_t len, uint8_t alt) { (void)offset; (void)dst; (void)len; (void)alt; return 0; }
 void qspi_ro_pause_us(uint32_t us) { (void)us; }
 int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len) { (void)offset; (void)data; (void)len; return 0; }
+/* RAM-only board: writes are never allowed, whatever main.c passes. */
+void qspi_ro_allow_writes(int allow) { (void)allow; }
 
 int qspi_sha256_range(uint32_t start, uint32_t len, uint8_t out_digest[32], void (*keepalive_cb)(void)) {
     (void)start; (void)len; (void)out_digest; (void)keepalive_cb;

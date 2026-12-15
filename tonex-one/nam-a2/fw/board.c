@@ -3,6 +3,11 @@
 #include "qspi_ro.h"
 #include "../deps/imxrt.h"
 
+const board_info_t *board_info(void) {
+    static const board_info_t k_info = { BOARD_ID_TONEX_ONE, 0u, "ToneX One", "TONEX-0002" };
+    return &k_info;
+}
+
 typedef struct {
     volatile uint32_t *mux, *pad, *dr, *gdir;
     uint32_t mask;

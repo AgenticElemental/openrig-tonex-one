@@ -4,15 +4,21 @@
 //! for one program at a time). Pure functions over the port list, tested without hardware.
 
 use openrig_midi::PortFilter;
-use pod_midi::tonex::{MIDI_IN_CLIENT, MIDI_OUT_CLIENT, PORT_MATCH};
+use pod_midi::tonex::{Board, MIDI_IN_CLIENT, MIDI_OUT_CLIENT};
 
 /// The OS client name the service opens ports as (unchanged, so ALSA lists the same names).
 pub const CLIENT: &str = "pod-hd-open";
 
-/// Never a controller: the pedal, the Linux "Midi Through" loopback (which the ALSA sequencer
-/// lists first) and this app's own ports, which ALSA lists too ("pod-tonex-out" talks to the pedal).
+/// Never a controller: the pedal (any [`Board`]: "ToneX One+" contains "ToneX One"), the Linux
+/// "Midi Through" loopback (which the ALSA sequencer lists first) and this app's own ports, which
+/// ALSA lists too ("pod-tonex-out" talks to the pedal).
 pub fn base_filter() -> PortFilter {
-    PortFilter::default().exclude_containing(PORT_MATCH).exclude_prefix(MIDI_IN_CLIENT).exclude_prefix(MIDI_OUT_CLIENT).exclude_prefix(CLIENT)
+    Board::KNOWN
+        .iter()
+        .fold(PortFilter::default(), |f, b| f.exclude_containing(b.usb_name()))
+        .exclude_prefix(MIDI_IN_CLIENT)
+        .exclude_prefix(MIDI_OUT_CLIENT)
+        .exclude_prefix(CLIENT)
 }
 
 /// Whether a MIDI input can be a controller (see [`base_filter`]).

@@ -44,19 +44,19 @@ static uint32_t         g_cue_ticks;
  *   - Idle:   1.2% threshold prevents ADC jitter from overriding presets/MIDI
  *   - Active: 0.25% precision for 600 ms while turning so fine slow sweeps feel silky-smooth
  *   - Ends:   ALWAYS snaps cleanly to exact 0.000 (dead mute!) or 1.000 even on ultra-slow turns! */
-/* Pedal Lock (v1.3.70, chadt927): with the lock on, the knobs and ALT do nothing, and at level 2
- * the footswitch neither, for a pedal run from MIDI. Set by OpenRig or CC 44; on the pedal, hold ALT
- * 3 s to unlock. A locked control that is touched blinks the four lights red (holding ALT keeps
- * them blinking until it unlocks); unlocking blinks them green. */
-#define LOCK_UNLOCK_TICKS 300u
+/* Knob lock (Pedal Lock, v1.3.70 chadt927; v1.3.74 knobs only): with it on, the 4 knobs do nothing,
+ * for a pedal run from MIDI; ALT and the footswitch work as usual, and MIDI, mappings and OpenRig
+ * still change everything. Set by OpenRig or parameter 44; on the pedal, holding ALT 3 s with
+ * nothing else touched turns it on or off. A locked knob that is turned blinks the four lights red.
+ * Every change shows, whoever made it: red when it locks (also at a locked power-up), green when it
+ * unlocks. */
+#define LOCK_TOGGLE_TICKS 300u
 #define LOCK_CUE_TICKS    48u
 #define LOCK_TOUCH        0.03f
 static uint8_t          g_lock_was;       /* pedal_lock as last seen */
-static uint16_t         g_lock_alt_ticks; /* ALT held while locked */
-static uint8_t          g_lock_alt_wait;  /* ALT is ignored until released (it just unlocked) */
-static int              g_lock_stomp_prev;
 static uint8_t          g_lock_cue;       /* ticks left of the blink */
 static uint8_t          g_lock_cue_green; /* 1 = unlocked (green), 0 = locked (red) */
+static uint8_t          g_alt_knob_used;  /* a knob was turned while ALT is held: no lock toggle */
 static board_controls_t g_lock_ref;       /* knob positions last time a touch was shown */
 
 COLD_TEXT static void lock_cue(uint8_t green) {
@@ -73,70 +73,44 @@ COLD_TEXT static int lock_touched(float cur, float *ref) {
     return 1;
 }
 
-static int knob_moved(float cur, float *prev, uint8_t *active_ticks);
+/* ALT held 3 s with nothing else done: the knob lock flips, OpenRig hears it, the pedal keeps it.
+ * The cue comes from pedal_lock_filter on the next tick. */
+COLD_TEXT static void pedal_lock_toggle(dsp_state_t *st) {
+    st->pedal_lock = st->pedal_lock ? 0u : 1u;
+    g_host.send_param_report(PARAM_PEDAL_LOCK, param_pedal_lock_value(st->pedal_lock));
+    (void)g_host.persist_save_header_settings();
+}
 
-/* What the rest of the tick sees of `cur`: with the lock on, the knobs stay where they were, ALT is
- * never pressed and (level 2) neither is the footswitch. Also the unlock gesture, and a clean
- * hand-over whenever the lock changes (nothing held then acts when it is let go). SDRAM code: only
- * called while a lock is or was on, and only SDRAM code sets one (CC 44, the saved settings). */
+/* What the rest of the tick sees of `cur`: with the lock on, the knobs stay where they were. Also a
+ * clean hand-over whenever the lock changes (unlocked, the knobs act from where they are, so
+ * nothing jumps) and the cue. SDRAM code: only called while the lock is or was on. */
 COLD_TEXT static void pedal_lock_filter(dsp_state_t *st, const board_controls_t *cur, board_controls_t *eff) {
     *eff = *cur;
     uint8_t lock = st->pedal_lock;
     if (lock != g_lock_was) {
-        if (lock && !g_lock_was) {
+        if (lock) {
             g_lock_ref = *cur;
-            g_lock_alt_ticks = 0u;
-            g_alt_long_fired = 1;          /* an ALT press now isn't a tap when let go */
-        }
-        if (!lock && g_lock_was) {
-            g_prev_ctrl.bass = cur->bass;   /* knobs act from where they are now */
+        } else {
+            g_prev_ctrl.bass = cur->bass;
             g_prev_ctrl.mid = cur->mid;
             g_prev_ctrl.treble = cur->treble;
             g_prev_ctrl.volume = cur->volume;
             g_knob_active[0] = g_knob_active[1] = g_knob_active[2] = g_knob_active[3] = 0u;
-            if (cur->alt_pressed) g_lock_alt_wait = 1u;
         }
-        if ((lock >= 2u) != (g_lock_was >= 2u) && cur->stomp_pressed) {
-            g_prev_stomp = (lock < 2u);    /* a press held through the change does nothing */
-            g_stomp_mode_press = 1;
-        }
-        g_lock_stomp_prev = cur->stomp_pressed;
+        /* Show the change (also the saved lock at power-up: g_lock_was starts at 0) */
+        lock_cue(lock ? 0u : 1u);
         g_lock_was = lock;
     }
-    if (g_lock_alt_wait) {
-        if (cur->alt_pressed) eff->alt_pressed = 0;
-        else g_lock_alt_wait = 0u;
-    }
     if (!lock) return;
-
-    if (cur->alt_pressed) {
-        if (g_lock_alt_ticks < 0xFFFFu) g_lock_alt_ticks++;
-        lock_cue(0u);
-        if (g_lock_alt_ticks >= LOCK_UNLOCK_TICKS) {
-            st->pedal_lock = 0u;
-            g_lock_alt_ticks = 0u;
-            g_lock_cue = 0u;
-            lock_cue(1u);
-            g_host.send_param_report(PARAM_PEDAL_LOCK, 0u);
-            (void)g_host.persist_save_header_settings();
-        }
-    } else {
-        g_lock_alt_ticks = 0u;
-    }
     if (lock_touched(cur->bass, &g_lock_ref.bass) | lock_touched(cur->mid, &g_lock_ref.mid) |
         lock_touched(cur->treble, &g_lock_ref.treble) | lock_touched(cur->volume, &g_lock_ref.volume)) {
         lock_cue(0u);
+        if (cur->alt_pressed) g_alt_knob_used = 1u;
     }
     eff->bass = g_prev_ctrl.bass;
     eff->mid = g_prev_ctrl.mid;
     eff->treble = g_prev_ctrl.treble;
     eff->volume = g_prev_ctrl.volume;
-    eff->alt_pressed = 0;
-    if (lock >= 2u) {
-        if (cur->stomp_pressed && !g_lock_stomp_prev) lock_cue(0u);
-        eff->stomp_pressed = 0;
-    }
-    g_lock_stomp_prev = cur->stomp_pressed;
 }
 
 static int knob_moved(float cur, float *prev, uint8_t *active_ticks) {
@@ -451,7 +425,7 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
 void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_leds) {
     dsp_state_t *st = dsp_state();
     board_controls_t eff = *raw;
-    if (st->pedal_lock || g_lock_was || g_lock_alt_wait) pedal_lock_filter(st, raw, &eff);
+    if (st->pedal_lock || g_lock_was) pedal_lock_filter(st, raw, &eff);
     const board_controls_t *cur = &eff;
 
     /* Physical ALT button */
@@ -462,12 +436,17 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
             g_alt_long_fired = 0;
             g_alt_learned = 0u;
             g_alt_mode_changed = 0u;
+            g_alt_knob_used = 0u;
             if (st->stomp_mode == 3u) looper_alt_begin(cur->bass, cur->mid);
         } else {
             if (g_alt_learned || g_alt_mode_changed || g_alt_show_mode || g_alt_learn_mode) {
                 g_alt_long_fired = 1;
             }
             g_alt_hold_ticks++;
+            /* 3 s on ALT alone (no footswitch mode change, no learned button, no knob): knob lock */
+            if (g_alt_hold_ticks == LOCK_TOGGLE_TICKS && !g_alt_mode_changed && !g_alt_learned && !g_alt_knob_used) {
+                pedal_lock_toggle(st);
+            }
         }
     } else if (g_prev_alt) {
         if (!g_alt_long_fired && g_alt_hold_ticks >= 2u && g_alt_hold_ticks < 25u) {
@@ -526,24 +505,28 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
         if (st->stomp_mode == 3u) looper_tone_knob(0, cur->bass);
         else g_host.knob_turned(st, 0u, cur->bass, fresh0);
         g_flash_ticks[LED_BASS] = 10u;
+        if (cur->alt_pressed) g_alt_knob_used = 1u;
     }
     int fresh1 = (g_knob_active[1] == 0u);
     if (knob_moved(cur->mid, &g_prev_ctrl.mid, &g_knob_active[1])) {
         if (st->stomp_mode == 3u) looper_tone_knob(1, cur->mid);
         else g_host.knob_turned(st, 1u, cur->mid, fresh1);
         g_flash_ticks[LED_MID] = 10u;
+        if (cur->alt_pressed) g_alt_knob_used = 1u;
     }
     int fresh2 = (g_knob_active[2] == 0u);
     if (knob_moved(cur->treble, &g_prev_ctrl.treble, &g_knob_active[2])) {
         if (st->stomp_mode == 3u) looper_tone_knob(2, cur->treble);
         else g_host.knob_turned(st, 2u, cur->treble, fresh2);
         g_flash_ticks[LED_TREB] = 10u;
+        if (cur->alt_pressed) g_alt_knob_used = 1u;
     }
     int fresh3 = (g_knob_active[3] == 0u);
     if (knob_moved(cur->volume, &g_prev_ctrl.volume, &g_knob_active[3])) {
         if (st->stomp_mode == 3u) looper_sel_knob(cur->volume);
         else g_host.knob_turned(st, 3u, cur->volume, fresh3);
         g_flash_ticks[LED_ALT] = 10u;
+        if (cur->alt_pressed) g_alt_knob_used = 1u;
     }
 
     /* Configurable Stomp Footswitch */

@@ -98,22 +98,30 @@ Block colours: **yellow** amp, drive, Boost / Fuzz, Acoustic Sim · **blue** cab
 | Hold | shows the footswitch mode in white (Bass = A/B Dual, Mid = Stomp Bypass, Treble = Extended Cycle, all three = Looper, none = Pedalboard). With a controller plugged into the pedal, Bass / Mid / Treble flash green instead (learn mode) until a stomp tap shows the mode. |
 | Hold + tap the stomp switch | next footswitch mode (A/B Dual → Stomp Bypass → Extended Cycle → Looper → Pedalboard); the lights move with it. Saved when ALT is released. |
 | **v1.3.0**, with a controller plugged into the pedal: hold + press a controller button | binds that button to the current preset (see "Learn a preset button on the pedal"). |
+| **v1.3.74** Hold 3 seconds, nothing else pressed or turned | knob lock on / off (see "Knob lock"): red blink = locked, green = unlocked. |
 | **v1.3.6** Tap 5 times quickly (each tap within 0.6 s of the last) | auto-save on / off (see "Auto-save"). The knob layer ends where it was before the first tap. **v1.3.44:** also in Looper mode, where the selected loop ends where it was too (the taps step through the loops on the way; a tap on a loop that is recording still closes it). Before v1.3.44, five taps in Looper mode left the knobs on the other layer once you left Looper mode, and a different loop selected. |
 
 (Before firmware v1.3.1, holding ALT for 1.2 s toggled A/B ⇄ Stomp and couldn't get back to Extended Cycle.)
 
-**Pedal Lock (v1.3.70).** For a pedal you play only over MIDI, its own controls can be locked, so a
-knob brushed with a foot or a cable changes nothing. Two levels: **Knobs & ALT** (the footswitch
-still plays) and **Everything** (the footswitch too). Set it in OpenRig (the footswitch row:
-**Pedal Lock**), or from a MIDI controller: right-click the row in OpenRig to map a CC to it, or
-send parameter 44 (0–42 off, 43–85 Knobs & ALT, 86–127 Everything). While locked:
-- a touched control does nothing and the four lights blink red;
-- MIDI, the pedal's MIDI mappings and OpenRig still change everything;
-- **to unlock on the pedal, hold ALT for 3 seconds**: the lights blink green. A knob only takes over
-  again once you turn it, so unlocking doesn't jump to where the knobs happen to sit.
+**Knob lock (Pedal Lock, v1.3.70; knobs only from v1.3.74).** For a pedal you play over MIDI, the
+4 knobs can be locked, so a knob brushed with a foot or a cable changes nothing. ALT and the
+footswitch always work, and MIDI, the pedal's MIDI mappings and OpenRig still change everything.
+- **On the pedal: hold ALT for 3 seconds** (without pressing or turning anything else) to lock or
+  unlock. The four lights blink **red** when it locks, **green** when it unlocks.
+- **In OpenRig:** the **Knob Lock** button on the play bar, next to Tuner. It reads "Knob Lock: OFF"
+  or, in amber, "Knobs Locked"; click it to flip it. Right-click it to map a key or a button on your
+  MIDI controller to it: each press flips it, on the pedal too when the controller is plugged into
+  the pedal. A plain CC 44 does nothing unless you map it (controller makers can send OpenRig's
+  SysEx parameter 44, see the SysEx protocol).
+- While locked, a turned knob does nothing and the four lights blink red. Unlocked, a knob only
+  takes over once you turn it, so nothing jumps to where the knobs happen to sit.
+- Every change shows on the lights, wherever it came from, and a pedal that powers up locked blinks
+  red once.
 
 The pedal keeps the lock across power cycles (OpenRig shows what the pedal reports and never sends
-an old value back when it connects). A firmware test running from RAM can't save it.
+an old value back when it connects). A firmware test running from RAM can't save it. Firmware
+v1.3.70–v1.3.73 had two levels that also locked ALT ("Knobs & ALT") or ALT and the footswitch
+("Everything"), and holding ALT only unlocked.
 
 Knobs on each layer (OpenRig's defaults):
 
@@ -327,6 +335,7 @@ The stomp switch's **GPIO_AD_B0_04** line is also the MIMXRT1061 **BOOT_MODE0** 
 
 - A firmware test loaded into RAM (OpenRig's Step 1, or developer tests) **v1.3.35:** reads the saved bank from flash, read-only: the 16 presets, footswitch mode, cycle list, MIDI mappings, Stomp Locks, the 3-second hold choice, input trim and headphone boost. It never writes flash (auto-save stays off). Before v1.3.35 it started with built-in defaults. **v1.3.41:** OpenRig's Firmware window, Step 1, shows "Back to the installed OpenRig" (or "... stock ToneX firmware") while a firmware runs from RAM, which restarts the pedal into what is installed; with older RAM firmware, unplug and replug. The next normal power-up also brings the installed firmware back.
 - **v1.3.41: going back without unplugging.** While OpenRig runs from RAM, the Firmware window's Step 1 has **Back to the installed OpenRig** (or **Back to the stock ToneX firmware**): the pedal leaves RAM and restarts with the firmware in its memory, exactly as a replug would. It writes nothing. Older RAM firmware: unplug and plug back in (the window says so).
+- **v1.3.74: flash writes only on a ToneX One.** At start-up the firmware checks that its own audio chip answers (the AK4619 the ToneX One has). If it doesn't, for example because the ToneX One firmware was RAM-booted onto a full-size TONEX Pedal, nothing it does can write that pedal's flash: saves, auto-save, installs (Step 3) and imports all fail instead, and a power cycle brings back what was installed. The check uses the same pins and address the firmware always set its audio chip up on, so it drives nothing new.
 - **Firmware v1.2.15:** MIDI mappings (and, v1.3.0, their LED colours) are saved on their own, without saving presets. Before that, a newly learned mapping was kept only until power-off unless a preset was saved.
 
 ### Step 2: the stock backup (v1.3.70, #31)

@@ -1,5 +1,6 @@
-//! Native USB HID FastSDP RAM bootloader for the ToneX One (no UI: the app's firmware view drives
-//! it from `app/src/sdp.rs`).
+//! Native USB HID FastSDP RAM bootloader for the ToneX One and the full-size TONEX Pedal (no UI:
+//! the app's firmware view drives it from `app/src/sdp.rs`). Both pedals use the same chip, ROM
+//! loader and RAM addresses; only the firmware image differs ([`FirmwareImage`]).
 //!
 //! Speaks NXP i.MX RT106x Serial Download Protocol (VID 0x1FC9, PID 0x0135) with zero external
 //! tools: the commands live once in `protocol.rs`, over a per-OS HID transport in `transport/`
@@ -36,6 +37,53 @@ pub const BUNDLED_NAMB_BIN: &[u8] = include_bytes!("../../../assets/firmware/a2l
 /// NXP i.MX RT1061 XIP ARM Thumb RAM-copy boot stub (`nam-a2/fw/build/boot_stub.bin`).
 pub const BUNDLED_BOOT_STUB: &[u8] = include_bytes!("../../../assets/firmware/boot_stub.bin");
 
+/// One pedal's bundled Open Firmware, as a RAM boot loads it.
+#[derive(Debug, Clone, Copy)]
+pub struct FirmwareImage {
+    /// The pedal it is built for, in messages ("ToneX One", "ToneX Pedal").
+    pub pedal: &'static str,
+    /// The firmware version it reports (PING bytes 5, 6, 21); the app enables features by it.
+    pub ver: (u8, u8, u8),
+    /// The board's own test build on top of `ver` (PING byte 24): 0 = a regular release.
+    pub board_build: u8,
+    /// Its label: "v1.3.73", "v1.3.74-pedal.1".
+    pub version: &'static str,
+    /// OCRAM image (IVT added at boot).
+    pub fw_bin: &'static [u8],
+    /// SDRAM cold code, parked in OCRAM staging; the firmware copies it after SEMC init.
+    pub cold_bin: &'static [u8],
+    /// Default NAM A2-Lite weights.
+    pub namb_bin: &'static [u8],
+    /// Never installed: flash install, backup and restore don't exist for this pedal.
+    pub ram_only: bool,
+}
+
+/// The ToneX One's firmware: the image Step 3 installs too.
+pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX One",
+    ver: BUNDLED_FW_VER,
+    board_build: 0,
+    version: BUNDLED_FW_VERSION,
+    fw_bin: BUNDLED_FW_BIN,
+    cold_bin: BUNDLED_COLD_BIN,
+    namb_bin: BUNDLED_NAMB_BIN,
+    ram_only: false,
+};
+
+/// The full-size TONEX Pedal's RAM-only firmware (`nam-a2/fw/build_ik129/ik129.bin`, branch
+/// `exp/tonex-pedal`). It drives nothing pedal-specific until its own PCM1863 answered, so a wrong
+/// pick in loader mode leaves a ToneX One silent (at most its LEDs flicker during the check).
+pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX Pedal",
+    ver: (1, 3, 74),
+    board_build: 1,
+    version: "v1.3.74-pedal.1",
+    fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
+    cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
+    namb_bin: BUNDLED_NAMB_BIN,
+    ram_only: true,
+};
+
 /// How long a RAM boot waits for the user to answer the OS's USB permission prompt (Android: the
 /// loader is a new USB device each time the pedal enters it). Desktop OSes never prompt.
 pub const PERMISSION_WAIT: Duration = Duration::from_secs(60);
@@ -66,7 +114,8 @@ fn build_ivt(code: &[u8]) -> Vec<u8> {
     img
 }
 
-/// Checks if a ToneX One in NXP SDP Loader Mode (`VID 1FC9:PID 0135`) is currently plugged in.
+/// Checks if a pedal in NXP SDP Loader Mode (`VID 1FC9:PID 0135`) is currently plugged in (both
+/// pedals' ROM loaders look the same).
 pub fn is_sdp_present() -> bool {
     transport::is_present()
 }
@@ -106,11 +155,11 @@ fn open_loader(timeout: Duration, on_progress: &dyn Fn(f32, &str)) -> Result<Sdp
                 if !asked {
                     asked = true;
                     deadline = deadline.max(Instant::now() + PERMISSION_WAIT);
-                    on_progress(0.05, "Allow OpenRig to use the ToneX One loader in the USB prompt…");
+                    on_progress(0.05, "Allow OpenRig to use the pedal's loader in the USB prompt…");
                 }
                 if Instant::now() >= deadline {
                     bail!(
-                        "No USB permission for the ToneX One loader (1FC9:0135): the prompt wasn't answered.\n\
+                        "No USB permission for the pedal's loader (1FC9:0135): the prompt wasn't answered.\n\
                          Click Step 1 again and tap OK in the prompt. Tick \"Always open\" to skip it next time."
                     );
                 }
@@ -121,22 +170,25 @@ fn open_loader(timeout: Duration, on_progress: &dyn Fn(f32, &str)) -> Result<Sdp
         }
         if Instant::now() >= deadline {
             bail!(
-                "ToneX One not detected in SDP Loader mode (VID 1FC9:0135).\n\
-                 Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then try again."
+                "No pedal in SDP Loader mode (VID 1FC9:0135).\n\
+                 ToneX One: unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release it once the ALT light turns blue.\n\
+                 ToneX Pedal: unplug its power, press and hold footswitch B, plug the power back in, then release it.\n\
+                 Then try again."
             );
         }
         std::thread::sleep(Duration::from_millis(120));
     }
 }
 
-/// Opens SDP (waiting up to `timeout`), uploads `a2lite.namb` + IVT-wrapped `fw_bin` to OCRAM,
-/// and jumps to `FW_BASE_ADDR`. Returns the HAB status word (`0x56787856` on open chips).
+/// Opens SDP (waiting up to `timeout`), parks `fw`'s cold code, uploads its `a2lite.namb` and
+/// IVT-wrapped image to OCRAM, and jumps to `FW_BASE_ADDR`. Returns the HAB status word
+/// (`0x56787856` on open chips).
 pub fn boot_ram_firmware_with_timeout(
-    fw_bin: &[u8],
-    namb_bin: &[u8],
+    fw: &FirmwareImage,
     timeout: Duration,
     on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
+    let FirmwareImage { fw_bin, cold_bin, namb_bin, version, .. } = *fw;
     let mut dev = open_loader(timeout, on_progress)?;
 
     on_progress(0.08, "Connected to NXP SDP loader — reading HAB status…");
@@ -149,17 +201,17 @@ pub fn boot_ram_firmware_with_timeout(
             img.len()
         );
     }
-    if !BUNDLED_COLD_BIN.is_empty() {
+    if !cold_bin.is_empty() {
         // The RAM-boot staging area 0x2026_0000..0x2027_D000 (the firmware's COLD_STAGING_MAX).
-        if BUNDLED_COLD_BIN.len() > 0x1_D000 {
-            bail!("Cold blob ({} B) exceeds the 116 KB RAM-boot staging area.", BUNDLED_COLD_BIN.len());
+        if cold_bin.len() > 0x1_D000 {
+            bail!("Cold blob ({} B) exceeds the 116 KB RAM-boot staging area.", cold_bin.len());
         }
-        if fw_bin.windows(BUNDLED_COLD_BIN.len()).any(|w| w == BUNDLED_COLD_BIN) {
+        if fw_bin.windows(cold_bin.len()).any(|w| w == cold_bin) {
             bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");
         }
         // Park in OCRAM staging (0x2026_0000). The firmware copies it into SDRAM after SEMC init.
         on_progress(0.10, "Parking SDRAM cold code in RAM staging…");
-        dev.write_file(0x2026_0000, BUNDLED_COLD_BIN, |_| {})?;
+        dev.write_file(0x2026_0000, cold_bin, |_| {})?;
     }
     let total_bytes = (namb_bin.len() + img.len()).max(1) as f32;
 
@@ -171,17 +223,17 @@ pub fn boot_ram_firmware_with_timeout(
 
     on_progress(
         0.22,
-        &format!("Uploading Open Firmware {BUNDLED_FW_VERSION} ({} KB) to RAM…", img.len() / 1024),
+        &format!("Uploading Open Firmware {version} ({} KB) to RAM…", img.len() / 1024),
     );
     dev.write_file(FW_BASE_ADDR, &img, |sent| {
         let frac = 0.22 + 0.72 * ((namb_bin.len() + sent) as f32 / total_bytes);
         on_progress(
             frac.min(0.95),
-            &format!("Uploading Open Firmware {BUNDLED_FW_VERSION} to RAM ({}/{} KB)…", sent / 1024, img.len() / 1024),
+            &format!("Uploading Open Firmware {version} to RAM ({}/{} KB)…", sent / 1024, img.len() / 1024),
         );
     })?;
 
-    if !BUNDLED_COLD_BIN.is_empty() {
+    if !cold_bin.is_empty() {
         dev.write_file(0x2027_C020, &0x444C_4F43u32.to_le_bytes(), |_| {})?;
     }
     on_progress(0.97, "Jumping to Open Firmware in RAM (zero flash writes)…");
@@ -201,5 +253,41 @@ mod bundled_version_tests {
     fn bundled_version_string_matches_tuple() {
         let (maj, min, pat) = BUNDLED_FW_VER;
         assert_eq!(BUNDLED_FW_VERSION, format!("v{maj}.{min}.{pat}"));
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+            let (maj, min, pat) = fw.ver;
+            let base = format!("v{maj}.{min}.{pat}");
+            let want = if fw.board_build == 0 { base } else { format!("{base}-pedal.{}", fw.board_build) };
+            assert_eq!(fw.version, want, "{}", fw.pedal);
+        }
+    }
+
+    /// Both images fit the RAM boot's slots, neither carries its cold code inside the OCRAM image,
+    /// and each enumerates under its own pedal's USB name.
+    #[test]
+    fn every_image_fits_the_ram_boot() {
+        let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+            assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
+            assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= 0x1_D000, "{}", fw.pedal);
+            assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
+            assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
+        }
+        assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
+        assert!(TONEX_PEDAL_FW.ram_only && !TONEX_ONE_FW.ram_only);
+    }
+}
+
+/// Real hardware: boots the bundled ToneX One firmware on a ToneX One already in loader mode
+/// (`cargo test -p tonex-sdp -- --ignored --nocapture ram_boot_on_hardware`). RAM only.
+#[cfg(test)]
+mod hardware_tests {
+    #[test]
+    #[ignore = "needs a ToneX One in loader mode"]
+    fn ram_boot_on_hardware() {
+        let hab = super::boot_ram_firmware_with_timeout(&super::TONEX_ONE_FW, std::time::Duration::from_secs(5), &|f, m| {
+            println!("{:>3.0}% {m}", f * 100.0)
+        })
+        .expect("RAM boot");
+        println!("booted, HAB 0x{hab:08X}");
     }
 }

@@ -126,7 +126,7 @@ pub struct TonexAudioBridge {
 impl TonexAudioBridge {
     pub fn start(initial: AudioMonitorConfig) -> Self {
         let inner = DualRigBridge::start(
-            RigAudioProfile::tonex_one(),
+            pedal_profile(),
             initial.to_dual_rig_config(),
         );
         Self { inner }
@@ -156,10 +156,21 @@ impl TonexAudioBridge {
 
 /// Lists all active OS playback devices (excluding the ToneX One itself to prevent feedback).
 pub fn list_output_devices() -> Vec<AudioEndpoint> {
-    DualRigBridge::list_pc_outputs(&RigAudioProfile::tonex_one())
+    DualRigBridge::list_pc_outputs(&pedal_profile())
 }
 
 /// Lists all active OS recording devices (excluding the ToneX One itself to prevent feedback).
 pub fn list_input_devices() -> Vec<AudioEndpoint> {
-    DualRigBridge::list_pc_inputs(&RigAudioProfile::tonex_one())
+    DualRigBridge::list_pc_inputs(&pedal_profile())
+}
+
+/// The pedal's USB audio endpoints: core's ToneX One profile plus the full-size TONEX Pedal's
+/// RAM build, which enumerates as "ToneX Pedal".
+fn pedal_profile() -> RigAudioProfile {
+    let mut p = RigAudioProfile::tonex_one();
+    let pedal = pod_midi::tonex::Board::ToneXPedal.usb_name().to_string();
+    p.capture_needles.push(pedal.clone());
+    p.playback_needles.push(pedal.clone());
+    p.exclude_from_pc_pickers.push(pedal);
+    p
 }

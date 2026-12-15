@@ -87,6 +87,20 @@ static int i2c_write_reg(uint8_t addr7, uint8_t reg, uint8_t val) {
     return ok;
 }
 
+/* Address-only probe: START, address + write, STOP. 1 = something acknowledged. */
+static int i2c_probe(uint8_t addr7) {
+    if (g_flash_op_lock) return 0;
+    sda_hi(); scl_hi(); bbd();
+    sda_lo(); bbd();
+    scl_lo(); bbd();
+    int ack = i2c_write_byte((uint8_t)(addr7 << 1));
+    sda_lo(); bbd(); scl_hi(); bbd(); sda_hi(); bbd();
+    return ack;
+}
+
+/* Set once this build's own codec answered (v1.3.74, codec_board_confirmed). */
+static uint8_t g_board_confirmed = 0u;
+
 static int i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *val_out) {
     if (g_flash_op_lock) return 0;
     sda_hi(); scl_hi(); bbd();
@@ -385,6 +399,12 @@ int codec_init(void) {
     ok &= i2c_write_reg(0x10, 0x00, 0x37); /* Release RSTN=1 while SAI1 clocks run continuously! */
     g_cstats.i2c_ok = (uint32_t)ok;
 
+    /* Board check (v1.3.74): the AK4619VN answers at 0x10 and nothing answers at the reserved 0x7F
+     * (a stuck-low SDA would "answer" both). These are the pins and address this firmware has always
+     * used at boot, so the check drives nothing new. ToneX One firmware RAM-booted onto another pedal
+     * (the full-size TONEX Pedal) fails it, and main.c then never lets it write that pedal's flash. */
+    if (i2c_probe(0x10) && !i2c_probe(0x7F)) g_board_confirmed = 1u;
+
     /* 5. Wait for DAC VCOM/DC settling while muted, then cleanly reset software ring indices & stats! */
     board_delay_ms(50);
 
@@ -401,6 +421,10 @@ int codec_init(void) {
 
     /* Stay muted: the caller applies HP Boost / Input Trim, then codec_unmute(). */
     return ok;
+}
+
+int codec_board_confirmed(void) {
+    return g_board_confirmed ? 1 : 0;
 }
 
 void codec_unmute(void) {
