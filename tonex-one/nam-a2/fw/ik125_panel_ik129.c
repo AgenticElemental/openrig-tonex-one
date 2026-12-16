@@ -63,6 +63,7 @@ static uint8_t             g_bank_preview      = 0u;
 static uint16_t            g_bank_preview_t    = 0u;
 static uint8_t             g_last_slot         = 0xFFu;
 static uint8_t             g_param_idx         = 0u;
+static ik125_enc_accel_t   g_param_enc_accel;
 static uint16_t            g_edit_ticks        = 0u;
 static uint16_t            g_overlay_ticks     = 0u;
 static char                g_overlay_txt[IK125_DISP_CHARS + 1u];
@@ -439,8 +440,7 @@ COLD_TEXT static void fmt_block_state(const dsp_state_t *st, uint8_t blk, uint16
 
 COLD_TEXT static void fmt_block_param(const dsp_state_t *st, uint8_t blk, uint8_t pidx, uint16_t ticks) {
     const char *nm = block_short_name(st, blk);
-    int pct = ((int)st->fx[blk].p[pidx & 3u] * 100 + 63) / 127;
-    if (pct > 100) pct = 100;
+    int pct = (int)ik125_param_pct_from_cc(st->fx[blk].p[pidx & 3u]);
     char buf[9];
     buf[0] = nm[0]; buf[1] = nm[1]; buf[2] = nm[2];
     buf[3] = 'P';
@@ -523,6 +523,9 @@ COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
     g_bank_preview_t = 0u;
     g_last_slot      = 0xFFu;
     g_param_idx      = 0u;
+    g_param_enc_accel.last_tick = 0u;
+    g_param_enc_accel.last_dir  = 0;
+    g_param_enc_accel.valid     = 0u;
     g_edit_ticks     = 0u;
     g_overlay_ticks  = 0u;
     g_fs_chord_active = 0u;
@@ -710,6 +713,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         g_bank_preview_t = 0u;
         g_edit_ticks     = 0u;
         g_overlay_ticks  = 0u;
+        g_param_enc_accel.valid = 0u;
     }
 
     if (g_overlay_ticks > 0u) g_overlay_ticks--;
@@ -822,6 +826,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
             if (next_pos < 0) next_pos += FX_NUM_BLOCKS;
             st->pb_focus = st->chain_order[next_pos];
             g_param_idx  = default_param_for_block(st, st->pb_focus);
+            g_param_enc_accel.valid = 0u;
             g_edit_ticks = 400u;
             fmt_block_state(st, st->pb_focus, 400u);
         }
@@ -830,12 +835,10 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         if (d_param != 0) {
             if (tuner_state()->active) set_tuner_on(0);
             uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
-            int cur = (int)st->fx[blk].p[g_param_idx & 3u];
-            cur += d_param * 3;
-            if (cur < 0)   cur = 0;
-            if (cur > 127) cur = 127;
+            uint8_t next_cc = ik125_param_step(st->fx[blk].p[g_param_idx & 3u], d_param,
+                                               tick_count, &g_param_enc_accel);
             autosave_note_edit(st->active_slot);
-            dsp_set_fx_param(blk, g_param_idx & 3u, (uint8_t)cur);
+            dsp_set_fx_param(blk, g_param_idx & 3u, next_cc);
             g_host.send_fx_state_reply();
             g_edit_ticks = 400u;
             fmt_block_param(st, blk, g_param_idx & 3u, 400u);
@@ -917,6 +920,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                     g_btn_consumed[i] = 1u;
                     uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
                     g_param_idx = (uint8_t)((g_param_idx + 1u) & 3u);
+                    g_param_enc_accel.valid = 0u;
                     g_edit_ticks = 400u;
                     fmt_block_param(st, blk, g_param_idx, 400u);
                 } else if (i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C) {
