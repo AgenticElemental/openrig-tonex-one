@@ -131,6 +131,18 @@ static inline uint8_t ik125_param_step(uint8_t cur_cc, int delta, uint32_t tick_
     return ik125_param_cc_from_pct(pct);
 }
 
+/* Start-up text: one 100 Hz tick of the time left to show it. Any pressed button (0 = pressed) or `end`
+ * (tuner open, another readout on the display) stops it at once; at 0 it stays 0. */
+#define IK125_BOOT_TEXT       "OPENRIG"
+#define IK125_BOOT_TEXT_TICKS 100u /* 1 s */
+static inline uint8_t ik125_boot_text_step(uint8_t left, const uint8_t btns[IK125_NUM_BTNS], int end) {
+    if (left == 0u || end) return 0u;
+    for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
+        if (btns[i] == 0u) return 0u;
+    }
+    return (uint8_t)(left - 1u);
+}
+
 static inline uint16_t ik125_crc16_x25(const uint8_t *data, size_t len) {
     uint16_t crc = 0xFFFFu;
     for (size_t i = 0u; i < len; i++) {

@@ -67,6 +67,7 @@ static ik125_enc_accel_t   g_param_enc_accel;
 static uint16_t            g_edit_ticks        = 0u;
 static uint16_t            g_overlay_ticks     = 0u;
 static char                g_overlay_txt[IK125_DISP_CHARS + 1u];
+static uint8_t             g_boot_text_ticks   = 0u; /* set once at start, counts only while the panel is ready */
 
 /* ── Zero-drop LPUART1 ISR (919,540 baud, priority 0x60 < SAI1 0x20, I-cached OCRAM2) ── */
 
@@ -528,6 +529,7 @@ COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
     g_param_enc_accel.valid     = 0u;
     g_edit_ticks     = 0u;
     g_overlay_ticks  = 0u;
+    g_boot_text_ticks = IK125_BOOT_TEXT_TICKS;
     g_fs_chord_active = 0u;
     g_fs_chord_cd     = 0u;
     g_prev_hw_fsb    = 0u;
@@ -677,6 +679,8 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
         size_t len = 0u;
         while (g_overlay_txt[len] != '\0' && len < IK125_DISP_CHARS) len++;
         ik125_set_display_cold(g_overlay_txt, (len > 8u) ? 3u : 0u, (len > 8u) ? 0u : 3u);
+    } else if (g_boot_text_ticks > 0u) {
+        ik125_set_display_cold(IK125_BOOT_TEXT, 0u, 3u);
     } else if (st->bypass) {
         ik125_set_display_cold(" BYPASS ", 0u, 3u);
     } else if (st->stomp_mode == 3u) {
@@ -707,6 +711,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
     dsp_state_t *st = dsp_state();
 
     if (st->active_slot != g_last_slot) {
+        if (g_panel.ready && g_last_slot != 0xFFu) g_boot_text_ticks = 0u;
         g_last_slot      = st->active_slot;
         g_bank           = (uint8_t)(st->active_slot / 3u);
         g_bank_preview   = 0u;
@@ -1005,6 +1010,8 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         g_prev_btns[i] = cur_btns[i];
     }
 
+    g_boot_text_ticks = ik125_boot_text_step(g_boot_text_ticks, cur_btns,
+                                             tuner_state()->active || g_overlay_ticks > 0u);
     update_leds_and_display(st, tick_count, skip_leds);
 }
 
