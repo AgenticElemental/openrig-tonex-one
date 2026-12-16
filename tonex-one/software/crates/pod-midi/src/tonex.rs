@@ -2595,6 +2595,20 @@ struct InputSide {
     waker: Waker,
 }
 
+impl TonexEvent {
+    fn is_bulk_transfer(&self) -> bool {
+        matches!(
+            self,
+            Self::FlashChunk { .. }
+                | Self::FlashVChunk(..)
+                | Self::FlashCheckCrcs { .. }
+                | Self::FlashFcbPart { .. }
+                | Self::FlashSectorAck { .. }
+                | Self::SlotAssetChunk { .. }
+        )
+    }
+}
+
 impl InputSide {
     fn handle(&self, bytes: &[u8]) {
         // Upload flow-control echoes are for the TX thread only, never the app.
@@ -2606,7 +2620,8 @@ impl InputSide {
         if matches!(ev, TonexEvent::PedalError { code: PedalErrorCode::NotAllowed, .. }) {
             self.redeclare.on_refused();
         }
-        if self.events.send(ev).is_ok() {
+        let wake = !ev.is_bulk_transfer();
+        if self.events.send(ev).is_ok() && wake {
             (self.waker)();
         }
     }
@@ -7501,5 +7516,40 @@ mod board_tests {
             new.extend([byte, 0xF7]);
             assert!(matches!(parse_incoming(&new), Some(TonexEvent::BoardCheck { confirmed: c }) if c == confirmed));
         }
+    }
+
+    #[test]
+    fn bulk_transfer_events_do_not_wake_ui() {
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0)));
+        let (tx, rx) = channel();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        let side = InputSide {
+            echo: Arc::new(BarrierSignal::new()),
+            events: tx,
+            redeclare: Redeclare::new(shared, [Vec::new(), Vec::new()]),
+            waker: Arc::new(move || {
+                wakes_c.fetch_add(1, Ordering::Relaxed);
+            }),
+        };
+
+        let sector_ack = [0xF0, 0x7D, 0x4E, 0x32, 0x6C, 0x00, 0xF7];
+        side.handle(&sector_ack);
+        assert!(matches!(rx.try_recv(), Ok(TonexEvent::FlashSectorAck { status: 0 })));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        let mut vchunk = vec![0xF0, 0x7D, 0x4E, 0x32, 0x2F, 0x00];
+        let mut raw = vec![0u8; 13];
+        raw[6..10].copy_from_slice(&crc32_ieee(&[]).to_le_bytes());
+        pack_7bit_into(&raw, &mut vchunk);
+        vchunk.push(0xF7);
+        side.handle(&vchunk);
+        assert!(matches!(rx.try_recv(), Ok(TonexEvent::FlashVChunk(_))));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        side.handle(&[0xB0, CC_GAIN, 64]);
+        assert!(matches!(rx.try_recv(), Ok(TonexEvent::Param { id: CC_GAIN, value: 64 })));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
     }
 }

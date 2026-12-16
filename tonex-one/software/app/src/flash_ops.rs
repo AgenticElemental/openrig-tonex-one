@@ -119,12 +119,14 @@ impl FlashOpJob {
 
         std::thread::spawn(move || {
             let mut last_ui = Instant::now() - Duration::from_secs(1);
-            let set_status = |st: FlashOpStatus, force_repaint: bool| {
+            let set_status = |st: FlashOpStatus, wake_delay: Duration| {
                 if let Ok(mut s) = shared_bg.lock() {
                     *s = st;
                 }
-                if force_repaint {
+                if wake_delay.is_zero() {
                     ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(wake_delay);
                 }
             };
 
@@ -139,7 +141,7 @@ impl FlashOpJob {
                             headline: p.stage.to_string(),
                             detail: p.detail.to_string(),
                         },
-                        true,
+                        Duration::from_millis(1),
                     );
                 }
             };
@@ -167,7 +169,7 @@ impl FlashOpJob {
                             sha256_hex: out.sha256_hex,
                             rebooted: out.rebooted,
                         },
-                        true,
+                        Duration::ZERO,
                     );
                     if out.rebooted {
                         drop(dev);
@@ -182,7 +184,7 @@ impl FlashOpJob {
                             kind: kind.clone(),
                             error,
                         },
-                        true,
+                        Duration::ZERO,
                     );
                     let _ = return_tx.send(Some(dev));
                 }

@@ -67,12 +67,14 @@ impl StockBackupJob {
 
         std::thread::spawn(move || {
             let mut last_ui = Instant::now() - Duration::from_secs(1);
-            let set_status = |st: BackupStatus, force_repaint: bool| {
+            let set_status = |st: BackupStatus, wake_delay: Duration| {
                 if let Ok(mut s) = shared_bg.lock() {
                     *s = st;
                 }
-                if force_repaint {
+                if wake_delay.is_zero() {
                     ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(wake_delay);
                 }
             };
 
@@ -96,7 +98,7 @@ impl StockBackupJob {
                                 headline: p.stage.to_string(),
                                 detail: p.detail.to_string(),
                             },
-                            true,
+                            Duration::from_millis(1),
                         );
                     }
                 },
@@ -109,7 +111,7 @@ impl StockBackupJob {
                             path: out.path,
                             notes: out.weak.iter().map(|w| w.describe()).collect(),
                         },
-                        true,
+                        Duration::ZERO,
                     );
                 }
                 Ok(out) => {
@@ -121,11 +123,11 @@ impl StockBackupJob {
                             size_bytes: out.size_bytes,
                             elapsed_s: out.elapsed_s,
                         },
-                        true,
+                        Duration::ZERO,
                     );
                 }
                 Err(msg) => {
-                    set_status(BackupStatus::Failed(msg), true);
+                    set_status(BackupStatus::Failed(msg), Duration::ZERO);
                 }
             }
 
