@@ -40,10 +40,11 @@ pub fn show(
                 openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
             });
         });
+        let name = tonex.pedal_name();
         let pedal = tonex
             .fw_version_label()
-            .map(|ver| format!("ToneX One connected · firmware {ver}"))
-            .unwrap_or_else(|| "ToneX One not connected (plug it in over USB-C)".into());
+            .map(|ver| format!("{name} connected · firmware {ver}"))
+            .unwrap_or_else(|| format!("{name} not connected (plug it in over USB-C)"));
         ui.label(RichText::new(pedal).size(12.5).color(if connected { theme::OK } else { theme::MUTED }));
 
         // One row for every controller: it opens the Controllers panel (MIDI, Bluetooth, keys).

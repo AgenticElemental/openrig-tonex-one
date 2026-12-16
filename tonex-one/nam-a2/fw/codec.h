@@ -26,6 +26,9 @@ int  codec_board_confirmed(void);
 /* Which version of the board it found, for testers (PING byte 25): 0 = one version only / not
  * checked. TONEX Pedal: 1 = no MCP4451 volume chip at 0x2C, 2 = MCP4451 answers at 0x2C. */
 uint8_t codec_board_variant(void);
+/* Which 7-bit addresses on the codec's I2C bus acknowledge (0x08..0x77, address-only probes that
+ * write nothing): bit n of map[n / 32] = address n. For the hardware report (hw_report.h). */
+void codec_i2c_scan(uint32_t map[4]);
 void codec_unmute(void);
 
 /* Number of full stereo frames currently buffered from AK4619VN ADC */

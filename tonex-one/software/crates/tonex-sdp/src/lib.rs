@@ -89,6 +89,21 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
     cold_staging: 0x2026_0000,
 };
 
+/// The ToneX One's hardware check (#25): this branch's ToneX One build, for RAM only (board build
+/// 8 is never installed, `Board::can_install`). It adds the read-only hardware report and the LED
+/// colour order to what [`TONEX_ONE_FW`] does; the pedal goes back to its installed firmware at
+/// the next power-up. Goes away once a ToneX One release carries both.
+pub const TONEX_ONE_CHECK_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX One",
+    ver: (1, 3, 74),
+    board_build: 8,
+    version: "v1.3.74-pedal.8",
+    fw_bin: include_bytes!("../../../assets/firmware/tonex_one_check.bin"),
+    cold_bin: include_bytes!("../../../assets/firmware/tonex_one_check.cold.bin"),
+    namb_bin: BUNDLED_NAMB_BIN,
+    cold_staging: 0x2026_0000,
+};
+
 /// The full-size TONEX Pedal's firmware (`nam-a2/fw/build_ik129/ik129.bin`, branch
 /// `exp/tonex-pedal`), the image Step 3 installs on it too (from board build 6). It drives nothing
 /// pedal-specific, and writes no flash, until its own PCM1863 answered, so a wrong pick in loader
@@ -96,8 +111,8 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
     ver: (1, 3, 74),
-    board_build: 7,
-    version: "v1.3.74-pedal.7",
+    board_build: 8,
+    version: "v1.3.74-pedal.8",
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
@@ -276,7 +291,7 @@ mod bundled_version_tests {
     fn bundled_version_string_matches_tuple() {
         let (maj, min, pat) = BUNDLED_FW_VER;
         assert_eq!(BUNDLED_FW_VERSION, format!("v{maj}.{min}.{pat}"));
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_ONE_CHECK_FW, TONEX_PEDAL_FW] {
             let (maj, min, pat) = fw.ver;
             let base = format!("v{maj}.{min}.{pat}");
             let want = if fw.board_build == 0 { base } else { format!("{base}-pedal.{}", fw.board_build) };
@@ -289,13 +304,13 @@ mod bundled_version_tests {
     #[test]
     fn every_image_fits_the_ram_boot() {
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_ONE_CHECK_FW, TONEX_PEDAL_FW] {
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
             assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
             assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
         }
-        assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
+        assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal") && !has(TONEX_ONE_CHECK_FW.fw_bin, "ToneX Pedal"));
     }
 }
 

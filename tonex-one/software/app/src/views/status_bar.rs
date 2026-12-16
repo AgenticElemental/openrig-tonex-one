@@ -99,20 +99,21 @@ pub fn show(
             }
             ui.horizontal(|ui| {
                 let narrow = layout.size.x < 1100.0;
+                let pedal = tonex.pedal_name();
                 let fw = tonex
                     .fw_version_label()
                     .map(|ver| {
                         if narrow {
-                            format!("ToneX One · fw {ver}")
+                            format!("{pedal} · fw {ver}")
                         } else {
-                            format!("ToneX One · fw {ver} · 14-Block DSP · 16 Amps · 16 Cabs")
+                            format!("{pedal} · fw {ver} · 14-Block DSP · 16 Amps · 16 Cabs")
                         }
                     })
                     .unwrap_or_else(|| {
                         if narrow {
-                            "ToneX One offline".into()
+                            format!("{pedal} offline")
                         } else {
-                            "ToneX One not connected (plug in via USB-C)".into()
+                            format!("{pedal} not connected (plug in via USB-C)")
                         }
                     });
                 ui.label(small(fw));

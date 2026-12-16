@@ -1,4 +1,5 @@
 #include "board.h"
+#include "cold.h"
 #include "codec.h"
 #include "qspi_ro.h"
 #include "../deps/imxrt.h"
@@ -162,6 +163,32 @@ void board_init_io(void) {
     for (int t = 0; t < 100000 && (IMXRT_ADC1.GC & (1u << 7)); t++) {}
 }
 
+/* Colour order per LED (v1.3.74-pedal.8, #25): which of the LED's three pins carries red, green
+ * and blue. Order 0 is the wiring in LED_PINS; some units light the ALT LED's green and blue the
+ * other way round (order 1), so the order is set per pedal. LED_ORDER[o][c] = pin of colour c. */
+static const uint8_t LED_ORDER[BOARD_LED_ORDERS][3] = {
+    {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+};
+static uint8_t g_led_order[4];
+
+COLD_TEXT void board_led_set_order(int led, uint8_t order) {
+    if (led < 0 || led > 3 || order >= BOARD_LED_ORDERS) return;
+    g_led_order[led] = order;
+}
+
+COLD_TEXT uint8_t board_led_get_order(int led) {
+    return (led < 0 || led > 3) ? 0u : g_led_order[led];
+}
+
+/* Drives one LED's three pins from logical red, green, blue (its colour order applied). */
+__attribute__((noinline)) static void led_pins_write(int led, int r, int g, int b) {
+    const led_pin_t *p = &LED_PINS[led * 3];
+    const uint8_t *o = LED_ORDER[g_led_order[led]];
+    if (r) *p[o[0]].dr |= p[o[0]].mask; else *p[o[0]].dr &= ~p[o[0]].mask;
+    if (g) *p[o[1]].dr |= p[o[1]].mask; else *p[o[1]].dr &= ~p[o[1]].mask;
+    if (b) *p[o[2]].dr |= p[o[2]].mask; else *p[o[2]].dr &= ~p[o[2]].mask;
+}
+
 /* Software 6-bit RGB PWM targets (0..63) for accurate white balance & zero flicker (~2.3 kHz @ 600 MHz).
  * Red LEDs have ~1.9V Vf vs ~3.1V for Green/Blue, so Red needs ~22% duty to match 100% Green! */
 static uint8_t g_led_rgb[4][3];
@@ -179,19 +206,13 @@ void board_led_set_dc(int led, int r, int g, int b) {
     g_led_rgb[led][0] = r ? 64u : 0u;
     g_led_rgb[led][1] = g ? 64u : 0u;
     g_led_rgb[led][2] = b ? 64u : 0u;
-    const led_pin_t *p = &LED_PINS[led * 3];
-    if (r) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
-    if (g) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
-    if (b) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
+    led_pins_write(led, r, g, b);
 }
 
 void board_led_pwm_tick(void) {
     uint32_t phase = (board_cycles() >> 12) & 63u; /* 64-step cycle @ ~2.29 kHz */
     for (int led = 0; led < 4; led++) {
-        const led_pin_t *p = &LED_PINS[led * 3];
-        if (phase < g_led_rgb[led][0]) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
-        if (phase < g_led_rgb[led][1]) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
-        if (phase < g_led_rgb[led][2]) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
+        led_pins_write(led, phase < g_led_rgb[led][0], phase < g_led_rgb[led][1], phase < g_led_rgb[led][2]);
     }
 }
 
@@ -209,10 +230,33 @@ void board_led_set(int led, int r, int g, int b) {
         board_led_set_rgb15(led, r ? 32u : 0u, g ? 63u : 0u, b ? 44u : 0u);
     }
     /* Also set immediate GPIO state for pre-loop boot animation */
-    const led_pin_t *p = &LED_PINS[led * 3];
-    if (r) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
-    if (g) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
-    if (b) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
+    led_pins_write(led, r, g, b);
+}
+
+/* The LED pins that are also ADC1 inputs: BASS red (AD_B1_00, IN5) and ALT's three (AD_B1_01..03,
+ * IN6..8), as LED_PINS indexes. */
+static const uint8_t SENSE_PIN[4] = { 0u, 9u, 10u, 11u };
+static const uint8_t SENSE_CH[4]  = { 5u, 6u, 7u, 8u };
+
+COLD_TEXT int board_led_sense(uint16_t out[BOARD_LED_SENSE_VALUES]) {
+    /* Pad pull-ups: 100 kOhm (PUS 2) and 22 kOhm (PUS 3), with PKE + PUE: a few uA into the LED, so
+     * the pin settles at the LED's forward voltage at that current, which tells LED dies apart. */
+    static const uint32_t PULL[2] = { (1u << 12) | (1u << 13) | (2u << 14), (1u << 12) | (1u << 13) | (3u << 14) };
+    for (int i = 0; i < 4; i++) {
+        const led_pin_t *p = &LED_PINS[SENSE_PIN[i]];
+        *p->gdir &= ~p->mask;
+        for (int k = 0; k < 2; k++) {
+            *p->pad = PULL[k];
+            board_delay_ms(2);
+            uint32_t sum = 0;
+            for (int n = 0; n < 8; n++) sum += read_adc1(SENSE_CH[i]);
+            out[i * 2 + k] = (uint16_t)(sum / 8u);
+        }
+        *p->pad = (4u << 3);
+        *p->dr &= ~p->mask;
+        *p->gdir |= p->mask;
+    }
+    return BOARD_LED_SENSE_VALUES;
 }
 
 void board_led_color_idx(int led, uint8_t color_idx) {

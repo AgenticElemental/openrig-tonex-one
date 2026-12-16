@@ -431,6 +431,12 @@ uint8_t codec_board_variant(void) {
     return 0u; /* the ToneX One comes in one version */
 }
 
+COLD_TEXT void codec_i2c_scan(uint32_t map[4]) {
+    for (uint8_t a = 0x08u; a <= 0x77u; a++) {
+        if (i2c_probe(a)) map[a >> 5] |= 1u << (a & 31u);
+    }
+}
+
 void codec_unmute(void) {
     /* 1. Release analog output mute (GPIO_AD_B0_03 = LOW) while DAC sits at -60 dB digital silence */
     GPIO1_DR &= ~(1u << 3);

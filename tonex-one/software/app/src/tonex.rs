@@ -32,6 +32,7 @@ use pod_midi::tonex::{
 use pod_midi::tonex::TypeMemRecord;
 
 mod type_mem;
+pub mod hw_check;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1093,6 +1094,13 @@ pub enum TonexIntent {
     /// The USB audio device the pedal offers (Firmware v1.3.53+): saved on the pedal, which then
     /// leaves the USB bus and comes back as that device.
     SetUsbAudioMode(tonex::UsbAudioMode),
+    /// The hardware check (#25): ask for the read-only report.
+    RequestHwReport,
+    /// The hardware check: each LED's colour order (BASS, MID, TREBLE, ALT), saved with `save`.
+    SetLedOrder { orders: hw_check::LedOrders, save: bool },
+    /// The hardware check: light all four LEDs in palette colour `Some(c)` (fw LED_SET), or give
+    /// them back to the pedal with `None`.
+    LedOverride(Option<u8>),
     OpenDuplicateModal(u8),
     /// "Clear Preset…" (GitHub #26): asks first, in [`TonexManager::clear_prompt`].
     AskClearSlot(u8),
@@ -1659,6 +1667,10 @@ pub enum SlotSyncState {
     PedalDiffersFromPc,
 }
 
+fn connected_status(pedal: &str) -> String {
+    format!("Connected to {pedal}")
+}
+
 const MIDI_WAKE_FOCUSED_MS: u64 = 16;
 const MIDI_WAKE_UNFOCUSED_MS: u64 = 200;
 
@@ -1745,6 +1757,8 @@ pub struct TonexManager {
     pub fw_installed: Option<tonex::InstalledFirmware>,
     /// The pedal's USB audio setting and link (firmware v1.3.53+), asked once per connection.
     pub usb_audio: Option<tonex::UsbAudioReport>,
+    /// The hardware check: the last report and the LEDs' colour order (#25).
+    pub hw: hw_check::HwCheck,
     /// A USB audio switch sent to the pedal and not answered yet (see `set_usb_audio_mode`).
     usb_switch: Option<(tonex::UsbAudioMode, Instant)>,
     /// The pedal took the switch: close MIDI on the next pump, while it is still on the bus.
@@ -2161,6 +2175,7 @@ impl TonexManager {
             board_confirmed: None,
             fw_installed: None,
             usb_audio: None,
+            hw: hw_check::HwCheck::default(),
             usb_switch: None,
             usb_switch_close: false,
             spectrum: SpectrumFrame::default(),
@@ -3384,7 +3399,7 @@ impl TonexManager {
         // Preserve `self.unsaved_drafts` across unplug/replug for the lifetime of the open app!
         self.pedal_stored = [const { None }; NUM_SLOTS];
         self.error = None;
-        self.status = Some("Connected to ToneX One".into());
+        self.status = Some(connected_status(self.pedal_name()));
         self.last_ping = Instant::now();
         if self.audio.listen_enabled || self.audio.input_send_enabled {
             self.audio_bridge.update_config(self.audio.clone());
@@ -3459,7 +3474,9 @@ impl TonexManager {
 
     /// What is installed on the pedal while OpenRig runs from RAM, for "back to ...".
     pub fn installed_fw_phrase(&self) -> &'static str {
-        if self.ram_only_board() {
+        // The TONEX Pedal's test build: IK's firmware is in its flash. (The ToneX One's RAM-only
+        // hardware check falls through: the app doesn't ask what is installed under it.)
+        if self.ram_only_board() && self.board == Some(tonex::Board::ToneXPedal) {
             return "the stock TONEX Pedal firmware";
         }
         match self.fw_installed {
@@ -3544,8 +3561,10 @@ impl TonexManager {
 
     /// Where an edit lives while OpenRig runs from RAM, for status lines.
     fn ram_persist_note(&self) -> &'static str {
-        if self.ram_only_board() {
+        if self.ram_only_board() && self.board == Some(tonex::Board::ToneXPedal) {
             " (RAM only - the ToneX Pedal test build keeps it until power-off)"
+        } else if self.ram_only_board() {
+            " (RAM only - the hardware check build keeps it until power-off)"
         } else {
             " (RAM only - install firmware in Step 3 to keep across power-off)"
         }
@@ -3976,6 +3995,9 @@ impl TonexManager {
                 TonexEvent::Telemetry(t) => self.apply_telemetry(t),
                 TonexEvent::InstalledFirmware(i) => self.fw_installed = Some(i),
                 TonexEvent::SdramStatus { .. } | TonexEvent::ColdPing { .. } => {}
+                TonexEvent::HwReport(_) | TonexEvent::LedOrder { .. } => {
+                    self.hw.on_event(&ev, self.device.as_mut(), self.chip_uid);
+                }
                 TonexEvent::LooperState { selected, mem_pct, restart, loops, tone, modes } => {
                     self.looper_sel = selected;
                     self.looper_mem = mem_pct;
@@ -4238,6 +4260,7 @@ impl TonexManager {
     /// session ended or a new one starts.
     fn clear_fw_status(&mut self) {
         self.pedal_session.reset();
+        self.hw.reset();
         self.fw_ver = None;
         self.fw_from_flash = None;
         self.board = None;
@@ -4258,12 +4281,20 @@ impl TonexManager {
             || self.board_build != t.board_build;
         self.fw_ver = next_ver;
         self.fw_from_flash = t.booted_from_flash;
+        // The connect line named the pedal before its first PING said which one it is.
+        if self.status.as_deref() == Some(connected_status(self.pedal_name()).as_str()) {
+            self.status = Some(connected_status(t.board.usb_name()));
+        }
         self.board = Some(t.board);
         self.board_build = t.board_build;
         self.board_variant = t.board_variant;
         self.chip_uid = t.chip_uid;
+        if boot_changed {
+            self.hw.reset();
+        }
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
+            self.hw.on_connected(dev, t.board, tonex::PedalFw(next_ver).hw_check(t.board_build));
             if boot_changed && tonex::PedalFw(next_ver).out_modes() {
                 let _ = dev.request_params(); // the Global output values live on the pedal
             }
@@ -5544,6 +5575,17 @@ impl TonexManager {
     /// Separated per-block NAM metadata calibration & per-slot EQ HP/LP cuts (FW v1.3.62+).
     /// The connected pedal's analog reference levels for NAM Input / Output Cal (the ToneX One's
     /// while none is connected).
+    /// The connected pedal's name ("ToneX One", "ToneX Pedal"), the same as its USB name; the
+    /// ToneX One until a pedal has said which one it is.
+    pub fn pedal_name(&self) -> &'static str {
+        self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
+    }
+
+    /// The connected firmware has the hardware check (report + LED colour order, #25).
+    pub fn hw_check_supported(&self) -> bool {
+        tonex::PedalFw(self.fw_ver).hw_check(self.board_build)
+    }
+
     pub fn level_ref(&self) -> tonex::LevelRef {
         self.board.unwrap_or(tonex::Board::ToneXOne).level_ref()
     }
@@ -6757,6 +6799,22 @@ impl TonexManager {
                 }
             }
             TonexIntent::SetUsbAudioMode(mode) => self.set_usb_audio_mode(mode),
+            TonexIntent::RequestHwReport => {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.request_hw_report();
+                }
+            }
+            TonexIntent::SetLedOrder { orders, save } => {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_led_order(orders, save);
+                }
+            }
+            TonexIntent::LedOverride(color) => {
+                if let Some(dev) = self.device.as_mut() {
+                    // Held for 60 s at most, so a check left open gives the LEDs back by itself.
+                    let _ = dev.set_led_override(color, 6000);
+                }
+            }
             TonexIntent::SetAutosave(on) => {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.set_autosave(on); // the pedal answers with its new state

@@ -878,7 +878,7 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.open = true;
             }
-            Intent::FirmwareBootRam => {
+            Intent::FirmwareBootRam { hardware_check } => {
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();
@@ -886,7 +886,8 @@ impl TonexOneRig {
                 // in loader mode the user picked it.
                 let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
                 let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
-                match crate::sdp::bundled_image(board) {
+                let image = if hardware_check { crate::sdp::check_image(board) } else { crate::sdp::bundled_image(board) };
+                match image {
                     None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
                     Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {
                         let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());

@@ -27,6 +27,7 @@
 #include "ptype.h"
 #include "dyneq_store.h"
 #include "spectrum.h"
+#include "hw_report.h"
 #include "out_route.h"
 
 extern uint32_t __itcm_start, __itcm_end, __itcm_lma;
@@ -1131,12 +1132,22 @@ typedef struct {
     uint32_t crc32;                      /* CRC32 over all bytes before crc32 */
 } openrig_persist_lim_t;
 
+/* v1.3.74-pedal.8 (#25): the colour order of each LED (board_led_set_order), after the limiter.
+ * Older firmware erases it on a header save (the LEDs then go back to the usual order). */
+#define PERSIST_LED_MAGIC 0x3144454Cu /* "LED1" */
+typedef struct {
+    uint32_t magic;
+    uint8_t  order[4];                   /* BASS, MID, TREBLE, ALT: 0..BOARD_LED_ORDERS-1 */
+    uint32_t crc32;                      /* CRC32 over all bytes before crc32 */
+} openrig_persist_led_t;
+
 typedef struct {
     openrig_persist_hdr_t hdr;
     openrig_persist_ext_t ext;
     openrig_persist_out_t out;
     openrig_persist_tmp_t tmp;
     openrig_persist_lim_t lim;
+    openrig_persist_led_t led;
 } openrig_persist_sector_t;
 
 /* Shared non-reentrant persist sector staging buffer in .usbdma (keeps ~700 B off DTCM stack
@@ -1165,6 +1176,29 @@ COLD_TEXT static int persist_lim_same(const openrig_persist_lim_t *l) {
 
 COLD_TEXT static void persist_lim_load(const openrig_persist_lim_t *l) {
     if (persist_lim_valid(l)) dsp_set_out_limiter(l->enabled, l->ceil_cc);
+}
+
+COLD_TEXT static void persist_led_fill(openrig_persist_led_t *l) {
+    memset(l, 0, sizeof(*l));
+    l->magic = PERSIST_LED_MAGIC;
+    for (int i = 0; i < 4; i++) l->order[i] = board_led_get_order(i);
+    l->crc32 = qspi_crc32((const uint8_t *)l, (uint32_t)offsetof(openrig_persist_led_t, crc32));
+}
+
+COLD_TEXT static int persist_led_valid(const openrig_persist_led_t *l) {
+    return l->magic == PERSIST_LED_MAGIC &&
+           l->crc32 == qspi_crc32((const uint8_t *)l, (uint32_t)offsetof(openrig_persist_led_t, crc32));
+}
+
+COLD_TEXT static int persist_led_same(const openrig_persist_led_t *l) {
+    openrig_persist_led_t now;
+    persist_led_fill(&now);
+    return persist_led_valid(l) && memcmp(l, &now, sizeof(now)) == 0;
+}
+
+COLD_TEXT static void persist_led_load(const openrig_persist_led_t *l) {
+    if (!persist_led_valid(l)) return;
+    for (int i = 0; i < 4; i++) board_led_set_order(i, l->order[i]);
 }
 
 COLD_TEXT static void persist_tmp_fill(openrig_persist_tmp_t *t) {
@@ -1277,6 +1311,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     openrig_persist_out_t *outm = &g_persist_sec.out;
     openrig_persist_tmp_t *tmpm = &g_persist_sec.tmp;
     openrig_persist_lim_t *limm = &g_persist_sec.lim;
+    openrig_persist_led_t *ledm = &g_persist_sec.led;
     uint8_t *pool = (uint8_t *)0x20248000u;
     memset(&g_persist_sec, 0, sizeof(g_persist_sec));
 
@@ -1304,6 +1339,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
         memcpy(outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(*outm));
         memcpy(tmpm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(*tmpm));
         memcpy(limm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(*limm));
+        memcpy(ledm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
     } else {
         if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) return;
         if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)hdr, (uint32_t)sizeof(*hdr))) return;
@@ -1336,6 +1372,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                            (uint8_t *)tmpm, (uint32_t)sizeof(*tmpm));
         (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, lim),
                            (uint8_t *)limm, (uint32_t)sizeof(*limm));
+        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, led),
+                           (uint8_t *)ledm, (uint32_t)sizeof(*ledm));
     }
 
     dsp_state_t *st = dsp_state();
@@ -1349,6 +1387,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     persist_out_load(outm);
     persist_tmp_load(tmpm);
     persist_lim_load(limm);
+    persist_led_load(ledm);
     st->tuner_hold_en   = hdr->tuner_hold_en ? 1u : 0u;
     st->tuner_mute      = hdr->tuner_mute ? 1u : 0u;
     g_boot_autosave_en    = (hdr->autosave_en == 1u) ? 1u : 0u;
@@ -1563,6 +1602,7 @@ COLD_TEXT static int persist_save_to_flash(void) {
             persist_out_fill(&sec->out);
             persist_tmp_fill(&sec->tmp);
             persist_lim_fill(&sec->lim);
+            persist_led_fill(&sec->led);
             if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec,
                                            (uint32_t)sizeof(*sec)) == 0) {
                 ok = 0;
@@ -1603,7 +1643,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             sec->ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
             memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
-            persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim)) {
+            persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led)) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
@@ -1617,6 +1657,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_out_fill(&sec->out);
             persist_tmp_fill(&sec->tmp);
             persist_lim_fill(&sec->lim);
+            persist_led_fill(&sec->led);
             res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
@@ -3335,6 +3376,35 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         out[k++] = 0xF7;
         usb_midi_send_sysex(out, k);
+    } else if (cmd == 0x0Eu && plen >= 1) { /* HW (v1.3.74-pedal.8, #25), reply 0x0E <sub> ...:
+         * 0 = hardware report (hw_report.h): 0x0E 0 <count> <count x 8 nibbles>;
+         * 1 <o0..o3> <save> = set each LED's colour order (board_led_set_order), saved to flash with
+         *     save = 1 when OpenRig is installed; 2 = get. Reply 0x0E 1 <o0..o3> <saved: 0 yes,
+         *     1 unchanged, 2 not here (RAM boot / no header yet), 3 failed, 0x7F not asked>. */
+        uint8_t sub = p[0];
+        if (sub == 0u) {
+            uint32_t w[HW_REPORT_WORDS];
+            int n = hw_report_words(w);
+            uint8_t out[7 + HW_REPORT_WORDS * 8 + 1];
+            int k = 0;
+            out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = 0x0E;
+            out[k++] = 0u; out[k++] = (uint8_t)n;
+            for (int i = 0; i < n; i++) {
+                for (int s = 7; s >= 0; s--) out[k++] = (uint8_t)((w[i] >> (s * 4)) & 0x0Fu);
+            }
+            out[k++] = 0xF7;
+            usb_midi_send_sysex(out, k);
+        } else if (sub == 1u || sub == 2u) {
+            uint8_t saved = 0x7Fu;
+            if (sub == 1u && plen >= 6) {
+                for (int i = 0; i < 4; i++) board_led_set_order(i, p[1 + i]);
+                if (p[5] == 1u) saved = persist_save_header_settings();
+            }
+            uint8_t ack[12] = { 0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1u,
+                                board_led_get_order(0), board_led_get_order(1),
+                                board_led_get_order(2), board_led_get_order(3), saved, 0xF7 };
+            usb_midi_send_sysex(ack, sizeof(ack));
+        }
 #ifdef TONEX_PEDAL_IK129
     } else if (cmd == 0x0Cu && plen >= 1) { /* IK125_DIAG: 0=status(->0x0D), 1=led, 2=disp, 3=clear */
         uint8_t sub = p[0];

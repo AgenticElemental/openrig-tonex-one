@@ -12,6 +12,9 @@ use crate::tonex::TonexManager;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 use pod_midi::tonex::InstalledFirmware;
 
+mod hw_check;
+pub use hw_check::HwCheckUi;
+
 const MODAL_W: f32 = 500.0;
 
 /// The dialog's content width: [`MODAL_W`], narrower on a phone.
@@ -861,7 +864,7 @@ pub fn show(
                 if action_button(ui, ui.available_width(), &btn_label, s1_can_click, s1_btn_style)
                     .clicked()
                 {
-                    out.push(Intent::FirmwareBootRam);
+                    out.push(Intent::FirmwareBootRam { hardware_check: false });
                 }
 
                 if prog.running {
@@ -905,6 +908,10 @@ pub fn show(
                      ever written to this pedal: no install or restore yet, so its flash and IK's presets are never \
                      touched. Please report what works and what doesn't in GitHub issue #32.",
                 );
+                if connected {
+                    ui.add_space(6.0);
+                    hw_check::card(ui, tonex, &mut fw.hw_ui, busy, out);
+                }
                 close_clicked |= window_footer(ui, fw_label);
                 return;
             }
@@ -1113,7 +1120,7 @@ pub fn show(
                 if f_resp.clicked() {
                     if upgrade {
                         fw.pending_upgrade = true;
-                        out.push(Intent::FirmwareBootRam);
+                        out.push(Intent::FirmwareBootRam { hardware_check: false });
                     } else {
                         fw.confirm_install = true;
                         fw.confirm_restore = false;
@@ -1124,6 +1131,11 @@ pub fn show(
                     f_resp.on_disabled_hover_text("Complete Step 2 stock backup first to unlock.");
                 }
             });
+
+            if connected {
+                ui.add_space(6.0);
+                hw_check::card(ui, tonex, &mut fw.hw_ui, busy, out);
+            }
 
             // ── Footer ────────────────────────────────────────────────────────
             close_clicked |= window_footer(ui, fw_label);

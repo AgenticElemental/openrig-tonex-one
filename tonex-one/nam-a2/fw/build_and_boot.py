@@ -87,6 +87,7 @@ SOURCES = [
     ("usb_role.c", os.path.join(SCRIPT_DIR, "usb_role.c"), ["-Os"]),
     ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os", "-mlong-calls"]),
     ("flash_bk.c", os.path.join(SCRIPT_DIR, "flash_bk.c"), ["-Os", "-mlong-calls"]),  # Step 2 verified backup (v1.3.70), all SDRAM
+    ("hw_report.c", os.path.join(SCRIPT_DIR, "hw_report.c"), ["-Os", "-mlong-calls"]),  # read-only hardware report (pedal.8, #25), all SDRAM
     ("autosave.c", os.path.join(SCRIPT_DIR, "autosave.c"), ["-Os"]),
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata

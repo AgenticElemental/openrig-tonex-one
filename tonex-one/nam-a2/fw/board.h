@@ -42,6 +42,17 @@ void board_led_set_dc(int led, int r, int g, int b); /* 0 Hz flat DC on/off (zer
 void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b);
 void board_led_color_idx(int led, uint8_t color_idx);
 void board_led_pwm_tick(void);
+/* Colour order per LED (#25): 0 = as wired on most units, 1 = green and blue swapped, up to
+ * BOARD_LED_ORDERS - 1 (every order of the three pins). The TONEX Pedal has no such LEDs (no-op). */
+#define BOARD_LED_ORDERS 6u
+void board_led_set_order(int led, uint8_t order);
+uint8_t board_led_get_order(int led);
+/* Read-only LED fingerprint for the hardware report: the ADC reading (12-bit) of each LED pin that is
+ * also an ADC input (BASS red, ALT red, green, blue), held up by the pad's 100 kOhm, then 22 kOhm
+ * pull-up, so the value is the LED's forward voltage at a few uA. Leaves the pins as LED outputs.
+ * The TONEX Pedal returns zeros. */
+#define BOARD_LED_SENSE_VALUES 8
+int board_led_sense(uint16_t out[BOARD_LED_SENSE_VALUES]);
 void board_read_controls(board_controls_t *out);
 void board_delay_ms(uint32_t ms);
 void board_reboot_to_sdp(void);

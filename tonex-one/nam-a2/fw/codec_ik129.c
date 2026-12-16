@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "cold.h"
 #include "board.h"
 #include "ik129_dualgain.h"
 #include "../deps/imxrt.h"
@@ -113,6 +114,26 @@ static int ik129_lpi2c_read_reg(IMXRT_LPI2C_t *L, uint8_t addr7, uint8_t reg, ui
         return 1;
     }
     return 0;
+}
+
+/* Address-only probe (START, address + write, STOP): 1 = something acknowledged. */
+COLD_TEXT static int ik129_lpi2c_probe(IMXRT_LPI2C_t *L, uint8_t addr7) {
+    L->MCR |= (1u << 9) | (1u << 8);
+    L->MSR = 0x7F00u;
+    if (!ik129_lpi2c_put(L, (4u << 8) | ((uint32_t)addr7 << 1)) || !ik129_lpi2c_put(L, (2u << 8))) {
+        L->MSR = 0x7F00u;
+        return 0;
+    }
+    for (uint32_t to = 0; !(L->MSR & ((1u << 9) | (1u << 10) | (1u << 11))) && to < 400000u; to++) {}
+    uint32_t st = L->MSR;
+    L->MSR = 0x7F00u;
+    return ((st & (1u << 9)) && !(st & ((1u << 10) | (1u << 11) | (1u << 12)))) ? 1 : 0;
+}
+
+COLD_TEXT void codec_i2c_scan(uint32_t map[4]) {
+    for (uint8_t a = 0x08u; a <= 0x77u; a++) {
+        if (ik129_lpi2c_probe(&IMXRT_LPI2C2, a)) map[a >> 5] |= 1u << (a & 31u);
+    }
 }
 
 static int ik129_mcp4451_write(uint8_t ch, uint8_t val) {

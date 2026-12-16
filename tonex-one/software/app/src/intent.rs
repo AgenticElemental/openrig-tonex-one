@@ -60,7 +60,9 @@ pub enum Intent {
     /// What a mapped key does: the same as a MIDI button mapped to that function.
     ControlAction(pod_midi::router::TonexAction),
     OpenFirmware,
-    FirmwareBootRam,
+    /// Step 1: boot this app's firmware for the pedal into RAM; `hardware_check`: the ToneX One's
+    /// hardware check build instead (#25, RAM only).
+    FirmwareBootRam { hardware_check: bool },
     FirmwareBackupStock,
     FirmwareCancelBackup,
     /// Keep (`true`) or discard a stock backup that was waiting for the user's OK (#31).

@@ -65,7 +65,8 @@ impl Board {
     /// auto-save) is off for it. The TONEX Pedal's can from board build 6 (v1.3.74-pedal.6).
     pub const fn can_install(self, board_build: u8) -> bool {
         match self {
-            Board::ToneXOne => true,
+            // A ToneX One test build (the hardware check, pedal.8) is for RAM only.
+            Board::ToneXOne => board_build == 0,
             Board::ToneXPedal => board_build >= 6,
             Board::ToneXOnePlus | Board::Other(_) => false,
         }
@@ -623,6 +624,14 @@ pub const CLEAR_SLOT_FW: (u8, u8, u8) = (1, 3, 49);
 /// First firmware with 24-bit High-Speed USB audio (UAC2) and the USB audio setting (SysEx 0x51 /
 /// 0x58). Older firmware streams 16-bit Full-Speed (UAC1) only and ignores the setting.
 pub const USB_AUDIO_FW: (u8, u8, u8) = (1, 3, 53);
+/// The first test build with the hardware check (SysEx 0x0E: report + LED colour order, #25), on
+/// both boards: board build 8 (v1.3.74-pedal.8). A release build has it from [`HW_CHECK_FW`].
+pub const HW_CHECK_BOARD_BUILD: u8 = 8;
+/// The first release firmware with the hardware check (the exp/tonex-pedal work, once released).
+pub const HW_CHECK_FW: (u8, u8, u8) = (1, 3, 74);
+/// The hardware report's word count (fw hw_report.h, layout 1).
+pub const HW_REPORT_WORDS: usize = 47;
+
 /// First firmware that analyses a block's input and output for the EQ graph (SysEx 0x53 /
 /// 0x7A, fw spectrum.h). Older firmware answers ERROR 1 and the graph shows no live signal.
 pub const SPECTRUM_FW: (u8, u8, u8) = (1, 3, 54);
@@ -834,6 +843,14 @@ impl PedalFw {
     /// Empties a preset slot when asked ([`CLEAR_SLOT_FW`]).
     pub fn clears_slots(self) -> bool {
         self.0.is_none_or(|v| v >= CLEAR_SLOT_FW)
+    }
+
+    /// Has the hardware check (SysEx 0x0E): a release from [`HW_CHECK_FW`], or a test build from
+    /// [`HW_CHECK_BOARD_BUILD`] (the pedal.1..7 builds report v1.3.74 without it).
+    pub fn hw_check(self, board_build: u8) -> bool {
+        self.0.is_some_and(|v| {
+            if board_build > 0 { board_build >= HW_CHECK_BOARD_BUILD } else { v >= HW_CHECK_FW }
+        })
     }
 
     /// Has the USB audio setting: 24-bit UAC2 or 16-bit UAC1 ([`USB_AUDIO_FW`]).
@@ -2390,6 +2407,13 @@ pub enum TonexEvent {
     SdramStatus { ok: bool, free_bytes: u32, march_errs: u32 },
     /// The pedal's USB audio setting and link ([`USB_AUDIO_FW`]).
     UsbAudio(UsbAudioReport),
+    /// The read-only hardware report (fw hw_report.h), answer to [`TonexMidi::request_hw_report`].
+    HwReport(Vec<u32>),
+    /// Each LED's colour order (BASS, MID, TREBLE, ALT; 0 = as wired on most units, 1 = green and
+    /// blue swapped, up to 5), answer to [`TonexMidi::set_led_order`] / [`TonexMidi::request_led_order`].
+    /// `saved`: 0 saved to flash, 1 unchanged, 2 not here (RAM boot / nothing saved yet), 3 failed,
+    /// `None` = not asked to save.
+    LedOrder { orders: [u8; 4], saved: Option<u8> },
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -3485,6 +3509,34 @@ impl TonexMidi {
         self.output.send(&usb_audio_msg(Some(mode as u8))).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Asks for the read-only hardware report (`PedalFw::hw_check`). Answer: [`TonexEvent::HwReport`].
+    pub fn request_hw_report(&mut self) -> Result<()> {
+        self.output.send(&hw_msg(&[0])).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets each LED's colour order (BASS, MID, TREBLE, ALT), and saves it on the pedal with `save`
+    /// when OpenRig is installed (`PedalFw::hw_check`). Answer: [`TonexEvent::LedOrder`].
+    pub fn set_led_order(&mut self, orders: [u8; 4], save: bool) -> Result<()> {
+        let o = orders.map(|v| v.min(5));
+        self.output.send(&hw_msg(&[1, o[0], o[1], o[2], o[3], save as u8])).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks for each LED's colour order. Answer: [`TonexEvent::LedOrder`] with `saved: None`.
+    pub fn request_led_order(&mut self) -> Result<()> {
+        self.output.send(&hw_msg(&[2])).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Lights all four LEDs in palette colour `color` (0 green, 1 blue, 2 red, 3 yellow, 4 cyan,
+    /// 5 magenta, 6 white) for `ticks` x 10 ms (0 = until released), or gives them back to the
+    /// pedal with `None` (LED_SET 0x06).
+    pub fn set_led_override(&mut self, color: Option<u8>, ticks: u16) -> Result<()> {
+        let m = match color {
+            Some(c) => vec![0xF0, 0x7D, 0x4E, 0x32, 0x06, c & 7, ((ticks >> 7) & 0x7F) as u8, (ticks & 0x7F) as u8, 0xF7],
+            None => vec![0xF0, 0x7D, 0x4E, 0x32, 0x06, 7, 0xF7],
+        };
+        self.output.send(&m).map_err(|e| anyhow!("{e}"))
+    }
+
     /// Starts, or keeps going for 3 s, the live spectrum of `block`'s input and output; `None`
     /// stops it ([`SPECTRUM_FW`], answers [`TonexEvent::Spectrum`]).
     pub fn request_spectrum(&mut self, block: Option<u8>) -> Result<()> {
@@ -4461,6 +4513,35 @@ fn spectrum_msg(block: Option<u8>) -> Vec<u8> {
     vec![0xF0, 0x7D, 0x4E, 0x32, 0x53, block.map_or(0x7F, |b| b & 0x0F), 0xF7]
 }
 
+/// HW (0x0E): `<0>` report, `<1> <o0..o3> <save>` LED colour order, `<2>` get it.
+fn hw_msg(args: &[u8]) -> Vec<u8> {
+    let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E];
+    m.extend(args.iter().map(|a| a & 0x7F));
+    m.push(0xF7);
+    m
+}
+
+/// 0x0E 0 <count> <count x 8 nibbles, MSB first> F7, or 0x0E 1 <o0..o3> <saved | 0x7F> F7.
+fn parse_hw(bytes: &[u8]) -> Option<TonexEvent> {
+    match bytes.get(5)? {
+        0 => {
+            let n = *bytes.get(6)? as usize;
+            let words = bytes.get(7..7 + n * 8)?;
+            Some(TonexEvent::HwReport(
+                words.chunks_exact(8).map(|c| c.iter().fold(0u32, |w, &d| (w << 4) | u32::from(d & 0x0F))).collect(),
+            ))
+        }
+        1 => {
+            let b = bytes.get(6..11)?;
+            Some(TonexEvent::LedOrder {
+                orders: [b[0], b[1], b[2], b[3]],
+                saved: (b[4] != 0x7F).then_some(b[4]),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn usb_audio_msg(arg: Option<u8>) -> Vec<u8> {
     let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x51];
     m.extend(arg.map(|a| a & 0x7F));
@@ -4880,6 +4961,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 });
             }
             0x58 if bytes.len() >= 9 => return parse_usb_audio(bytes).map(TonexEvent::UsbAudio),
+            0x0E => return parse_hw(bytes),
             0x5A if bytes.len() >= 12 => {
                 return Some(TonexEvent::ColdPing {
                     result: bytes[5] & 0x7F,
@@ -7743,5 +7825,31 @@ mod board_tests {
         side.handle(&[0xB0, CC_GAIN, 64]);
         assert!(matches!(rx.try_recv(), Ok(TonexEvent::Param { id: CC_GAIN, value: 64 })));
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+    #[test]
+    fn the_hardware_report_and_led_order_round_trip() {
+        let words: Vec<u32> = (0..HW_REPORT_WORDS as u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+        let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E, 0, words.len() as u8];
+        for w in &words {
+            m.extend((0..8).rev().map(|s| ((w >> (s * 4)) & 0x0F) as u8));
+        }
+        m.push(0xF7);
+        assert!(matches!(parse_incoming(&m), Some(TonexEvent::HwReport(w)) if w == words));
+        let set = [0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1, 0, 0, 0, 1, 0, 0xF7];
+        assert!(matches!(parse_incoming(&set), Some(TonexEvent::LedOrder { orders: [0, 0, 0, 1], saved: Some(0) })));
+        let get = [0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1, 0, 0, 0, 1, 0x7F, 0xF7];
+        assert!(matches!(parse_incoming(&get), Some(TonexEvent::LedOrder { saved: None, .. })));
+        assert_eq!(hw_msg(&[1, 0, 0, 0, 1, 1]), vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1, 0, 0, 0, 1, 1, 0xF7]);
+    }
+
+    #[test]
+    fn only_firmware_with_the_hardware_check_is_asked_for_it() {
+        let v74 = PedalFw(Some((1, 3, 74)));
+        assert!(!v74.hw_check(7), "pedal.7 reports v1.3.74 without it");
+        assert!(v74.hw_check(8));
+        assert!(v74.hw_check(0), "the v1.3.74 release");
+        assert!(!PedalFw(Some((1, 3, 73))).hw_check(0));
+        assert!(!PedalFw(None).hw_check(8), "never before the pedal said which firmware it runs");
+        assert!(Board::ToneXOne.can_install(0) && !Board::ToneXOne.can_install(8), "a ToneX One test build is RAM-only");
     }
 }
