@@ -427,6 +427,10 @@ int codec_board_confirmed(void) {
     return g_board_confirmed ? 1 : 0;
 }
 
+uint8_t codec_board_variant(void) {
+    return 0u; /* the ToneX One comes in one version */
+}
+
 void codec_unmute(void) {
     /* 1. Release analog output mute (GPIO_AD_B0_03 = LOW) while DAC sits at -60 dB digital silence */
     GPIO1_DR &= ~(1u << 3);

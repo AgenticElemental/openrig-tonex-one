@@ -68,6 +68,16 @@ impl Board {
 
     /// Can its firmware read the boot flash for a stock backup? The TONEX Pedal's can from
     /// board build 2 (v1.3.74-pedal.2): read-only, with no erase or program code in it.
+    /// The board version the firmware reported (PING byte 25), for testers: TONEX Pedal boards
+    /// come with or without the MCP4451 volume chip at I2C 0x2C. `None` = one version or not checked.
+    pub const fn variant_label(self, variant: u8) -> Option<&'static str> {
+        match (self, variant) {
+            (Board::ToneXPedal, 1) => Some("Board without 0x2C (no MCP4451 volume chip)"),
+            (Board::ToneXPedal, 2) => Some("Board with 0x2C (MCP4451 volume chip)"),
+            _ => None,
+        }
+    }
+
     pub const fn can_back_up(self, board_build: u8) -> bool {
         match self {
             Board::ToneXOne => true,
@@ -2100,6 +2110,9 @@ pub struct TonexTelemetry {
     /// v1.3.74 is "v1.3.74-pedal.1".
     #[serde(default)]
     pub board_build: u8,
+    /// Which version of the board the firmware found (PING byte 25; see [`Board::variant_label`]).
+    #[serde(default)]
+    pub board_variant: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4391,6 +4404,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         (bytes.len() >= 26 && bytes[21..24].iter().all(|&b| b != 0xF7)).then(|| bytes[23] & 0x7F),
                     ),
                     board_build: if bytes.len() >= 26 && bytes[21..25].iter().all(|&b| b != 0xF7) { bytes[24] & 0x7F } else { 0 },
+                    board_variant: if bytes.len() >= 27 && bytes[21..26].iter().all(|&b| b != 0xF7) { bytes[25] & 0x7F } else { 0 },
                 }));
             }
             // CODEC_DIAG: tx_buf, 11 nibble-coded words, 21 nibble-coded registers, then (v1.3.74+)
@@ -7419,7 +7433,12 @@ mod board_tests {
         let one = telemetry(&ping(&[74, 0, 1, 0]));
         assert_eq!((one.board, one.board_build), (Board::ToneXOne, 0));
         let pedal = telemetry(&ping(&[74, 0, 2, 1]));
-        assert_eq!((pedal.fw_patch, pedal.board, pedal.board_build), (74, Board::ToneXPedal, 1));
+        assert_eq!((pedal.fw_patch, pedal.board, pedal.board_build, pedal.board_variant), (74, Board::ToneXPedal, 1, 0));
+        let v2c = telemetry(&ping(&[74, 0, 2, 4, 2]));
+        assert_eq!((v2c.board_build, v2c.board_variant), (4, 2));
+        assert!(Board::ToneXPedal.variant_label(2).unwrap().contains("with 0x2C"));
+        assert!(Board::ToneXPedal.variant_label(1).unwrap().contains("without 0x2C"));
+        assert_eq!((Board::ToneXPedal.variant_label(0), Board::ToneXOne.variant_label(2)), (None, None));
         assert!(pedal.board.ram_only() && !one.board.ram_only());
         assert_eq!(telemetry(&ping(&[74, 0, 9, 0])).board, Board::Other(9));
     }

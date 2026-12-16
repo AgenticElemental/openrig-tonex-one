@@ -23,6 +23,9 @@ int  codec_init(void);
 /* 1 once codec_init found this build's own codec (the board it was built for); 0 on another pedal.
  * main.c allows flash writes only when it is 1 (qspi_ro_allow_writes). */
 int  codec_board_confirmed(void);
+/* Which version of the board it found, for testers (PING byte 25): 0 = one version only / not
+ * checked. TONEX Pedal: 1 = no MCP4451 volume chip at 0x2C, 2 = MCP4451 answers at 0x2C. */
+uint8_t codec_board_variant(void);
 void codec_unmute(void);
 
 /* Number of full stereo frames currently buffered from AK4619VN ADC */

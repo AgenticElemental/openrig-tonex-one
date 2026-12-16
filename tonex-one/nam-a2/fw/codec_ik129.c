@@ -48,6 +48,8 @@ static float g_ik129_boost_gain = 1.0f;
 static uint8_t g_ik129_adc_step = 2u;
 /* Set once the PCM1863 answered on LPI2C2: this build runs on a TONEX Pedal (codec_board_confirmed). */
 static uint8_t g_board_confirmed = 0u;
+/* codec_board_variant: 1 = no MCP4451 at 0x2C (it NACKs), 2 = it answered; 0 until the board check. */
+static uint8_t g_board_variant = 0u;
 
 static inline int32_t tx_scale(int32_t s) {
     return (int32_t)(((int64_t)s * (int64_t)g_tx_vol_q15) >> 15);
@@ -302,8 +304,9 @@ int codec_init(void) {
         }
     }
     if (g_board_confirmed) {
-        (void)ik129_mcp4451_write(2u, 237u);
-        (void)ik129_mcp4451_write(3u, 237u);
+        int a = ik129_mcp4451_write(2u, 237u);
+        int b = ik129_mcp4451_write(3u, 237u);
+        g_board_variant = (a && b) ? 2u : 1u;
     }
 
     __asm__ volatile("cpsid i" ::: "memory");
@@ -362,6 +365,10 @@ void codec_unmute(void) {
 
 int codec_board_confirmed(void) {
     return g_board_confirmed ? 1 : 0;
+}
+
+uint8_t codec_board_variant(void) {
+    return g_board_variant;
 }
 
 uint32_t codec_rx_available(void) {

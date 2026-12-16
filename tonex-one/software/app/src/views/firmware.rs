@@ -715,7 +715,9 @@ pub fn show(
                 let ver = tonex
                     .fw_version_label()
                     .unwrap_or_else(|| fw_label.into());
-                (theme::OK, format!("OpenRig {ver} connected"), None)
+                // A TONEX Pedal names its board version, so testers can say which one they ran on.
+                let variant = tonex.board.and_then(|b| b.variant_label(tonex.board_variant));
+                (theme::OK, format!("OpenRig {ver} connected"), variant.map(str::to_owned))
             } else if fw_newer {
                 let ver = tonex.fw_version_label().unwrap_or_default();
                 (

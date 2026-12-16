@@ -97,6 +97,7 @@ fn base_slot(idx: usize, name: &str, color_idx: u8, fw: Option<(u8, u8, u8)>) ->
         booted_from_flash: Some(true),
         board: Default::default(),
         board_build: 0,
+        board_variant: 0,
     };
     SlotBackup {
         name: name.into(),

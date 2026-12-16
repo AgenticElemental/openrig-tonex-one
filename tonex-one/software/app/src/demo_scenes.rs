@@ -787,6 +787,7 @@ fn fw_pedal(tonex: &mut TonexManager) {
     tonex.fw_ver = Some(crate::sdp::TONEX_PEDAL_FW.ver);
     tonex.board = Some(pod_midi::tonex::Board::ToneXPedal);
     tonex.board_build = crate::sdp::TONEX_PEDAL_FW.board_build;
+    tonex.board_variant = 1;
     tonex.fw_from_flash = Some(false);
 }
 

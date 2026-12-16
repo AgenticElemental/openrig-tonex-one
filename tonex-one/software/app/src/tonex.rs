@@ -1696,6 +1696,8 @@ pub struct TonexManager {
     pub board: Option<tonex::Board>,
     /// The board's own test build on top of `fw_ver` (0 on a regular release).
     pub board_build: u8,
+    /// Which version of the board the firmware found (PING; [`tonex::Board::variant_label`]).
+    pub board_variant: u8,
     /// The firmware's board check (v1.3.74+): `Some(false)` = this build runs on the wrong pedal
     /// (picked wrong in loader mode), so it stays silent; `None` = not asked or older firmware.
     pub board_confirmed: Option<bool>,
@@ -2114,6 +2116,7 @@ impl TonexManager {
             fw_from_flash: None,
             board: None,
             board_build: 0,
+            board_variant: 0,
             board_confirmed: None,
             fw_installed: None,
             usb_audio: None,
@@ -4185,6 +4188,7 @@ impl TonexManager {
         self.fw_from_flash = None;
         self.board = None;
         self.board_build = 0;
+        self.board_variant = 0;
         self.board_confirmed = None;
         self.fw_installed = None;
         self.fw_installed_asked = false;
@@ -4201,6 +4205,7 @@ impl TonexManager {
         self.fw_from_flash = t.booted_from_flash;
         self.board = Some(t.board);
         self.board_build = t.board_build;
+        self.board_variant = t.board_variant;
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
             if boot_changed && tonex::PedalFw(next_ver).out_modes() {
@@ -9297,6 +9302,7 @@ mod preset_data_tests {
             booted_from_flash: Some(true),
             board: Default::default(),
             board_build: 0,
+            board_variant: 0,
         };
         assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t), Some(1));
 
@@ -9596,6 +9602,7 @@ mod preset_data_tests {
             booted_from_flash: Some(true),
             board: Default::default(),
             board_build: 0,
+            board_variant: 0,
         };
         let mut failures = Vec::new();
         let mut tried = 0;
@@ -9779,6 +9786,7 @@ mod preset_data_tests {
             booted_from_flash: Some(false),
             board: Default::default(),
             board_build: 0,
+            board_variant: 0,
         });
         // Duplicate stale 0x73 arrives right after replay!
         mgr.apply_fx_state(stored_fx0);
@@ -10185,6 +10193,7 @@ mod preset_data_tests {
             booted_from_flash: Some(from_flash),
             board: Default::default(),
             board_build: 0,
+            board_variant: 0,
         };
 
         // 1. Pedal boots from flash on older v1.3.33 -> fw_installed is Same (for v1.3.33).
@@ -10625,6 +10634,7 @@ mod undo_tests {
             booted_from_flash: Some(true),
             board: Default::default(),
             board_build: 0,
+            board_variant: 0,
         });
         assert!(next.unsaved_drafts[idx].is_some(), "a new connection keeps the kept edits");
         let st = next.known_state_for_test();
