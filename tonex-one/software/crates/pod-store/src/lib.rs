@@ -25,11 +25,46 @@ fn user_data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// `%APPDATA%\openrig\tonex-one` on Windows,
-/// `~/Library/Application Support/openrig/tonex-one` on macOS,
-/// `~/.local/share/openrig/tonex-one` on Linux.
-pub fn data_dir() -> PathBuf {
+/// This window's pedal folder under the app's folder (`pedals/<chip id>`), or none for the first
+/// pedal, whose data stays where it always was. Set once at start-up, before any other thread.
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Points [`data_dir`] at `pedals/<chip_id_hex>` for the rest of this process: one window per
+/// pedal, each with its own setlists, settings and everything else. Only the first call counts.
+pub fn set_pedal_profile(chip_id_hex: &str) {
+    let _ = PROFILE.set(format!("{PEDALS_DIR}/{}", safe_file_name(chip_id_hex)));
+}
+
+/// The pedal profile folder [`set_pedal_profile`] set (`pedals/<chip id>`), if any.
+pub fn pedal_profile() -> Option<&'static str> {
+    PROFILE.get().map(String::as_str)
+}
+
+/// Where every other pedal's profile folder lives, inside the first pedal's ([`base_data_dir`]).
+pub const PEDALS_DIR: &str = "pedals";
+
+/// The app's own folder, the first pedal's data: `%APPDATA%\openrig\tonex-one` on Windows,
+/// `~/Library/Application Support/openrig/tonex-one` on macOS, `~/.local/share/openrig/tonex-one`
+/// on Linux.
+pub fn base_data_dir() -> PathBuf {
     user_data_root().join(ROOT_DIR).join(TARGET_DIR)
+}
+
+/// This window's data folder: [`base_data_dir`], or its pedal's profile folder inside it.
+pub fn data_dir() -> PathBuf {
+    match pedal_profile() {
+        Some(rel) => rel.split('/').fold(base_data_dir(), |p, seg| p.join(seg)),
+        None => base_data_dir(),
+    }
+}
+
+/// The data folder name core's `AppMeta::data_dir_name` takes for this window (same folder as
+/// [`data_dir`]).
+pub fn data_dir_name() -> String {
+    match pedal_profile() {
+        Some(rel) => format!("{ROOT_DIR}/{TARGET_DIR}/{rel}"),
+        None => format!("{ROOT_DIR}/{TARGET_DIR}"),
+    }
 }
 
 /// Legacy pre-v1.4.50 folder (`pod-hd-open`), used only for one-time non-destructive migration.

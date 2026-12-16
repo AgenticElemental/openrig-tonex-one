@@ -57,6 +57,11 @@ Edit the README **here**, never only in a clone of the public repo, or the next 
 6. Check that the release's `.exe` digest matches the local `.sha256`.
    The `-macOS.dmg` / `.zip` and their `.sha256` should be on the release within the hour; if not, the
    guard's run log says why.
+   Right after publishing (pre-releases too: the guard only covers the latest release), start the
+   watchdog in the background and leave it until it exits: `bash core/packaging/macos-watchdog.sh
+   askitcommv-bit/openrig-tonex-one vX.Y.Z`. It re-runs a build that never got a runner, starts one
+   if none began, stops on a real build failure (look at the run), and exits once the `.dmg` is on
+   the release.
 7. **No release for a single change or fix.** A fix that lands right after a publish ships as the next
    version *in place of* the last release: publish it with the previous release's bundled notes plus the
    fix, then `gh release delete vPREV --cleanup-tag --yes`, delete the tag in the clone too, and point

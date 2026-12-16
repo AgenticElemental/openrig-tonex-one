@@ -108,6 +108,71 @@ pub fn pedal_of_port(name: &str) -> Option<Board> {
     Board::KNOWN.into_iter().filter(|b| name.contains(b.usb_name())).max_by_key(|b| b.usb_name().len())
 }
 
+/// Every pedal's MIDI port pair: the k-th input of a name with the k-th output of the same name,
+/// in input order. Two pedals of one model show up as "ToneX Pedal" and "2- ToneX Pedal" on Windows,
+/// and can share the very same name on macOS, so a name alone never picks the output: an input is
+/// always paired with its own pedal's output. Which pedal a pair is, PING tells (`chip_uid`).
+/// Should a driver ever name a pedal's output unlike its input, the input takes the first output of
+/// the same model nobody else took, as before pairs existed.
+pub fn pedal_port_pairs(inputs: &[String], outputs: &[String]) -> Vec<(usize, usize, Board)> {
+    let mut pairs: Vec<(usize, usize, Board)> = Vec::new();
+    for (i, name) in inputs.iter().enumerate() {
+        let Some(board) = pedal_of_port(name) else { continue };
+        let k = inputs[..i].iter().filter(|n| *n == name).count();
+        let same_name = outputs.iter().enumerate().filter(|(_, n)| *n == name).nth(k).map(|(o, _)| o);
+        let taken = |o: usize| pairs.iter().any(|p| p.1 == o);
+        let o = same_name.filter(|&o| !taken(o)).or_else(|| {
+            let any_name = |&(o, n): &(usize, &String)| !taken(o) && !inputs.contains(n) && pedal_of_port(n) == Some(board);
+            outputs.iter().enumerate().find(any_name).map(|(o, _)| o)
+        });
+        if let Some(o) = o {
+            pairs.push((i, o, board));
+        }
+    }
+    pairs
+}
+
+/// One pedal's MIDI ports, open, before any session ([`TonexMidi::ports_nth`]): nothing has been
+/// sent yet. [`Self::identify`] asks which pedal it is with a bare PING (public, answered without a
+/// session); [`Self::open`] declares the editor and makes the connection. Dropping it closes the
+/// ports and the pedal has heard nothing but that PING.
+pub struct PedalPorts {
+    port_name: String,
+    input: Option<Box<dyn Send>>,
+    output: AsyncMidiOut,
+    events: Receiver<TonexEvent>,
+    redeclare_tx: SharedTx,
+    opening: [Vec<u8>; 2],
+}
+
+impl PedalPorts {
+    /// The pedal's chip ID from its PING reply (`None`: firmware without one, or no reply within
+    /// `wait`), and every event that came in up to it, for [`TonexMidi`]'s user to handle after
+    /// [`Self::open`]. Blocks up to `wait`: off the UI thread.
+    pub fn identify(&mut self, wait: Duration) -> (Option<u64>, Vec<TonexEvent>) {
+        let _ = self.output.send(&proto::ping_msg());
+        let deadline = Instant::now() + wait;
+        let mut events = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(ev) = self.events.recv_timeout(left) else { break };
+            let uid = match &ev {
+                TonexEvent::Telemetry(t) => Some(t.chip_uid),
+                _ => None,
+            };
+            events.push(ev);
+            if let Some(uid) = uid {
+                return (uid, events);
+            }
+        }
+        (None, events)
+    }
+
+    /// Opens the editor session on these ports (HELLO first: see [`TonexMidi::connect`]).
+    pub fn open(self) -> TonexMidi {
+        TonexMidi::open_session(self.port_name, self.input, self.output, self.events, self.redeclare_tx, self.opening)
+    }
+}
+
 /// Length of the codec diagnostic reply that carries the board check (Firmware v1.3.74+).
 const BOARD_CHECK_REPLY_LEN: usize = 138;
 
@@ -116,6 +181,8 @@ pub fn is_pedal_port(name: &str) -> bool {
     pedal_of_port(name).is_some()
 }
 pub const NUM_SLOTS: usize = 16;
+/// [`TonexMidi::connect_nth`]'s error when there is no `nth` pedal (none at all for 0).
+pub const NO_SUCH_PEDAL: &str = "OpenRig pedal MIDI input not found";
 pub const A2LITE_WEIGHT_COUNT: usize = 1871;
 /// The app's own MIDI client names for the pedal connection (ALSA lists them as ports too).
 pub const MIDI_IN_CLIENT: &str = "pod-tonex-in";
@@ -1614,9 +1681,32 @@ pub const CAB_FLAG_LO_SLOPE_SH: u8 = 2;
 pub const CAB_FLAG_HI_SLOPE_SH: u8 = 4;
 pub const CAB_FLAG_DUAL_IR_MIX: u8 = 0x40;
 
-/// Hardware reference level at 0 dB Input Trim / unity Output (ToneX One FW v1.3.58+ lab-calibrated).
+/// The ToneX One's reference levels at 0 dB Input Trim / unity Output (FW v1.3.58+ lab-calibrated).
 pub const TONEX_INPUT_REF_DBU: f32 = 12.0;
 pub const TONEX_OUTPUT_REF_DBU: f32 = 12.0;
+
+/// A pedal's analog reference levels, what NAM Input / Output Cal measure a capture's
+/// `input_level_dbu` / `output_level_dbu` against: the input level that reaches digital full scale
+/// at 0 dB Input Trim, and the output level of digital full scale at unity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelRef {
+    pub input_dbu: f32,
+    pub output_dbu: f32,
+    /// Measured on this pedal; `false` while it borrows the ToneX One's (shown in the app).
+    pub measured: bool,
+}
+
+impl Board {
+    /// This pedal's [`LevelRef`]. The full-size TONEX Pedal's (PCM1863 input, its own output
+    /// stage) aren't measured yet: until then it uses the ToneX One's, so Input / Output Cal there
+    /// are only as right as the two pedals are alike.
+    pub const fn level_ref(self) -> LevelRef {
+        match self {
+            Board::ToneXOne => LevelRef { input_dbu: TONEX_INPUT_REF_DBU, output_dbu: TONEX_OUTPUT_REF_DBU, measured: true },
+            _ => LevelRef { input_dbu: TONEX_INPUT_REF_DBU, output_dbu: TONEX_OUTPUT_REF_DBU, measured: false },
+        }
+    }
+}
 pub const NAM_NORM_TARGET_LUFS: f32 = -18.0;
 pub const NAM_CAL_WIRE_LEN: usize = 9;
 pub const NAM_CAL_DB10_MAX: i16 = 240;
@@ -1741,9 +1831,9 @@ impl TonexNamCalCfg {
     }
 }
 
-/// Input calibration gain in tenths of a dB (`12.0 - input_level_dbu`, clamped to `±24.0 dB`).
-pub fn nam_in_cal_db10(input_level_dbu: f32) -> i16 {
-    ((TONEX_INPUT_REF_DBU - input_level_dbu) * 10.0)
+/// Input calibration gain in tenths of a dB (`r.input_dbu - input_level_dbu`, clamped to `±24.0 dB`).
+pub fn nam_in_cal_db10(r: LevelRef, input_level_dbu: f32) -> i16 {
+    ((r.input_dbu - input_level_dbu) * 10.0)
         .round()
         .clamp(-NAM_CAL_DB10_MAX as f32, NAM_CAL_DB10_MAX as f32) as i16
 }
@@ -1755,9 +1845,9 @@ pub fn nam_out_norm_db10(loudness_db: f32) -> i16 {
         .clamp(-NAM_CAL_DB10_MAX as f32, NAM_CAL_DB10_MAX as f32) as i16
 }
 
-/// Calibrated output compensation in tenths of a dB (`output_level_dbu - 12.0`, clamped to `±24.0 dB`).
-pub fn nam_out_cal_db10(output_level_dbu: f32) -> i16 {
-    ((output_level_dbu - TONEX_OUTPUT_REF_DBU) * 10.0)
+/// Calibrated output compensation in tenths of a dB (`output_level_dbu - r.output_dbu`, clamped to `±24.0 dB`).
+pub fn nam_out_cal_db10(r: LevelRef, output_level_dbu: f32) -> i16 {
+    ((output_level_dbu - r.output_dbu) * 10.0)
         .round()
         .clamp(-NAM_CAL_DB10_MAX as f32, NAM_CAL_DB10_MAX as f32) as i16
 }
@@ -2857,22 +2947,30 @@ impl TonexMidi {
     /// wedged driver: call this off the UI thread.
     #[cfg(not(target_os = "android"))]
     pub fn connect(waker: Waker, editor_name: &str) -> Result<Self> {
-        let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
-        let (in_port, port_name, board) = midi_in
-            .ports()
-            .into_iter()
-            .find_map(|p| {
-                let name = midi_in.port_name(&p).ok()?;
-                pedal_of_port(&name).map(|b| (p, name, b))
-            })
-            .ok_or_else(|| anyhow!("OpenRig pedal MIDI input not found"))?;
+        Self::connect_nth(waker, editor_name, 0)
+    }
 
+    /// [`Self::connect`] to the `nth` pedal's port pair ([`pedal_port_pairs`]). Fails with
+    /// [`NO_SUCH_PEDAL`] past the last one.
+    #[cfg(not(target_os = "android"))]
+    pub fn connect_nth(waker: Waker, editor_name: &str, nth: usize) -> Result<Self> {
+        Ok(Self::ports_nth(waker, editor_name, nth)?.open())
+    }
+
+    /// Opens the `nth` pedal's port pair ([`pedal_port_pairs`]) without a session yet: the caller
+    /// asks [`PedalPorts::identify`] which pedal it is and opens the session only on its own
+    /// ([`PedalPorts::open`]), so a pedal another window is editing never hears this one's HELLO.
+    /// Fails with [`NO_SUCH_PEDAL`] past the last one. Blocks while the ports open: off the UI thread.
+    #[cfg(not(target_os = "android"))]
+    pub fn ports_nth(waker: Waker, editor_name: &str, nth: usize) -> Result<PedalPorts> {
+        let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
         let midi_out = MidiOutput::new(MIDI_OUT_CLIENT)?;
-        let out_port = midi_out
-            .ports()
-            .into_iter()
-            .find(|p| midi_out.port_name(p).is_ok_and(|n| pedal_of_port(&n) == Some(board)))
-            .ok_or_else(|| anyhow!("{} MIDI output not found", board.usb_name()))?;
+        let in_ports = midi_in.ports();
+        let out_ports = midi_out.ports();
+        let in_names: Vec<String> = in_ports.iter().map(|p| midi_in.port_name(p).unwrap_or_default()).collect();
+        let out_names: Vec<String> = out_ports.iter().map(|p| midi_out.port_name(p).unwrap_or_default()).collect();
+        let (i, o, _) = *pedal_port_pairs(&in_names, &out_names).get(nth).ok_or_else(|| anyhow!(NO_SUCH_PEDAL))?;
+        let (in_port, out_port, port_name) = (in_ports[i].clone(), out_ports[o].clone(), in_names[i].clone());
 
         let opening = proto::editor_opening(editor_name);
         let (ev_tx, ev_rx) = channel();
@@ -2893,23 +2991,40 @@ impl TonexMidi {
             .connect(&out_port, "tonex-a2-out")
             .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
         let output = AsyncMidiOut::new(Box::new(output), echo, queue);
-        Ok(Self::open_session(port_name, Some(Box::new(input)), output, ev_rx, redeclare_tx, opening))
+        Ok(PedalPorts { port_name, input: Some(Box::new(input)), output, events: ev_rx, redeclare_tx, opening })
     }
 
     /// [`Self::connect`] through any `openrig_midi` port layer: the first pedal input port
     /// ([`pedal_of_port`]) and that same pedal's output. The layer must hand over whole messages, one per call
     /// (every `openrig_midi` backend does). Blocks while the ports open: off the UI thread.
     pub fn connect_via<B: openrig_midi::Backend>(backend: &mut B, waker: Waker, editor_name: &str) -> Result<Self> {
-        let (in_key, port_name, board) = backend
-            .inputs()
-            .into_iter()
-            .find_map(|(key, name)| pedal_of_port(&name).map(|b| (key, name, b)))
-            .ok_or_else(|| anyhow!("OpenRig pedal MIDI input not found"))?;
-        let (out_key, _) = backend
-            .outputs()
-            .into_iter()
-            .find(|(_, name)| pedal_of_port(name) == Some(board))
-            .ok_or_else(|| anyhow!("{} MIDI output not found", board.usb_name()))?;
+        Self::connect_via_nth(backend, waker, editor_name, 0)
+    }
+
+    /// [`Self::connect_via`] to the `nth` pedal's port pair ([`pedal_port_pairs`]).
+    pub fn connect_via_nth<B: openrig_midi::Backend>(
+        backend: &mut B,
+        waker: Waker,
+        editor_name: &str,
+        nth: usize,
+    ) -> Result<Self> {
+        Ok(Self::ports_via_nth(backend, waker, editor_name, nth)?.open())
+    }
+
+    /// [`Self::ports_nth`] through any `openrig_midi` port layer.
+    pub fn ports_via_nth<B: openrig_midi::Backend>(
+        backend: &mut B,
+        waker: Waker,
+        editor_name: &str,
+        nth: usize,
+    ) -> Result<PedalPorts> {
+        let ins = backend.inputs();
+        let outs = backend.outputs();
+        let in_names: Vec<String> = ins.iter().map(|(_, n)| n.clone()).collect();
+        let out_names: Vec<String> = outs.iter().map(|(_, n)| n.clone()).collect();
+        let (i, o, _) = *pedal_port_pairs(&in_names, &out_names).get(nth).ok_or_else(|| anyhow!(NO_SUCH_PEDAL))?;
+        let (in_key, port_name) = ins[i].clone();
+        let out_key = outs[o].0.clone();
 
         let opening = proto::editor_opening(editor_name);
         let (ev_tx, ev_rx) = channel();
@@ -2927,7 +3042,7 @@ impl TonexMidi {
             .map_err(|e| anyhow!("opening ToneX MIDI input: {e}"))?;
         let output = backend.open_output(&out_key).map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
         let output = AsyncMidiOut::new(Box::new(output), echo, queue);
-        Ok(Self::open_session(port_name, Some(input), output, ev_rx, redeclare_tx, opening))
+        Ok(PedalPorts { port_name, input: Some(input), output, events: ev_rx, redeclare_tx, opening })
     }
 
     /// Builds the connection and opens the session on it. Every [`TonexMidi`] is made here, so
@@ -7328,10 +7443,12 @@ mod session_tests {
     #[test]
     fn nam_cal_and_eq_cut_ext_wire_round_trip() {
         use super::*;
-        assert_eq!(nam_in_cal_db10(18.0), -60); // 12 - 18 = -6.0 dB
-        assert_eq!(nam_in_cal_db10(8.0), 40);   // 12 - 8 = +4.0 dB
+        let one = Board::ToneXOne.level_ref();
+        assert_eq!(nam_in_cal_db10(one, 18.0), -60); // 12 - 18 = -6.0 dB
+        assert_eq!(nam_in_cal_db10(one, 8.0), 40);   // 12 - 8 = +4.0 dB
+        assert!(one.measured && !Board::ToneXPedal.level_ref().measured, "the Pedal's levels aren't measured yet");
         assert_eq!(nam_out_norm_db10(-25.5), 75); // -18 - (-25.5) = +7.5 dB
-        assert_eq!(nam_out_cal_db10(18.0), 60);   // 18 - 12 = +6.0 dB (cancels -6.0 dB input on unity wire)
+        assert_eq!(nam_out_cal_db10(one, 18.0), 60);   // 18 - 12 = +6.0 dB (cancels -6.0 dB input on unity wire)
         assert_eq!(nam_out_norm_db10(-50.0), NAM_CAL_DB10_MAX); // clamped to +24.0 dB
 
         let cfg = TonexNamCalCfg {
@@ -7450,6 +7567,81 @@ mod board_tests {
         m.extend_from_slice(tail);
         m.push(0xF7);
         m
+    }
+
+    #[test]
+    fn each_pedals_input_is_paired_with_its_own_output() {
+        let v = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Windows: numbered names; outputs listed in another order than inputs.
+        let pairs = pedal_port_pairs(
+            &v(&["APC MINI", "ToneX Pedal", "2- ToneX Pedal", "ToneX One"]),
+            &v(&["2- ToneX Pedal", "ToneX One", "Microsoft GS Wavetable Synth", "ToneX Pedal"]),
+        );
+        assert_eq!(pairs, vec![(1, 3, Board::ToneXPedal), (2, 0, Board::ToneXPedal), (3, 1, Board::ToneXOne)]);
+        // macOS: two pedals with the very same name pair up in order.
+        let pairs = pedal_port_pairs(&v(&["ToneX Pedal", "ToneX Pedal"]), &v(&["ToneX Pedal", "ToneX Pedal"]));
+        assert_eq!(pairs, vec![(0, 0, Board::ToneXPedal), (1, 1, Board::ToneXPedal)]);
+        // An input whose output is gone isn't a pair.
+        assert!(pedal_port_pairs(&v(&["ToneX One"]), &v(&["ToneX Pedal"])).is_empty());
+        // A driver that names the output differently: the same model's output still pairs.
+        let pairs = pedal_port_pairs(&v(&["ToneX One MIDI In"]), &v(&["ToneX One MIDI Out"]));
+        assert_eq!(pairs, vec![(0, 0, Board::ToneXOne)]);
+    }
+
+    /// A pedal on a fake port layer that answers PING with chip ID `0123ABCD89EF4567` and logs
+    /// everything it is sent.
+    struct IdPedal {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        sink: Arc<Mutex<Option<openrig_midi::InputSink>>>,
+    }
+    struct IdPedalOut(Arc<Mutex<Vec<Vec<u8>>>>, Arc<Mutex<Option<openrig_midi::InputSink>>>);
+    impl openrig_midi::OutputPort for IdPedalOut {
+        fn send(&mut self, b: &[u8]) -> bool {
+            self.0.lock().unwrap().push(b.to_vec());
+            if b == proto::ping_msg().as_slice() {
+                let mut tail = vec![74, 0, 2, 5, 1];
+                tail.extend([0, 1, 2, 3, 0xA, 0xB, 0xC, 0xD, 8, 9, 0xE, 0xF, 4, 5, 6, 7]);
+                if let Some(sink) = self.1.lock().unwrap().as_mut() {
+                    sink(&ping(&tail));
+                }
+            }
+            true
+        }
+    }
+    impl openrig_midi::Backend for IdPedal {
+        fn inputs(&mut self) -> Vec<(String, String)> {
+            vec![("in".into(), "ToneX Pedal".into())]
+        }
+        fn outputs(&mut self) -> Vec<(String, String)> {
+            vec![("out".into(), "ToneX Pedal".into())]
+        }
+        fn open_input(&mut self, _: &str, sink: openrig_midi::InputSink) -> Result<openrig_midi::InputConnection, String> {
+            *self.sink.lock().unwrap() = Some(sink);
+            Ok(Box::new(()))
+        }
+        fn open_output(&mut self, _: &str) -> Result<Box<dyn openrig_midi::OutputPort>, String> {
+            Ok(Box::new(IdPedalOut(Arc::clone(&self.sent), Arc::clone(&self.sink))))
+        }
+    }
+
+    /// Multi-instance: a window finds out which pedal it reached before it says anything else, so
+    /// a pedal another window is editing hears only a PING, never this window's HELLO.
+    #[test]
+    fn a_pedal_is_identified_before_it_hears_the_editor_hello() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = IdPedal { sent: Arc::clone(&sent), sink: Arc::new(Mutex::new(None)) };
+        let mut ports = TonexMidi::ports_via_nth(&mut backend, Arc::new(|| {}), "test", 0).expect("ports");
+        let (uid, events) = ports.identify(Duration::from_secs(2));
+        assert_eq!(uid, Some(0x0123_ABCD_89EF_4567));
+        assert!(matches!(events.last(), Some(TonexEvent::Telemetry(_))));
+        assert_eq!(*sent.lock().unwrap(), vec![proto::ping_msg()], "nothing but the PING before open");
+        let _dev = ports.open();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sent.lock().unwrap()[1], proto::editor_opening("test")[0], "HELLO opens the session");
+        assert!(TonexMidi::ports_via_nth(&mut backend, Arc::new(|| {}), "test", 1).is_err_and(|e| e.to_string() == NO_SUCH_PEDAL));
     }
 
     /// The chip ID comes in 16 bytes of one hex digit each; firmware before it sends none.

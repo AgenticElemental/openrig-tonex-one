@@ -63,6 +63,13 @@ static uint8_t             g_bank_preview      = 0u;
 static uint16_t            g_bank_preview_t    = 0u;
 static uint8_t             g_last_slot         = 0xFFu;
 static uint8_t             g_param_idx         = 0u;
+/* Knob lock (Pedal Lock, CC 44), as on the ToneX One: with it on, the 5 knobs and the PARAMETER
+ * encoder do nothing and the display says LOCKED; footswitches, presets, block browsing and the
+ * encoder pushes always work. Set from OpenRig, a mapped MIDI toggle, or here by holding the
+ * PARAMETER push (the Pedal's ALT) for 3 s. Every change shows, a locked power-up too. */
+#define LOCK_HOLD_TICKS 300u
+static uint8_t             g_lock_was          = 0u; /* pedal_lock as last seen */
+static uint8_t             g_param_cycled      = 0u; /* this PARAMETER hold already stepped P1..P4 */
 static ik125_enc_accel_t   g_param_enc_accel;
 static uint16_t            g_edit_ticks        = 0u;
 static uint16_t            g_overlay_ticks     = 0u;
@@ -746,6 +753,16 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         return;
     }
 
+    if (st->pedal_lock != g_lock_was) {
+        g_lock_was = st->pedal_lock;
+        /* Unlocked: the knobs act from where they are now, nothing jumps */
+        for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
+            g_prev_knobs[i]  = g_panel.knobs[i];
+            g_knob_active[i] = 0u;
+        }
+        set_overlay(g_lock_was ? "LOCK ON " : "LOCK OFF", 150u);
+    }
+
     /* 1) 5 Analog Knobs (seeded after RT1011 initial burst settles for 150 ms) */
     if (g_panel.knobs_valid == 0x1Fu) {
         if (!g_knobs_seeded) {
@@ -755,6 +772,10 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
             for (unsigned k = 0u; k < IK125_NUM_KNOBS; k++) {
                 int fresh = (g_knob_active[k] == 0u);
                 if (!knob_moved_ik129(g_panel.knobs[k], &g_prev_knobs[k], &g_knob_active[k])) continue;
+                if (st->pedal_lock) {
+                    set_overlay("LOCKED  ", 100u);
+                    continue;
+                }
                 float pos = g_panel.knobs[k];
                 uint8_t v = (uint8_t)(pos * 127.0f + 0.5f);
                 if (v > 127u) v = 127u;
@@ -837,7 +858,9 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         }
 
         int d_param = ik125_panel_take_enc_delta(IK125_ENC_PARAM);
-        if (d_param != 0) {
+        if (d_param != 0 && st->pedal_lock) {
+            set_overlay("LOCKED  ", 100u);
+        } else if (d_param != 0) {
             if (tuner_state()->active) set_tuner_on(0);
             uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
             uint8_t next_cc = ik125_param_step(st->fx[blk].p[g_param_idx & 3u], d_param,
@@ -864,6 +887,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         if (pressed && !prev) {
             g_btn_hold[i]     = 0u;
             g_btn_consumed[i] = 0u;
+            if (i == IK125_BTN_PARAM) g_param_cycled = 0u;
         }
     }
 
@@ -911,6 +935,16 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         } else if (pressed) {
             if (g_btn_hold[i] < 1000u) g_btn_hold[i]++;
 
+            /* PARAMETER held 3 s: the knob lock flips (the P1..P4 step at 0.6 s is taken back) */
+            if (i == IK125_BTN_PARAM && g_btn_hold[i] == LOCK_HOLD_TICKS && !tuner_state()->active) {
+                g_btn_consumed[i] = 1u;
+                if (g_param_cycled) g_param_idx = (uint8_t)((g_param_idx + 3u) & 3u);
+                g_edit_ticks = 0u;
+                st->pedal_lock = st->pedal_lock ? 0u : 1u;
+                g_host.send_param_report(PARAM_PEDAL_LOCK, param_pedal_lock_value(st->pedal_lock));
+                (void)g_host.persist_save_header_settings();
+            }
+
             if (!g_btn_consumed[i]) {
                 if (i == IK125_BTN_PRESET && g_btn_hold[i] == 80u) {
                     g_btn_consumed[i] = 1u;
@@ -923,6 +957,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                     set_overlay((st->stomp_mode == 3u) ? "MODE LOOP" : "MODE PRST", 150u);
                 } else if (i == IK125_BTN_PARAM && g_btn_hold[i] == 60u) {
                     g_btn_consumed[i] = 1u;
+                    g_param_cycled = 1u;
                     uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
                     g_param_idx = (uint8_t)((g_param_idx + 1u) & 3u);
                     g_param_enc_accel.valid = 0u;

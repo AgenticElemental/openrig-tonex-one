@@ -24,6 +24,7 @@ mod tonex_artists;
 mod tonex_audio;
 mod tonex_bundle;
 mod views;
+mod window_pedal;
 
 // Core's file requests (feature "files"), as `crate::files`.
 use openrig_core::files;
@@ -54,9 +55,13 @@ pub fn run_desktop() -> eframe::Result {
         // Screenshots show demo data only: nothing the user saved, and nothing of theirs written.
         openrig_core::store::use_empty_data_root("openrig-shot-data");
     } else {
+        // One window per pedal: this one's pedal, and its data folder, before anything reads it.
+        if !window_pedal::claim_window(app::PRODUCT_NAME) {
+            return Ok(());
+        }
         let _ = openrig_core::store::migrate_legacy_dir(
             &pod_store::legacy_data_dir(),
-            &pod_store::data_dir(),
+            &pod_store::base_data_dir(),
             LEGACY_TONEX_FILES,
             LEGACY_TONEX_DIRS,
             &["tonex_presets.json", "tonex_presets.json.bak"],

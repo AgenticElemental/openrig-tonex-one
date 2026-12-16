@@ -10,7 +10,8 @@
 //!   and caches `VisibleControls` + `MaintenanceJob`s across frames for minimal per-frame overhead.
 
 pub mod capabilities_ui;
-pub mod claim;
+/// The per-device window locks, also used by apps outside the RigApp shell.
+pub use crate::device_claim as claim;
 pub mod controls;
 pub mod flow;
 pub mod inspector;

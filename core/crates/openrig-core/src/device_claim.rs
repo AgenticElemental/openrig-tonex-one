@@ -1,4 +1,4 @@
-//! Cross-process per-device claim locks for multi-window Unified OpenRig.
+//! Cross-process per-device claim locks: one OpenRig window per device, several windows side by side.
 //!
 //! Each physical device (`Candidate::claim_key()`, e.g. `"tonex-one:SN123"` or
 //! `"pod-hd-pro:usb-1"`) can be held by at most one OpenRig window at a time, while several

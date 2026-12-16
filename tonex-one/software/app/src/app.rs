@@ -20,6 +20,8 @@ pub struct TonexOneRig {
     ctx: egui::Context,
     midi: Option<MidiSurface>,
     last_synced_midi_map: Option<pod_midi::map::MidiMap>,
+    /// The OS window title last sent (`window_pedal::title_doc` · the app's own title).
+    window_title: String,
     key_map: crate::key_map::KeyMap,
     /// "Send to controller displays": preset names, numbers and lights to MIDI outputs.
     displays: crate::controller_displays::Displays,
@@ -44,13 +46,15 @@ impl RigModule for TonexOneRig {
             github_repo: "askitcommv-bit/openrig-tonex-one".into(),
             exe_prefix: "OpenRig-for-ToneX-One-v".into(),
             user_agent: format!("OpenRig-for-ToneX-One/{ver}"),
+            // One window per pedal: `window_pedal::claim_window` locked this window's pedal at
+            // start-up, so there is no app-wide lock any more.
             single_instance_mutex: if crate::demo_scenes::active_scene().is_some() {
                 format!("Local\\ToneXOneShot_{}", std::process::id())
             } else {
-                "Local\\ToneXOneSoftware_SingleInstance_v1".into()
+                String::new()
             },
             window_title_match: PRODUCT_NAME.into(),
-            data_dir_name: "openrig/tonex-one".into(),
+            data_dir_name: pod_store::data_dir_name(),
             window_state_file: "tonex_window_state.json".into(),
             min_window_size: [900.0, 560.0],
             default_window_size: [1280.0, 800.0],
@@ -119,6 +123,7 @@ impl RigModule for TonexOneRig {
             ctx: cc.egui_ctx.clone(),
             midi: None,
             last_synced_midi_map: None,
+            window_title: Self::meta().window_title(),
             key_map: crate::key_map::KeyMap::load(),
             displays: {
                 let ctx = cc.egui_ctx.clone();
@@ -153,6 +158,7 @@ impl RigModule for TonexOneRig {
     }
 
     fn update(&mut self, ctx: &egui::Context, shell: &mut CoreShell) {
+        crate::window_pedal::start_watch(ctx);
         self.tonex.set_fw_boot_active(self.fw_boot.is_running());
         self.tonex.pump();
         if shell.demo_mode {
@@ -172,6 +178,9 @@ impl RigModule for TonexOneRig {
         }
         self.fw_boot.note_board(self.tonex.board);
         ctx.request_repaint_after(Duration::from_millis(500));
+        if !shell.demo_mode {
+            self.update_window_title(ctx);
+        }
 
         if let Some(m) = self.midi.as_mut() {
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
@@ -551,6 +560,22 @@ impl RigModule for TonexOneRig {
 }
 
 impl TonexOneRig {
+    /// Names this window's pedal in the title when telling pedals apart matters, per the
+    /// branding (`<pedal> · OpenRig for ToneX One v… — by askit.fun`). Sent only on change.
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let base = Self::meta().window_title();
+        let doc = crate::window_pedal::title_doc(
+            self.tonex.board.map(|b| b.usb_name()),
+            self.tonex.chip_uid,
+            &crate::window_pedal::others(),
+        );
+        let title = doc.map_or(base.clone(), |d| format!("{d} · {base}"));
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
     /// The pedal the Firmware window is about: the connected one, else the one picked for loader mode.
     fn fw_board(&self) -> pod_midi::tonex::Board {
         self.tonex.board.unwrap_or(self.fw_boot.loader_board)

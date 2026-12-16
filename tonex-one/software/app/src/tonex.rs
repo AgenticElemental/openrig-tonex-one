@@ -1700,7 +1700,7 @@ pub struct TonexManager {
     device: Option<TonexMidi>,
     /// Non-blocking background USB-MIDI connect probe so WinMM `midiInOpen`/`midiOutOpen`
     /// can never freeze the UI thread if ToneX One's USB driver is wedged.
-    connect_probe: Option<std::sync::mpsc::Receiver<Result<TonexMidi, String>>>,
+    connect_probe: Option<std::sync::mpsc::Receiver<Result<(TonexMidi, Vec<TonexEvent>), String>>>,
     /// The connect probe has hung long enough that Windows' MIDI layer is stuck: said once.
     probe_stuck_reported: bool,
     last_probe: Instant,
@@ -3297,7 +3297,8 @@ impl TonexManager {
         self.fw_boot_active = active;
     }
 
-    /// Starts a non-blocking background USB-MIDI connect probe (at most one in flight at a time).
+    /// Starts a non-blocking background USB-MIDI connect probe (at most one in flight at a time) for
+    /// this window's pedal ([`connect_own_pedal`]).
     pub fn try_connect(&mut self) {
         if self.device.is_some()
             || self.connect_probe.is_some()
@@ -3314,16 +3315,13 @@ impl TonexManager {
         if std::thread::Builder::new()
             .name("tonex-midi-probe".into())
             .spawn(move || {
-                let res = TonexMidi::connect(
-                    Arc::new(move || {
-                        if wake_gate.should_wake() {
-                            // Non-zero delay avoids egui's 2-pass double-repaint on every MIDI event.
-                            wake_ctx.request_repaint_after(Duration::from_millis(1));
-                        }
-                    }),
-                    &editor_name(),
-                )
-                    .map_err(|e| e.to_string());
+                let waker: pod_midi::tonex::Waker = Arc::new(move || {
+                    if wake_gate.should_wake() {
+                        // Non-zero delay avoids egui's 2-pass double-repaint on every MIDI event.
+                        wake_ctx.request_repaint_after(Duration::from_millis(1));
+                    }
+                });
+                let res = connect_own_pedal(waker, &editor_name());
                 let _ = tx.send(res);
                 done_ctx.request_repaint();
             })
@@ -3398,10 +3396,12 @@ impl TonexManager {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(dev)) => {
+            Ok(Ok((dev, events))) => {
                 self.connect_probe = None;
                 self.probe_stuck_reported = false;
                 self.finish_connect(dev);
+                // What the pedal said while the probe checked it was this window's (its PING).
+                self.replay_events.extend(events);
             }
             Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.connect_probe = None;
@@ -5542,6 +5542,12 @@ impl TonexManager {
     }
 
     /// Separated per-block NAM metadata calibration & per-slot EQ HP/LP cuts (FW v1.3.62+).
+    /// The connected pedal's analog reference levels for NAM Input / Output Cal (the ToneX One's
+    /// while none is connected).
+    pub fn level_ref(&self) -> tonex::LevelRef {
+        self.board.unwrap_or(tonex::Board::ToneXOne).level_ref()
+    }
+
     pub fn nam_cal_supported(&self) -> bool {
         self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW)
     }
@@ -7368,14 +7374,14 @@ impl TonexManager {
                 };
                 self.cache_nam_levels(slot, u as u8, lufs, in_dbu, out_dbu);
                 let in_db10 = if in_cal_on {
-                    in_dbu.map(tonex::nam_in_cal_db10).unwrap_or(0)
+                    in_dbu.map(|d| tonex::nam_in_cal_db10(self.level_ref(), d)).unwrap_or(0)
                 } else {
                     0
                 };
                 let out_db10 = match out_mode {
                     TonexNamOutMode::Raw => 0,
                     TonexNamOutMode::Normalized => lufs.map(tonex::nam_out_norm_db10).unwrap_or(0),
-                    TonexNamOutMode::Calibrated => out_dbu.map(tonex::nam_out_cal_db10).unwrap_or(0),
+                    TonexNamOutMode::Calibrated => out_dbu.map(|d| tonex::nam_out_cal_db10(self.level_ref(), d)).unwrap_or(0),
                 };
                 self.nam_cal.units[u] = pod_midi::tonex::TonexNamCalUnit {
                     in_cal_on,
@@ -8721,6 +8727,7 @@ impl TonexManager {
                     let live_active = slot == self.active_slot;
                     let supports_names = self.pedal_session.names_supported();
                     let u_idx = unit as usize;
+                    let level_ref = self.level_ref();
                     let mut cal = if live_active { self.nam_cal } else { self.presets()[slot as usize].nam_cal };
                     if cal_fw {
                         let cu = &mut cal.units[u_idx];
@@ -8732,14 +8739,14 @@ impl TonexManager {
                         // would do nothing). Still a switch: turn it off after loading.
                         cu.in_cal_on = extracted.input_level_dbu.is_some();
                         cu.in_db10 = if cu.in_cal_on {
-                            extracted.input_level_dbu.map(tonex::nam_in_cal_db10).unwrap_or(0)
+                            extracted.input_level_dbu.map(|d| tonex::nam_in_cal_db10(level_ref, d)).unwrap_or(0)
                         } else {
                             0
                         };
                         cu.out_db10 = match cu.out_mode {
                             TonexNamOutMode::Raw => 0,
                             TonexNamOutMode::Normalized => extracted.loudness_db.map(tonex::nam_out_norm_db10).unwrap_or(0),
-                            TonexNamOutMode::Calibrated => extracted.output_level_dbu.map(tonex::nam_out_cal_db10).unwrap_or(0),
+                            TonexNamOutMode::Calibrated => extracted.output_level_dbu.map(|d| tonex::nam_out_cal_db10(level_ref, d)).unwrap_or(0),
                         };
                         if live_active {
                             self.nam_cal = cal;
@@ -9186,6 +9193,43 @@ impl Drop for TonexManager {
             self.route_mode = restore;
             self.push_route_live();
         }
+    }
+}
+
+
+/// Connects to this window's pedal ([`crate::window_pedal`]): pedal after pedal
+/// ([`TonexMidi::ports_nth`]), each asked who it is with a bare PING before anything else, until
+/// one is this window's; only that one hears the editor HELLO. Another window's pedal fails to
+/// open on Windows (a MIDI port opens once) or answers with its own chip ID elsewhere, and is
+/// closed again having heard only the PING. The events read meanwhile go back with the
+/// connection, for the app to handle as usual. Opening and closing ports can block: call off the
+/// UI thread.
+fn connect_own_pedal(waker: pod_midi::tonex::Waker, editor: &str) -> Result<(TonexMidi, Vec<TonexEvent>), String> {
+    #[cfg(target_os = "android")]
+    {
+        TonexMidi::connect(waker, editor).map(|d| (d, Vec::new())).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut last_err = None;
+        for nth in 0.. {
+            let mut ports = match TonexMidi::ports_nth(Arc::clone(&waker), editor, nth) {
+                Ok(p) => p,
+                Err(e) if e.to_string() == tonex::NO_SUCH_PEDAL => break,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            let (uid, events) = ports.identify(Duration::from_millis(800));
+            if crate::window_pedal::window_accepts(uid) {
+                if let Some(uid) = uid {
+                    crate::window_pedal::note_primary(uid);
+                }
+                return Ok((ports.open(), events));
+            }
+        }
+        Err(last_err.unwrap_or_else(|| tonex::NO_SUCH_PEDAL.into()))
     }
 }
 

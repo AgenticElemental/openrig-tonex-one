@@ -9,8 +9,13 @@
 //! SAFETY: Only ever uploads to volatile OCRAM (`0x2022_0000` & `0x2027_D000`) and jumps.
 //! Zero QSPI flash or OTP fuse writes!
 
+#[cfg(target_os = "macos")]
+mod iokit;
+#[cfg(windows)]
+mod setupdi;
 mod protocol;
 pub mod stock;
+pub mod units;
 mod transport;
 
 use anyhow::{bail, Result};
@@ -91,8 +96,8 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
     ver: (1, 3, 74),
-    board_build: 6,
-    version: "v1.3.74-pedal.6",
+    board_build: 7,
+    version: "v1.3.74-pedal.7",
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,

@@ -142,13 +142,21 @@ pub fn kb_grouped(bytes: usize) -> String {
     out
 }
 
-/// Boot-critical sectors (FCB @ 0x0, IVT @ 0x1000) are written last so an interrupted write
-/// is more likely to leave a bootable or ROM-recoverable image.
+/// The order sectors are written in, so an interrupted write leaves the pedal bootable as long
+/// as it can be:
+/// 1. everything past the OpenRig image ([`OPENRIG_IMAGE_SIZE`]): on a Restore after an Install,
+///    OpenRig still boots from flash for this whole part, ~98% of the transfer (FatherYamal, #32);
+/// 2. the rest of the image, from its end down to the boot stub at 0x2000;
+/// 3. the IVT (0x1000), then the FCB (0x0): boot-critical, last.
+///
+/// An Install (the image alone) is steps 2 and 3.
 pub fn sector_write_order(total_sectors: usize) -> Vec<usize> {
     if total_sectors <= 2 {
         return (0..total_sectors).collect();
     }
-    let mut order: Vec<usize> = (2..total_sectors).collect();
+    let image_end = (OPENRIG_IMAGE_SIZE / SECTOR_SIZE).clamp(2, total_sectors);
+    let mut order: Vec<usize> = (image_end..total_sectors).collect();
+    order.extend((2..image_end).rev());
     order.push(1);
     order.push(0);
     order
@@ -1304,7 +1312,8 @@ pub fn run_restore(
         )?;
         let hex = sha256_hex(&verified_sha);
         let summary = format!(
-            "Factory stock firmware restored ({:.1}s, {} written / {} identical skipped) · Rebooting to stock IK firmware...",
+            "Factory stock firmware restored ({:.1}s, {} written / {} identical skipped) · Rebooting to stock IK firmware... \
+             If the pedal stays dark, unplug it and plug it back in (without holding any switch).",
             stats.elapsed_s, stats.written_sectors, stats.skipped_sectors
         );
         Ok(FlashWriteOutcome {
@@ -1397,9 +1406,19 @@ mod tests {
     fn sector_order_writes_boot_headers_last() {
         let order = sector_write_order(40);
         assert_eq!(order.len(), 40);
-        assert_eq!(order[0], 2);
+        assert_eq!(order[0], 39, "an install's image, top down");
+        assert_eq!(order[order.len() - 3], 2);
         assert_eq!(order[order.len() - 2], 1);
         assert_eq!(order[order.len() - 1], 0);
+        // A whole-chip Restore: everything past the OpenRig image first, so an installed OpenRig
+        // keeps booting for ~98% of it; then the image down to the stub; IVT and FCB last.
+        let order = sector_write_order(4096);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..4096).collect::<Vec<_>>(), "every sector once");
+        assert_eq!(&order[..2], &[72, 73]);
+        assert_eq!(order[4096 - 70 - 2], 71, "then the image from its end");
+        assert_eq!(&order[4096 - 3..], &[2, 1, 0]);
     }
 
     #[test]

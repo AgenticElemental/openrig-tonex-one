@@ -4610,7 +4610,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 tonex.is_connected() && tonex.nam1_ready,
                                 true,
                             );
-                            show_nam_cal_controls(ui, unit, cal, lufs, in_dbu, out_dbu, out);
+                            show_nam_cal_controls(ui, unit, cal, tonex.level_ref(), lufs, in_dbu, out_dbu, out);
                             cc_slider_fmt(ui, "Input Gain (CC 14)", CC_GAIN, fb.p[0], nam_input_db_fmt, midi, out);
                             fx_slider(ui, blk, 1, "Block Level", fb.p[1], nam_output_db_fmt, out);
                             fx_slider(ui, blk, 2, "Wet / Dry Mix", fb.p[2], pct_fmt, out);
@@ -4624,7 +4624,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 tonex.nam2_ready,
                                 false,
                             );
-                            show_nam_cal_controls(ui, unit, cal, lufs, in_dbu, out_dbu, out);
+                            show_nam_cal_controls(ui, unit, cal, tonex.level_ref(), lufs, in_dbu, out_dbu, out);
                             fx_slider(ui, blk, 0, "Input Gain",    fb.p[0], nam_input_db_fmt, out);
                             fx_slider(ui, blk, 1, "Output Level",  fb.p[1], nam_output_db_fmt, out);
                             fx_slider(ui, blk, 2, "Wet / Dry Mix", fb.p[2], pct_fmt, out);
@@ -5984,22 +5984,37 @@ fn cc_slider_fmt(
 /// responding, for a pedal driven only over MIDI. Shows what the pedal reports; MIDI-mappable.
 fn pedal_lock_row(ui: &mut egui::Ui, tonex: &TonexManager, midi: Midi, out: &mut Vec<Intent>) {
     use pod_midi::tonex::{PedalLock, CC_PEDAL_LOCK};
-    const UNLOCK: &str = "Unlock on the pedal: hold ALT 3 seconds (the LEDs blink green).";
+    // The full-size TONEX Pedal: 5 knobs and the PARAMETER encoder, ALT is the PARAMETER push, the
+    // display shows the lock (fw v1.3.74-pedal.7+).
+    let is_pedal = tonex.board == Some(pod_midi::tonex::Board::ToneXPedal);
+    let (unlock, knobs_txt, touched) = if is_pedal {
+        (
+            "Unlock on the pedal: hold the PARAMETER push 3 seconds (the display shows LOCK OFF).",
+            "The 5 knobs and the PARAMETER encoder do nothing",
+            "A locked control shows LOCKED on the display when touched.",
+        )
+    } else {
+        (
+            "Unlock on the pedal: hold ALT 3 seconds (the LEDs blink green).",
+            "The 4 knobs and ALT do nothing",
+            "A locked control blinks the LEDs red when touched.",
+        )
+    };
     let supported = tonex.pedal_fw().pedal_lock();
     ui.add_enabled_ui(supported, |ui| {
         ui.horizontal_wrapped(|ui| {
             let lbl = openrig_core::widgets::choice_label(ui, "Pedal Lock:").on_hover_text(format!(
                 "Stops the pedal's own controls, for a pedal you play over MIDI. Your MIDI controller and \
-                 this app still change everything. A locked control blinks the LEDs red when touched. \
-                 Kept by the pedal across power cycles. {UNLOCK} (CC 44)"
+                 this app still change everything. {touched} \
+                 Kept by the pedal across power cycles. {unlock} (CC 44)"
             ));
             let mut lock = tonex.pedal_lock;
             let prev = lock;
             let off = openrig_core::widgets::choice(ui, &mut lock, PedalLock::Off, "Off").on_hover_text("The pedal's controls work as usual (CC 44 = 0)");
             let knobs = openrig_core::widgets::choice(ui, &mut lock, PedalLock::Knobs, "Knobs & ALT")
-                .on_hover_text(format!("The 4 knobs and ALT do nothing; the footswitch still plays (CC 44 = 64). {UNLOCK}"));
+                .on_hover_text(format!("{knobs_txt}; the footswitch still plays (CC 44 = 64). {unlock}"));
             let all = openrig_core::widgets::choice(ui, &mut lock, PedalLock::All, "Everything")
-                .on_hover_text(format!("The knobs, ALT and the footswitch do nothing (CC 44 = 127). {UNLOCK}"));
+                .on_hover_text(format!("The knobs, ALT and the footswitch do nothing (CC 44 = 127). {unlock}"));
             if lock != prev {
                 out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_PEDAL_LOCK, value: lock.value() }));
             }
@@ -6203,10 +6218,14 @@ fn show_nam_capture_banner(
     });
 }
 
+/// Said wherever a pedal's NAM reference levels are the ToneX One's, not its own.
+const NOT_MEASURED: &str = "\n\nNot measured on this pedal yet: it uses the ToneX One's levels for now, so the result can be off by a few dB.";
+
 fn show_nam_cal_controls(
     ui: &mut egui::Ui,
     unit: usize,
     cal: pod_midi::tonex::TonexNamCalUnit,
+    refs: pod_midi::tonex::LevelRef,
     lufs: Option<f32>,
     in_dbu: Option<f32>,
     out_dbu: Option<f32>,
@@ -6220,19 +6239,23 @@ fn show_nam_cal_controls(
     openrig_core::widgets::form_row(ui, label_w, "Input level", |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let mut in_on = cal.in_cal_on;
-        let in_delta = in_dbu.map(|d| nam_in_cal_db10(d) as f32 * 0.1);
+        let in_delta = in_dbu.map(|d| nam_in_cal_db10(refs, d) as f32 * 0.1);
         let in_lbl = match (in_on, in_delta) {
             (true, Some(d)) => format!("Input Cal ({d:+.1} dB)"),
             (true, None) => "Input Cal (no meta)".to_string(),
             (false, _) => "Input Cal".to_string(),
         };
-        let in_tip = match in_dbu {
+        let r_in = refs.input_dbu;
+        let mut in_tip = match in_dbu {
             Some(d) => format!(
-                "Compensate capture input_level_dbu ({d:+.1} dBu) against ToneX One's +12.0 dBu input reference ({:+.1} dB) in a separate stage without moving Input Gain.",
-                12.0 - d
+                "Compensate capture input_level_dbu ({d:+.1} dBu) against the pedal's {r_in:+.1} dBu input reference ({:+.1} dB) in a separate stage without moving Input Gain.",
+                nam_in_cal_db10(refs, d) as f32 * 0.1
             ),
-            None => "Compensate capture input_level_dbu against ToneX One's +12.0 dBu input reference (0.0 dB when capture has no input_level_dbu metadata).".to_string(),
+            None => format!("Compensate capture input_level_dbu against the pedal's {r_in:+.1} dBu input reference (0.0 dB when capture has no input_level_dbu metadata)."),
         };
+        if !refs.measured {
+            in_tip.push_str(NOT_MEASURED);
+        }
         let in_color = if in_on { theme::OK } else { theme::MUTED };
         if ui
             .checkbox(&mut in_on, RichText::new(in_lbl).size(11.0).color(in_color))
@@ -6267,10 +6290,16 @@ fn show_nam_cal_controls(
                 TonexNamOutMode::Calibrated,
                 match out_dbu {
                     Some(d) => format!(
-                        "Calibrated using output_level_dbu ({d:+.1} dBu vs +12.0 dBu ref -> {:+.1} dB) in a separate stage without moving Block Level.",
-                        nam_out_cal_db10(d) as f32 * 0.1
+                        "Calibrated using output_level_dbu ({d:+.1} dBu vs {:+.1} dBu ref -> {:+.1} dB) in a separate stage without moving Block Level.{}",
+                        refs.output_dbu,
+                        nam_out_cal_db10(refs, d) as f32 * 0.1,
+                        if refs.measured { "" } else { NOT_MEASURED }
                     ),
-                    None => "Calibrated using capture output_level_dbu vs +12.0 dBu reference (0.0 dB when capture has no output_level_dbu metadata).".to_string(),
+                    None => format!(
+                        "Calibrated using capture output_level_dbu vs {:+.1} dBu reference (0.0 dB when capture has no output_level_dbu metadata).{}",
+                        refs.output_dbu,
+                        if refs.measured { "" } else { NOT_MEASURED }
+                    ),
                 },
             ),
         ];
@@ -6542,7 +6571,7 @@ mod tests {
             shapes = ctx
                 .run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        show_nam_cal_controls(ui, 0, cal, Some(-11.7), Some(12.0), Some(12.0), &mut out);
+                        show_nam_cal_controls(ui, 0, cal, pod_midi::tonex::Board::ToneXOne.level_ref(), Some(-11.7), Some(12.0), Some(12.0), &mut out);
                     });
                 })
                 .shapes;

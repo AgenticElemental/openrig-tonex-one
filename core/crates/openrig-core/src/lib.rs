@@ -19,6 +19,8 @@ pub mod auto_backup;
 pub mod bluetooth_panel;
 pub mod controller_display;
 pub mod controllers;
+/// One window per device across processes (named mutex / flock).
+pub mod device_claim;
 #[cfg(feature = "files")]
 pub mod files;
 #[cfg(feature = "fx")]

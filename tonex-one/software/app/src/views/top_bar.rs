@@ -114,6 +114,7 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                     ui.separator();
                     let tight_touch = layout.touch && layout.size.x < 1080.0;
                     controllers_button(ui, midi, controllers, chrome, tight_touch);
+                    pedals_button(ui, tonex);
 
                     let fw_update_available =
                         connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
@@ -269,6 +270,40 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
 }
 
 /// The Controllers button (core's): toggles the Controllers panel, which the app draws.
+/// One window per pedal: which pedal this window is, and the other plugged-in pedals to open in a
+/// window of their own or switch this one to. Only there while another pedal is plugged in or
+/// this is a pedal window ([`crate::window_pedal`]).
+fn pedals_button(ui: &mut egui::Ui, tonex: &TonexManager) {
+    use crate::window_pedal as wp;
+    let others = wp::others();
+    if !others.several && others.free.is_empty() && wp::profile() == wp::Profile::Base {
+        return;
+    }
+    let model = tonex.board.map(|b| b.usb_name());
+    let this = match tonex.chip_uid {
+        Some(uid) => wp::pedal_label(model.unwrap_or("Pedal"), uid),
+        None => "Pedals".to_string(),
+    };
+    ui.separator();
+    ui.menu_button(format!("{this} ▾"), |ui| {
+        ui.label(RichText::new("Each pedal has its own window, with its own setlists and settings.").size(12.0).color(theme::MUTED));
+        if others.free.is_empty() {
+            ui.label(RichText::new("Every plugged-in pedal has a window.").size(12.0));
+        }
+        for &uid in &others.free {
+            let name = wp::pedal_label("Pedal", uid);
+            if ui.button(format!("Open {name} in a new window")).clicked() {
+                let _ = wp::open_window_for(uid);
+                ui.close_menu();
+            }
+            if ui.button(format!("Switch this window to {name}")).clicked() {
+                wp::switch_to(ui.ctx(), uid);
+                ui.close_menu();
+            }
+        }
+    });
+}
+
 pub fn controllers_button(
     ui: &mut egui::Ui,
     midi: MidiBar<'_>,
