@@ -4,8 +4,14 @@
 #include "ik125_panel.h"
 #include "../deps/imxrt.h"
 
+#define DIN_MIDI_RX_RING_SIZE 256u
+#define DIN_MIDI_RX_RING_MASK (DIN_MIDI_RX_RING_SIZE - 1u)
+
 static din_midi_parser_t g_din_midi;
 static uint8_t           g_din_midi_ready = 0u;
+static uint8_t           g_din_rx_ring[DIN_MIDI_RX_RING_SIZE] __attribute__((section(".dtcm")));
+static volatile uint32_t g_din_rx_wr __attribute__((section(".dtcm")));
+static volatile uint32_t g_din_rx_rd __attribute__((section(".dtcm")));
 
 const board_info_t *board_info(void) {
     static const board_info_t k_info = { BOARD_ID_TONEX_PEDAL, 1u, "ToneX Pedal", "TONEX-0129" };
@@ -63,6 +69,30 @@ void board_delay_ms(uint32_t ms) {
     PIT_TCTRL0 = 0;
 }
 
+static void lpuart8_isr(void) {
+    uint32_t st = LPUART8_STAT;
+    if (st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE)) {
+        LPUART8_STAT = st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE);
+    }
+    for (unsigned n = 0u; n < 16u && (((LPUART8_WATER >> 24) & 0x7u) != 0u || (LPUART8_STAT & LPUART_STAT_RDRF)); n++) {
+        uint8_t b = (uint8_t)(LPUART8_DATA & 0xFFu);
+        uint32_t wr = g_din_rx_wr;
+        if ((uint32_t)(wr - g_din_rx_rd) < DIN_MIDI_RX_RING_SIZE) {
+            g_din_rx_ring[wr & DIN_MIDI_RX_RING_MASK] = b;
+            __asm__ volatile("" ::: "memory");
+            g_din_rx_wr = wr + 1u;
+        }
+    }
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+static void ik129_din_midi_shutdown(void) {
+    if (!g_din_midi_ready) return;
+    g_din_midi_ready = 0u;
+    ((volatile uint32_t *)0xE000E180u)[IRQ_LPUART8 >> 5] = (1u << (IRQ_LPUART8 & 31u));
+    LPUART8_CTRL = 0u;
+}
+
 static void ik129_din_midi_init(void) {
     /* Ensure UART_CLK_ROOT = PLL3/6 = 80 MHz (PODF=0) for crisp 31,250 & 921,600 baud timing. */
     CCM_CSCDR1 &= ~0x7Fu;
@@ -78,11 +108,28 @@ static void ik129_din_midi_init(void) {
     uint32_t sbr = (uclk + 250000u) / 500000u; /* OSR=15 (16x): uclk / (16 * 31250) */
     if (sbr == 0u) sbr = 1u;
 
-    LPUART8_CTRL = 0u;
-    LPUART8_BAUD = (15u << 24) | (sbr & 0x1FFFu);
-    LPUART8_STAT = 0xC01FC000u;
-    LPUART8_CTRL = LPUART_CTRL_RE;
+    LPUART8_GLOBAL = LPUART_GLOBAL_RST;
+    __asm__ volatile("dsb" ::: "memory");
+    LPUART8_GLOBAL = 0u;
+    __asm__ volatile("dsb" ::: "memory");
+
+    LPUART8_CTRL  = 0u;
+    LPUART8_MODIR = 0u;
+    LPUART8_BAUD  = (15u << 24) | (sbr & 0x1FFFu);
+    LPUART8_FIFO  = LPUART_FIFO_RXFE | LPUART_FIFO_RXFLUSH;
+    LPUART8_WATER = LPUART_WATER_RXWATER(0);
+    LPUART8_STAT  = 0xC01FC000u;
+    g_din_rx_wr   = 0u;
+    g_din_rx_rd   = 0u;
     din_midi_reset(&g_din_midi);
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    board_irq_attach(IRQ_LPUART8, lpuart8_isr, 0x60u);
+    ((volatile uint32_t *)0xE000E280u)[IRQ_LPUART8 >> 5] = (1u << (IRQ_LPUART8 & 31u));
+    ((volatile uint32_t *)0xE000E100u)[IRQ_LPUART8 >> 5] = (1u << (IRQ_LPUART8 & 31u));
+    LPUART8_CTRL = LPUART_CTRL_RE | LPUART_CTRL_RIE | LPUART_CTRL_ORIE;
+    __asm__ volatile("cpsie i" ::: "memory");
+
     g_din_midi_ready = 1u;
 }
 
@@ -93,12 +140,11 @@ void board_din_midi_poll(board_midi_cb_t cb) {
         if (!codec_board_confirmed()) return;
         ik129_din_midi_init();
     }
-    uint32_t st = LPUART8_STAT;
-    if (st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF)) {
-        LPUART8_STAT = LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF;
-    }
-    for (unsigned n = 0; n < 16u && (((LPUART8_WATER >> 24) & 0x7u) != 0u); n++) {
-        uint8_t b = (uint8_t)(LPUART8_DATA & 0xFFu);
+    while (g_din_rx_rd != g_din_rx_wr) {
+        uint32_t rd = g_din_rx_rd;
+        uint8_t b = g_din_rx_ring[rd & DIN_MIDI_RX_RING_MASK];
+        __asm__ volatile("" ::: "memory");
+        g_din_rx_rd = rd + 1u;
         din_midi_feed_byte(&g_din_midi, b, cb);
     }
 }
@@ -187,6 +233,7 @@ void board_irq_attach(unsigned irq, void (*isr)(void), uint8_t prio) {
 }
 
 static void board_rom_boot(uint32_t arg) {
+    ik129_din_midi_shutdown();
     ik125_panel_shutdown(0);
     codec_shutdown();
     USB1_USBCMD &= ~USB_USBCMD_RS;
@@ -215,6 +262,7 @@ void board_reboot_to_sdp(void) {
 }
 
 void board_reboot_to_flash(void) {
+    ik129_din_midi_shutdown();
     ik125_panel_shutdown(1);
     codec_shutdown();
     USB1_USBCMD &= ~USB_USBCMD_RS;
