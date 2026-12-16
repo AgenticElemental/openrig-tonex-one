@@ -158,13 +158,11 @@ impl RigModule for TonexOneRig {
         if shell.demo_mode {
             crate::demo_scenes::maintain(&mut self.tonex);
         }
-        // A new ToneX One backup becomes Step 2's verified one. A TONEX Pedal backup never does (its
-        // sidecar names the pedal), so it must not start a re-scan of the folder every frame.
+        // A new backup becomes Step 2's verified one for its pedal (its sidecar names it).
         if matches!(
             self.tonex.backup_status(),
             crate::flash_backup::BackupStatus::Verified { .. }
-        ) && self.fw_boot.verified_backup_path.is_none()
-            && !self.tonex.ram_only_board()
+        ) && self.fw_boot.verified_backup(self.fw_board()).is_none()
         {
             self.fw_boot.refresh_backup_status();
         }
@@ -553,6 +551,11 @@ impl RigModule for TonexOneRig {
 }
 
 impl TonexOneRig {
+    /// The pedal the Firmware window is about: the connected one, else the one picked for loader mode.
+    fn fw_board(&self) -> pod_midi::tonex::Board {
+        self.tonex.board.unwrap_or(self.fw_boot.loader_board)
+    }
+
     fn connect_midi(&mut self) {
         self.midi = None;
         let ctx = self.ctx.clone();
@@ -639,8 +642,8 @@ impl TonexOneRig {
 
     /// Checks the stock backup `src_bin` and, when it is one, keeps it in the backups folder.
     fn import_backup(&mut self, src_bin: &std::path::Path, shell: &mut CoreShell) {
-        match crate::flash_ops::validate_stock_backup_file(src_bin) {
-            Ok(valid) => {
+        match crate::flash_ops::backup_board(src_bin) {
+            Ok((board, valid)) => {
                 let dir = pod_store::data_dir().join("backups");
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     self.fw_boot.backup_notice =
@@ -664,7 +667,7 @@ impl TonexOneRig {
                     };
                     match copy_res {
                         Ok(()) => {
-                            self.fw_boot.verified_backup_path = Some(dst_bin);
+                            self.fw_boot.verified_backups.insert(board, dst_bin);
                             self.fw_boot.backup_notice = None;
                             shell.notice = Some(format!(
                                 "Verified & loaded stock backup ({fname}, SHA {}…).",
@@ -915,7 +918,7 @@ impl TonexOneRig {
             }
             Intent::FirmwareExportBackupCopy => {
                 self.fw_boot.refresh_backup_status();
-                if let Some(src) = self.fw_boot.verified_backup_path.clone() {
+                if let Some(src) = self.fw_boot.verified_backup(self.fw_board()).cloned() {
                     let default_name = src
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -936,13 +939,19 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.backup_notice = None;
                 self.fw_boot.refresh_backup_status();
-                match self.fw_boot.verified_backup_path.as_ref() {
-                    Some(path) => match crate::flash_ops::validate_stock_backup_file(path) {
+                let board = self.fw_board();
+                match self.fw_boot.verified_backup(board) {
+                    Some(path) => match crate::flash_ops::validate_stock_backup_file_for(path, board) {
                         Ok(_) => {
                             let _ = self.tonex.start_install_openrig();
                         }
                         Err(reason) => self.fw_boot.backup_notice = Some(reason),
                     },
+                    // A TONEX Pedal installs over IK's firmware only with its own backup.
+                    None if board == pod_midi::tonex::Board::ToneXPedal && !self.tonex.openrig_installed() => {
+                        self.fw_boot.backup_notice =
+                            Some("Run Step 2 first: the ToneX Pedal installs only with its own verified backup.".into());
+                    }
                     // Shift rescue install (Step 3 without a backup).
                     None => {
                         let _ = self.tonex.start_install_openrig();
@@ -954,16 +963,19 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.backup_notice = None;
                 self.fw_boot.refresh_backup_status();
-                if let Some(bin_path) = self.fw_boot.verified_backup_path.clone() {
-                    match crate::flash_ops::validate_stock_backup_file(&bin_path) {
+                let board = self.fw_board();
+                if let Some(bin_path) = self.fw_boot.verified_backup(board).cloned() {
+                    match crate::flash_ops::validate_stock_backup_file_for(&bin_path, board) {
                         Ok(_) => {
                             let _ = self.tonex.start_restore_stock(bin_path);
                         }
                         Err(reason) => self.fw_boot.backup_notice = Some(reason),
                     }
                 } else {
-                    self.fw_boot.backup_notice =
-                        Some("No verified stock backup found to restore.".into());
+                    self.fw_boot.backup_notice = Some(format!(
+                        "No verified stock backup of this {} found to restore.",
+                        board.usb_name()
+                    ));
                 }
             }
             Intent::FirmwareCancelFlashOp => {

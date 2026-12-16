@@ -160,6 +160,11 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
 
 /// Find the newest verified stock backup `.bin` (with matching `.sha256` sidecar) under `backups_dir`.
 pub fn find_latest_verified_backup(backups_dir: &Path) -> Option<PathBuf> {
+    find_latest_verified_backup_for(backups_dir, Board::ToneXOne)
+}
+
+/// The newest backup in `backups_dir` that passes [`validate_stock_backup_file_for`] `board`.
+pub fn find_latest_verified_backup_for(backups_dir: &Path, board: Board) -> Option<PathBuf> {
     let entries = std::fs::read_dir(backups_dir).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
@@ -178,7 +183,7 @@ pub fn find_latest_verified_backup(backups_dir: &Path) -> Option<PathBuf> {
     candidates
         .into_iter()
         .map(|(_, p)| p)
-        .find(|p| validate_stock_backup_file(p).is_ok())
+        .find(|p| validate_stock_backup_file_for(p, board).is_ok())
 }
 
 pub fn format_qspi_diag_line(
@@ -265,9 +270,9 @@ pub const VERIFIED_SECTORS: &str =
 const AWAITING_OK: &str = "# Awaiting your OK:";
 const WEAK_LIST_MAX: usize = 64;
 
-/// Writes the backup and its sidecar. The sidecar's `# Device:` line names the pedal: only a
-/// "ToneX One" backup passes [`parse_openrig_sidecar`], so no ToneX One restore, scan or import
-/// can ever take another pedal's backup.
+/// Writes the backup and its sidecar. The sidecar's `# Device:` line names the pedal: a backup
+/// passes [`parse_openrig_sidecar_for`] only its own pedal, so no restore, scan or import can ever
+/// take another pedal's backup.
 fn save_verified_backup(
     dir: &Path,
     board: Board,
@@ -1069,6 +1074,12 @@ pub fn run_install(
 }
 
 pub fn parse_openrig_sidecar(text: &str) -> Result<String, String> {
+    parse_openrig_sidecar_for(text, Board::ToneXOne)
+}
+
+/// The SHA-256 a verified backup of `board` declares; refused when the sidecar names another pedal
+/// (its `# Device:` line), isn't OpenRig's verified backup, or waits for the user's OK.
+pub fn parse_openrig_sidecar_for(text: &str, board: Board) -> Result<String, String> {
     let token = text
         .split_whitespace()
         .next()
@@ -1078,13 +1089,13 @@ pub fn parse_openrig_sidecar(text: &str) -> Result<String, String> {
     if token.len() < 64 || !token[..64].bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid .sha256 sidecar format - refused.".into());
     }
-    let has_device = text.contains("# Device: ToneX One (MIMXRT1061)");
+    let has_device = text.contains(&format!("# Device: {} (MIMXRT1061)", board.usb_name()));
     let has_verified = text.lines().any(|l| l.trim_end() == VERIFIED_SHA || l.trim_end() == VERIFIED_SECTORS);
     if !has_device || !has_verified {
-        return Err(
-            "The .sha256 file was not created by OpenRig's verified ToneX One backup - refused."
-                .into(),
-        );
+        return Err(format!(
+            "The .sha256 file was not created by OpenRig's verified {} backup - refused.",
+            board.usb_name()
+        ));
     }
     if text.contains(AWAITING_OK) {
         return Err(
@@ -1180,6 +1191,11 @@ pub fn validate_stock_backup_bytes(data: &[u8]) -> Result<(), String> {
 /// 1) OpenRig `.sha256` sidecar metadata, 2) power-of-2 QSPI flash size, 3) NXP FCB `"FCFB"`,
 /// 4) NXP IVT header at `0x1000`, 5) not an OpenRig `"ORBG"` dump + bit-exact SHA-256 match.
 pub fn validate_stock_backup_file(bin_path: &Path) -> Result<ValidatedStockBackup, String> {
+    validate_stock_backup_file_for(bin_path, Board::ToneXOne)
+}
+
+/// A verified stock backup of `board`, checked end to end (sidecar, layout, SHA-256).
+pub fn validate_stock_backup_file_for(bin_path: &Path, board: Board) -> Result<ValidatedStockBackup, String> {
     let sha_path = bin_path.with_extension("sha256");
     let sidecar_text = std::fs::read_to_string(&sha_path).map_err(|_| {
         format!(
@@ -1190,7 +1206,7 @@ pub fn validate_stock_backup_file(bin_path: &Path) -> Result<ValidatedStockBacku
                 .unwrap_or("backup.sha256")
         )
     })?;
-    let expected_hex = parse_openrig_sidecar(&sidecar_text)?;
+    let expected_hex = parse_openrig_sidecar_for(&sidecar_text, board)?;
 
     let data = std::fs::read(bin_path)
         .map_err(|e| format!("Failed to read stock backup ({}): {e}", bin_path.display()))?;
@@ -1219,6 +1235,7 @@ pub fn validate_stock_backup_file(bin_path: &Path) -> Result<ValidatedStockBacku
 pub fn run_restore(
     dev: &mut TonexMidi,
     bin_path: &Path,
+    board: Board,
     bundled_fw_version: &str,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(FlashProgress<'_>),
@@ -1232,7 +1249,7 @@ pub fn run_restore(
             bytes_done: None,
             bytes_total: None,
         });
-        let valid = validate_stock_backup_file(bin_path)?;
+        let valid = validate_stock_backup_file_for(bin_path, board)?;
         let data = valid.data;
         let file_sha = valid.sha256;
         if cancel.load(Ordering::Relaxed) {
@@ -1496,7 +1513,7 @@ mod backup_file_tests {
     }
 
     #[test]
-    fn a_tonex_pedal_backup_is_saved_but_never_taken_for_a_tonex_one_backup() {
+    fn a_backup_is_only_ever_taken_for_its_own_pedal() {
         let d = dir("pedal");
         let data = image();
         let hex = sha256_hex(&sha256_bytes(&data));
@@ -1507,7 +1524,14 @@ mod backup_file_tests {
         assert!(sidecar.contains("# Device: ToneX Pedal (MIMXRT1061)"));
         assert!(validate_stock_backup_file(&p).is_err(), "a ToneX One restore must refuse it");
         assert_eq!(find_latest_verified_backup(&d), None, "nor may the ToneX One's scan pick it");
+        // The TONEX Pedal's own restore and scan take it, and only it.
+        assert!(validate_stock_backup_file_for(&p, Board::ToneXPedal).is_ok());
+        assert_eq!(find_latest_verified_backup_for(&d, Board::ToneXPedal), Some(p.clone()));
+        let one = save_verified_backup(&dir("pedal-one"), Board::ToneXOne, info(), &data, &hex, VERIFIED_SECTORS, &[]).unwrap();
+        let err = validate_stock_backup_file_for(&one, Board::ToneXPedal).err().unwrap();
+        assert!(err.contains("verified ToneX Pedal backup"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(one.parent().unwrap());
     }
 
     #[test]

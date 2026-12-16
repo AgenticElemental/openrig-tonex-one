@@ -256,8 +256,13 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
 
     /* Winbond (0xEF) / GigaDevice (0xC8) with QE=0 (e.g. factory W25Q128JV-IM EF7018):
      * Quad mode (0xEB) would drive DATA3 (/HOLD|/RESET) low and read garbage. Switch straight
-     * to true 1-1-1 SPI Fast Read with SD_B1_10/11 held HIGH before reading flash at all! */
-    if ((jedec[0] == 0xEFu || jedec[0] == 0xC8u) && g_sr[1] != 0xFFu && ((g_sr[1] & 0x02u) == 0u)) {
+     * to true 1-1-1 SPI Fast Read with SD_B1_10/11 held HIGH before reading flash at all!
+     * The W25Q128JV (EF7018) misreads in Quad with QE=1 too: a ToneX One at 0x0014052C, and a
+     * TONEX Pedal returned 0xFF in most words' last byte (#32). 0x2E and 0x41 already skip Quad
+     * on it; now every read after 0x40 does as well. */
+    const int w25q128jv = jedec[0] == 0xEFu && jedec[1] == 0x70u && jedec[2] == 0x18u;
+    if (w25q128jv ||
+        ((jedec[0] == 0xEFu || jedec[0] == 0xC8u) && g_sr[1] != 0xFFu && ((g_sr[1] & 0x02u) == 0u))) {
         (void)qspi_ro_set_mode(QSPI_MODE_1BIT_FAST);
     }
 

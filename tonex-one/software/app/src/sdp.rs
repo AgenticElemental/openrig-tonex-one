@@ -8,14 +8,16 @@
 //! SAFETY: Step 1 only ever uploads to volatile OCRAM and jumps. Zero QSPI flash or OTP fuse
 //! writes!
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use pod_midi::tonex::Board;
 use tonex_sdp::stock::{StockPedal, STOCK_PEDALS};
 pub use tonex_sdp::{
-    boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN,
-    BUNDLED_FW_BIN, BUNDLED_FW_VER, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN, TONEX_ONE_FW, TONEX_PEDAL_FW,
+    boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_FW_VER,
+    BUNDLED_FW_VERSION, TONEX_ONE_FW, TONEX_PEDAL_FW,
 };
 
 /// The firmware this app carries for `board`; `None` for a board it has none for (ToneX One+).
@@ -80,7 +82,9 @@ pub struct FirmwareBootState {
     backup_bg_result: Arc<Mutex<Option<BackupScan>>>,
     backup_bg_busy: Arc<AtomicBool>,
     pub progress: Arc<Mutex<BootProgress>>,
-    pub verified_backup_path: Option<std::path::PathBuf>,
+    /// The newest verified stock backup of each pedal (its sidecar names it): Step 3 and 4 only
+    /// ever use the connected pedal's own ([`Self::verified_backup`]).
+    pub verified_backups: HashMap<Board, PathBuf>,
     /// A backup newer than the verified one, waiting for the user's OK (weak flash bits, #31).
     pub pending_backup_path: Option<std::path::PathBuf>,
     pub backup_notice: Option<String>,
@@ -97,7 +101,7 @@ pub struct FirmwareBootState {
 /// The stock backups found in the backups folder, and the last pedal seen (read on the same
 /// background pass, so start-up never waits on the disk).
 struct BackupScan {
-    verified: Option<std::path::PathBuf>,
+    verified: HashMap<Board, PathBuf>,
     pending: Option<std::path::PathBuf>,
     last_board: Option<Board>,
 }
@@ -115,7 +119,7 @@ impl FirmwareBootState {
             backup_bg_result: Arc::new(Mutex::new(None)),
             backup_bg_busy: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(BootProgress::default())),
-            verified_backup_path: None,
+            verified_backups: HashMap::new(),
             pending_backup_path: None,
             backup_notice: None,
             confirm_install: false,
@@ -132,15 +136,17 @@ impl FirmwareBootState {
     fn scan_backups() -> BackupScan {
         let dir = pod_store::data_dir().join("backups");
         let modified = |p: &std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let verified = std::fs::read_dir(&dir).ok().and_then(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
-                .filter(|p| crate::flash_ops::validate_stock_backup_file(p).is_ok())
-                .max_by_key(modified)
-        });
-        let pending = pod_midi::tonex_flash::find_pending_backup(&dir)
-            .filter(|p| verified.as_ref().is_none_or(|v| modified(p) > modified(v)));
+        let mut verified: HashMap<Board, PathBuf> = HashMap::new();
+        let bins = std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path());
+        for p in bins.filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))) {
+            // The sidecar names the pedal before anything is hashed: each file is read once.
+            let Ok((board, _)) = crate::flash_ops::backup_board(&p) else { continue };
+            if verified.get(&board).is_none_or(|v| modified(&p) > modified(v)) {
+                verified.insert(board, p);
+            }
+        }
+        let newest = verified.values().filter_map(modified).max();
+        let pending = pod_midi::tonex_flash::find_pending_backup(&dir).filter(|p| newest.is_none_or(|v| modified(p) > Some(v)));
         BackupScan { verified, pending, last_board: read_last_board() }
     }
 
@@ -163,8 +169,13 @@ impl FirmwareBootState {
         self.set_scan(Self::scan_backups());
     }
 
+    /// The newest verified stock backup of `board`, if there is one.
+    pub fn verified_backup(&self, board: Board) -> Option<&PathBuf> {
+        self.verified_backups.get(&board)
+    }
+
     fn set_scan(&mut self, scan: BackupScan) {
-        self.verified_backup_path = scan.verified;
+        self.verified_backups = scan.verified;
         self.pending_backup_path = scan.pending;
         if let Some(b) = scan.last_board {
             self.loader_board = b;

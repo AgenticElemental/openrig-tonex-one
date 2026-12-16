@@ -1492,9 +1492,6 @@ COLD_TEXT static int persist_pool_read(uint32_t off, uint8_t *dst, uint32_t len)
 }
 
 COLD_TEXT static int persist_save_to_flash(void) {
-#ifdef TONEX_PEDAL_IK129
-    return 0;
-#endif
     int was_held = flash_audio_hold_enter();
     codec_pins_t pins = codec_pins_save();
     int ok = 0;

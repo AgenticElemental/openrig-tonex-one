@@ -220,11 +220,11 @@ pub fn apply(
         "fw-step1" => {
             fw_boot.open = true;
             fw_boot.sdp_present = true;
-            fw_boot.verified_backup_path = None;
+            fw_boot.verified_backups.clear();
         }
         "fw-step2" => {
             fw_boot.open = true;
-            fw_boot.verified_backup_path = None;
+            fw_boot.verified_backups.clear();
             tonex.backup_job = Some(StockBackupJob::demo_running(
                 0.62,
                 "Backing up QSPI Flash · 16 MB · 62%",
@@ -233,7 +233,7 @@ pub fn apply(
         }
         "fw-step2-weak" => {
             fw_boot.open = true;
-            fw_boot.verified_backup_path = None;
+            fw_boot.verified_backups.clear();
             tonex.backup_job = Some(StockBackupJob::demo_status(crate::flash_backup::BackupStatus::NeedsOk {
                 path: PathBuf::from("backups/tonex_one_stock_EF4018_16MB_3a91c07e.bin"),
                 notes: vec![
@@ -247,8 +247,10 @@ pub fn apply(
         }
         "fw-step3" => {
             fw_boot.open = true;
-            fw_boot.verified_backup_path =
-                Some(PathBuf::from("backups/tonex_one_stock_backup_verified.bin"));
+            fw_boot.verified_backups.insert(
+                pod_midi::tonex::Board::ToneXOne,
+                PathBuf::from("backups/tonex_one_stock_backup_verified.bin"),
+            );
         }
         "fw-ram" => {
             fw_boot.open = true;
@@ -266,15 +268,27 @@ pub fn apply(
             fw_boot.stock = tonex_sdp::stock::STOCK_PEDALS.first();
             fw_boot.loader_board = pod_midi::tonex::Board::ToneXPedal;
         }
-        // The full-size TONEX Pedal running its RAM-only test build (pinned in `maintain`).
+        // The full-size TONEX Pedal running its test build from RAM (pinned in `maintain`).
         "fw-pedal" => {
             fw_boot.open = true;
             fw_pedal(tonex);
         }
+        // The same with its verified stock backup: Step 3 (install) unlocked; "-confirm" opens it.
+        "fw-pedal-install" | "fw-pedal-confirm" => {
+            fw_boot.confirm_install = scene == "fw-pedal-confirm";
+            fw_boot.open = true;
+            fw_boot.verified_backups.insert(
+                pod_midi::tonex::Board::ToneXPedal,
+                PathBuf::from("backups/tonex_pedal_stock_EF7018_16MB_5c2e91a4.bin"),
+            );
+            fw_pedal(tonex);
+        }
         "fw-clickwrap" => {
             fw_boot.open = true;
-            fw_boot.verified_backup_path =
-                Some(PathBuf::from("backups/tonex_one_stock_backup_verified.bin"));
+            fw_boot.verified_backups.insert(
+                pod_midi::tonex::Board::ToneXOne,
+                PathBuf::from("backups/tonex_one_stock_backup_verified.bin"),
+            );
             fw_boot.confirm_install = true;
             fw_boot.risk_accepted = false;
         }
@@ -811,7 +825,7 @@ pub fn maintain(tonex: &mut TonexManager) {
         ensure_connected_visuals(tonex);
     }
     match scene.as_str() {
-        "fw-pedal" => fw_pedal(tonex),
+        "fw-pedal" | "fw-pedal-install" | "fw-pedal-confirm" => fw_pedal(tonex),
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;

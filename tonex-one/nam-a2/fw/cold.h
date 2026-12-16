@@ -15,8 +15,17 @@
  * OCRAM: the ROM's stack lives there and was wiping the flag before the jump. */
 #define COLD_PRELOAD_FLAG_ADDR 0x2027C020u
 /* Boot-only parking spot inside the capture pool. Copied to SDRAM before
- * dsp_init fills that pool. Must stay below the NAM blob at 0x2027D000. */
+ * dsp_init fills that pool. Must stay below the preload flag. The ToneX One keeps 0x20260000, the
+ * address its hosts park v1.3.55..v1.3.73 at. The TONEX Pedal (from v1.3.74-pedal.6) parks at the
+ * capture pool's start, so a RAM boot holds the whole 128 KB flash slot (COLD_FLASH_MAX). Each
+ * host takes the address from the image it boots (the app's FirmwareImage::cold_staging). */
+#ifndef COLD_STAGING_ADDR
+#ifdef TONEX_PEDAL_IK129
+#define COLD_STAGING_ADDR      0x20249000u
+#else
 #define COLD_STAGING_ADDR      0x20260000u
+#endif
+#endif
 /* Ends at the preload flag, which sits inside the pool: a longer blob would have its own word at
  * the flag overwritten by COLD_MAGIC, then zeroed (#32). Every host that RAM-boots checks this. */
 #define COLD_STAGING_MAX       (COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR)
@@ -55,7 +64,8 @@ int cold_code_ready(void);
 #define EXT_ITCM_MAGIC 0x58544349u /* "ICTX" little-endian, the first word of .ext_itcm */
 /* The cold blob's flash slot (COLD_FLASH_OFFSET, 128 KB since v1.3.53, was 64 KB): the SDRAM part
  * (at most the 64 KB SDRAM window) and the ITCM part together must fit. Must match COLD_MAX_LEN in
- * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (112 KB). */
+ * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (ToneX One 112 KB, TONEX
+ * Pedal more than this slot). */
 #define COLD_FLASH_MAX 0x20000u
 extern uint32_t __ext_itcm_start;
 extern uint32_t __ext_itcm_end;

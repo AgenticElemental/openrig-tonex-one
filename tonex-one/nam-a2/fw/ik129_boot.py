@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strictly RAM-only SDP loader for OpenRig on TONEX Pedal (ik129, 1963:0068).
 
-Uploads OpenRig's OCRAM image (0x20220000), SDRAM cold blob staging (0x20260000),
+Uploads OpenRig's OCRAM image (0x20220000), SDRAM cold blob staging (0x20249000),
 and default a2lite.namb (0x2027D000) strictly into on-chip OCRAM via NXP ROM SDP
 (1FC9:0135), then jumps to 0x20220000. Never writes flash, EEPROM, or fuses.
 """
@@ -23,9 +23,9 @@ ENTER_SDP_IK129 = bytes.fromhex("7eb90301820300801001b90101f2cb7e")
 
 BASE_ADDR = 0x20220000
 OCRAM_IMAGE_MAX = 0x22000
-COLD_STAGING_ADDR = 0x20260000
+COLD_STAGING_ADDR = 0x20249000  # the capture pool's start (fw/cold.h, from v1.3.74-pedal.6)
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
-COLD_STAGING_MAX = COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR  # up to the flag (#32)
+COLD_STAGING_MAX = min(COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR, 0x20000)  # flag (#32), flash slot
 COLD_MAGIC = 0x444C4F43
 NAMB_ADDR = 0x2027D000
 OCRAM_SAFE_START = 0x20220000

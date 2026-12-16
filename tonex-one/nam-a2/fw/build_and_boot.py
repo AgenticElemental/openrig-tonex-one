@@ -115,8 +115,9 @@ SOURCES = [
 IK129_HAL_OVERRIDES = {
     "board.c":    ("board_ik129.c",    os.path.join(SCRIPT_DIR, "board_ik129.c"),    ["-Os"]),
     "codec.c":    ("codec_ik129.c",    os.path.join(SCRIPT_DIR, "codec_ik129.c"),    ["-Os"]),
-    # The ToneX One's flash reader (same W25Q128JV boot flash, #32), built read-only: no erase or program code.
-    "qspi_ro.c":  ("qspi_ro.c",        os.path.join(SCRIPT_DIR, "qspi_ro.c"),        ["-Os", "-mlong-calls", "-DQSPI_READ_ONLY"]),
+    # The ToneX One's flash reader and writer (same W25Q128JV boot flash, #32). Writes open only once
+    # the PCM1863 answered (codec_board_confirmed), so a wrong pick never writes another pedal's flash.
+    "qspi_ro.c":  ("qspi_ro.c",        os.path.join(SCRIPT_DIR, "qspi_ro.c"),        ["-Os", "-mlong-calls"]),
     "usb_role.c": ("usb_role_ik129.c", os.path.join(SCRIPT_DIR, "usb_role_ik129.c"), ["-Os"]),
 }
 IK129_SKIP_SOURCES = {"usb_host.c"}
@@ -246,10 +247,11 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
+    staging_max = cold_staging_max(0x20249000 if name == "ik129" else COLD_STAGING_ADDR)
     print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {cold_len} bytes "
-          f"({COLD_STAGING_MAX - cold_len} below the RAM-boot staging limit)")
-    if cold_len > COLD_STAGING_MAX:
-        raise SystemExit(f"ERROR: cold blob {cold_len} bytes > RAM-boot staging {COLD_STAGING_MAX} (fw/cold.h)")
+          f"({staging_max - cold_len} below the RAM-boot staging limit)")
+    if cold_len > staging_max:
+        raise SystemExit(f"ERROR: cold blob {cold_len} bytes > RAM-boot staging {staging_max} (fw/cold.h)")
     if name in ("tonex_nam_a2", "ik129"):
         check_dtcm_stack_headroom(elf, min_bytes=12288)
     return bin_path
@@ -286,10 +288,18 @@ OCRAM_IMAGE_MAX = 0x22000
 # Must match COLD_STAGING_ADDR / COLD_PRELOAD_FLAG_ADDR / COLD_MAGIC in fw/cold.h.
 # Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
-COLD_STAGING_ADDR = 0x20260000
+COLD_STAGING_ADDR = 0x20260000  # the ToneX One's; the TONEX Pedal's is ik129_boot.COLD_STAGING_ADDR
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
-# Up to the flag, not the NAM blob: the flag sits inside the staging pool (#32).
-COLD_STAGING_MAX = COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR
+COLD_FLASH_MAX = 0x20000  # the cold blob's flash slot (cold.h)
+
+
+def cold_staging_max(staging_addr: int) -> int:
+    """Up to the flag, not the NAM blob: the flag sits inside the staging pool (#32), and never past
+    the 128 KB the firmware copies from it."""
+    return min(COLD_PRELOAD_FLAG_ADDR - staging_addr, COLD_FLASH_MAX)
+
+
+COLD_STAGING_MAX = cold_staging_max(COLD_STAGING_ADDR)
 COLD_MAGIC = 0x444C4F43
 
 

@@ -23,10 +23,9 @@ pub const SDP_PID: u16 = 0x0135;
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
 /// Where a RAM boot parks the cold blob, and the word after it that tells the firmware it's there.
-const COLD_STAGING_ADDR: u32 = 0x2026_0000;
 const COLD_PRELOAD_FLAG_ADDR: u32 = 0x2027_C020;
-/// The firmware's COLD_STAGING_MAX (fw/cold.h): up to the flag, which sits inside the pool.
-pub const COLD_STAGING_MAX: usize = (COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR) as usize;
+/// The cold blob's 128 KB flash slot (fw/cold.h COLD_FLASH_MAX): the firmware never copies more.
+const COLD_FLASH_MAX: usize = 0x2_0000;
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
@@ -60,8 +59,17 @@ pub struct FirmwareImage {
     pub cold_bin: &'static [u8],
     /// Default NAM A2-Lite weights.
     pub namb_bin: &'static [u8],
-    /// Never installed: flash install, backup and restore don't exist for this pedal.
-    pub ram_only: bool,
+    /// Where a RAM boot parks `cold_bin` (fw/cold.h COLD_STAGING_ADDR of the build it came from).
+    pub cold_staging: u32,
+}
+
+impl FirmwareImage {
+    /// The firmware's COLD_STAGING_MAX: up to the preload flag, which sits inside the pool (#32),
+    /// and never past the flash slot.
+    pub const fn cold_staging_max(&self) -> usize {
+        let to_flag = (COLD_PRELOAD_FLAG_ADDR - self.cold_staging) as usize;
+        if to_flag < COLD_FLASH_MAX { to_flag } else { COLD_FLASH_MAX }
+    }
 }
 
 /// The ToneX One's firmware: the image Step 3 installs too.
@@ -73,21 +81,23 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
     fw_bin: BUNDLED_FW_BIN,
     cold_bin: BUNDLED_COLD_BIN,
     namb_bin: BUNDLED_NAMB_BIN,
-    ram_only: false,
+    cold_staging: 0x2026_0000,
 };
 
-/// The full-size TONEX Pedal's RAM-only firmware (`nam-a2/fw/build_ik129/ik129.bin`, branch
-/// `exp/tonex-pedal`). It drives nothing pedal-specific until its own PCM1863 answered, so a wrong
-/// pick in loader mode leaves a ToneX One silent (at most its LEDs flicker during the check).
+/// The full-size TONEX Pedal's firmware (`nam-a2/fw/build_ik129/ik129.bin`, branch
+/// `exp/tonex-pedal`), the image Step 3 installs on it too (from board build 6). It drives nothing
+/// pedal-specific, and writes no flash, until its own PCM1863 answered, so a wrong pick in loader
+/// mode leaves a ToneX One silent (at most its LEDs flicker during the check).
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
     ver: (1, 3, 74),
-    board_build: 5,
-    version: "v1.3.74-pedal.5",
+    board_build: 6,
+    version: "v1.3.74-pedal.6",
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
-    ram_only: true,
+    // The capture pool's start (pedal.6): room for the whole cold slot.
+    cold_staging: 0x2024_9000,
 };
 
 /// How long a RAM boot waits for the user to answer the OS's USB permission prompt (Android: the
@@ -194,7 +204,8 @@ pub fn boot_ram_firmware_with_timeout(
     timeout: Duration,
     on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
-    let FirmwareImage { fw_bin, cold_bin, namb_bin, version, .. } = *fw;
+    let FirmwareImage { fw_bin, cold_bin, namb_bin, version, cold_staging, .. } = *fw;
+    let staging_max = fw.cold_staging_max();
     let mut dev = open_loader(timeout, on_progress)?;
 
     on_progress(0.08, "Connected to NXP SDP loader — reading HAB status…");
@@ -208,17 +219,17 @@ pub fn boot_ram_firmware_with_timeout(
         );
     }
     if !cold_bin.is_empty() {
-        // The RAM-boot staging area 0x2026_0000 up to the preload flag at 0x2027_C020 (the
+        // The image's RAM-boot staging area up to the preload flag at 0x2027_C020 (the
         // firmware's COLD_STAGING_MAX): a longer blob would be overwritten by the flag (#32).
-        if cold_bin.len() > COLD_STAGING_MAX {
-            bail!("Cold blob ({} B) exceeds the {COLD_STAGING_MAX} B RAM-boot staging area.", cold_bin.len());
+        if cold_bin.len() > staging_max {
+            bail!("Cold blob ({} B) exceeds the {staging_max} B RAM-boot staging area.", cold_bin.len());
         }
         if fw_bin.windows(cold_bin.len()).any(|w| w == cold_bin) {
             bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");
         }
-        // Park in OCRAM staging (0x2026_0000). The firmware copies it into SDRAM after SEMC init.
+        // Park in OCRAM staging. The firmware copies it into SDRAM after SEMC init.
         on_progress(0.10, "Parking SDRAM cold code in RAM staging…");
-        dev.write_file(COLD_STAGING_ADDR, cold_bin, |_| {})?;
+        dev.write_file(cold_staging, cold_bin, |_| {})?;
     }
     let total_bytes = (namb_bin.len() + img.len()).max(1) as f32;
 
@@ -275,12 +286,11 @@ mod bundled_version_tests {
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
         for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
-            assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= COLD_STAGING_MAX, "{} cold blob reaches the preload flag", fw.pedal);
+            assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
             assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
         }
         assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
-        assert!(TONEX_PEDAL_FW.ram_only && !TONEX_ONE_FW.ram_only);
     }
 }
 

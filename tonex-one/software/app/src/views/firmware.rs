@@ -534,10 +534,9 @@ fn backup_status_view(
     true
 }
 
-/// Step 2 on the full-size TONEX Pedal: a read-only backup of its boot flash (IK's firmware), so a
-/// later install or restore has it. No Load, Save Copy or Restore: a TONEX Pedal backup is never
-/// offered to a ToneX One (its sidecar names the pedal). `can_back_up`: connected, and running
-/// the pedal build that reads flash.
+/// Step 2 for a pedal this app's build only runs in RAM on: a read-only backup of its boot flash
+/// (IK's firmware), so a later install or restore has it. No Load, Save Copy or Restore here.
+/// `can_back_up`: connected, and running a build that reads flash.
 fn pedal_backup_step(
     ui: &mut egui::Ui,
     backup_st: &BackupStatus,
@@ -613,8 +612,11 @@ pub fn show(
     let connected = tonex.is_connected();
     // The pedal this window is about: the connected one says, in loader mode the user picks.
     let board = if connected { tonex.board.unwrap_or_default() } else { fw.loader_board };
-    let ram_only = board.ram_only();
-    let fw_label: &str = crate::sdp::bundled_image(board).map_or(BUNDLED_FW_VERSION, |i| i.version);
+    let image = crate::sdp::bundled_image(board);
+    let fw_label: &str = image.map_or(BUNDLED_FW_VERSION, |i| i.version);
+    // This app's build for the pedal can't install itself on it: RAM only, a read-only backup.
+    let ram_only = !board.can_install(image.map_or(0, |i| i.board_build));
+    let is_pedal = board == pod_midi::tonex::Board::ToneXPedal;
     let fw_ready_v24 = connected && tonex.is_fw_current();
     let fw_newer = connected && tonex.fw_newer_than_bundled();
     let needs_v24_update = connected && !tonex.is_fw_current() && !fw_newer;
@@ -639,7 +641,7 @@ pub fn show(
     }
 
     let has_backup =
-        fw.verified_backup_path.is_some() || matches!(backup_st, BackupStatus::Verified { .. });
+        fw.verified_backup(board).is_some() || matches!(backup_st, BackupStatus::Verified { .. });
     let installed_same = tonex.fw_installed == Some(InstalledFirmware::Same);
     let openrig_in_flash = tonex.fw_from_flash == Some(true)
         || matches!(
@@ -763,7 +765,7 @@ pub fn show(
                     format!("{} found, running IK's firmware", p.name),
                     Some("Click Step 1 below: OpenRig switches it to loader mode and boots into RAM.".into()),
                 )
-            } else if ram_only {
+            } else if is_pedal {
                 (
                     theme::WARN,
                     "Waiting for the ToneX Pedal".into(),
@@ -844,7 +846,7 @@ pub fn show(
                     format!("Reload {fw_label} in RAM")
                 } else if fw.sdp_present || fw.stock.is_some() {
                     format!("Boot {fw_label} to RAM")
-                } else if ram_only {
+                } else if is_pedal {
                     "Hold Footswitch B + Plug Power to Enable".to_string()
                 } else {
                     "Hold Stomp + Plug USB-C to Enable".to_string()
@@ -891,8 +893,7 @@ pub fn show(
                 }
             });
 
-            // The full-size TONEX Pedal runs OpenRig from RAM only: a read-only backup, no install or
-            // restore.
+            // A build that can't install on this pedal: a read-only backup, no install or restore.
             if ram_only {
                 step_connector(ui, fw_ready_v24);
                 pedal_backup_step(ui, &backup_st, fw, busy, connected && tonex.supports_flash_backup(), fw_label, out);
@@ -949,7 +950,7 @@ pub fn show(
                 );
 
                 if !backup_status_view(ui, &backup_st, fw.pending_backup_path.as_deref(), busy, true, out) {
-                        if let Some(path) = &fw.verified_backup_path {
+                        if let Some(path) = fw.verified_backup(board) {
                             let fname = path
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -1038,7 +1039,9 @@ pub fn show(
             step_connector(ui, install_unlocked && (fw_ready_v24 || fw_newer || upgrade));
 
             // ── STEP 3: Install OpenRig to Pedal (Reversible) ─────────────────
-            let rescue = !install_unlocked && fw_ready_v24 && ui.input(|i| i.modifiers.shift);
+            // Shift: install without a backup, a ToneX One rescue. Never on the TONEX Pedal: its
+            // first install always has its own verified backup to go back to.
+            let rescue = !install_unlocked && fw_ready_v24 && !is_pedal && ui.input(|i| i.modifiers.shift);
             let f_enabled =
                 (fw_ready_v24 || upgrade) && (install_unlocked || rescue) && !busy && !fw.pending_upgrade;
 
@@ -1160,6 +1163,21 @@ pub fn show(
                     )
                     .wrap(),
                 );
+                if is_pedal {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "ToneX Pedal: install and restore are in beta, first tried on a few testers' \
+                                 pedals. If it ever doesn't start, hold footswitch B while plugging in its power: \
+                                 it always comes up in loader mode, and Step 1 then Restore Stock bring IK's \
+                                 firmware back.",
+                            )
+                            .size(11.5)
+                            .color(theme::CYAN),
+                        )
+                        .wrap(),
+                    );
+                }
 
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(0x26, 0x1b, 0x18))

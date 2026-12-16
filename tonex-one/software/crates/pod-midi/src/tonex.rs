@@ -60,10 +60,15 @@ impl Board {
         }
     }
 
-    /// The firmware can never install itself or save to flash on this pedal: everything that
-    /// writes flash (install, restore, preset saves, auto-save) is off for it.
-    pub const fn ram_only(self) -> bool {
-        !matches!(self, Board::ToneXOne)
+    /// Can its firmware install itself, restore the stock backup and save to flash? Before that
+    /// it runs from RAM only: everything that writes flash (install, restore, preset saves,
+    /// auto-save) is off for it. The TONEX Pedal's can from board build 6 (v1.3.74-pedal.6).
+    pub const fn can_install(self, board_build: u8) -> bool {
+        match self {
+            Board::ToneXOne => true,
+            Board::ToneXPedal => board_build >= 6,
+            Board::ToneXOnePlus | Board::Other(_) => false,
+        }
     }
 
     /// Can its firmware read the boot flash for a stock backup? The TONEX Pedal's can from
@@ -7466,7 +7471,8 @@ mod board_tests {
         assert!(Board::ToneXPedal.variant_label(2).unwrap().contains("with 0x2C"));
         assert!(Board::ToneXPedal.variant_label(1).unwrap().contains("without 0x2C"));
         assert_eq!((Board::ToneXPedal.variant_label(0), Board::ToneXOne.variant_label(2)), (None, None));
-        assert!(pedal.board.ram_only() && !one.board.ram_only());
+        assert!(!pedal.board.can_install(pedal.board_build) && one.board.can_install(one.board_build));
+        assert!(Board::ToneXPedal.can_install(6) && !Board::ToneXPedal.can_install(5));
         assert_eq!(telemetry(&ping(&[74, 0, 9, 0])).board, Board::Other(9));
     }
 

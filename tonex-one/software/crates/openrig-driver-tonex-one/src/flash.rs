@@ -114,7 +114,7 @@ pub fn run_restore(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(FlashProgress<'_>),
 ) -> Result<FlashOutcome, String> {
-    let out = shared::run_restore(dev, bin_path, BUNDLED_FW_VERSION, cancel, on_progress)?;
+    let out = shared::run_restore(dev, bin_path, pod_midi::tonex::Board::ToneXOne, BUNDLED_FW_VERSION, cancel, on_progress)?;
     Ok(FlashOutcome {
         message: format!(
             "Factory stock firmware restored ({:.1}s, {} written / {} identical skipped, SHA-256 {}...) - rebooting to stock IK firmware.",

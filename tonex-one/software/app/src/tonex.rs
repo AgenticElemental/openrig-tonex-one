@@ -3447,10 +3447,10 @@ impl TonexManager {
         })
     }
 
-    /// The connected pedal runs a RAM-only build (the full-size TONEX Pedal): install, backup,
-    /// restore, auto-save and every flash save are off, whatever its version says.
+    /// The connected pedal runs a RAM-only build (a TONEX Pedal test build before board build 6):
+    /// install, restore, auto-save and every flash save are off, whatever its version says.
     pub fn ram_only_board(&self) -> bool {
-        self.board.is_some_and(tonex::Board::ram_only)
+        self.board.is_some_and(|b| !b.can_install(self.board_build))
     }
 
     /// The firmware this app carries for the connected pedal (the ToneX One's before it answered);
@@ -3557,14 +3557,15 @@ impl TonexManager {
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
         }
-        if !self.is_fw_current() {
-            let msg = format!(
-                "Click Step 1 ('Load {} in RAM') first.",
-                crate::sdp::BUNDLED_FW_VERSION
-            );
+        let board = self.board.unwrap_or_default();
+        let Some(image) = self.bundled_fw().filter(|_| self.is_fw_current()) else {
+            let msg = match self.bundled_fw() {
+                Some(img) => format!("Click Step 1 ('Load {} in RAM') first.", img.version),
+                None => format!("This app carries no firmware for the {}.", board.usb_name()),
+            };
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
-        }
+        };
         if self.backup_running() || self.flash_op_running() {
             let msg = "Another flash operation is already running.".to_string();
             return Err(msg);
@@ -3576,12 +3577,12 @@ impl TonexManager {
             return Err(msg);
         }
         let Some(dev) = self.device.take() else {
-            let msg = "ToneX One MIDI device is busy or not connected.".to_string();
+            let msg = format!("{} MIDI device is busy or not connected.", board.usb_name());
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
         };
         self.create_auto_backup("pre-fw-install");
-        self.flash_op_job = Some(crate::flash_ops::FlashOpJob::start(kind, dev, self.ctx.clone()));
+        self.flash_op_job = Some(crate::flash_ops::FlashOpJob::start(kind, dev, board, image, self.ctx.clone()));
         Ok(())
     }
 
@@ -3596,14 +3597,15 @@ impl TonexManager {
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
         }
-        if !self.is_fw_current() {
-            let msg = format!(
-                "Click Step 1 ('Load {} in RAM') first.",
-                crate::sdp::BUNDLED_FW_VERSION
-            );
+        let board = self.board.unwrap_or_default();
+        let Some(image) = self.bundled_fw().filter(|_| self.is_fw_current()) else {
+            let msg = match self.bundled_fw() {
+                Some(img) => format!("Click Step 1 ('Load {} in RAM') first.", img.version),
+                None => format!("This app carries no firmware for the {}.", board.usb_name()),
+            };
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
-        }
+        };
         if self.backup_running() || self.flash_op_running() {
             let msg = "Another flash operation is already running.".to_string();
             return Err(msg);
@@ -3615,12 +3617,12 @@ impl TonexManager {
             return Err(msg);
         }
         let Some(dev) = self.device.take() else {
-            let msg = "ToneX One MIDI device is busy or not connected.".to_string();
+            let msg = format!("{} MIDI device is busy or not connected.", board.usb_name());
             self.flash_op_job = Some(crate::flash_ops::FlashOpJob::failed(kind, msg.clone()));
             return Err(msg);
         };
         self.create_auto_backup("pre-fw-restore");
-        self.flash_op_job = Some(crate::flash_ops::FlashOpJob::start(kind, dev, self.ctx.clone()));
+        self.flash_op_job = Some(crate::flash_ops::FlashOpJob::start(kind, dev, board, image, self.ctx.clone()));
         Ok(())
     }
 
@@ -4234,7 +4236,7 @@ impl TonexManager {
             // board has IK's firmware in flash and never reads it.
             Some(false)
                 if !self.fw_installed_asked
-                    && !t.board.ram_only()
+                    && t.board.can_install(t.board_build)
                     && (t.fw_major, t.fw_minor, t.fw_patch) >= (1, 2, 14) =>
             {
                 self.fw_installed_asked = true;
@@ -4326,7 +4328,7 @@ impl TonexManager {
                 }
             }
             if t.booted_from_flash == Some(false) && self.status.is_none() {
-                self.status = Some(if t.board.ram_only() {
+                self.status = Some(if !t.board.can_install(t.board_build) {
                     format!(
                         "Connected to the {} (RAM test build {}) - changes last until it powers off",
                         t.board.usb_name(),

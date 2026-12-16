@@ -12,9 +12,10 @@ MEMORY {
   /* Load address for .text.cold only. Not in the OCRAM boot image: objcopy
    * removes the section. Keeping the LMA out of OCRAM is what lets this window
    * grow — the 134 KB OCRAM region is already full. */
-  COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x1D000   /* the whole blob (SDRAM + ITCM parts): the
-                                                           RAM-boot staging area (116 KB) is the limit,
-                                                           inside the 128 KB flash slot (cold.h) */
+  COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x20000   /* the whole blob (SDRAM + ITCM parts): the
+                                                           128 KB flash slot (cold.h COLD_FLASH_MAX). A
+                                                           RAM boot's staging may hold less (the ToneX
+                                                           One's 112 KB): build_and_boot.py checks it */
 }
 
 ENTRY(_start)
