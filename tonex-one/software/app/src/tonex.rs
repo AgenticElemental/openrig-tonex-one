@@ -34,6 +34,7 @@ use pod_midi::tonex::TypeMemRecord;
 mod type_mem;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1658,8 +1659,44 @@ pub enum SlotSyncState {
     PedalDiffersFromPc,
 }
 
+const MIDI_WAKE_FOCUSED_MS: u64 = 16;
+const MIDI_WAKE_UNFOCUSED_MS: u64 = 200;
+
+struct MidiWakeGate {
+    focused: Arc<AtomicBool>,
+    epoch: Instant,
+    last_ms: AtomicU64,
+}
+
+impl MidiWakeGate {
+    fn new(focused: Arc<AtomicBool>) -> Self {
+        Self { focused, epoch: Instant::now(), last_ms: AtomicU64::new(0) }
+    }
+
+    fn should_wake_at(&self, now_ms: u64) -> bool {
+        let min_ms = if self.focused.load(Ordering::Relaxed) {
+            MIDI_WAKE_FOCUSED_MS
+        } else {
+            MIDI_WAKE_UNFOCUSED_MS
+        };
+        let stamped = now_ms.saturating_add(MIDI_WAKE_UNFOCUSED_MS);
+        let prev = self.last_ms.load(Ordering::Relaxed);
+        if stamped.saturating_sub(prev) < min_ms {
+            return false;
+        }
+        self.last_ms
+            .compare_exchange(prev, stamped, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn should_wake(&self) -> bool {
+        self.should_wake_at(self.epoch.elapsed().as_millis() as u64)
+    }
+}
+
 pub struct TonexManager {
     ctx: egui::Context,
+    window_focused: Arc<AtomicBool>,
     device: Option<TonexMidi>,
     /// Non-blocking background USB-MIDI connect probe so WinMM `midiInOpen`/`midiOutOpen`
     /// can never freeze the UI thread if ToneX One's USB driver is wedged.
@@ -2095,6 +2132,7 @@ impl TonexManager {
 
         let mut mgr = TonexManager {
             ctx,
+            window_focused: Arc::new(AtomicBool::new(true)),
             device: None,
             connect_probe: None,
             probe_stuck_reported: false,
@@ -3271,11 +3309,20 @@ impl TonexManager {
         self.last_probe = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         let wake_ctx = self.ctx.clone();
+        let wake_gate = Arc::new(MidiWakeGate::new(Arc::clone(&self.window_focused)));
         let done_ctx = self.ctx.clone();
         if std::thread::Builder::new()
             .name("tonex-midi-probe".into())
             .spawn(move || {
-                let res = TonexMidi::connect(Arc::new(move || wake_ctx.request_repaint()), &editor_name())
+                let res = TonexMidi::connect(
+                    Arc::new(move || {
+                        if wake_gate.should_wake() {
+                            // Non-zero delay avoids egui's 2-pass double-repaint on every MIDI event.
+                            wake_ctx.request_repaint_after(Duration::from_millis(1));
+                        }
+                    }),
+                    &editor_name(),
+                )
                     .map_err(|e| e.to_string());
                 let _ = tx.send(res);
                 done_ctx.request_repaint();
@@ -3712,6 +3759,8 @@ impl TonexManager {
     }
 
     pub fn pump(&mut self) {
+        self.window_focused
+            .store(self.ctx.input(|i| i.focused), Ordering::Relaxed);
         if crate::demo_scenes::active_scene().is_some() {
             return;
         }
@@ -4147,7 +4196,7 @@ impl TonexManager {
                         }
                         self.spectrum_of = Some(block);
                         self.spectrum_seq += 1;
-                        self.ctx.request_repaint();
+                        self.ctx.request_repaint_after(Duration::from_millis(1));
                     }
                 }
                 TonexEvent::TypeSwitched { block, model, status } => self.on_type_switched(block, model, status),
@@ -11187,5 +11236,24 @@ mod undo_tests {
         let p = &bank.setlists[0].slots[1];
         assert_eq!(p.fx[FX_NAM1].p[0], 92);
         assert_eq!([p.fx[FX_EQ].p[0], p.fx[FX_EQ].p[1], p.fx[FX_EQ].p[2]], [70, 83, 79]);
+    }
+
+    #[test]
+    fn midi_wake_gate_throttles_focused_and_unfocused() {
+        let focused = Arc::new(AtomicBool::new(true));
+        let gate = MidiWakeGate::new(Arc::clone(&focused));
+        assert!(gate.should_wake_at(0));
+        assert!(!gate.should_wake_at(5));
+        assert!(!gate.should_wake_at(15));
+        assert!(gate.should_wake_at(16));
+
+        focused.store(false, Ordering::Relaxed);
+        assert!(!gate.should_wake_at(56));
+        assert!(!gate.should_wake_at(215));
+        assert!(gate.should_wake_at(216));
+
+        focused.store(true, Ordering::Relaxed);
+        assert!(!gate.should_wake_at(220));
+        assert!(gate.should_wake_at(232));
     }
 }

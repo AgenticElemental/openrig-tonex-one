@@ -559,7 +559,9 @@ impl TonexOneRig {
     fn connect_midi(&mut self) {
         self.midi = None;
         let ctx = self.ctx.clone();
-        self.midi = Some(MidiSurface::open(Arc::new(move || ctx.request_repaint())));
+        self.midi = Some(MidiSurface::open(Arc::new(move || {
+            ctx.request_repaint_after(Duration::from_millis(1));
+        })));
     }
 
     fn export_midi(&mut self) {
