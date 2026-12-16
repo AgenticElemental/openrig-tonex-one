@@ -2113,6 +2113,10 @@ pub struct TonexTelemetry {
     /// Which version of the board the firmware found (PING byte 25; see [`Board::variant_label`]).
     #[serde(default)]
     pub board_variant: u8,
+    /// The chip's unique ID (PING bytes 26..41, one hex digit each; `{:016X}` is the text in the
+    /// USB serial): tells two pedals of the same model apart. `None` from firmware before it.
+    #[serde(default)]
+    pub chip_uid: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4357,6 +4361,16 @@ fn unpack_u32_7(bytes: &[u8]) -> u32 {
     bytes.iter().take(5).enumerate().fold(0u32, |v, (i, b)| v | ((*b as u32) & 0x7F) << (7 * i))
 }
 
+/// PING bytes 26..41 (one hex digit each, most significant first) as the chip ID, when the
+/// firmware sends them.
+fn chip_uid(bytes: &[u8]) -> Option<u64> {
+    let digits = bytes.get(26..42)?;
+    if bytes.len() < 43 || bytes[21..26].contains(&0xF7) || digits.iter().any(|&d| d > 15) {
+        return None;
+    }
+    Some(digits.iter().fold(0u64, |acc, &d| (acc << 4) | u64::from(d)))
+}
+
 pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
     // Firmware before v1.3.46 reports its changes as CC on channel 1 and Program Change.
     if bytes.len() >= 3 && (bytes[0] & 0xF0) == 0xB0 {
@@ -4405,6 +4419,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     ),
                     board_build: if bytes.len() >= 26 && bytes[21..25].iter().all(|&b| b != 0xF7) { bytes[24] & 0x7F } else { 0 },
                     board_variant: if bytes.len() >= 27 && bytes[21..26].iter().all(|&b| b != 0xF7) { bytes[25] & 0x7F } else { 0 },
+                    chip_uid: chip_uid(bytes),
                 }));
             }
             // CODEC_DIAG: tx_buf, 11 nibble-coded words, 21 nibble-coded registers, then (v1.3.74+)
@@ -7415,6 +7430,18 @@ mod board_tests {
         m.extend_from_slice(tail);
         m.push(0xF7);
         m
+    }
+
+    /// The chip ID comes in 16 bytes of one hex digit each; firmware before it sends none.
+    #[test]
+    fn ping_reports_the_chip_id() {
+        let mut tail = vec![74, 0, 2, 5, 1];
+        tail.extend([0, 1, 2, 3, 0xA, 0xB, 0xC, 0xD, 8, 9, 0xE, 0xF, 4, 5, 6, 7]);
+        let uid = telemetry(&ping(&tail)).chip_uid.expect("chip ID");
+        assert_eq!(format!("{uid:016X}"), "0123ABCD89EF4567");
+        assert_eq!(telemetry(&ping(&[74, 0, 2, 4, 2])).chip_uid, None);
+        tail[7] = 0x10;
+        assert_eq!(telemetry(&ping(&tail)).chip_uid, None, "a byte above 15 isn't a hex digit");
     }
 
     fn telemetry(bytes: &[u8]) -> TonexTelemetry {

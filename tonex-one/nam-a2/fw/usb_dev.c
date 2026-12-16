@@ -2,6 +2,7 @@
 #include "usb_dev_priv.h"
 #include "usb_desc.h"
 #include "usb_uac2.h"
+#include "chip_uid.h"
 #include "board.h"
 #include "cold.h"
 #include "../deps/imxrt.h"
@@ -306,12 +307,17 @@ static void handle_setup(void) {
                     usb_ep0_send(g_ep0_buf, make_str_desc(board_info()->usb_product), wLength);
                     return;
                 } else if (didx == 3u) {
-                    /* The board's own serial (two pedals never share one), plus "-U2" in UAC2 mode
-                     * so the host keeps the UAC1 and UAC2 devices apart too. */
-                    char serial[24];
+                    /* The board's serial plus this chip's unique ID: two pedals never share one,
+                     * of the same model either (chip_uid.h). "-U2" in UAC2 mode, so the host
+                     * keeps the UAC1 and UAC2 devices apart too. */
+                    char serial[48];
+                    char uid[CHIP_UID_HEX_LEN + 1u];
                     const char *s = board_info()->usb_serial;
                     unsigned n = 0u;
-                    while (s[n] != '\0' && n < sizeof(serial) - 4u) { serial[n] = s[n]; n++; }
+                    while (s[n] != '\0' && n < sizeof(serial) - (CHIP_UID_HEX_LEN + 5u)) { serial[n] = s[n]; n++; }
+                    chip_uid_hex(uid);
+                    serial[n++] = '-';
+                    for (unsigned i = 0u; i < CHIP_UID_HEX_LEN; i++) serial[n++] = uid[i];
                     if (uac2_now()) { serial[n++] = '-'; serial[n++] = 'U'; serial[n++] = '2'; }
                     serial[n] = '\0';
                     usb_ep0_send(g_ep0_buf, make_str_desc(serial), wLength);

@@ -1,6 +1,6 @@
 [package]
 name = "tonex-sdp"
-description = "ToneX One firmware RAM boot over the NXP i.MX RT SDP ROM loader (USB HID): protocol, per-OS transports (Windows, Linux, macOS, Android) and the bundled Open Firmware images. No UI"
+description = "ToneX One firmware RAM boot over the NXP i.MX RT SDP ROM loader (USB HID): protocol, per-OS transports (Windows, Linux, macOS, Android) and the bundled Open Firmware images, and the switch from IK firmware to the loader. No UI"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
@@ -19,7 +20,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
 # Android has no hidraw for apps: the loader is reached through the USB host API.

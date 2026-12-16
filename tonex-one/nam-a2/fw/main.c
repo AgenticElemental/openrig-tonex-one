@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "../deps/imxrt.h"
 #include "board.h"
+#include "chip_uid.h"
 #include "sdram.h"
 #include "cold.h"
 #include "codec.h"
@@ -261,7 +262,7 @@ COLD_TEXT static void send_ping_reply(void) {
     uint16_t mask = dsp_valid_slot_mask();
     uint8_t cpu_pct = (uint8_t)((st->cpu_pct_x10 + 5u) / 10u);
     if (cpu_pct > 127u) cpu_pct = 127u;
-    uint8_t msg[27] = {
+    uint8_t msg[43] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x41,
         FW_VERSION_MAJOR, FW_VERSION_MINOR,    /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
         DSP_NUM_SLOTS,
@@ -283,8 +284,16 @@ COLD_TEXT static void send_ping_reply(void) {
         board_info()->id & 0x7Fu,              /* exp/tonex-pedal: BOARD_ID_* (board.h); absent = ToneX One */
         FW_BOARD_BUILD & 0x7Fu,                /* exp/tonex-pedal: the board's own test build (fw_version.h) */
         codec_board_variant() & 0x7Fu,         /* exp/tonex-pedal: board version (codec.h), 0 = only one */
+        /* 26..41: chip unique ID (chip_uid.h), one hex digit's value (0..15) per byte, as in the USB serial */
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0xF7
     };
+    char uid[CHIP_UID_HEX_LEN + 1u];
+    chip_uid_hex(uid);
+    for (unsigned i = 0u; i < CHIP_UID_HEX_LEN; i++) {
+        char c = uid[i];
+        msg[26u + i] = (uint8_t)(c <= '9' ? c - '0' : c - 'A' + 10);
+    }
     usb_midi_send_sysex(msg, sizeof(msg));
 }
 

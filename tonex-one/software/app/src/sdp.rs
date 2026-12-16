@@ -1,15 +1,18 @@
 //! Firmware view state for Step 1 (RAM boot) on top of the `tonex-sdp` crate, which holds the
 //! NXP SDP protocol, the per-OS USB HID transports and the bundled firmware images: one per pedal
 //! ([`bundled_image`]). Both pedals' loaders look the same over USB, so in loader mode the user
-//! says which pedal it is ([`FirmwareBootState::loader_board`], the last one seen preselected).
+//! says which pedal it is ([`FirmwareBootState::loader_board`], the last one seen preselected),
+//! unless OpenRig found it on IK's firmware and switched it to the loader itself
+//! ([`FirmwareBootState::stock`]).
 //!
 //! SAFETY: Step 1 only ever uploads to volatile OCRAM and jumps. Zero QSPI flash or OTP fuse
 //! writes!
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use pod_midi::tonex::Board;
+use tonex_sdp::stock::{StockPedal, STOCK_PEDALS};
 pub use tonex_sdp::{
     boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN,
     BUNDLED_FW_BIN, BUNDLED_FW_VER, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN, TONEX_ONE_FW, TONEX_PEDAL_FW,
@@ -33,8 +36,12 @@ fn last_board_path() -> std::path::PathBuf {
 }
 
 fn read_last_board() -> Option<Board> {
-    let text = pod_store::read_text(&last_board_path())?;
-    LOADER_BOARDS.into_iter().find(|b| b.usb_name() == text.trim())
+    board_named(&pod_store::read_text(&last_board_path())?)
+}
+
+/// The loader-capable pedal whose USB name is `name` (`ToneX One` / `ToneX Pedal`).
+fn board_named(name: &str) -> Option<Board> {
+    LOADER_BOARDS.into_iter().find(|b| b.usb_name() == name.trim())
 }
 
 #[derive(Debug, Clone)]
@@ -63,8 +70,12 @@ impl Default for BootProgress {
 pub struct FirmwareBootState {
     pub open: bool,
     pub sdp_present: bool,
+    /// A pedal on IK's firmware that OpenRig can switch to the loader itself (one-click boot).
+    pub stock: Option<&'static StockPedal>,
     pub last_sdp_check: Instant,
     sdp_bg_present: Arc<AtomicBool>,
+    /// `STOCK_PEDALS` index + 1 of the pedal the last background check found, 0 for none.
+    stock_bg: Arc<AtomicUsize>,
     sdp_bg_busy: Arc<AtomicBool>,
     backup_bg_result: Arc<Mutex<Option<BackupScan>>>,
     backup_bg_busy: Arc<AtomicBool>,
@@ -96,8 +107,10 @@ impl FirmwareBootState {
         let mut s = Self {
             open: false,
             sdp_present: false,
+            stock: None,
             last_sdp_check: Instant::now() - Duration::from_secs(10),
             sdp_bg_present: Arc::new(AtomicBool::new(false)),
+            stock_bg: Arc::new(AtomicUsize::new(0)),
             sdp_bg_busy: Arc::new(AtomicBool::new(false)),
             backup_bg_result: Arc::new(Mutex::new(None)),
             backup_bg_busy: Arc::new(AtomicBool::new(false)),
@@ -177,6 +190,11 @@ impl FirmwareBootState {
             self.set_scan(found);
         }
         self.sdp_present = self.sdp_bg_present.load(Ordering::Acquire);
+        self.stock = self.stock_bg.load(Ordering::Acquire).checked_sub(1).and_then(|i| STOCK_PEDALS.get(i));
+        // A pedal found on IK's firmware says which one it is: no need to ask.
+        if let Some(b) = self.stock.and_then(|p| board_named(p.name)) {
+            self.loader_board = b;
+        }
         let interval = if self.open {
             Duration::from_millis(600)
         } else if !connected_open_fw {
@@ -187,9 +205,19 @@ impl FirmwareBootState {
         if self.last_sdp_check.elapsed() >= interval && !self.sdp_bg_busy.swap(true, Ordering::AcqRel) {
             self.last_sdp_check = Instant::now();
             let flag = Arc::clone(&self.sdp_bg_present);
+            let stock = Arc::clone(&self.stock_bg);
             let busy = Arc::clone(&self.sdp_bg_busy);
+            let look_for_stock = !connected_open_fw;
             std::thread::spawn(move || {
                 let present = is_sdp_present();
+                let found = if present || !look_for_stock {
+                    0
+                } else {
+                    tonex_sdp::stock::find()
+                        .and_then(|p| STOCK_PEDALS.iter().position(|q| std::ptr::eq(p, q)))
+                        .map_or(0, |i| i + 1)
+                };
+                stock.store(found, Ordering::Release);
                 flag.store(present, Ordering::Release);
                 busy.store(false, Ordering::Release);
             });
@@ -216,11 +244,13 @@ impl FirmwareBootState {
     }
 
     /// Boots `image` into RAM: through the running Open Firmware's reboot to the loader when
-    /// `already_running_open_fw`, else on a pedal already in loader mode.
+    /// `already_running_open_fw`, through IK's firmware's own switch when `stock` is a pedal on it,
+    /// else on a pedal already in loader mode.
     pub fn start_ram_boot(
         &mut self,
         ctx: eframe::egui::Context,
         already_running_open_fw: bool,
+        stock: Option<&'static StockPedal>,
         image: &'static FirmwareImage,
     ) {
         {
@@ -232,6 +262,8 @@ impl FirmwareBootState {
             p.fraction = 0.02;
             p.message = if already_running_open_fw {
                 format!("Rebooting the {} into SDP loader mode…", image.pedal)
+            } else if stock.is_some() {
+                format!("Switching the {} from IK's firmware to loader mode…", image.pedal)
             } else {
                 format!("Looking for the {} in NXP SDP mode (1FC9:0135)…", image.pedal)
             };
@@ -248,12 +280,16 @@ impl FirmwareBootState {
                 }
                 ctx.request_repaint();
             };
-            let timeout = if already_running_open_fw {
+            let timeout = if already_running_open_fw || stock.is_some() {
                 Duration::from_secs(6)
             } else {
                 Duration::from_secs(3)
             };
-            let res = boot_ram_firmware_with_timeout(image, timeout, &update);
+            let res = match stock {
+                Some(p) => tonex_sdp::stock::enter_loader(p),
+                None => Ok(()),
+            }
+            .and_then(|()| boot_ram_firmware_with_timeout(image, timeout, &update));
             if let Ok(mut p) = shared.lock() {
                 p.running = false;
                 match res {

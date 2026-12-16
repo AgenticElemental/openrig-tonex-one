@@ -98,6 +98,7 @@ fn base_slot(idx: usize, name: &str, color_idx: u8, fw: Option<(u8, u8, u8)>) ->
         board: Default::default(),
         board_build: 0,
         board_variant: 0,
+        chip_uid: None,
     };
     SlotBackup {
         name: name.into(),

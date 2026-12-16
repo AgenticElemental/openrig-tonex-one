@@ -757,6 +757,12 @@ pub fn show(
                     "Pedal detected in SDP recovery mode".into(),
                     Some("Click Step 1 below to boot OpenRig into RAM.".into()),
                 )
+            } else if let Some(p) = fw.stock {
+                (
+                    theme::CYAN,
+                    format!("{} found, running IK's firmware", p.name),
+                    Some("Click Step 1 below: OpenRig switches it to loader mode and boots into RAM.".into()),
+                )
             } else if ram_only {
                 (
                     theme::WARN,
@@ -783,7 +789,7 @@ pub fn show(
 
             // Both pedals' loaders look the same over USB, and a stock pedal isn't seen at all: with
             // no pedal connected the user says which one it is, so the loader-mode steps fit it.
-            if !connected {
+            if !connected && fw.stock.is_none() {
                 ui.horizontal(|ui| {
                     let prompt = if fw.sdp_present { "Pedal in loader mode:" } else { "Your pedal:" };
                     ui.label(RichText::new(prompt).size(12.0).color(theme::MUTED));
@@ -802,7 +808,7 @@ pub fn show(
             } else {
                 CardTone::ActiveCyan
             };
-            let s1_can_click = !busy && (fw.sdp_present || connected);
+            let s1_can_click = !busy && (fw.sdp_present || connected || fw.stock.is_some());
             step_card(ui, s1_tone, |ui| {
                 let (badge, badge_col) = if fw_ready_v24 {
                     ("READY", theme::OK)
@@ -836,7 +842,7 @@ pub fn show(
                     format!("Load {fw_label} in RAM (Required First)")
                 } else if fw_ready_v24 {
                     format!("Reload {fw_label} in RAM")
-                } else if fw.sdp_present {
+                } else if fw.sdp_present || fw.stock.is_some() {
                     format!("Boot {fw_label} to RAM")
                 } else if ram_only {
                     "Hold Footswitch B + Plug Power to Enable".to_string()

@@ -28,12 +28,12 @@ pub fn show(
     midi: MidiBar<'_>,
     controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
-    sdp_present: bool,
+    boot_ready: bool,
     chrome: &mut Chrome,
     out: &mut Vec<Intent>,
 ) {
     if layout.expanded() {
-        desktop_bar(ctx, layout, shell, midi, controllers, tonex, sdp_present, chrome, out);
+        desktop_bar(ctx, layout, shell, midi, controllers, tonex, boot_ready, chrome, out);
     } else {
         app_bar(ctx, layout, shell, midi, controllers, tonex, chrome, out);
     }
@@ -47,7 +47,7 @@ fn desktop_bar(
     midi: MidiBar<'_>,
     controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
-    sdp_present: bool,
+    boot_ready: bool,
     chrome: &mut Chrome,
     out: &mut Vec<Intent>,
 ) {
@@ -122,9 +122,9 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         if layout.touch && adaptive::more_button(ui, layout).clicked() {
                             chrome.more_open = true;
                         }
-                        let fw_btn = if !connected && sdp_present {
+                        let fw_btn = if !connected && boot_ready {
                             egui::Button::new(
-                                RichText::new("Firmware · SDP Ready!")
+                                RichText::new("Firmware · Ready to Boot!")
                                     .strong()
                                     .color(Color32::WHITE),
                             )

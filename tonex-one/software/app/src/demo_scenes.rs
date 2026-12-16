@@ -135,7 +135,7 @@ pub fn apply(
     // Default: hide welcome card so non-welcome scenes stay clean.
     support.set_demo_state(true, false, None, false, false);
     // `offline-cpu`: no pedal, so the top bar shows the CPU estimate (r/tonex #114)
-    if scene != "offline-cpu" && scene != "fw-loader" {
+    if !matches!(scene.as_ref(), "offline-cpu" | "fw-loader" | "fw-stock") {
         ensure_connected_visuals(tonex);
     }
 
@@ -258,6 +258,12 @@ pub fn apply(
         "fw-loader" => {
             fw_boot.open = true;
             fw_boot.sdp_present = true;
+            fw_boot.loader_board = pod_midi::tonex::Board::ToneXPedal;
+        }
+        // A TONEX Pedal still on IK's firmware: one-click boot, no "which pedal?" picker.
+        "fw-stock" => {
+            fw_boot.open = true;
+            fw_boot.stock = tonex_sdp::stock::STOCK_PEDALS.first();
             fw_boot.loader_board = pod_midi::tonex::Board::ToneXPedal;
         }
         // The full-size TONEX Pedal running its RAM-only test build (pinned in `maintain`).
@@ -801,7 +807,7 @@ fn fw_ram(tonex: &mut TonexManager) {
 /// Only ever called when `OPENRIG_SHOT` is set.
 pub fn maintain(tonex: &mut TonexManager) {
     let Some(scene) = active_scene() else { return };
-    if scene != "offline-cpu" && scene != "fw-loader" {
+    if !matches!(scene.as_ref(), "offline-cpu" | "fw-loader" | "fw-stock") {
         ensure_connected_visuals(tonex);
     }
     match scene.as_str() {

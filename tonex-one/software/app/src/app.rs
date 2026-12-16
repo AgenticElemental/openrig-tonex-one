@@ -168,7 +168,10 @@ impl RigModule for TonexOneRig {
         {
             self.fw_boot.refresh_backup_status();
         }
-        self.fw_boot.poll_sdp(self.tonex.is_connected());
+        // A screenshot scene pins the loader state it shows; polling the real USB would undo it.
+        if !shell.demo_mode {
+            self.fw_boot.poll_sdp(self.tonex.is_connected());
+        }
         self.fw_boot.note_board(self.tonex.board);
         ctx.request_repaint_after(Duration::from_millis(500));
 
@@ -406,7 +409,7 @@ impl RigModule for TonexOneRig {
                 midi_for_bar,
                 controllers_menu.as_ref(),
                 &self.tonex,
-                self.fw_boot.sdp_present,
+                self.fw_boot.sdp_present || self.fw_boot.stock.is_some(),
                 &mut self.ui.chrome,
                 &mut out,
             );
@@ -420,7 +423,7 @@ impl RigModule for TonexOneRig {
                 midi_for_bar,
                 controllers_menu.as_ref(),
                 &self.tonex,
-                self.fw_boot.sdp_present,
+                self.fw_boot.sdp_present || self.fw_boot.stock.is_some(),
                 &mut out,
             );
         }
@@ -849,7 +852,9 @@ impl TonexOneRig {
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();
-                // The connected pedal says which it is; in loader mode the user picked it.
+                // The connected pedal says which it is; one on IK's firmware too (its USB ID);
+                // in loader mode the user picked it.
+                let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
                 let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
                 match crate::sdp::bundled_image(board) {
                     None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
@@ -864,7 +869,7 @@ impl TonexOneRig {
                         if was_connected {
                             self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
                         }
-                        self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected, image);
+                        self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected, stock, image);
                     }
                 }
             }

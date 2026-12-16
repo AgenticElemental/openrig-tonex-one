@@ -23,7 +23,7 @@ pub fn show(
     midi: MidiBar<'_>,
     controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
-    sdp_present: bool,
+    boot_ready: bool,
     out: &mut Vec<Intent>,
 ) {
     if !layout.touch {
@@ -62,7 +62,7 @@ pub fn show(
             out.push(Intent::StageView(true));
             done = true;
         }
-        let fw = if !connected && sdp_present { "Firmware · SDP ready" } else { "Firmware" };
+        let fw = if !connected && boot_ready { "Firmware · Ready to boot" } else { "Firmware" };
         if adaptive::sheet_button(ui, layout, fw).clicked() {
             out.push(Intent::OpenFirmware);
             done = true;
