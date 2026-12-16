@@ -234,6 +234,36 @@ static float      g_out_gain_slew            __attribute__((section(".dtcm"))) =
  * volume_before_time_fx). Slewed so moving between the two never changes the level heard. */
 static float      g_vol_split_slew           __attribute__((section(".dtcm"))) = 0.0f;
 static float      g_bypass_slew              __attribute__((section(".dtcm"))) = 0.0f; /* 0=active, 1=bypass */
+
+#ifdef FX_CLICKLESS_BLOCKS
+/* Clickless block changes (fx.h, blk_change_step). Set to the blocks as they are when a preset is put in
+ * place: the switch fade covers that.
+ *   g_blk_on     on / off crossfade, 0 = off (dry) .. 1 = on;
+ *   g_blk_cfg    the type and settings the audio runs: on a type change the old ones fade out first;
+ *   g_blk_prime  blocks an effect that reads its own past runs unheard before it fades in, so old audio
+ *                left in its memory never meets the new one (a seam there clicks after the fade). Its input
+ *                ramps in over the first 5 ms, and a chorus / flanger line starts cleared: its feedback
+ *                would carry the seam past any reasonable number of blocks. */
+static float      g_blk_on[FX_NUM_BLOCKS]    __attribute__((section(".dtcm")));
+static fx_block_t g_blk_cfg[FX_NUM_BLOCKS]   __attribute__((section(".dtcm")));
+static uint8_t    g_blk_prime[FX_NUM_BLOCKS] __attribute__((section(".dtcm")));
+
+static uint8_t blk_prime_blocks(uint8_t blk, uint8_t cat) {
+    if (blk == FX_CAB1 || blk == FX_CAB2) return 22u;            /* the IR's first ~1000 taps */
+    if (cat == FXCAT_MOD || cat == FXCAT_MOD2) return 22u;       /* MOD_BUF_LEN, 1024 samples */
+    if (cat == FXCAT_PITCH || cat == FXCAT_ACOUSTIC) return 43u; /* half of PITCH_BUF_LEN */
+    return 0u;
+}
+
+static __attribute__((noinline)) void blk_changes_snap(const fx_block_t *fx) {
+    for (int b = 0; b < FX_NUM_BLOCKS; b++) {
+        const fx_block_t *f = &fx[b];
+        g_blk_on[b]    = f->enabled ? 1.0f : 0.0f;
+        g_blk_cfg[b]   = *f;
+        g_blk_prime[b] = f->enabled ? 0u : blk_prime_blocks((uint8_t)b, fx_effective_cat((uint8_t)b, f->model));
+    }
+}
+#endif
 /* Output modes (v1.3.51): amp share of USB L/R, Headphones L/R, Headphones level, USB level.
  * Set in dsp_init: a .data initialiser isn't loaded on every boot path, and a
  * NaN here never slews back (it played as permanent USB silence). */
@@ -1303,6 +1333,9 @@ COLD_TEXT static int commit_step(void) {
         break;
     }
     gate_handover_give();
+#ifdef FX_CLICKLESS_BLOCKS
+    blk_changes_snap(g_dsp.fx);
+#endif
     if (late_arm()) g_cs_hold = 1u;
     g_sw_state    = g_cs_hold ? SW_HOLDZERO : SW_FADEIN;
     g_sw_fade_pos = 0u;
@@ -2752,6 +2785,11 @@ void dsp_set_fx_enable(uint8_t block, uint8_t en) {
     if (!was && on) {
         uint8_t cat = fx_effective_cat(block, g_dsp.fx[block].model);
         uint8_t inst = g_time_inst[block];
+#ifdef FX_CLICKLESS_BLOCKS
+        /* Trails on and the tail still ringing: that is the present sound, clearing it would cut it off */
+        if (g_dsp.trails_en && inst != TIME_INST_NONE &&
+            ((cat == FXCAT_REVERB && fx_reverb_has_tail(inst)) || (cat == FXCAT_DELAY && fx_delay_has_tail(inst)))) return;
+#endif
         if (inst != TIME_INST_NONE) {
             if (cat == FXCAT_REVERB) fx_reverb_request_clear((int)inst);
             else if (cat == FXCAT_DELAY) fx_delay_request_clear((int)inst);
@@ -3056,6 +3094,9 @@ void dsp_init(void) {
     g_sw_t          = 1.0f;
     g_out_gain_slew = 1.0f;
     g_bypass_slew   = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    blk_changes_snap(g_dsp.fx);
+#endif
     for (int k = 0; k < 6; k++) g_out_w[k] = 1.0f;
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         g_last_dly_cfg[k] = (fx_block_t){ 0, 1, { 46, 46, 36, 72 } };
@@ -3224,6 +3265,78 @@ static inline void apply_env(float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
     }
 }
 
+#ifdef FX_CLICKLESS_BLOCKS
+static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
+                           float br[DSP_BLOCK_SIZE], const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok);
+
+/* A block on its way on or off: runs it as if on and mixes dry -> wet, g_blk_on moving towards tgt
+ * through the S-curve of sw_fade.h (a straight ramp's corners are still heard). in_t: where the input ramp
+ * of an unheard run is, 1 = past it. */
+static __attribute__((noinline)) void run_block_xfade(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+                                                      uint8_t nam1_ok, uint8_t nam2_ok, float tgt, float in_t) {
+    float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
+    memcpy(dl, bl, sizeof(dl));
+    memcpy(dr, br, sizeof(dr));
+    for (int i = 0; i < DSP_BLOCK_SIZE && in_t < 1.0f; i++) {
+        in_t = fx_onoff_step(in_t, 1.0f);
+        bl[i] *= sw_fade_shape(in_t);
+        br[i] *= sw_fade_shape(in_t);
+    }
+    fx_block_t on = g_blk_cfg[blk];
+    on.enabled = 1u;
+    run_block_body(blk, fx_effective_cat(blk, on.model), g_time_inst[blk], bl, br, &on, nam1_ok, nam2_ok);
+    float g = g_blk_on[blk];
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        g = fx_onoff_step(g, tgt);
+        float m = sw_fade_shape(g);
+        bl[i] = dl[i] + m * (bl[i] - dl[i]);
+        br[i] = dr[i] + m * (br[i] - dr[i]);
+    }
+    g_blk_on[blk] = g;
+}
+
+/* Runs the block through its crossfade when it is turning on or off or changing type. Returns 0 when it
+ * is settled: the caller then runs it (or skips it) as usual. */
+static int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+                           const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok) {
+    /* These fade on their own: Delay / Reverb with Trails on (input ramp and wet mix), the Feedbacker
+     * and Pitch Glide (both also keep running after they are switched off). */
+    int own_fade = (cat_is_time_fx(cat) && g_dsp.trails_en) || cat == FXCAT_FEEDBACK ||
+                   (cat == FXCAT_PITCH && fx_sub_model(fb->model) == 7u);
+    if (own_fade) {
+        g_blk_on[blk]    = fb->enabled ? 1.0f : 0.0f;
+        g_blk_cfg[blk]   = *fb;
+        g_blk_prime[blk] = 0u;
+        return 0;
+    }
+    float tgt = fb->enabled ? 1.0f : 0.0f;
+    if (g_blk_cfg[blk].model != fb->model) {
+        uint8_t was = fx_effective_cat(blk, g_blk_cfg[blk].model);
+        if (g_blk_on[blk] > 0.0f && was == cat) {
+            tgt = 0.0f; /* out on the old type and its settings first */
+        } else {        /* silent (or another effect, whose state is gone): take the new one */
+            g_blk_on[blk]    = 0.0f;
+            g_blk_cfg[blk]   = *fb;
+            g_blk_prime[blk] = blk_prime_blocks(blk, cat);
+        }
+    } else {
+        g_blk_cfg[blk] = *fb;
+    }
+    float in_t = 1.0f;
+    if (tgt > 0.0f && g_blk_prime[blk] > 0u) {
+        in_t = (float)(blk_prime_blocks(blk, cat) - g_blk_prime[blk]) * (DSP_BLOCK_SIZE * FX_ONOFF_STEP);
+        if (in_t == 0.0f && cat == FXCAT_MOD) fx_mod_line_clear();
+        g_blk_prime[blk]--;
+        tgt = 0.0f; /* runs unheard, to fill its memory */
+    } else if (g_blk_on[blk] == tgt) {
+        if (tgt == 0.0f) g_blk_prime[blk] = blk_prime_blocks(blk, cat);
+        return 0;
+    }
+    run_block_xfade(blk, bl, br, nam1_ok, nam2_ok, tgt, in_t);
+    return 1;
+}
+#endif
+
 static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                           const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                           const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
@@ -3241,6 +3354,10 @@ static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BL
     if (cat_is_time_fx(cat) || cat == FXCAT_PITCH) {
         if (inst == TIME_INST_NONE) return; /* a third Delay / Reverb / Pitch: no memory for it */
     }
+
+#ifdef FX_CLICKLESS_BLOCKS
+    if (blk < FX_NUM_BLOCKS && blk_change_step(blk, cat, bl, br, fb, nam1_ok, nam2_ok)) return;
+#endif
 
     if (!fb->enabled) {
         /* True Delay & Reverb Spillover / Trails: let previous preset's tails ring out naturally! */
@@ -3261,6 +3378,14 @@ static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BL
         }
         return;
     }
+#ifdef FX_CLICKLESS_BLOCKS
+    run_block_body(blk, cat, inst, bl, br, fb, nam1_ok, nam2_ok);
+}
+
+static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
+                                                     float br[DSP_BLOCK_SIZE], const fx_block_t *fb,
+                                                     uint8_t nam1_ok, uint8_t nam2_ok) {
+#endif
 
     if (blk == FX_NAM1) {
         if (fb->model >= 1u) {

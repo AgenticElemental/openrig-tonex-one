@@ -58,6 +58,22 @@ enum {
  * Instance 0 = the one in the lower slot (fx_slot_index order), 1 = the other. */
 #define FX_TIME_INSTANCES   2
 
+/* Clickless block changes: a block turning on or off, or changing type, crossfades over 5 ms, and the
+ * input into a Delay / Reverb line ramps over the same 5 ms. Switched in one go the waveform jumps (a
+ * click), and a step written into a delay line comes back in every echo. The TONEX Pedal only until it is
+ * tried on a ToneX One: define it for every board to turn it on there (the code has nothing board-specific). */
+#if defined(TONEX_PEDAL_IK129) && !defined(FX_CLICKLESS_BLOCKS)
+#define FX_CLICKLESS_BLOCKS 1
+#endif
+#define FX_ONOFF_STEP (1.0f / 240.0f) /* 5 ms at 48 kHz */
+
+/* One sample of a 5 ms ramp towards tgt (0 or 1); heard through sw_fade_shape (no corner at either end). */
+static inline float fx_onoff_step(float v, float tgt) {
+    if (v < tgt) { v += FX_ONOFF_STEP; return (v > tgt) ? tgt : v; }
+    v -= FX_ONOFF_STEP;
+    return (v < tgt) ? tgt : v;
+}
+
 /* Extended 10-band Graphic / 3-band & 10-band Parametric EQ configuration (32 bytes, 7-bit clean!)
  * Matches openrig_core::views::eq_panel::MultiBandEqCfg byte-for-byte. */
 #define EQ_EXT_MAX_BANDS   10
@@ -289,6 +305,9 @@ void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t 
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t *b); /* FXCAT_DRIVE2 */
 void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+#ifdef FX_CLICKLESS_BLOCKS
+void fx_mod_line_clear(void);
+#endif
 void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
