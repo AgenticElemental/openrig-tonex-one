@@ -1,4 +1,5 @@
 #include "fx.h"
+#include "sw_fade.h"
 #include "fx_curves.h"
 #include "acoustic.h"
 #include "feedback.h"
@@ -177,6 +178,9 @@ typedef struct {
     float    flp_l, flp_r;   /* 4-Tap: feedback path when taps send different shares */
     float    flo_z[2][2], fhi_z[2][2];
     float    mix_slew, fb_slew;
+#ifdef FX_CLICKLESS_BLOCKS
+    float    in_slew;        /* input into the line, 0..1 */
+#endif
     float    duck_env, duck_gain;
     uint32_t drain_blocks;
     uint32_t trails_age;
@@ -200,6 +204,9 @@ typedef struct {
     float         lo_z[2][2];  /* Wet Low Cut 2nd-order Butterworth HPF state (L/R x z1/z2) */
     float         hi_z[2][2];  /* Wet High Cut 2nd-order Butterworth LPF state (L/R x z1/z2) */
     float         mix_slew;
+#ifdef FX_CLICKLESS_BLOCKS
+    float         in_slew;     /* input into the tank, 0..1 */
+#endif
     uint32_t      drain_blocks;
     uint32_t      trails_age;
     uint8_t       clear_req;
@@ -2032,6 +2039,14 @@ void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) 
  *           3=Jet Thru-Zero Flanger, 4=Pitch Vibrato
  *    p0=Rate, p1=Depth, p2=Mix, p3=Feedback / Width
  * ---------------------------------------------------------------------------- */
+#ifdef FX_CLICKLESS_BLOCKS
+/* Silences the chorus / flanger line the next fx_process_mod of this audio block uses. */
+void fx_mod_line_clear(void) {
+    memset((g_mod1_pool_idx == 0u) ? FXRAM->mod_l : REVRAM->mod_b_l, 0, MOD_BUF_LEN * sizeof(int16_t));
+    memset((g_mod1_pool_idx == 0u) ? FXRAM->mod_r : REVRAM->mod_b_r, 0, MOD_BUF_LEN * sizeof(int16_t));
+}
+#endif
+
 __attribute__((section(".itcm")))
 void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
@@ -2294,6 +2309,9 @@ static void dly_clear_inst(dly_inst_t *D) {
     memset(D->fhi_z, 0, sizeof(D->fhi_z));
     D->mix_slew = 0.0f;
     D->fb_slew = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    D->in_slew = 0.0f;
+#endif
     D->duck_env = 0.0f;
     D->duck_gain = 1.0f;
     D->drain_blocks = 0u;
@@ -2306,7 +2324,13 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
     if (D->clear_req) dly_clear_inst(D);
     if (D->len < DLY_MARGIN || !D->buf_l || !D->buf_r) return; /* owns no part of the delay line right now */
+#ifdef FX_CLICKLESS_BLOCKS
+    if (!input_en && D->drain_blocks == 0u) { D->in_slew = 0.0f; return; }
+    const int kill_dry_set = (g_fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+    float ins = D->in_slew;
+#else
     if (!input_en && D->drain_blocks == 0u) return;
+#endif
     fxs_t *dl = D->buf_l + D->anchor, *dr = D->buf_r + D->anchor;
     const int32_t s = D->dir;
     const uint32_t len = D->len;
@@ -2517,8 +2541,15 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
         if (ar > wet_pk) wet_pk = ar;
 
         float dry_l = l[i], dry_r = r[i];
+#ifdef FX_CLICKLESS_BLOCKS
+        ins = fx_onoff_step(ins, input_en ? 1.0f : 0.0f);
+        const float in_g = sw_fade_shape(ins);
+        float feed_l = dry_l * in_g;
+        float feed_r = dry_r * in_g;
+#else
         float feed_l = input_en ? dry_l : 0.0f;
         float feed_r = input_en ? dry_r : 0.0f;
+#endif
         if (input_en) {
             float ail = f_abs(dry_l), air = f_abs(dry_r);
             if (ail > in_pk) in_pk = ail;
@@ -2556,6 +2587,12 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
         }
 
         float w_mix = mix * duck_g;
+#ifdef FX_CLICKLESS_BLOCKS
+        if (kill_dry_set) { /* the dry signal leaves as the line's input comes in, and the other way round */
+            l[i] = dry_l * (1.0f - in_g) + wl  * w_mix;
+            r[i] = dry_r * (1.0f - in_g) + wrs * w_mix;
+        } else
+#endif
         if (kill_dry) {
             l[i] = wl  * w_mix;
             r[i] = wrs * w_mix;
@@ -2575,6 +2612,9 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     D->flp_l = flp_l; D->flp_r = flp_r;
     D->mix_slew = mix;
     D->fb_slew  = fb;
+#ifdef FX_CLICKLESS_BLOCKS
+    D->in_slew  = ins;
+#endif
     D->duck_gain = duck_g;
 
     if (input_en) {
@@ -2696,12 +2736,23 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], co
     const int shimmer = (kind == PLATE_SHIMMER);
     float in[48], wl[48], wr[48];
     float in_pk = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    float ins = R->in_slew;
+#endif
     for (int i = 0; i < 48; i++) {
+#ifdef FX_CLICKLESS_BLOCKS
+        ins = fx_onoff_step(ins, input_en ? 1.0f : 0.0f);
+        float x = 0.25f * (l[i] + r[i]) * sw_fade_shape(ins);
+#else
         float x = input_en ? (0.25f * (l[i] + r[i])) : 0.0f;
+#endif
         in[i] = x;
         float ax = f_abs(x);
         if (ax > in_pk) in_pk = ax;
     }
+#ifdef FX_CLICKLESS_BLOCKS
+    R->in_slew = ins;
+#endif
     plate_block(&R->pl, R->t->plate_fast, R->plate_mem, in, wl, wr,
                 (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f),
                 shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f, g_rev_ext & REV_EXT_SHIM_MASK);
@@ -2725,7 +2776,11 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
     if (R->clear_req) rev_clear_inst(R);
     rev_tank_t *T = R->t;
+#ifdef FX_CLICKLESS_BLOCKS
+    if (!input_en && R->drain_blocks == 0u) { R->in_slew = 0.0f; return; }
+#else
     if (!input_en && R->drain_blocks == 0u) return;
+#endif
 
     uint8_t mode = fx_sub_model(b->model);
     if (mode >= 5u) { /* 5 Studio Plate, 6 Cloud, 7 Shimmer Plate: the float tank */
@@ -2782,13 +2837,21 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
     float slp = R->shim_lp, sdx = R->shim_dc_x, sdy = R->shim_dc_y;
     float in_pk = 0.0f;
     float wbl[48], wbr[48];
+#ifdef FX_CLICKLESS_BLOCKS
+    float ins = R->in_slew;
+#endif
 
     for (int i = 0; i < 48; i++) {
         mix += 0.008f * (mix_tgt - mix);
         float wet1 = mix * (0.5f * width + 0.5f);
         float wet2 = mix * (0.5f * (1.0f - width));
 
+#ifdef FX_CLICKLESS_BLOCKS
+        ins = fx_onoff_step(ins, input_en ? 1.0f : 0.0f);
+        float in = 0.18f * (l[i] + r[i]) * sw_fade_shape(ins);
+#else
         float in = input_en ? (0.18f * (l[i] + r[i])) : 0.0f;
+#endif
         if (input_en) {
             float ai = f_abs(in);
             if (ai > in_pk) in_pk = ai;
@@ -2836,6 +2899,9 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
         wbr[i] = out_r * wet1 + out_l * wet2 + oct_out * (mix * shim_amt * 0.45f);
     }
     R->mix_slew = mix;
+#ifdef FX_CLICKLESS_BLOCKS
+    R->in_slew = ins;
+#endif
     R->shim_wr = swr;
     R->shim_lp = slp; R->shim_dc_x = sdx; R->shim_dc_y = sdy;
     rev_finish(R, l, r, wbl, wbr, in_pk, input_en);
