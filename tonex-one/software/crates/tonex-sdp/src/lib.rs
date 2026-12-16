@@ -111,8 +111,8 @@ pub const TONEX_ONE_CHECK_FW: FirmwareImage = FirmwareImage {
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
     ver: (1, 3, 74),
-    board_build: 8,
-    version: "v1.3.74-pedal.8",
+    board_build: 9,
+    version: "v1.3.74-pedal.9",
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,

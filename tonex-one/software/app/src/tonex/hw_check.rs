@@ -159,7 +159,12 @@ pub fn report_text(
     s += &format!("I2C answers at: {}\n", if i2c.is_empty() { "none".into() } else { i2c.join(" ") });
     let led = |i: usize| (w(43 + i) & 0xFFFF, w(43 + i) >> 16);
     let mv = |c: u32| c * 3300 / 4095;
-    for (i, name) in ["BASS red", "ALT red", "ALT green", "ALT blue"].iter().enumerate() {
+    // A pedal whose firmware doesn't read its LEDs (the TONEX Pedal) reports zeros.
+    let has_fingerprint = (0..4).any(|i| w(43 + i) != 0);
+    if !has_fingerprint {
+        s += &format!("LED fingerprint: not read on this pedal\n");
+    }
+    for (i, name) in ["BASS red", "ALT red", "ALT green", "ALT blue"].iter().enumerate().filter(|_| has_fingerprint) {
         let (a, b) = led(i);
         s += &format!("{name:<9} pin {:>4} mV (100k) {:>4} mV (22k)\n", mv(a), mv(b));
     }
@@ -214,5 +219,9 @@ mod tests {
         assert!(t.contains("ALT blue  pin 1611 mV (100k) 1531 mV (22k)"));
         assert!(t.contains("40: 00000000"));
         assert!(t.contains("LED colour order (BASS MID TREBLE ALT): 0 0 0 1 (from the LED check just now)"));
+        let mut z = w.clone();
+        z[46] = 0;
+        let t = report_text(&z, "ToneX Pedal", "v1.3.74-pedal.8", None, None);
+        assert!(t.contains("LED fingerprint: not read on this pedal\n") && !t.contains("ALT blue"));
     }
 }

@@ -14,7 +14,8 @@
  *   [20..28] OCOTP shadows MAC0, MAC1, GP3, GP1, GP2, SW_GP1, MISC_CONF0, MISC_CONF1, SRK_REVOKE
  *   [29..33] GPIO1..5 PSR  pad levels
  *   [34..38] GPIO1..5 GDIR directions
- *   [39..42] I2C addresses that acknowledged, bit n of word n/32 = address n
+ *   [39..42] I2C addresses that acknowledged, bit n of word n/32 = address n (TONEX Pedal: its
+ *            two buses, LPI2C2 and LPI2C3, in one map)
  *   [43..46] LED fingerprint (board_led_sense), one word per pin: BASS red, ALT red, ALT green,
  *            ALT blue; low half = ADC reading with the 100 kOhm pull-up, high half = 22 kOhm.
  *            On the ToneX One these pins are also ADC inputs, so the reading is the LED's forward

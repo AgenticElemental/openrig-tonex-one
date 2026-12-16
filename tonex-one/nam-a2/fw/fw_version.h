@@ -13,7 +13,7 @@
  * number on top: the full-size TONEX Pedal's 1 is "v1.3.74-pedal.1". 0 = a regular release build.
  * Bump it with every full-size pedal build that goes to testers; never reuse one. */
 #ifdef TONEX_PEDAL_IK129
-#define FW_BOARD_BUILD 8u
+#define FW_BOARD_BUILD 9u
 #else
 /* The ToneX One build of exp/tonex-pedal ships only as the app's RAM-only hardware check
  * ("v1.3.74-pedal.8", #25). Back to 0 when this branch becomes a ToneX One release. */

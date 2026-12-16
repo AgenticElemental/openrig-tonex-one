@@ -117,22 +117,42 @@ static int ik129_lpi2c_read_reg(IMXRT_LPI2C_t *L, uint8_t addr7, uint8_t reg, ui
 }
 
 /* Address-only probe (START, address + write, STOP): 1 = something acknowledged. */
-COLD_TEXT static int ik129_lpi2c_probe(IMXRT_LPI2C_t *L, uint8_t addr7) {
-    L->MCR |= (1u << 9) | (1u << 8);
-    L->MSR = 0x7F00u;
-    if (!ik129_lpi2c_put(L, (4u << 8) | ((uint32_t)addr7 << 1)) || !ik129_lpi2c_put(L, (2u << 8))) {
-        L->MSR = 0x7F00u;
-        return 0;
-    }
-    for (uint32_t to = 0; !(L->MSR & ((1u << 9) | (1u << 10) | (1u << 11))) && to < 400000u; to++) {}
-    uint32_t st = L->MSR;
-    L->MSR = 0x7F00u;
-    return ((st & (1u << 9)) && !(st & ((1u << 10) | (1u << 11) | (1u << 12)))) ? 1 : 0;
+/* Waits until the master is idle (MSR.MBF clear), so nothing of the last transfer is left. */
+COLD_TEXT static void ik129_lpi2c_idle(IMXRT_LPI2C_t *L) {
+    for (uint32_t to = 0; (L->MSR & (1u << 24)) && to < 400000u; to++) {}
 }
 
+/* A NACK sets NDF before the STOP has gone out. Judging there (as the register helpers do, where
+ * a device answers) let that STOP land in the next probe: every result came one address late
+ * (pedal.8 report: every other address "answered"). So collect every flag until this probe's own
+ * STOP is done, clearing NDF so a master that waits on it sends the queued STOP. */
+COLD_TEXT static int ik129_lpi2c_probe(IMXRT_LPI2C_t *L, uint8_t addr7) {
+    ik129_lpi2c_idle(L);
+    L->MCR |= (1u << 9) | (1u << 8);
+    L->MSR = 0x7F00u;
+    uint32_t acc = 0;
+    if (!ik129_lpi2c_put(L, (4u << 8) | ((uint32_t)addr7 << 1)) || !ik129_lpi2c_put(L, (2u << 8))) {
+        acc = 1u << 10;
+    }
+    for (uint32_t to = 0; !(acc & (1u << 9)) && to < 400000u; to++) {
+        uint32_t st = L->MSR;
+        acc |= st;
+        if (st & (1u << 10)) L->MSR = 1u << 10;
+        if (st & (1u << 11)) break;
+    }
+    ik129_lpi2c_idle(L);
+    L->MCR |= (1u << 9) | (1u << 8);
+    L->MSR = 0x7F00u;
+    return ((acc & (1u << 9)) && !(acc & ((1u << 10) | (1u << 11) | (1u << 12)))) ? 1 : 0;
+}
+
+/* Both buses in one map: LPI2C2 (PCM1863 0x4A, EEPROM 0x53) and LPI2C3 (the MCP4451 at 0x2C on
+ * the boards that have it, the board-variant marker). Their addresses don't overlap. */
 COLD_TEXT void codec_i2c_scan(uint32_t map[4]) {
     for (uint8_t a = 0x08u; a <= 0x77u; a++) {
-        if (ik129_lpi2c_probe(&IMXRT_LPI2C2, a)) map[a >> 5] |= 1u << (a & 31u);
+        if (ik129_lpi2c_probe(&IMXRT_LPI2C2, a) || ik129_lpi2c_probe(&IMXRT_LPI2C3, a)) {
+            map[a >> 5] |= 1u << (a & 31u);
+        }
     }
 }
 
