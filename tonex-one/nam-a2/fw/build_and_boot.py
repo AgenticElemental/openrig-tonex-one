@@ -245,7 +245,11 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm", elf, bin_path])
     run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
     run([SIZE, "-A", elf])
-    print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {os.path.getsize(cold_path)} bytes")
+    cold_len = os.path.getsize(cold_path)
+    print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {cold_len} bytes "
+          f"({COLD_STAGING_MAX - cold_len} below the RAM-boot staging limit)")
+    if cold_len > COLD_STAGING_MAX:
+        raise SystemExit(f"ERROR: cold blob {cold_len} bytes > RAM-boot staging {COLD_STAGING_MAX} (fw/cold.h)")
     if name in ("tonex_nam_a2", "ik129"):
         check_dtcm_stack_headroom(elf, min_bytes=12288)
     return bin_path
@@ -283,8 +287,9 @@ OCRAM_IMAGE_MAX = 0x22000
 # Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
 COLD_STAGING_ADDR = 0x20260000
-COLD_STAGING_MAX = 0x2027D000 - COLD_STAGING_ADDR
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
+# Up to the flag, not the NAM blob: the flag sits inside the staging pool (#32).
+COLD_STAGING_MAX = COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR
 COLD_MAGIC = 0x444C4F43
 
 

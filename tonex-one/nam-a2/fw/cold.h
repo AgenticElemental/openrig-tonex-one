@@ -17,7 +17,9 @@
 /* Boot-only parking spot inside the capture pool. Copied to SDRAM before
  * dsp_init fills that pool. Must stay below the NAM blob at 0x2027D000. */
 #define COLD_STAGING_ADDR      0x20260000u
-#define COLD_STAGING_MAX       (0x2027D000u - COLD_STAGING_ADDR)
+/* Ends at the preload flag, which sits inside the pool: a longer blob would have its own word at
+ * the flag overwritten by COLD_MAGIC, then zeroed (#32). Every host that RAM-boots checks this. */
+#define COLD_STAGING_MAX       (COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR)
 /* QSPI Flash offset where Step 3 installs tonex_nam_a2.cold.bin (128 KB slot since v1.3.53, right
  * after the 12 KB default NAMB at 0x25000..0x27FFF, well below persisted presets at 0x100000).
  * On cold QSPI boot ("FLSH" at 0x2027FFE0), FlexSPI AHB is live at 0x60000000. */
@@ -53,7 +55,7 @@ int cold_code_ready(void);
 #define EXT_ITCM_MAGIC 0x58544349u /* "ICTX" little-endian, the first word of .ext_itcm */
 /* The cold blob's flash slot (COLD_FLASH_OFFSET, 128 KB since v1.3.53, was 64 KB): the SDRAM part
  * (at most the 64 KB SDRAM window) and the ITCM part together must fit. Must match COLD_MAX_LEN in
- * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (116 KB). */
+ * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (112 KB). */
 #define COLD_FLASH_MAX 0x20000u
 extern uint32_t __ext_itcm_start;
 extern uint32_t __ext_itcm_end;
