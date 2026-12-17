@@ -29,7 +29,9 @@ $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Pa
 $built = Join-Path $targetDir "release\openrig-tonex-one.exe"
 
 Set-ReleasePathRemap -Workspace $workspace
-cargo build --release -p tonex-one-software --bin openrig-tonex-one
+# --locked: the committed Cargo.lock must match the committed sources (pedal.9: a lock that
+# picked up an uncommitted core version broke the macOS build, which tests with --locked).
+cargo build --release --locked -p tonex-one-software --bin openrig-tonex-one
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 if (-not (Test-Path $built)) { throw "Expected built binary at $built" }
 Assert-NoLocalPaths -Binary $built -Workspace $workspace
