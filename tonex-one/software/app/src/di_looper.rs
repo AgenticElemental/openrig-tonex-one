@@ -161,7 +161,7 @@ impl DiLooper {
             })
             .collect();
         g.mode = LooperMode::Playing;
-        g.note = Some(format!("Looping \"{name}\" (6.0 s) -> ToneX One USB Re-Amp"));
+        g.note = Some(format!("Looping \"{name}\" (6.0 s) -> pedal USB Re-Amp"));
         g.demo = true;
         g.os_volume = Some(OsVolume { level: 1.0, db: 0.0, muted: false });
     }
@@ -246,7 +246,7 @@ impl DiLooper {
         g.play_pos = 0;
         g.mode = LooperMode::Playing;
         let secs = g.samples.len() as f32 / SAMPLE_RATE as f32;
-        g.note = Some(format!("Looping {:.1}s dry DI → ToneX One", secs));
+        g.note = Some(format!("Looping {:.1}s dry DI → the pedal", secs));
         true
     }
 
@@ -259,7 +259,7 @@ impl DiLooper {
         g.play_pos = s0;
         g.mode = LooperMode::Playing;
         let secs = g.samples.len() as f32 / SAMPLE_RATE as f32;
-        g.note = Some(format!("Looping \"{}\" ({secs:.1}s) → ToneX One", g.active_name));
+        g.note = Some(format!("Looping \"{}\" ({secs:.1}s) → the pedal", g.active_name));
         true
     }
 
@@ -660,7 +660,7 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                                     g.play_pos = 0;
                                     g.mode = LooperMode::Playing;
                                     g.auto_finished_rec = true;
-                                    g.note = Some("Reached 30s limit — looping dry DI → ToneX One".into());
+                                    g.note = Some("Reached 30s limit — looping dry DI → the pedal".into());
                                     break;
                                 }
                             }

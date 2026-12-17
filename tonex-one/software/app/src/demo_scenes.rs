@@ -922,14 +922,13 @@ fn pedalboard(tonex: &mut TonexManager) {
     tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
 }
 
-/// "pedal-lock": the footswitch drawer with the pedal reporting Pedal Lock on knobs and ALT
-/// (firmware v1.3.70+).
+/// "pedal-lock": the play bar's knob lock button with the pedal reporting it on (firmware v1.3.74+).
 fn pedal_lock(tonex: &mut TonexManager) {
-    tonex.show_hardware_drawer = true;
+    tonex.show_hardware_drawer = false;
     tonex.show_knob_drawer = false;
     tonex.stomp_mode = 1;
     tonex.pedal_lock = pod_midi::tonex::PedalLock::Knobs;
-    tonex.fw_ver = Some(pod_midi::tonex::PEDAL_LOCK_FW);
+    tonex.fw_ver = Some(pod_midi::tonex::KNOB_LOCK_FW);
 }
 
 /// "fx-limit": a preset with two delays (Delay and Mod 2 slots), and the message for a third.

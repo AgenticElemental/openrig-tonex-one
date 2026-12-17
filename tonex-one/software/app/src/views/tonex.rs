@@ -323,16 +323,17 @@ pub fn show_delay_cap_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut
 }
 
 pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
+    let pedal = tonex.pedal_name();
     if !tonex.cpu_warn_popup {
         return;
     }
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("tonex-cpu-warn-popup")).show(ctx, |ui| {
         ui.set_width(adaptive::dialog_width(ui.ctx(), 430.0));
-        ui.heading(RichText::new(format!("⚠ High ToneX One DSP CPU ({}%)", tonex.cpu_pct)).color(theme::ERR));
+        ui.heading(RichText::new(format!("⚠ High {pedal} DSP CPU ({}%)", tonex.cpu_pct)).color(theme::ERR));
         ui.add_space(6.0);
         ui.label(
-            "ToneX One processes audio in 1.0 ms real-time blocks at 600 MHz. \
+            "{pedal} processes audio in 1.0 ms real-time blocks at 600 MHz. \
              Up to ~90–92% CPU is completely safe, but pushing past ~95% can cause occasional audio crackles or dropouts.",
         );
         ui.add_space(6.0);
@@ -378,6 +379,7 @@ pub fn show_library(
 /// The setlist and its 16 preset slots: the desktop sidebar, a tablet's drawer, a phone's
 /// Presets pane. Fills `ui`'s rectangle.
 pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, tonex: &mut TonexManager, midi: Midi, out: &mut Vec<Intent>) {
+            let pedal = tonex.pedal_name();
             // Isolate sidebar contents in a clipped `new_child` so no inner widget (TextEdit,
             // ComboBox, ScrollArea scrollbar, or dirty row) can ever expand SidePanel's width.
             let panel_body = ui.max_rect();
@@ -415,13 +417,13 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             (
                                 theme::OK,
                                 "On pedal",
-                                "This setlist is currently loaded on your connected ToneX One",
+                                format!("This setlist is currently loaded on your connected {pedal}"),
                             )
                         } else {
                             (
                                 theme::WARN,
                                 "Not on pedal",
-                                "This setlist is only selected on PC. Click Push to Pedal to send it to ToneX One.",
+                                format!("This setlist is only selected on PC. Click Push to Pedal to send it to {pedal}."),
                             )
                         };
                         let _ = ui
@@ -528,7 +530,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                     }
                                     if ui
                                         .add_enabled(!pulling, egui::Button::new("Resync to pedal"))
-                                        .on_hover_text("Re-upload all saved captures & FX chains in this setlist to ToneX One")
+                                        .on_hover_text(format!("Re-upload all saved captures & FX chains in this setlist to {pedal}"))
                                         .clicked()
                                     {
                                         out.push(Intent::Tonex(TonexIntent::PushAllSaved));
@@ -611,58 +613,76 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                 },
             );
 
-            // If connected and viewing a setlist that is NOT the one loaded on the pedal (e.g.
-            // right after + New or Import Setlist), show an unmistakable callout with Push / Switch.
-            if connected && !on_pedal {
+            // Viewing a setlist that is not the one on the pedal (e.g. right after a setlist switch,
+            // + New or Import Setlist): what the pedal plays, what is on screen, and Push as the one
+            // step forward. The card pulses a few times when it appears, then stays put: browsing
+            // without pushing is a way of working, not a mistake. Offline it shows too (the pedal's
+            // last known setlist is not this one, or unknown), with Push greyed out and why, so a
+            // hint to push never points at a button that isn't there.
+            let last_on_pedal = tonex.pedal_setlist;
+            if (connected && !on_pedal) || (!connected && last_on_pedal != Some(tonex.active_setlist)) {
                 ui.add_space(6.0);
-                let other = tonex.other_pedal_setlist().map(|(i, n)| (i, n.to_string()));
+                let other = if connected {
+                    tonex.other_pedal_setlist().map(|(i, n)| (i, n.to_string()))
+                } else {
+                    last_on_pedal.and_then(|i| tonex.setlists.get(i).map(|sl| (i, sl.name.clone())))
+                };
+                let viewing = tonex.setlists[tonex.active_setlist].name.clone();
+                let pulse = push_card_pulse(ui.ctx(), (tonex.active_setlist, other.as_ref().map(|o| o.0)));
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(48, 38, 22))
-                    .stroke(Stroke::new(1.0_f32, theme::WARN.gamma_multiply(0.6)))
+                    .fill(Color32::from_rgb(48, 38, 22).lerp_to_gamma(Color32::from_rgb(86, 64, 24), pulse))
+                    .stroke(Stroke::new(1.5_f32, theme::WARN.gamma_multiply(0.6 + 0.6 * pulse)))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         let inner_w = (panel_w - 18.0).max(80.0);
                         ui.set_width(inner_w);
-                        if let Some((_, ref p_name)) = other {
-                            ui.label(
-                                RichText::new(format!("Pedal has \"{p_name}\""))
-                                    .size(11.0)
-                                    .color(theme::WARN),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("Not loaded on pedal yet")
-                                    .size(11.0)
-                                    .color(theme::WARN),
-                            );
+                        let head = match &other {
+                            _ if !connected => "Pedal not connected".to_string(),
+                            Some((_, p_name)) => format!("Pedal plays \"{p_name}\""),
+                            None => "Not on the pedal yet".to_string(),
+                        };
+                        ui.label(RichText::new(head).size(11.5).strong().color(theme::WARN));
+                        ui.label(RichText::new(format!("You're viewing \"{viewing}\"")).size(11.0).color(theme::MUTED));
+                        ui.add_space(5.0);
+                        let pulling = tonex.pedal_pull_progress().is_some();
+                        let push_btn = egui::Button::new(
+                            RichText::new(format!("Push \"{}\" to Pedal", short_name(&viewing, 18)))
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::from_rgb(10, 36, 18)),
+                        )
+                        .fill(Color32::from_rgb(120, 222, 150))
+                        .min_size(vec2(0.0, 26.0));
+                        if ui
+                            .add_enabled(connected && !pulling, push_btn)
+                            .on_hover_text(format!("Uploads the presets of \"{viewing}\" (captures, IRs, FX chains) to {pedal}"))
+                            .on_disabled_hover_text("Connect the pedal by USB first")
+                            .clicked()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::PushAllSaved));
                         }
-                        ui.add_space(4.0);
+                        // Push skips this setlist's empty slots: the pedal keeps what it has there.
+                        let replaced = match &other {
+                            _ if !connected => "Connect the pedal by USB to push. Its presets are replaced by this setlist's; an empty slot here leaves the pedal's as it is.".to_string(),
+                            Some((_, p_name)) => format!("Replaces the presets of \"{p_name}\" on the pedal; an empty slot here leaves the pedal's as it is."),
+                            None => "Replaces the presets on the pedal; an empty slot here leaves the pedal's as it is.".to_string(),
+                        };
+                        ui.label(RichText::new(replaced).size(10.5).color(theme::MUTED));
+                        ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let pulling = tonex.pedal_pull_progress().is_some();
-                            let push_btn = egui::Button::new(
-                                RichText::new("Push to Pedal").size(11.5).color(theme::WARN),
-                            )
-                            .stroke(Stroke::new(1.0_f32, theme::WARN.gamma_multiply(0.75)));
-                            if ui
-                                .add_enabled(!pulling, push_btn)
-                                .on_hover_text("Upload all saved captures & FX chains in this setlist to ToneX One")
-                                .clicked()
-                            {
-                                out.push(Intent::Tonex(TonexIntent::PushAllSaved));
-                            }
-                            if ui
-                                .add_enabled(!pulling, egui::Button::new(RichText::new("Pull from Pedal").size(11.5)))
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if connected && ui
+                                .add_enabled(!pulling, egui::Button::new(RichText::new("Pull from Pedal").size(11.0).color(theme::MUTED)).frame(false))
                                 .on_hover_text("Imports all 16 stored presets (captures, IRs, names, FX chains, per-type settings & MIDI map) into a new setlist without touching your existing setlists")
                                 .clicked()
                             {
                                 out.push(Intent::Tonex(TonexIntent::AskPullAllFromPedal));
                             }
-                            if let Some((p_idx, _)) = other {
+                            if let Some((p_idx, ref p_name)) = other {
                                 if ui
-                                    .button(RichText::new("Switch back").size(11.5))
-                                    .on_hover_text("Switch back to the setlist currently loaded on the pedal")
+                                    .add(egui::Button::new(RichText::new("Switch back").size(11.0).color(theme::MUTED)).frame(false))
+                                    .on_hover_text(format!("Back to \"{p_name}\", the setlist on the pedal"))
                                     .clicked()
                                 {
                                     out.push(Intent::Tonex(TonexIntent::SelectSetlist(p_idx)));
@@ -917,7 +937,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .small(),
                                 )
-                                .on_hover_text("Save current FX chain, order, and knobs to ToneX One (Ctrl+S)");
+                                .on_hover_text(format!("Save current FX chain, order, and knobs to {pedal} (Ctrl+S)"));
                             if save_resp.clicked() {
                                 out.push(Intent::Tonex(TonexIntent::SaveSlot(s_u8)));
                                 row_action_clicked = true;
@@ -930,7 +950,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .small(),
                                 )
-                                .on_hover_text("Discard unsaved edits and restore saved preset on ToneX One");
+                                .on_hover_text(format!("Discard unsaved edits and restore saved preset on {pedal}"));
                             if reset_resp.clicked() {
                                 out.push(Intent::Tonex(TonexIntent::RevertSlot(s_u8)));
                                 row_action_clicked = true;
@@ -972,7 +992,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 let busy = tonex.pedal_pull_progress().is_some();
                                 if ui
                                     .add_enabled(!busy, egui::Button::new("Pull Slot from Pedal…"))
-                                    .on_hover_text("Overwrite this preset slot with what is stored on ToneX One (including NAM capture & Cab IR)")
+                                    .on_hover_text(format!("Overwrite this preset slot with what is stored on {pedal} (including NAM capture & Cab IR)"))
                                     .clicked()
                                 {
                                     out.push(Intent::Tonex(TonexIntent::AskPullSlotFromPedal(s_u8)));
@@ -980,7 +1000,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 }
                                 if ui
                                     .add_enabled(!busy, egui::Button::new("Push Slot to Pedal"))
-                                    .on_hover_text("Send just this single preset (capture, IR & FX chain) to ToneX One")
+                                    .on_hover_text(format!("Send just this single preset (capture, IR & FX chain) to {pedal}"))
                                     .clicked()
                                 {
                                     out.push(Intent::Tonex(TonexIntent::PushSlotToPedal(s_u8)));
@@ -1082,6 +1102,7 @@ pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mu
 /// Confirmation modal shown before pulling a preset or full setlist from ToneX One (#45):
 /// asks whether to overwrite the active preset / setlist in place or create a new setlist.
 pub fn show_pull_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
     let Some(prompt) = tonex.pull_prompt else { return };
     let sl_name = tonex
         .setlists
@@ -1092,10 +1113,10 @@ pub fn show_pull_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<
         ui.set_width(adaptive::dialog_width(ui.ctx(), 460.0));
         match prompt {
             crate::tonex::PullPrompt::Setlist => {
-                ui.heading(RichText::new("Pull Setlist from ToneX One?").color(theme::WARN));
+                ui.heading(RichText::new(format!("Pull Setlist from {pedal}?")).color(theme::WARN));
                 ui.add_space(6.0);
                 ui.label(format!(
-                    "Do you want to overwrite your current setlist \"{sl_name}\" with the 16 presets on ToneX One, or import them as a new setlist?"
+                    "Do you want to overwrite your current setlist \"{sl_name}\" with the 16 presets on {pedal}, or import them as a new setlist?"
                 ));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1124,7 +1145,7 @@ pub fn show_pull_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<
                 ui.heading(RichText::new(format!("Overwrite {slot_label}?")).color(theme::WARN));
                 ui.add_space(6.0);
                 ui.label(format!(
-                    "This will replace {slot_label} in \"{sl_name}\" with the preset stored on ToneX One (including its NAM capture and Cab IR)."
+                    "This will replace {slot_label} in \"{sl_name}\" with the preset stored on {pedal} (including its NAM capture and Cab IR)."
                 ));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1149,6 +1170,7 @@ pub fn show_pull_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<
 /// Confirmation modal shown before pushing a browsed setlist onto the pedal when the pedal's
 /// currently loaded setlist still has unsaved in-session drafts.
 pub fn show_push_setlist_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
     let Some(prompt) = tonex.push_setlist_prompt.as_ref() else { return };
     let target_name = tonex
         .setlists
@@ -1172,7 +1194,7 @@ pub fn show_push_setlist_popup(ctx: &egui::Context, tonex: &TonexManager, out: &
     let mut action: Option<Action> = None;
     let modal = egui::Modal::new(egui::Id::new("tonex-push-setlist-popup")).show(ctx, |ui| {
         ui.set_width(adaptive::dialog_width(ui.ctx(), 460.0));
-        ui.heading(RichText::new(format!("Push \"{target_name}\" to ToneX One?")).color(theme::WARN));
+        ui.heading(RichText::new(format!("Push \"{target_name}\" to {pedal}?")).color(theme::WARN));
         ui.add_space(6.0);
         ui.label(format!(
             "\"{pedal_name}\" still has unsaved edits on {slots_label}."
@@ -1180,7 +1202,7 @@ pub fn show_push_setlist_popup(ctx: &egui::Context, tonex: &TonexManager, out: &
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
-                "Pushing replaces all 16 slots on ToneX One. Save those edits to \"{pedal_name}\" first, or discard them?"
+                "Pushing replaces all 16 slots on {pedal}. Save those edits to \"{pedal_name}\" first, or discard them?"
             ))
             .size(12.0)
             .color(theme::MUTED),
@@ -1404,6 +1426,7 @@ pub fn show_workspace(
     midi: Midi,
     out: &mut Vec<Intent>,
 ) {
+    let pedal = tonex.pedal_name();
     knob_menu::publish(ctx, tonex);
     midi_menu::publish(ctx, midi);
     unsaved::publish(ctx, tonex);
@@ -1439,7 +1462,7 @@ pub fn show_workspace(
                     ui.spinner();
                     ui.label(
                         RichText::new(format!(
-                            "Importing presets from ToneX One ({done} / {total})…"
+                            "Importing presets from {pedal} ({done} / {total})…"
                         ))
                         .size(11.5)
                         .strong()
@@ -1458,7 +1481,7 @@ pub fn show_workspace(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "This ToneX One has {} stored. Import them into OpenRig?",
+                            "This {pedal} has {} stored. Import them into OpenRig?",
                             if count == 1 { "1 preset".to_string() } else { format!("{count} presets") }
                         ))
                         .size(11.5)
@@ -1467,7 +1490,7 @@ pub fn show_workspace(
                     );
                     if ui
                         .small_button("Import all from pedal")
-                        .on_hover_text("Imports all 16 presets (captures, IRs, names, FX chains, per-type settings & MIDI map) from ToneX One into OpenRig")
+                        .on_hover_text(format!("Imports all 16 presets (captures, IRs, names, FX chains, per-type settings & MIDI map) from {pedal} into OpenRig"))
                         .clicked()
                     {
                         out.push(Intent::Tonex(TonexIntent::AskPullAllFromPedal));
@@ -1484,9 +1507,9 @@ pub fn show_workspace(
         let active_name = &tonex.setlists[tonex.active_setlist].name;
         let other = tonex.other_pedal_setlist().map(|(i, n)| (i, n.to_string()));
         let msg = if let Some((_, ref p_name)) = other {
-            format!("Browsing \"{active_name}\" - ToneX One is still playing \"{p_name}\"")
+            format!("Browsing \"{active_name}\" - {pedal} is still playing \"{p_name}\"")
         } else {
-            format!("Browsing \"{active_name}\" - not loaded on ToneX One yet")
+            format!("Browsing \"{active_name}\" - not loaded on {pedal} yet")
         };
         let pulling = tonex.pedal_pull_progress().is_some();
         egui::Frame::NONE
@@ -1502,7 +1525,7 @@ pub fn show_workspace(
                             !pulling,
                             egui::Button::new(RichText::new("Push to Pedal").size(11.5).strong().color(theme::WARN)),
                         )
-                        .on_hover_text("Upload all saved presets in this setlist to ToneX One")
+                        .on_hover_text(format!("Upload all saved presets in this setlist to {pedal}"))
                         .clicked()
                     {
                         out.push(Intent::Tonex(TonexIntent::PushAllSaved));
@@ -1510,7 +1533,7 @@ pub fn show_workspace(
                     if let Some((p_idx, _)) = other {
                         if ui
                             .small_button("Switch back")
-                            .on_hover_text("Return to the setlist currently loaded on ToneX One")
+                            .on_hover_text(format!("Return to the setlist currently loaded on {pedal}"))
                             .clicked()
                         {
                             out.push(Intent::Tonex(TonexIntent::SelectSetlist(p_idx)));
@@ -1541,14 +1564,14 @@ pub fn show_workspace(
                     );
                     if ui
                         .small_button("Save Pedal → PC")
-                        .on_hover_text("Update this PC preset to match what is stored on ToneX One")
+                        .on_hover_text(format!("Update this PC preset to match what is stored on {pedal}"))
                         .clicked()
                     {
                         out.push(Intent::Tonex(TonexIntent::AskPullSlotFromPedal(slot)));
                     }
                     if ui
                         .small_button("Load PC → Pedal")
-                        .on_hover_text("Send your saved PC preset to ToneX One (replaces pedal slot)")
+                        .on_hover_text(format!("Send your saved PC preset to {pedal} (replaces pedal slot)"))
                         .clicked()
                     {
                         out.push(Intent::Tonex(TonexIntent::PushSlotToPedal(slot)));
@@ -1576,7 +1599,7 @@ pub fn show_workspace(
                 let byp_lbl = if tonex.bypass { "Bypass: ON (Clean DI)" } else { "Rig Active" };
                 let byp_btn = ui
                     .add(egui::Button::new(RichText::new(byp_lbl).strong().size(12.0).color(if tonex.bypass { theme::WARN } else { theme::OK })))
-                    .on_hover_text("Master Bypass for the entire ToneX One chain (CC 19) · right-click: Map Key / MIDI");
+                    .on_hover_text(format!("Master Bypass for the entire {pedal} chain · right-click: Map Key / MIDI"));
                 if byp_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::ToggleBypass));
                 }
@@ -1586,7 +1609,7 @@ pub fn show_workspace(
                 let tr_on = tonex.trails_enabled;
                 let tr_btn = ui
                     .add(egui::Button::new(RichText::new(if tr_on { "Trails: ON" } else { "Trails: OFF" }).size(11.5).color(if tr_on { theme::OK } else { theme::MUTED })))
-                    .on_hover_text("Delay & Reverb Spillover / Trails (CC 29) · right-click: Map Key / MIDI");
+                    .on_hover_text("Delay & Reverb Spillover / Trails · right-click: Map Key / MIDI");
                 if tr_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TRAILS, value: if tr_on { 0 } else { 127 } }));
                 }
@@ -1620,11 +1643,12 @@ pub fn show_workspace(
                 let tun_on = tonex.tuner_active;
                 let tun_btn = ui
                     .add(egui::Button::new(RichText::new(if tun_on { "Tuner: ON" } else { "Tuner" }).strong().size(11.5).color(if tun_on { Color32::from_rgb(65, 225, 235) } else { theme::TEXT })))
-                    .on_hover_text("Onboard Chromatic Guitar Tuner (CC 30) · right-click: Map Key / MIDI");
+                    .on_hover_text("Onboard Chromatic Guitar Tuner · right-click: Map Key / MIDI");
                 if tun_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TUNER, value: if tun_on { 0 } else { 127 } }));
                 }
                 midi_menu::attach(&tun_btn, Target::TonexTuner, midi, out);
+                pedal_lock_button(ui, tonex, midi, out);
 
                 // A/B Tone Compare (kept together with its × exit button so they never split rows)
                 rig::toolbar::group(ui, |ui| {
@@ -1870,11 +1894,11 @@ pub fn show_workspace(
                     };
                     let hc_prev = hold_choice;
                     openrig_core::widgets::choice(ui, &mut hold_choice, 0, "Tuner")
-                        .on_hover_text("Hold stomp 3 seconds -> Chromatic Tuner (CC 31 / CC 34)");
+                        .on_hover_text("Hold stomp 3 seconds -> Chromatic Tuner");
                     openrig_core::widgets::choice(ui, &mut hold_choice, 1, "Bypass")
-                        .on_hover_text("Hold stomp 3 seconds -> Toggle Bypass (persisted on pedal, CC 34)");
+                        .on_hover_text("Hold stomp 3 seconds -> Toggle Bypass (kept on the pedal)");
                     openrig_core::widgets::choice(ui, &mut hold_choice, 2, "Off")
-                        .on_hover_text("Disable 3-second stomp hold action (CC 31 = 0)");
+                        .on_hover_text("Disable 3-second stomp hold action");
                     if hold_choice != hc_prev {
                         match hold_choice {
                             0 => {
@@ -1893,13 +1917,12 @@ pub fn show_workspace(
                     let mut mute_tuner = tonex.tuner_mute;
                     if ui
                         .checkbox(&mut mute_tuner, RichText::new("Mute in Tuner").size(11.5).color(theme::MUTED))
-                        .on_hover_text("Mute output while tuning (CC 32)")
+                        .on_hover_text("Mute output while tuning")
                         .changed()
                     {
                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TUNER_MUTE, value: if mute_tuner { 127 } else { 0 } }));
                     }
                 });
-                pedal_lock_row(ui, tonex, midi, out);
 
                 if tonex.stomp_mode == 2 {
                     ui.add_space(6.0);
@@ -1936,7 +1959,7 @@ pub fn show_workspace(
         rig::toolbar::high_load_banner(
             ui,
             &format!(
-                "⚠ High DSP CPU ({}%): approaching ToneX One's 1.0 ms real-time budget — audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
+                "⚠ High DSP CPU ({}%): approaching {pedal}'s 1.0 ms real-time budget — audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
                 tonex.cpu_pct
             ),
         );
@@ -2209,7 +2232,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
     let output = IoTile {
         tag: "OUTPUT".into(),
         title: format!("Out · {}", out_short(tonex.out_mode(Output::Headphones))),
-        badge: format!("{}%", (tonex.volume as u32 * 100) / 127),
+        badge: pod_midi::tonex::master_volume_label(tonex.volume),
         color: Color32::from_rgb(75, 215, 130),
         fill: Color32::from_rgb(24, 34, 30),
         peak: out_peak,
@@ -2645,9 +2668,9 @@ fn show_pb_focus_picker(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
                 .collect::<Vec<_>>()
                 .join(" + ");
             let colour = PALETTE_NAMES[ci as usize].to_lowercase();
-            format!("{full_name} ({state}) · block {} in the chain: on the pedal {lit} light {colour} · Click to focus on Pedalboard Mode 5 knobs (CC 35)", pos + 1)
+            format!("{full_name} ({state}) · block {} in the chain: on the pedal {lit} light {colour} · Click to focus on Pedalboard Mode 5 knobs", pos + 1)
         } else {
-            format!("{full_name} ({state}) · Click to focus on Pedalboard Mode 5 knobs (CC 35)")
+            format!("{full_name} ({state}) · Click to focus on Pedalboard Mode 5 knobs")
         };
         items.push(Item { blk, button, width, hover, led: (mask, PALETTE_COLORS[ci as usize]) });
     }
@@ -3071,6 +3094,7 @@ fn input_inspector_card(
     midi: Midi,
     out: &mut Vec<Intent>,
 ) -> egui::Response {
+    let pedal = tonex.pedal_name();
     use crate::di_looper::{LooperMode, SAMPLE_RATE};
 
     let di = tonex.di_looper.snapshot();
@@ -3105,9 +3129,9 @@ fn input_inspector_card(
                 let mut is_riff = tonex.test_riff;
                 let prev = is_riff;
                 ui.selectable_value(&mut is_riff, false, "1/4\" Guitar Jack")
-                    .on_hover_text("Process live guitar from ToneX One's 1/4\" instrument input");
+                    .on_hover_text(format!("Process live guitar from {pedal}'s 1/4\" instrument input"));
                 ui.selectable_value(&mut is_riff, true, "Test Riff -> NAM")
-                    .on_hover_text("Feed built-in rock guitar DI riff straight into your ToneX One signal chain");
+                    .on_hover_text(format!("Feed built-in rock guitar DI riff straight into your {pedal} signal chain"));
                 if is_riff != prev {
                     if di.mode != LooperMode::Idle {
                         out.push(Intent::Tonex(TonexIntent::DiLoopStop));
@@ -3120,7 +3144,7 @@ fn input_inspector_card(
             let mut trim_cc = tonex.input_trim_cc;
             let t_prev = trim_cc;
             ui.horizontal_wrapped(|ui| {
-                left_label(ui, 128.0, RichText::new("Input Trim (CC 25)").size(12.0));
+                left_label(ui, 128.0, RichText::new("Input Trim").size(12.0));
                 let mut trim_r = ui
                     .add(rig::primary_slider(ui, &mut trim_cc, 0..=127).show_value(false))
                     .on_hover_text("Global Guitar Input Trim (-15.0 to +15.0 dB · Dual-ADC HDR calibrated to +12.0 dBu at 0.0 dB · double-click: 0.0 dB)");
@@ -3169,7 +3193,7 @@ fn input_inspector_card(
                 let rec_col = if is_rec { theme::ERR } else { Color32::from_rgb(240, 110, 110) };
                 let rec_btn = ui
                     .add(egui::Button::new(RichText::new(rec_lbl).strong().size(11.5).color(rec_col)))
-                    .on_hover_text("Record your raw dry guitar DI (before amps/FX), then auto-loop it into ToneX One so you can tweak hands-free! · right-click: Map Key / MIDI");
+                    .on_hover_text(format!("Record your raw dry guitar DI (before amps/FX), then auto-loop it into {pedal} so you can tweak hands-free! · right-click: Map Key / MIDI"));
                 if rec_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::DiLoopToggleRecord));
                 }
@@ -3180,7 +3204,7 @@ fn input_inspector_card(
                 let play_col = if is_play { theme::OK } else { theme::TEXT };
                 let play_btn = ui
                     .add_enabled(di.sample_count > 0 || is_play, egui::Button::new(RichText::new(play_lbl).strong().size(11.5).color(play_col)))
-                    .on_hover_text("Loop the recorded/loaded Dry DI straight into ToneX One Stage 0 · right-click: Map Key / MIDI");
+                    .on_hover_text(format!("Loop the recorded/loaded Dry DI straight into {pedal} Stage 0 · right-click: Map Key / MIDI"));
                 if play_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::DiLoopTogglePlay));
                 }
@@ -3483,7 +3507,7 @@ fn output_inspector_card(
                         });
 
                         ui.add_space(6.0);
-                        cc_slider(ui, "Master Vol (CC 18)", CC_VOLUME, tonex.volume, midi, out);
+                        cc_slider_fmt(ui, "Master Vol", CC_VOLUME, tonex.volume, |v| format!("{} % · {}", (u32::from(v) * 100) / 127, pod_midi::tonex::master_volume_label(v)), midi, out);
 
                         let mut boost_cc = tonex.hp_boost_cc;
                         let b_prev = boost_cc;
@@ -3495,7 +3519,7 @@ fn output_inspector_card(
                             left_label(ui, 128.0, RichText::new("Headphone Boost").size(12.0));
                             let mut br = ui
                                 .add(rig::primary_slider(ui, &mut boost_cc, 0..=127).show_value(false))
-                                .on_hover_text("AK4619VN hardware DAC output boost (0.0 to +12.0 dB on 1/4\" stereo headphones · scroll wheel: ±0.5 dB · double-click: 0.0 dB · CC 24)");
+                                .on_hover_text("AK4619VN hardware DAC output boost (0.0 to +12.0 dB on 1/4\" stereo headphones · scroll wheel: ±0.5 dB · double-click: 0.0 dB)");
                             rig::reset_on_double_click(ui, &mut br, &mut boost_cc, 0);
                             apply_wheel_u8_distinct(ui, &mut br, &mut boost_cc, 0..=127, boost_fmt);
                             rig::typable_u8(ui, "hp_boost", 64.0, &mut boost_cc, 0..=127, boost_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
@@ -3537,7 +3561,7 @@ fn output_inspector_card(
                                 ui.add_enabled_ui(lim_en, |ui| {
                                     let mut lr = ui
                                         .add(rig::primary_slider(ui, &mut lim_cc, 0..=127).show_value(false))
-                                        .on_hover_text("Output Limiter ceiling (-12.7 to 0.0 dBFS in 0.1 dB steps · double-click: -1.0 dB · CC 43)");
+                                        .on_hover_text("Output Limiter ceiling (-12.7 to 0.0 dBFS in 0.1 dB steps · double-click: -1.0 dB)");
                                     rig::reset_on_double_click(ui, &mut lr, &mut lim_cc, tonex_out::DEFAULT_OUT_LIM_CEIL_CC);
                                     apply_wheel_u8_distinct(ui, &mut lr, &mut lim_cc, 0..=127, lim_fmt);
                                     rig::typable_u8(ui, "out_lim_ceil", 64.0, &mut lim_cc, 0..=127, lim_fmt, |t: String| {
@@ -3629,11 +3653,12 @@ fn out_short(m: OutMode) -> &'static str {
 /// headphones / line out. Each output follows the shared Global value or keeps this preset's own
 /// mode, chosen on its own line under the output's modes so it doesn't read as another mode.
 fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
     let supported = tonex.pedal_fw().out_modes();
     let rows = [
-        (Output::Usb, "USB to computer", "What your DAW records (Windows: \"ToneX One Line Out\")",
+        (Output::Usb, "USB to computer", format!("What your DAW records (Windows: \"{pedal} Line Out\")"),
          tonex_out::PARAM_OUT_USB, tonex_out::PARAM_OUT_USB_OWN),
-        (Output::Headphones, "Headphones / line out", "What you hear from the pedal's 1/4\" output",
+        (Output::Headphones, "Headphones / line out", "What you hear from the pedal's 1/4\" output".to_string(),
          tonex_out::PARAM_OUT_HP, tonex_out::PARAM_OUT_HP_OWN),
     ];
     // A form: names in one column, every row's choices starting at one x, all on one centre line.
@@ -3691,6 +3716,7 @@ const USB_AUDIO_LABEL: &str = "USB audio format";
 /// The USB audio device the pedal offers the computer (firmware v1.3.53): 24-bit UAC2 over
 /// High-Speed USB, or the original 16-bit UAC1. A pedal setting; changing it reconnects the pedal.
 fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
     use pod_midi::tonex::{UsbAudioMode, UsbLink};
     let supported = tonex.pedal_fw().usb_audio_modes();
     let report = tonex.usb_audio;
@@ -3713,7 +3739,7 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     });
     let (text, color) = match report {
         _ if !supported => ("Needs pedal firmware v1.3.53: update the firmware for 24-bit USB audio.".to_string(), theme::WARN),
-        None if !tonex.is_connected() => ("Connect ToneX One to view or change its USB audio format.".to_string(), theme::MUTED),
+        None if !tonex.is_connected() => (format!("Connect {pedal} to view or change its USB audio format."), theme::MUTED),
         None => ("Reading the pedal's USB audio setting…".to_string(), theme::MUTED),
         Some(r) => match (r.link, r.mode) {
             (UsbLink::Uac2, _) => ("Now: 24-bit / 48 kHz over High-Speed USB".to_string(), theme::OK),
@@ -3922,13 +3948,8 @@ fn block_inspector_card(
     let sync = tonex.tempo.get(blk);
     let on_pedal = tonex.pedal_fw().tempo();
     let sixteenth = tonex.pedal_fw().tempo_sixteenth();
-    let user_favs: Vec<(String, u8, [u8; 4])> = tonex
-        .fx_favorites
-        .items
-        .iter()
-        .filter(|e| e.block == eff_blk)
-        .map(|e| (e.name.clone(), e.model, e.p))
-        .collect();
+    let user_favs: Vec<crate::fx_favorites::FxPresetEntry> =
+        tonex.fx_favorites.items.iter().filter(|e| e.block == eff_blk).cloned().collect();
 
     let frame = card_frame(selected, color);
 
@@ -4012,62 +4033,70 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     }
                 }
 
-                // Per-block Quick Presets & User Favorites dropdown (for all 10 FX categories!)
+                // Per-block Studio Presets and My Favorites. Every effect type has the menu: a type
+                // without Studio Presets (Dynamic EQ, Acoustic) still saves and recalls favourites.
                 let factory = crate::fx_favorites::factory_presets(eff_blk);
-                if !factory.is_empty() {
-                    ui.menu_button(RichText::new("Presets ▾").size(11.5).color(theme::MUTED), |ui| {
-                        ui.set_min_width(205.0);
+                ui.menu_button(RichText::new("Presets ▾").size(11.5).color(theme::MUTED), |ui| {
+                    ui.set_min_width(205.0);
+                    if !factory.is_empty() {
                         ui.label(RichText::new("Studio Presets").size(10.5).strong().color(theme::MUTED));
-                        for fp in factory {
-                            if ui.button(fp.name).clicked() {
-                                out.push(Intent::Tonex(TonexIntent::ApplyFxPreset {
-                                    block: blk,
-                                    model: fp.model,
-                                    p: fp.p,
-                                }));
-                                ui.close_menu();
-                            }
+                    }
+                    for fp in factory {
+                        if ui.button(fp.name).clicked() {
+                            out.push(Intent::Tonex(TonexIntent::ApplyFxPreset {
+                                block: blk,
+                                model: fp.model,
+                                p: fp.p,
+                                extras: None,
+                            }));
+                            ui.close_menu();
                         }
-                        if !user_favs.is_empty() {
+                    }
+                    if !user_favs.is_empty() {
+                        if !factory.is_empty() {
                             ui.separator();
-                            ui.label(RichText::new("My Favorites").size(10.5).strong().color(theme::OK));
-                            for (name, m, p) in &user_favs {
-                                adaptive::row(ui, |ui| {
-                                    if ui.button(name).clicked() {
-                                        out.push(Intent::Tonex(TonexIntent::ApplyFxPreset {
-                                            block: blk,
-                                            model: *m,
-                                            p: *p,
-                                        }));
-                                        ui.close_menu();
-                                    }
-                                    if ui.small_button("×").on_hover_text("Delete favorite").clicked() {
-                                        out.push(Intent::Tonex(TonexIntent::DeleteFxFavorite {
-                                            block: blk,
-                                            name: name.clone(),
-                                        }));
-                                    }
-                                });
-                            }
                         }
+                        ui.label(RichText::new("My Favorites").size(10.5).strong().color(theme::OK));
+                        for fav in &user_favs {
+                            let name = &fav.name;
+                            adaptive::row(ui, |ui| {
+                                if ui.button(name).clicked() {
+                                    out.push(Intent::Tonex(TonexIntent::ApplyFxPreset {
+                                        block: blk,
+                                        model: fav.model,
+                                        p: fav.p,
+                                        extras: fav.extras.clone(),
+                                    }));
+                                    ui.close_menu();
+                                }
+                                if ui.small_button("×").on_hover_text("Delete favorite").clicked() {
+                                    out.push(Intent::Tonex(TonexIntent::DeleteFxFavorite {
+                                        block: blk,
+                                        name: name.clone(),
+                                    }));
+                                }
+                            });
+                        }
+                    }
+                    if !factory.is_empty() || !user_favs.is_empty() {
                         ui.separator();
-                        ui.label(RichText::new("Save current as Favorite:").size(10.5).color(theme::MUTED));
-                        adaptive::row(ui, |ui| {
-                            let enter = TextField::singleline(&mut tonex.fav_name_draft)
-                                .title("Favorite name")
-                                .hint("Favorite name…")
-                                .with(|te| te.desired_width(135.0))
-                                .show(ui)
-                                .submitted;
-                            if (ui.small_button("Save").clicked() || enter) && !tonex.fav_name_draft.trim().is_empty() {
-                                let name = tonex.fav_name_draft.trim().to_string();
-                                tonex.fav_name_draft.clear();
-                                out.push(Intent::Tonex(TonexIntent::SaveFxFavorite { block: blk, name }));
-                                ui.close_menu();
-                            }
-                        });
+                    }
+                    ui.label(RichText::new("Save current as Favorite:").size(10.5).color(theme::MUTED));
+                    adaptive::row(ui, |ui| {
+                        let enter = TextField::singleline(&mut tonex.fav_name_draft)
+                            .title("Favorite name")
+                            .hint("Favorite name…")
+                            .with(|te| te.desired_width(135.0))
+                            .show(ui)
+                            .submitted;
+                        if (ui.small_button("Save").clicked() || enter) && !tonex.fav_name_draft.trim().is_empty() {
+                            let name = tonex.fav_name_draft.trim().to_string();
+                            tonex.fav_name_draft.clear();
+                            out.push(Intent::Tonex(TonexIntent::SaveFxFavorite { block: blk, name }));
+                            ui.close_menu();
+                        }
                     });
-                }
+                });
 
                 // NAM capture loaders right in header (only when model == 0 NAM Capture!)
                 if (blk == FX_NAM1 || blk == FX_NAM2) && fb.model == 0 {
@@ -4378,9 +4407,9 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         let lbl = if tonex.freeze_active {
                             if is_mom { "HOLDING FREEZE…" } else { "FROZEN (Click to Release)" }
                         } else if is_mom {
-                            "Hold to Freeze (CC 33)"
+                            "Hold to Freeze"
                         } else {
-                            "Freeze Chord (CC 33)"
+                            "Freeze Chord"
                         };
                         let col = if tonex.freeze_active { Color32::from_rgb(100, 210, 255) } else { theme::TEXT };
                         let frz_btn = ui
@@ -4482,13 +4511,13 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         // Held like a footswitch: the pedal sings while the button (or CC 33) is down.
                         let id = egui::Id::new(("feedback-hold", blk));
                         let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                        let lbl = if was { "FEEDING BACK…" } else { "Hold for Feedback (CC 33)" };
+                        let lbl = if was { "FEEDING BACK…" } else { "Hold for Feedback" };
                         let col = if was { Color32::from_rgb(240, 90, 90) } else { theme::TEXT };
                         let btn = ui
                             .add(egui::Button::new(RichText::new(lbl).strong().color(col)).sense(Sense::click_and_drag()))
                             .on_hover_text(
                                 "Forces the feedback in while held, on the note you play; the Freeze trigger \
-                                 (CC 33, a MIDI pedal, the MIDI Map) does the same · right-click: Map Key or MIDI pedal",
+                                 (a mapped key, a MIDI pedal, the pedal's MIDI mappings) does the same · right-click: Map Key or MIDI pedal",
                             );
                         let held = btn.is_pointer_button_down_on();
                         if held != was {
@@ -4611,7 +4640,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 true,
                             );
                             show_nam_cal_controls(ui, unit, cal, tonex.level_ref(), lufs, in_dbu, out_dbu, out);
-                            cc_slider_fmt(ui, "Input Gain (CC 14)", CC_GAIN, fb.p[0], nam_input_db_fmt, midi, out);
+                            cc_slider_fmt(ui, "Input Gain", CC_GAIN, fb.p[0], nam_input_db_fmt, midi, out);
                             fx_slider(ui, blk, 1, "Block Level", fb.p[1], nam_output_db_fmt, out);
                             fx_slider(ui, blk, 2, "Wet / Dry Mix", fb.p[2], pct_fmt, out);
                             fx_slider(ui, blk, 3, "Align Delay", fb.p[3], nam_align_ms_fmt, out);
@@ -4633,7 +4662,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     } else {
                         // Modes 1..16: Built-In 2x-Oversampled Tube/Bass Amp Model (~5% CPU!)
                         if is_n1 {
-                            cc_slider(ui, "Preamp Gain (CC 14)", CC_GAIN, fb.p[0], midi, out);
+                            cc_slider(ui, "Preamp Gain", CC_GAIN, fb.p[0], midi, out);
                         } else {
                             fx_slider(ui, blk, 0, "Preamp Gain", fb.p[0], pct_fmt, out);
                         }
@@ -4955,9 +4984,9 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         }
                         _ => {
                             if blk == FX_EQ {
-                                cc_slider(ui, "Bass (CC 15)",   CC_BASS,   fb.p[0], midi, out);
-                                cc_slider(ui, "Mid (CC 16)",    CC_MID,    fb.p[1], midi, out);
-                                cc_slider(ui, "Treble (CC 17)", CC_TREBLE, fb.p[2], midi, out);
+                                cc_slider(ui, "Bass",   CC_BASS,   fb.p[0], midi, out);
+                                cc_slider(ui, "Mid",    CC_MID,    fb.p[1], midi, out);
+                                cc_slider(ui, "Treble", CC_TREBLE, fb.p[2], midi, out);
                             } else {
                                 fx_slider(ui, blk, 0, "Bass",   fb.p[0], pct_fmt, out);
                                 fx_slider(ui, blk, 1, "Mid",    fb.p[1], pct_fmt, out);
@@ -5096,7 +5125,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             Some(_) => RichText::new("Kill Dry (100% Wet)").color(rig::unsaved::UNSAVED),
                             None => RichText::new("Kill Dry (100% Wet)"),
                         };
-                        let kd_hover = "Mute dry signal through Delay for parallel wet/dry routing (CC 36) · right-click: Map Key / MIDI";
+                        let kd_hover = "Mute dry signal through Delay for parallel wet/dry routing · right-click: Map Key / MIDI";
                         let kd_resp = ui.checkbox(&mut kd, kd_text).on_hover_text(match saved_kd {
                             Some(k) => format!("{kd_hover}\n\nSaved: {}", if k { "on" } else { "off" }),
                             None => kd_hover.to_string(),
@@ -5980,53 +6009,54 @@ fn cc_slider_fmt(
     });
 }
 
-/// Pedal Lock (CC 44, Firmware v1.3.70+): the pedal's own knobs, ALT and footswitch stop
-/// responding, for a pedal driven only over MIDI. Shows what the pedal reports; MIDI-mappable.
-fn pedal_lock_row(ui: &mut egui::Ui, tonex: &TonexManager, midi: Midi, out: &mut Vec<Intent>) {
-    use pod_midi::tonex::{PedalLock, CC_PEDAL_LOCK};
-    // The full-size TONEX Pedal: 5 knobs and the PARAMETER encoder, ALT is the PARAMETER push, the
-    // display shows the lock (fw v1.3.74-pedal.7+).
+/// The knob lock (Pedal Lock) on the play bar, so it's seen at a glance: the pedal's knobs do
+/// nothing, for a pedal driven over MIDI. Shows what the pedal reports; a click flips it, a
+/// right-click maps a key or MIDI button to it (a toggle, as on the pedal).
+fn pedal_lock_button(ui: &mut egui::Ui, tonex: &TonexManager, midi: Midi, out: &mut Vec<Intent>) {
+    use pod_midi::tonex::CC_PEDAL_LOCK;
+    let fw = tonex.pedal_fw();
+    let on = tonex.pedal_lock.is_on();
+    let text = RichText::new(if on { "Knobs Locked" } else { "Knob Lock: OFF" }).size(11.5);
+    let text = if on { text.strong().color(theme::WARN) } else { text.color(theme::MUTED) };
+    // The full-size TONEX Pedal: 5 knobs and the PARAMETER encoder; its PARAMETER push toggles the
+    // lock and the display shows it (fw v1.3.74-pedal.7+).
     let is_pedal = tonex.board == Some(pod_midi::tonex::Board::ToneXPedal);
-    let (unlock, knobs_txt, touched) = if is_pedal {
+    let (what, others, touched, on_pedal) = if is_pedal {
         (
-            "Unlock on the pedal: hold the PARAMETER push 3 seconds (the display shows LOCK OFF).",
-            "The 5 knobs and the PARAMETER encoder do nothing",
-            "A locked control shows LOCKED on the display when touched.",
+            "the pedal's 5 knobs and the PARAMETER encoder do nothing",
+            "The footswitches work as usual",
+            "A turned knob shows LOCKED on the display.",
+            "On the pedal: hold the PARAMETER push for 3 seconds to lock or unlock.",
+        )
+    } else if fw.knob_lock() {
+        (
+            "the pedal's 4 knobs do nothing",
+            "ALT and the footswitch work as usual",
+            "A turned knob blinks the pedal's lights red.",
+            "On the pedal: hold ALT for 3 seconds to lock or unlock (the lights blink red / green).",
         )
     } else {
+        // v1.3.70-73: the same value is their "Knobs & ALT" level.
         (
-            "Unlock on the pedal: hold ALT 3 seconds (the LEDs blink green).",
-            "The 4 knobs and ALT do nothing",
-            "A locked control blinks the LEDs red when touched.",
+            "the pedal's 4 knobs and ALT do nothing",
+            "The footswitch works as usual",
+            "A turned knob blinks the pedal's lights red.",
+            "On the pedal: hold ALT for 3 seconds to unlock. Firmware v1.3.74 or newer locks only the knobs, \
+             and the same hold locks them too.",
         )
     };
-    let supported = tonex.pedal_fw().pedal_lock();
-    ui.add_enabled_ui(supported, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let lbl = openrig_core::widgets::choice_label(ui, "Pedal Lock:").on_hover_text(format!(
-                "Stops the pedal's own controls, for a pedal you play over MIDI. Your MIDI controller and \
-                 this app still change everything. {touched} \
-                 Kept by the pedal across power cycles. {unlock} (CC 44)"
-            ));
-            let mut lock = tonex.pedal_lock;
-            let prev = lock;
-            let off = openrig_core::widgets::choice(ui, &mut lock, PedalLock::Off, "Off").on_hover_text("The pedal's controls work as usual (CC 44 = 0)");
-            let knobs = openrig_core::widgets::choice(ui, &mut lock, PedalLock::Knobs, "Knobs & ALT")
-                .on_hover_text(format!("{knobs_txt}; the footswitch still plays (CC 44 = 64). {unlock}"));
-            let all = openrig_core::widgets::choice(ui, &mut lock, PedalLock::All, "Everything")
-                .on_hover_text(format!("The knobs, ALT and the footswitch do nothing (CC 44 = 127). {unlock}"));
-            if lock != prev {
-                out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_PEDAL_LOCK, value: lock.value() }));
-            }
-            midi_menu::badge_published(ui, &Target::TonexParam { cc: CC_PEDAL_LOCK });
-            // Right-click the name or any choice: map a CC from a controller to it.
-            for r in [&lbl.interact(egui::Sense::click()), &off, &knobs, &all] {
-                midi_menu::attach(r, Target::TonexParam { cc: CC_PEDAL_LOCK }, midi, out);
-            }
-        });
-    })
-    .response
-    .on_disabled_hover_text("Needs pedal firmware v1.3.70 or newer.");
+    let resp = ui
+        .add_enabled(fw.pedal_lock(), egui::Button::new(text))
+        .on_hover_text(format!(
+            "Knob lock: {what}, so a knob brushed with a foot changes nothing. {others}, \
+             and your MIDI controller and this app still change everything. {touched} The pedal keeps \
+             it across power cycles. {on_pedal} · right-click: Map Key / MIDI"
+        ))
+        .on_disabled_hover_text("Knob lock needs pedal firmware v1.3.70 or newer.");
+    if resp.clicked() {
+        out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_PEDAL_LOCK, value: tonex.pedal_lock.flipped().value() }));
+    }
+    midi_menu::attach(&resp, Target::TonexKnobLock, midi, out);
 }
 
 fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
@@ -6034,7 +6064,8 @@ fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
 }
 
 fn show_pc_audio_section(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
-    crate::mic_permission::note(ui, "hear the ToneX One and re-amp through it");
+    let pedal = tonex.pedal_name();
+    crate::mic_permission::note(ui, &format!("hear the {pedal} and re-amp through it"));
     let mut dual_cfg = tonex.audio.to_dual_rig_config();
     let telemetry = tonex.audio_telemetry();
     let labels = AudioPanelLabels {
@@ -6617,5 +6648,36 @@ mod tests {
             icon_rects[0].center().y,
             input_cal.y
         );
+    }
+}
+
+/// The "not on the pedal" card's pulse, 0..0.6: three slow breaths over 6 s when the card appears
+/// for a (viewed setlist, pedal setlist) pair, then 0. Keeps the frames coming while it beats.
+fn push_card_pulse(ctx: &egui::Context, key: (usize, Option<usize>)) -> f32 {
+    const BEATS: f64 = 3.0;
+    const BEAT_S: f64 = 2.0;
+    let id = egui::Id::new("tonex_push_card_since");
+    let now = ctx.input(|i| i.time);
+    let since = ctx.data_mut(|d| {
+        let e = d.get_temp_mut_or_insert_with(id, || (key, now));
+        if e.0 != key {
+            *e = (key, now);
+        }
+        e.1
+    });
+    let t = now - since;
+    if !(0.0..BEATS * BEAT_S).contains(&t) {
+        return 0.0;
+    }
+    ctx.request_repaint();
+    (0.3 - 0.3 * (t / BEAT_S * std::f64::consts::TAU).cos()) as f32
+}
+
+/// `name` cut to `max` characters with an ellipsis, for a button.
+fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(max.saturating_sub(1)).collect::<String>())
     }
 }

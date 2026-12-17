@@ -6,18 +6,12 @@
 
 #define FW_VERSION_MAJOR 1u
 #define FW_VERSION_MINOR 3u
-#define FW_VERSION_PATCH 74u
+#define FW_VERSION_PATCH 75u
 
-/* The board's own test build (PING byte 24), counted per board on exp/tonex-pedal. The app gates
- * features on the version above, so a board build reports the version it is built from and this
- * number on top: the full-size TONEX Pedal's 1 is "v1.3.74-pedal.1". 0 = a regular release build.
- * Bump it with every full-size pedal build that goes to testers; never reuse one. */
-#ifdef TONEX_PEDAL_IK129
-#define FW_BOARD_BUILD 9u
-#else
-/* The ToneX One build of exp/tonex-pedal ships only as the app's RAM-only hardware check
- * ("v1.3.74-pedal.8", #25). Back to 0 when this branch becomes a ToneX One release. */
-#define FW_BOARD_BUILD 8u
-#endif
+/* A board's own test build (PING byte 24): the full-size TONEX Pedal's pre-releases were
+ * "v1.3.74-pedal.1" .. "pedal.9". 0 = a release build, as v1.3.75 is on both pedals (it reports a
+ * higher version than every pedal.N, so their apps offer it as an update). Count up again from the
+ * last one used (9 on the TONEX Pedal, 8 on the ToneX One) for a new test build; never reuse one. */
+#define FW_BOARD_BUILD 0u
 
 #endif

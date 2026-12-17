@@ -15,6 +15,9 @@ use pod_midi::tonex::InstalledFirmware;
 mod hw_check;
 pub use hw_check::HwCheckUi;
 
+/// The hardware check card is for testers on the experimental pedal track, not public releases.
+const SHOW_HW_CHECK: bool = cfg!(feature = "hw-check");
+
 const MODAL_W: f32 = 500.0;
 
 /// The dialog's content width: [`MODAL_W`], narrower on a phone.
@@ -608,6 +611,7 @@ pub fn show(
     fw: &mut FirmwareBootState,
     out: &mut Vec<Intent>,
 ) {
+    let pedal = tonex.pedal_name();
     if !fw.open {
         return;
     }
@@ -777,7 +781,7 @@ pub fn show(
             } else {
                 (
                     theme::WARN,
-                    "Waiting for ToneX One".into(),
+                    format!("Waiting for {pedal}"),
                     Some("Unplug USB-C, hold the stomp switch, and plug USB-C back in.".into()),
                 )
             };
@@ -864,7 +868,7 @@ pub fn show(
                 if action_button(ui, ui.available_width(), &btn_label, s1_can_click, s1_btn_style)
                     .clicked()
                 {
-                    out.push(Intent::FirmwareBootRam { hardware_check: false });
+                    out.push(Intent::FirmwareBootRam);
                 }
 
                 if prog.running {
@@ -908,7 +912,7 @@ pub fn show(
                      ever written to this pedal: no install or restore yet, so its flash and IK's presets are never \
                      touched. Please report what works and what doesn't in GitHub issue #32.",
                 );
-                if connected {
+                if connected && SHOW_HW_CHECK {
                     ui.add_space(6.0);
                     hw_check::card(ui, tonex, &mut fw.hw_ui, busy, out);
                 }
@@ -1120,7 +1124,7 @@ pub fn show(
                 if f_resp.clicked() {
                     if upgrade {
                         fw.pending_upgrade = true;
-                        out.push(Intent::FirmwareBootRam { hardware_check: false });
+                        out.push(Intent::FirmwareBootRam);
                     } else {
                         fw.confirm_install = true;
                         fw.confirm_restore = false;
@@ -1132,7 +1136,7 @@ pub fn show(
                 }
             });
 
-            if connected {
+            if connected && SHOW_HW_CHECK {
                 ui.add_space(6.0);
                 hw_check::card(ui, tonex, &mut fw.hw_ui, busy, out);
             }

@@ -14,9 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What Step 3 installs for the pedal `image` is for. The boot stub is the same on every pedal:
-/// it only copies the firmware into RAM and starts it.
+/// it only copies the firmware into RAM and starts it. The board comes from the image itself, so
+/// the installer's board check compares the connected pedal with what is really being written.
 fn bundled_images(image: &'static FirmwareImage) -> BundledImages<'static> {
+    let board = crate::sdp::LOADER_BOARDS.into_iter().find(|b| b.usb_name() == image.pedal);
     BundledImages {
+        // An image for no known pedal: the installer refuses it before asking the pedal anything.
+        board: board.unwrap_or(Board::Other(0x7F)),
         boot_stub: BUNDLED_BOOT_STUB,
         fw_bin: image.fw_bin,
         cold_bin: image.cold_bin,
@@ -244,6 +248,9 @@ mod tests {
         for image in [&crate::sdp::TONEX_ONE_FW, &crate::sdp::TONEX_PEDAL_FW] {
             check_install_image(image);
         }
+        // The installer's board check gets each image's own pedal.
+        assert_eq!(bundled_images(&crate::sdp::TONEX_ONE_FW).board, Board::ToneXOne);
+        assert_eq!(bundled_images(&crate::sdp::TONEX_PEDAL_FW).board, Board::ToneXPedal);
     }
 
     fn check_install_image(image: &'static FirmwareImage) {

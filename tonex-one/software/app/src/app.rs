@@ -243,7 +243,7 @@ impl RigModule for TonexOneRig {
                             s.push_str(&format!(" (+ {n} MIDI mapping(s))"));
                         } else {
                             shell.notice = Some(format!(
-                                "Imported {n} MIDI mapping(s) from ToneX One."
+                                "Imported {n} MIDI mapping(s) from the pedal."
                             ));
                         }
                     }
@@ -738,7 +738,7 @@ impl TonexOneRig {
     /// window's "then the next slot" is on.
     fn tone3000_loaded(&mut self, l: openrig_tone3000::Loaded) {
         let names: Vec<String> = self.tonex.presets().iter().map(|p| p.name.clone()).collect();
-        if let Some(next) = self.ui.tone3000.loaded(&l, &crate::tone3000::target(&names, [None, None], false)) {
+        if let Some(next) = self.ui.tone3000.loaded(&l, &crate::tone3000::target(self.tonex.pedal_name(), &names, [None, None], false)) {
             self.tonex.apply(crate::tonex::TonexIntent::SelectSlot(next.min(15) as u8));
         }
         self.tone3000_loads.push(crate::tone3000::load_intent(&l));
@@ -878,7 +878,7 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.open = true;
             }
-            Intent::FirmwareBootRam { hardware_check } => {
+            Intent::FirmwareBootRam => {
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();
@@ -886,7 +886,7 @@ impl TonexOneRig {
                 // in loader mode the user picked it.
                 let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
                 let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
-                let image = if hardware_check { crate::sdp::check_image(board) } else { crate::sdp::bundled_image(board) };
+                let image = crate::sdp::bundled_image(board);
                 match image {
                     None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
                     Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {

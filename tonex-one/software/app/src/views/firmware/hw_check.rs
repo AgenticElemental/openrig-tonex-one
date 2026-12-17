@@ -54,15 +54,15 @@ pub(super) fn card(ui: &mut egui::Ui, tonex: &TonexManager, st: &mut HwCheckUi, 
                     ui.label(
                         RichText::new(
                             "Helps us find ToneX One board revisions (e.g. an ALT light with the wrong colours, \
-                             #25). Boots a test build into RAM: nothing is written, and the pedal is back on its \
+                             #25). Boots this app's firmware into RAM: nothing is written, and the pedal is back on its \
                              installed firmware at the next power-up.",
                         )
                         .size(11.0)
                         .color(theme::MUTED),
                     );
-                    let label = format!("Boot the hardware check ({}) to RAM", crate::sdp::TONEX_ONE_CHECK_FW.version);
+                    let label = format!("Boot the hardware check ({}) to RAM", crate::sdp::TONEX_ONE_FW.version);
                     if action_button(ui, ui.available_width(), &label, !busy, BtnStyle::Secondary).clicked() {
-                        out.push(Intent::FirmwareBootRam { hardware_check: true });
+                        out.push(Intent::FirmwareBootRam);
                     }
                 }
                 _ => {

@@ -18,6 +18,11 @@ path = "src/lib.rs"
 name = "openrig-tonex-one"
 path = "src/main.rs"
 
+[features]
+# The hardware check card (Firmware window): reads a board report for testers on the experimental
+# pedal track. Off in public releases; pedal.N test builds pass `--features hw-check`.
+hw-check = []
+
 [dependencies]
 pod-store.workspace = true
 pod-midi.workspace = true

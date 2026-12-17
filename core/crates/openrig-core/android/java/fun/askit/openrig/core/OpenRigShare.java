@@ -71,6 +71,19 @@ public final class OpenRigShare {
         }, "openrig-opened").start();
     }
 
+    /** Puts plain text on the system clipboard (the app's Copy buttons). */
+    static void copyText(final Context c, final String text) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) c.getSystemService(Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("OpenRig", text));
+            } catch (Exception e) {
+                Log.w("OpenRig", "copy", e);
+            }
+        });
+    }
+
     /** Shares plain text through Android's share sheet ({@code subject} as its title). */
     static void shareText(final Activity a, final String subject, final String text) {
         a.runOnUiThread(() -> {

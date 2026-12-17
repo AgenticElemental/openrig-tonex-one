@@ -17,7 +17,7 @@ use pod_midi::tonex::Board;
 use tonex_sdp::stock::{StockPedal, STOCK_PEDALS};
 pub use tonex_sdp::{
     boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_FW_VER,
-    BUNDLED_FW_VERSION, TONEX_ONE_CHECK_FW, TONEX_ONE_FW, TONEX_PEDAL_FW,
+    BUNDLED_FW_VERSION, TONEX_ONE_FW, TONEX_PEDAL_FW,
 };
 
 /// The firmware this app carries for `board`; `None` for a board it has none for (ToneX One+).
@@ -26,15 +26,6 @@ pub fn bundled_image(board: Board) -> Option<&'static FirmwareImage> {
         Board::ToneXOne => Some(&TONEX_ONE_FW),
         Board::ToneXPedal => Some(&TONEX_PEDAL_FW),
         Board::ToneXOnePlus | Board::Other(_) => None,
-    }
-}
-
-/// The firmware with the hardware check (#25) for `board`: the ToneX One's RAM-only check build,
-/// the TONEX Pedal's own test build (it has the check).
-pub fn check_image(board: Board) -> Option<&'static FirmwareImage> {
-    match board {
-        Board::ToneXOne => Some(&TONEX_ONE_CHECK_FW),
-        other => bundled_image(other),
     }
 }
 

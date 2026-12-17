@@ -1,3 +1,8 @@
 # Files run or parsed on macOS / CI keep Unix line endings, even in Windows checkouts.
 *.sh text eol=lf
 packaging/macos/** text eol=lf
+
+# Source keeps Unix line endings, whatever a Windows editor writes (pedal.N commits turned 19
+# files to CRLF, which made every line of them conflict in the v1.5.16 merge).
+*.rs text eol=lf
+*.toml text eol=lf

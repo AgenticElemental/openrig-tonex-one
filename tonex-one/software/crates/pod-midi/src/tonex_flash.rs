@@ -31,6 +31,8 @@ longer boots, hold the stomp switch while plugging USB (SDP), reload Step 1, and
 /// Bundled OpenRig firmware images supplied by the caller (`tonex-sdp`).
 #[derive(Debug, Clone, Copy)]
 pub struct BundledImages<'a> {
+    /// The pedal these images are built for: Step 3 asks the connected pedal which it is first.
+    pub board: Board,
     pub boot_stub: &'a [u8],
     pub fw_bin: &'a [u8],
     pub cold_bin: &'a [u8],
@@ -670,6 +672,38 @@ pub fn read_legacy(
     Ok(buf)
 }
 
+/// Asks the connected pedal which board it is (PING) and refuses a flash write meant for another
+/// one: an image or backup for the ToneX One must never land on a TONEX Pedal, or the other way
+/// round. Firmware without the board bytes is a ToneX One (every release before v1.3.74).
+fn confirm_board(dev: &mut TonexMidi, want: Board, cancel: &AtomicBool) -> Result<(), String> {
+    if matches!(want, Board::Other(_) | Board::ToneXOnePlus) {
+        return Err("This OpenRig carries no firmware for that pedal. Nothing was written.".into());
+    }
+    for _ in 0..3 {
+        dev.ping().map_err(|_| {
+            "USB MIDI connection was interrupted before writing flash (nothing on the pedal was modified). Replug USB-C or reopen OpenRig and try again.".to_string()
+        })?;
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled before writing flash.".into());
+            }
+            if let Some(TonexEvent::Telemetry(t)) = poll_flash(dev, Duration::from_millis(80))? {
+                return if t.board == want {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "This is meant for the {}, but the connected pedal is a {}. Nothing was written.",
+                        want.usb_name(),
+                        t.board.usb_name()
+                    ))
+                };
+            }
+        }
+    }
+    Err("The pedal didn't say which pedal it is (no PING reply). Nothing was written: replug USB-C and try again.".into())
+}
+
 fn fetch_fcb_512(
     dev: &mut TonexMidi,
     bundled_fw_version: &str,
@@ -1022,6 +1056,7 @@ pub fn run_install(
     let mut unlocked = false;
     let res = (|| -> Result<FlashWriteOutcome, String> {
         while dev.poll().is_some() {}
+        confirm_board(dev, imgs.board, cancel)?;
         on_progress(FlashProgress {
             fraction: 0.04,
             stage: "Reading QSPI Flash Configuration Block...",
@@ -1250,6 +1285,8 @@ pub fn run_restore(
 ) -> Result<FlashWriteOutcome, String> {
     let mut unlocked = false;
     let res = (|| -> Result<FlashWriteOutcome, String> {
+        while dev.poll().is_some() {}
+        confirm_board(dev, board, cancel)?;
         on_progress(FlashProgress {
             fraction: 0.02,
             stage: "Verifying stock backup integrity...",

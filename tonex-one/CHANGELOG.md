@@ -2,6 +2,46 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.5.16] - 2026-12-17 (Bundled Firmware v1.3.75)
+
+### New: the full-size TONEX Pedal (#32)
+- **OpenRig runs on the full-size TONEX Pedal.** Its own firmware build plays the pedal's 5 knobs, PARAMETER encoder, display, both footswitches and DIN MIDI, with the same app, presets and effects as the ToneX One. Tested on both board versions (with and without the volume chip at I2C 0x2C). Thanks AgenticElemental, balmendra-f, FatherYamal, ikaridubwarrior-prog, mikostep and PeeWee2023!
+- **One click from IK's firmware.** A TONEX Pedal still on IK's firmware is found by its USB ID, and Step 1 boots OpenRig into RAM from there: nothing is written until you install. (balmendra-f)
+- **Install and Restore on the TONEX Pedal.** Backup, Install and Restore Stock work as on the ToneX One, with backups kept per pedal. Footswitch B held at power-up always starts the pedal's loader mode (it's wired in hardware), so Step 1 and Restore Stock can always bring your backup back. (FatherYamal, ikaridubwarrior-prog, mikostep)
+- **One OpenRig window per pedal.** Start OpenRig twice with two pedals plugged in: each window takes its own pedal (by its chip ID), shows it in its title and keeps its own presets. Every pedal also has its own USB ID now.
+- **Your pedal's name everywhere.** The status bar, messages and tooltips name the pedal you connected ("ToneX Pedal connected"), and the display shows OPENRIG at start-up. (mikostep, #94)
+- **Which board do you have?** The Firmware window shows a TONEX Pedal's board version.
+- **Lighter 4-Tap delay on the TONEX Pedal.** Each tap reads its stretch of the delay line once per block instead of once per sample: it sounds exactly the same and leaves more room for the rest of the chain. (#103, FatherYamal)
+
+### New
+- **Knob lock on the pedal: hold ALT for 3 seconds.** It locks or unlocks the pedal's 4 knobs: the lights blink red when they lock, green when they unlock. Needs firmware v1.3.74. (Reddit, chadt927)
+- **Knob Lock button on the play bar.** Next to Tuner, it reads "Knob Lock: OFF", or "Knobs Locked" in amber, so you see at a glance whether the knobs are locked. Click it to flip it; right-click it to map a key or a MIDI controller button, and each press flips it (also on the pedal alone, with the controller plugged into it).
+- **The pedal shows every lock change.** Locked from the app, a MIDI button or the ALT hold: red blink; unlocked: green. A pedal that powers up locked blinks red once, so you know before you turn anything.
+- **The setlist card says what Push does.** Viewing another setlist than the pedal's, the card names both and pulses, and says that an empty slot leaves the pedal's preset as it is. (#99, FatherYamal)
+- **Master Volume in dB.** The Master Volume slider and the amp's volume knob show the level in dB next to the percentage (0.0 dB at noon), following the firmware's curve. (#99, FatherYamal)
+
+### Fixed
+- **FX favourites keep the whole block.** A saved favourite brings back everything the block was set to: the 4-Tap delay's taps, a delay's wet cuts, ducking and Kill Dry, a reverb's wet cuts and Shimmer interval, the Freeze's Motion, the gate's key source, EQ bands and cuts, the Dynamic EQ, tempo sync and cab mics. Before, only the type and the 4 knobs came back. Favourites saved before keep working as they were; save them again to store everything. Copy / Paste of a block now carries the taps and wet settings too. (#102, thuneau)
+- **Paste is one undo step,** and the steps before it stay (it used to clear the preset's undo history). Pasting a NAM or Cab block still clears it: the history can't put back a capture or IR file.
+- **Browsing another setlist leaves the pedal alone,** also for Cab mic, EQ band, 4-Tap and tempo sync edits and for Paste. Before, those reached the pedal, which was playing a preset from another setlist.
+- **Dynamic EQ and Acoustic blocks have the Presets menu** too, so you can save them as favourites.
+- **Install and Restore check which pedal is connected** and refuse firmware or a backup made for the other pedal.
+- **Copy buttons work on Android** (the hardware report, backup error details, the updater's commands). (ikaridubwarrior-prog)
+- **Clickless block switching** on and off (#96), and **smoother drawing on Windows** with fewer wake-ups while the pedal streams (#97). (AgenticElemental)
+
+### Changed
+- **Pedal Lock is now a knob lock, on or off.** ALT and the footswitch always work, and MIDI and the app still change everything. The two levels from v1.5.12 ("Knobs & ALT", "Everything") are gone; a pedal set to either is simply locked. Before, holding ALT for 3 seconds could only unlock.
+- **Tooltips and labels no longer show CC numbers** ("Trails (CC 29)", "Bass (CC 15)"…). These were the pedal's internal setting numbers, not MIDI CCs a controller can send: since firmware v1.3.46 the pedal only answers MIDI you mapped. Right-click a control to map a key or MIDI control to it.
+
+### Firmware v1.3.75
+- One release build for both pedals: the ToneX One and the full-size TONEX Pedal (`TONEX_PEDAL_IK129`: PCM1863 input, MCP4451 output trim where fitted, display, PARAMETER encoder, both footswitches, DIN MIDI on LPUART8 with an IRQ ring, #91). The TONEX Pedal's test builds were v1.3.74-pedal.1 to pedal.9.
+- Hardware report (SysEx 0x0E, #25): silicon revision, boot mode, non-secret fuses, GPIO levels, I2C devices on both buses, LED forward-voltage fingerprint; LED colour order per light, saved in the persist header.
+- PING reports the board, its board version, its test build and the chip's unique ID (bytes 24..41).
+- Parameter 44 is a knob lock: 0-42 off, 43-127 on (reported 0 / 64); a saved v1.3.70-73 level reads as on. Only the knobs are filtered (`pedal_lock_filter`); ALT and the footswitch pass through.
+- Holding ALT 300 ticks (3 s) with no footswitch mode change, no learned controller button and no knob turned flips it (`pedal_lock_toggle`), reports it and saves it.
+- Every change of the lock starts the cue: red on, green off, red at a locked power-up.
+- MIDI map action 26 (`MM_ACT_TOGGLE_KNOB_LOCK`) flips it, by value too, and lights its controller button. Host tests in `fw/tests/test_pedal_lock.c`.
+
 ## [v1.5.15] - 2026-12-15 (Bundled Firmware v1.3.73)
 
 ### New

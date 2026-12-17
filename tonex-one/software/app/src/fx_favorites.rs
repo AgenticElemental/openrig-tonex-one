@@ -14,6 +14,10 @@ pub struct FxPresetEntry {
     pub name: String,
     pub model: u8,
     pub p: [u8; 4],
+    /// Settings beyond the knobs (#102). `None` in favourites saved before v1.5.16: those set
+    /// type and knobs only, as they always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<crate::tonex::BlockExtras>,
 }
 
 pub struct FactoryFxPreset {
@@ -151,7 +155,7 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Octave Scream Lead (Auto)",         model: 1, p: [90, 50, 100, 40] },
             FactoryFxPreset { name: "Slow Bloom, Ambient Swell",         model: 0, p: [80, 110, 120, 70] },
             FactoryFxPreset { name: "Fifth Harmonic Sustainer",          model: 2, p: [84, 40, 110, 20] },
-            FactoryFxPreset { name: "On-Demand Feedback (Hold, CC 33)",  model: 4, p: [100, 10, 127, 25] },
+            FactoryFxPreset { name: "On-Demand Feedback (Hold)",         model: 4, p: [100, 10, 127, 25] },
             FactoryFxPreset { name: "Two-Octave Whistle (Hold)",         model: 7, p: [70, 20, 127, 50] },
         ],
         FX_FREEZE => &[
@@ -182,7 +186,7 @@ impl FxFavorites {
         }
     }
 
-    pub fn add(&mut self, block: usize, name: String, model: u8, p: [u8; 4]) {
+    pub fn add(&mut self, block: usize, name: String, model: u8, p: [u8; 4], extras: Option<crate::tonex::BlockExtras>) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
@@ -193,6 +197,7 @@ impl FxFavorites {
             name: trimmed.chars().take(32).collect(),
             model: model & 0x7F,
             p,
+            extras,
         });
         self.save();
     }

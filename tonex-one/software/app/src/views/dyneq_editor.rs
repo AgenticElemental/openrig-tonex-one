@@ -74,9 +74,10 @@ fn u8_slider_row(ui: &mut egui::Ui, label: &str, val: &mut u8, max: u8, readout:
 }
 
 pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
     if !tonex.dyneq_supported() {
         ui.label(
-            RichText::new("Dynamic EQ requires ToneX One firmware v1.3.61 or later.")
+            RichText::new(format!("Dynamic EQ requires {pedal} firmware v1.3.61 or later."))
                 .size(11.5)
                 .color(theme::WARN),
         );

@@ -1,6 +1,6 @@
 # OpenRig for ToneX One
 
-Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite** firmware for the **IK Multimedia TONEX ONE** pedal, by **[askit.fun](https://askit.fun)**.
+Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite** firmware for the **IK Multimedia TONEX ONE** and the full-size **TONEX Pedal**, by **[askit.fun](https://askit.fun)**.
 
 **❤️ [Support OpenRig](https://askit.fun/openrig/support/)**: OpenRig is free, with no ads and no tracking. If it's useful to you, a contribution keeps the app and the firmware going.
 
@@ -18,16 +18,24 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 > - **No Warranty & Zero Liability**: All software, firmware, source code, binaries, and documentation in this repository are provided **"AS IS"**, without warranty of any kind, express or implied (including merchantability, fitness for a particular purpose, or non-infringement). In no event shall **askit.fun**, the repository owner, or any contributors be liable for any claim, hardware damage, bricked devices, data/preset loss, voided warranties, hearing or equipment damage, or any other direct, indirect, incidental, special, or consequential damages arising out of or in connection with the use or inability to use this repository.
 > - **No Affiliation**: This is an independent open-source project and is **not** affiliated with, endorsed by, or supported by IK Multimedia. All product names and trademarks are the property of their respective owners.
 
+## Supported pedals
+
+- **TONEX ONE**: everything below.
+- **TONEX Pedal (full-size)**, new in v1.5.16: the same app, presets and effects, played from its 5 knobs, PARAMETER encoder, display, both footswitches and DIN MIDI. Step 1 boots OpenRig from IK's firmware in one click, and Install and Restore Stock work as on the ONE. Hold footswitch B while powering up to reach the pedal's loader mode at any time (wired in hardware), so your own backup can always go back. Tested on both board versions; thanks to the testers in [#32](https://github.com/askitcommv-bit/openrig-tonex-one/issues/32).
+- **TONEX ONE Plus** and other models: not supported.
+
+Two pedals at once: start OpenRig twice, and each window takes its own pedal.
+
 ## Download
 
 Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
 **Windows**
-- `OpenRig-for-ToneX-One-v1.5.11.exe`
-- `OpenRig-for-ToneX-One-v1.5.11.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.5.16.exe`
+- `OpenRig-for-ToneX-One-v1.5.16.exe.sha256`
 
 **macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
-- `OpenRig-for-ToneX-One-v1.5.11-macOS.dmg` (or `.zip`), each with a `.sha256`
+- `OpenRig-for-ToneX-One-v1.5.16-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings -> Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
 
 You might also need to run this command after you have allowed it in security settings;
@@ -37,8 +45,8 @@ xattr -cr "/Applications/OpenRig for ToneX One.app"
 ```
 
 **Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-OTG pedal control, Bluetooth LE MIDI controllers, TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
-- `OpenRig-for-ToneX-One-v1.5.11.apk`
-- `OpenRig-for-ToneX-One-v1.5.11.apk.sha256`
+- `OpenRig-for-ToneX-One-v1.5.16.apk`
+- `OpenRig-for-ToneX-One-v1.5.16.apk.sha256`
 
 **Linux**: build from source (below).
 

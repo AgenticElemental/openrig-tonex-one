@@ -62,12 +62,13 @@ impl Board {
 
     /// Can its firmware install itself, restore the stock backup and save to flash? Before that
     /// it runs from RAM only: everything that writes flash (install, restore, preset saves,
-    /// auto-save) is off for it. The TONEX Pedal's can from board build 6 (v1.3.74-pedal.6).
+    /// auto-save) is off for it. The TONEX Pedal's can in a release build (0, v1.3.75+: its firmware
+    /// only ever came as test builds before) and from test build 6 (v1.3.74-pedal.6).
     pub const fn can_install(self, board_build: u8) -> bool {
         match self {
             // A ToneX One test build (the hardware check, pedal.8) is for RAM only.
             Board::ToneXOne => board_build == 0,
-            Board::ToneXPedal => board_build >= 6,
+            Board::ToneXPedal => board_build == 0 || board_build >= 6,
             Board::ToneXOnePlus | Board::Other(_) => false,
         }
     }
@@ -87,7 +88,7 @@ impl Board {
     pub const fn can_back_up(self, board_build: u8) -> bool {
         match self {
             Board::ToneXOne => true,
-            Board::ToneXPedal => board_build >= 2,
+            Board::ToneXPedal => board_build == 0 || board_build >= 2,
             Board::ToneXOnePlus | Board::Other(_) => false,
         }
     }
@@ -868,9 +869,16 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= TYPE_FW)
     }
 
-    /// Can lock its own knobs, ALT and footswitch ([`PEDAL_LOCK_FW`]).
+    /// Can lock its own knobs ([`PEDAL_LOCK_FW`]; before [`KNOB_LOCK_FW`] also ALT, and the
+    /// footswitch at 86-127).
     pub fn pedal_lock(self) -> bool {
         self.0.is_none_or(|v| v >= PEDAL_LOCK_FW)
+    }
+
+    /// Locks only the knobs, toggles the lock on a 3 s ALT hold and runs a knob-lock mapping
+    /// itself ([`KNOB_LOCK_FW`]).
+    pub fn knob_lock(self) -> bool {
+        self.0.is_none_or(|v| v >= KNOB_LOCK_FW)
     }
 }
 const SYSEX_SET_PARAM: u8 = 0x26;
@@ -2119,37 +2127,36 @@ pub const CC_PB_FOCUS: u8 = 35;
 pub const CC_KILL_DRY: u8 = 36;
 /// Every pedal parameter id: the old built-in CC chart, CC 14..=36.
 pub const PARAM_IDS: std::ops::RangeInclusive<u8> = CC_GAIN..=CC_KILL_DRY;
-/// Pedal Lock (Firmware v1.3.70+): 0-42 off, 43-85 knobs and ALT, 86-127 knobs, ALT and the
-/// footswitch. The pedal keeps it (saved, survives a power cycle) and is the one source of truth:
-/// the app shows and sets it but never sends a stored value back. Unlock on the pedal: hold ALT 3 s.
+/// Pedal Lock, a knob lock since Firmware v1.3.74: 0-42 off, 43-127 the 4 knobs do nothing (ALT and
+/// the footswitch work). The pedal keeps it (saved, survives a power cycle) and is the one source of
+/// truth: the app shows and sets it but never sends a stored value back. On the pedal, holding ALT
+/// 3 s turns it on or off. Firmware v1.3.70-v1.3.73 also locked ALT at 43-85 and the footswitch at
+/// 86-127, so the app sends 64 for on: the knob level on every firmware.
 /// Not in the classic chart ([`PARAM_IDS`]): that chart is CC 14..=36.
 pub const CC_PEDAL_LOCK: u8 = 44;
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
 pub const BOARD_CHECK_FW: (u8, u8, u8) = (1, 3, 74);
+/// First firmware where it locks only the knobs, holding ALT 3 s toggles it, and a mapping on the
+/// pedal can flip it ([`PEDAL_ACT_KNOB_LOCK`]).
+pub const KNOB_LOCK_FW: (u8, u8, u8) = (1, 3, 74);
 /// Reverb type 7 Shimmer Plate and its interval (the reverb extras byte of `0x3F` / the dump).
 /// Older firmware plays type 7 as Hall.
 pub const SHIMMER_PLATE_FW: (u8, u8, u8) = (1, 3, 71);
 
-/// How locked the pedal's own controls are ([`CC_PEDAL_LOCK`]).
+/// Is the pedal's knob lock ([`CC_PEDAL_LOCK`]) on?
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PedalLock {
     #[default]
     Off,
-    /// The knobs and ALT do nothing; the footswitch still plays.
+    /// The 4 knobs do nothing.
     Knobs,
-    /// Knobs, ALT and the footswitch: only MIDI and the app change anything.
-    All,
 }
 
 impl PedalLock {
     pub fn from_value(v: u8) -> Self {
-        match v {
-            0..=42 => Self::Off,
-            43..=85 => Self::Knobs,
-            _ => Self::All,
-        }
+        if v < 43 { Self::Off } else { Self::Knobs }
     }
 
     /// The value the pedal reports for it, and the one the app sends.
@@ -2157,8 +2164,16 @@ impl PedalLock {
         match self {
             Self::Off => 0,
             Self::Knobs => 64,
-            Self::All => 127,
         }
+    }
+
+    pub fn is_on(self) -> bool {
+        self == Self::Knobs
+    }
+
+    /// The other state.
+    pub fn flipped(self) -> Self {
+        if self.is_on() { Self::Off } else { Self::Knobs }
     }
 }
 
@@ -2189,7 +2204,7 @@ pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
         CC_STOMP_HOLD_ACT => ("3-second hold does", "0-63 tuner, 64-127 bypass"),
         CC_PB_FOCUS => ("Pedalboard focus", "block 0-13"),
         CC_KILL_DRY => ("Delay Kill Dry", "64-127 on"),
-        CC_PEDAL_LOCK => ("Pedal Lock", "0-42 off, 43-85 knobs + ALT, 86-127 knobs + ALT + footswitch"),
+        CC_PEDAL_LOCK => ("Knob lock", "0-42 off, 43-127 the 4 knobs do nothing"),
         _ => return None,
     })
 }
@@ -5136,6 +5151,8 @@ pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
 /// Set Block Type (fw midi_map.h MM_ACT_SET_BLOCK_TYPE, [`TYPE_FW`]): `arg0` the model byte,
 /// `arg1` the block in bits 3..6 above the press bits.
 pub const PEDAL_ACT_SET_BLOCK_TYPE: u8 = 25;
+/// The pedal's table action that flips the knob lock (Firmware v1.3.74, `MM_ACT_TOGGLE_KNOB_LOCK`).
+pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
@@ -5182,6 +5199,7 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexLoopClear { index } => Some((18, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopLevel { index } => Some((19, (*index).min(ALL_LOOPS), 0)),
         Target::TonexAutosave => Some((20, 0, 0)),
+        Target::TonexKnobLock => Some((PEDAL_ACT_KNOB_LOCK, 0, 0)),
         Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
         Target::TonexLoopReverse { index } => Some((22, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopHalf { index } => Some((23, (*index).min(ALL_LOOPS), 0)),
@@ -5239,6 +5257,7 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         18 => Target::TonexLoopClear { index: e.arg0.min(ALL_LOOPS) },
         19 => Target::TonexLoopLevel { index: e.arg0.min(ALL_LOOPS) },
         20 => Target::TonexAutosave,
+        PEDAL_ACT_KNOB_LOCK => Target::TonexKnobLock,
         21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
         22 => Target::TonexLoopReverse { index: e.arg0.min(ALL_LOOPS) },
         23 => Target::TonexLoopHalf { index: e.arg0.min(ALL_LOOPS) },
@@ -5278,6 +5297,8 @@ pub struct TonexLedState {
     /// Per looper loop: its mode byte ([`LOOP_MODE_REVERSE`] | [`LOOP_MODE_HALF`]).
     pub loop_modes: [u8; 3],
     pub autosave: bool,
+    /// The knob lock ([`CC_PEDAL_LOCK`]).
+    pub knob_lock: bool,
     /// Each block's model byte: a Set Block Type light is lit while its block plays that type.
     pub fx_models: [u8; FX_NUM_BLOCKS],
 }
@@ -5318,6 +5339,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexLoopReverse { index } => loop_mode_on(s, *index, LOOP_MODE_REVERSE)?,
         Target::TonexLoopHalf { index } => loop_mode_on(s, *index, LOOP_MODE_HALF)?,
         Target::TonexAutosave => s.autosave,
+        Target::TonexKnobLock => s.knob_lock,
         Target::TonexSetBlockType { block, model } => type_key(*block, *s.fx_models.get(*block)?) == type_key(*block, *model),
         _ => return None,
     })
@@ -5363,6 +5385,7 @@ pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
     pedal_map_entry(&m.target).is_some()
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
+        && (fw.knob_lock() || m.target != crate::map::Target::TonexKnobLock)
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())
         && (fw.runs_mmc() || !matches!(m.control, crate::map::Control::Mmc { .. }))
@@ -5832,6 +5855,30 @@ pub fn parse_namb(bytes: &[u8], name: String) -> Result<ExtractedNam> {
 
 /// The NAM block Level (p[1]) for a gain in dB, and the gain it really gives. 64 is 0 dB (the
 /// default Level; the firmware plays `cc * 2 / 127`), so 127 is the most: +5.9 dB.
+/// The Master Volume (CC 18) gain in dB, as the firmware plays it (`dsp.c` master_vol_curve on
+/// CC / 127): noon is unity, full is +6 dB, below noon a cubic taper; `None` at the bottom (off).
+pub fn master_volume_db(cc: u8) -> Option<f32> {
+    let v = f32::from(cc.min(127)) / 127.0;
+    let g = if v <= 0.002 {
+        0.0
+    } else if v <= 0.5 {
+        let t = v * 2.0;
+        t * t * (0.4 + 0.6 * t)
+    } else {
+        1.0 + (v - 0.5) * 2.0
+    };
+    (g > 0.0).then(|| 20.0 * g.log10())
+}
+
+/// [`master_volume_db`] for a label: "+0.1 dB", "-15.2 dB", "Off".
+pub fn master_volume_label(cc: u8) -> String {
+    match master_volume_db(cc) {
+        Some(db) if db.abs() < 0.1 => "0.0 dB".into(),
+        Some(db) => format!("{db:+.1} dB"),
+        None => "Off".into(),
+    }
+}
+
 pub fn nam_level_cc_for_db(db: f32) -> (u8, f32) {
     if db.is_nan() {
         return (64, 0.0);
@@ -6865,6 +6912,7 @@ mod tests {
             Target::TonexLoopClear { index: 0 },
             Target::TonexLoopLevel { index: 2 },
             Target::TonexAutosave,
+            Target::TonexKnobLock,
             Target::TonexLoopTap { index: ALL_LOOPS },
             Target::TonexLoopClear { index: ALL_LOOPS },
             Target::TonexLoopTone { index: 1, band: 2 },
@@ -6919,6 +6967,10 @@ mod tests {
             assert!(pedal_can_store(&hold, PedalFw::CURRENT));
             assert!(!pedal_can_store(&hold, PedalFw(Some((1, 3, 40)))), "older firmware would run a hold on every press: app only");
         }
+        // The knob-lock action (26) is new in v1.3.74: on older firmware it stays app-only.
+        let lock = crate::map::Mapping::new(crate::map::Control::Cc { channel: 0, cc: 80 }, crate::map::Target::TonexKnobLock);
+        assert!(pedal_can_store(&lock, PedalFw(Some(KNOB_LOCK_FW))));
+        assert!(!pedal_can_store(&lock, PedalFw(Some((1, 3, 73)))));
         // "On/Off by value" travels in arg1 for on/off targets only.
         let (action, arg0, arg1) = pedal_map_entry(&Target::TonexToggleBlock { block: FX_DELAY }).unwrap();
         let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
@@ -7138,17 +7190,34 @@ mod tests {
     }
 
     #[test]
-    fn pedal_lock_levels_read_as_the_firmware_splits_them() {
-        // fw param_pedal_lock_from_value: < 43 off, < 86 knobs + ALT, else everything.
-        for (v, want) in [(0, PedalLock::Off), (42, PedalLock::Off), (43, PedalLock::Knobs), (85, PedalLock::Knobs), (86, PedalLock::All), (127, PedalLock::All)] {
+    fn the_knob_lock_reads_as_the_firmware_splits_it() {
+        // fw param_pedal_lock_from_value (v1.3.74): < 43 off, else knobs locked; v1.3.70-73's
+        // "everything" (86-127) reads as locked.
+        for (v, want) in [(0, PedalLock::Off), (42, PedalLock::Off), (43, PedalLock::Knobs), (64, PedalLock::Knobs), (127, PedalLock::Knobs)] {
             assert_eq!(PedalLock::from_value(v), want, "value {v}");
         }
-        for l in [PedalLock::Off, PedalLock::Knobs, PedalLock::All] {
+        for l in [PedalLock::Off, PedalLock::Knobs] {
             assert_eq!(PedalLock::from_value(l.value()), l, "what the app sends reads back the same");
+            assert_eq!(l.flipped().flipped(), l);
         }
-        assert_eq!(param_name(CC_PEDAL_LOCK).unwrap().0, "Pedal Lock");
+        // On is sent as 64: the knob level on v1.3.70-73 too, never their footswitch level.
+        assert!(PedalLock::Knobs.value() < 86);
+        assert_eq!(param_name(CC_PEDAL_LOCK).unwrap().0, "Knob lock");
         assert!(!PARAM_IDS.contains(&CC_PEDAL_LOCK), "not in the classic CC chart");
         assert!(PedalFw(Some(PEDAL_LOCK_FW)).pedal_lock() && !PedalFw(Some((1, 3, 69))).pedal_lock());
+        assert!(PedalFw(Some(KNOB_LOCK_FW)).knob_lock() && !PedalFw(Some((1, 3, 73))).knob_lock());
+    }
+
+    #[test]
+    fn a_knob_lock_mapping_runs_on_the_pedal_and_shows_its_state() {
+        use crate::map::Target;
+        assert_eq!(pedal_map_entry(&Target::TonexKnobLock), Some((PEDAL_ACT_KNOB_LOCK, 0, 0)));
+        let mut s = TonexLedState::default();
+        assert_eq!(target_is_on(&Target::TonexKnobLock, &s), Some(false));
+        s.knob_lock = true;
+        assert_eq!(target_is_on(&Target::TonexKnobLock, &s), Some(true));
+        assert!(Target::TonexKnobLock.is_switch() && Target::TonexKnobLock.is_key_mappable());
+        assert_eq!(crate::router::press_action(&Target::TonexKnobLock), Some(crate::router::TonexAction::ToggleKnobLock));
     }
 
     #[test]
@@ -7762,6 +7831,8 @@ mod board_tests {
         assert_eq!((Board::ToneXPedal.variant_label(0), Board::ToneXOne.variant_label(2)), (None, None));
         assert!(!pedal.board.can_install(pedal.board_build) && one.board.can_install(one.board_build));
         assert!(Board::ToneXPedal.can_install(6) && !Board::ToneXPedal.can_install(5));
+        // A release build (v1.3.75+) installs and backs up on both pedals.
+        assert!(Board::ToneXPedal.can_install(0) && Board::ToneXPedal.can_back_up(0) && !Board::ToneXPedal.can_back_up(1));
         assert_eq!(telemetry(&ping(&[74, 0, 9, 0])).board, Board::Other(9));
     }
 
@@ -7851,5 +7922,27 @@ mod board_tests {
         assert!(!PedalFw(Some((1, 3, 73))).hw_check(0));
         assert!(!PedalFw(None).hw_check(8), "never before the pedal said which firmware it runs");
         assert!(Board::ToneXOne.can_install(0) && !Board::ToneXOne.can_install(8), "a ToneX One test build is RAM-only");
+    }
+}
+
+#[cfg(test)]
+mod master_volume_tests {
+    use super::*;
+
+    #[test]
+    fn master_volume_reads_in_db_as_the_firmware_plays_it() {
+        assert_eq!(master_volume_label(64), "0.0 dB", "the knob's middle (50 %) is unity");
+        assert_eq!(master_volume_label(127), "+6.0 dB");
+        assert_eq!(master_volume_label(0), "Off");
+        // The gain itself, against the firmware's master_vol_curve (dsp.c) at CC / 127, to 0.01 dB.
+        for (cc, want) in [(1u8, -79.867f32), (32, -14.974), (63, -0.178), (64, 0.068), (96, 3.590), (127, 6.021)] {
+            let got = master_volume_db(cc).unwrap();
+            assert!((got - want).abs() < 0.01, "CC {cc}: {got} dB, firmware {want} dB");
+        }
+        assert_eq!(master_volume_db(0), None, "the bottom is off");
+        // Louder at every step of the knob.
+        for cc in 2..=127u8 {
+            assert!(master_volume_db(cc).unwrap() > master_volume_db(cc - 1).unwrap(), "CC {cc}");
+        }
     }
 }

@@ -34,6 +34,8 @@ pub enum TonexAction {
     ToggleLooperReverse(u8),
     ToggleLooperHalf(u8),
     ToggleAutosave,
+    /// The pedal's knob lock (Pedal Lock) flipped.
+    ToggleKnobLock,
     /// Switch a block to a type with its own settings (on/off stays).
     SetBlockType { block: usize, model: u8 },
     /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
@@ -54,6 +56,7 @@ pub enum Switch {
     Split,
     DelayKillDry,
     Autosave,
+    KnobLock,
     LoopReverse(u8),
     LoopHalf(u8),
 }
@@ -68,6 +71,7 @@ pub fn switch_of(target: &Target) -> Option<Switch> {
         Target::TonexSplitToggle => Switch::Split,
         Target::TonexDelayKillDry => Switch::DelayKillDry,
         Target::TonexAutosave => Switch::Autosave,
+        Target::TonexKnobLock => Switch::KnobLock,
         Target::TonexLoopReverse { index } => Switch::LoopReverse(*index),
         Target::TonexLoopHalf { index } => Switch::LoopHalf(*index),
         _ => return None,
@@ -97,6 +101,7 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexLoopStop { index } => TonexAction::LooperStop(*index),
         Target::TonexLoopClear { index } => TonexAction::LooperClear(*index),
         Target::TonexAutosave => TonexAction::ToggleAutosave,
+        Target::TonexKnobLock => TonexAction::ToggleKnobLock,
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
         Target::TonexLoopHalf { index } => TonexAction::ToggleLooperHalf(*index),
         Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },
@@ -502,6 +507,7 @@ mod tests {
             Target::TonexLoopStop { index: 1 },
             Target::TonexLoopClear { index: 2 },
             Target::TonexAutosave,
+            Target::TonexKnobLock,
             Target::TonexPreviousPreset,
             Target::TonexNextPreset,
         ];

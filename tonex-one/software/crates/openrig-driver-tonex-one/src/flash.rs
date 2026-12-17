@@ -25,6 +25,7 @@ pub struct FlashOutcome {
 
 fn bundled_images() -> BundledImages<'static> {
     BundledImages {
+        board: pod_midi::tonex::Board::ToneXOne,
         boot_stub: BUNDLED_BOOT_STUB,
         fw_bin: BUNDLED_FW_BIN,
         cold_bin: BUNDLED_COLD_BIN,

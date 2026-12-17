@@ -51,6 +51,7 @@ fn desktop_bar(
     chrome: &mut Chrome,
     out: &mut Vec<Intent>,
 ) {
+    let pedal = tonex.pedal_name();
     // Touch: as tall as its finger-sized buttons.
     let (bar_h, margin_y) = if layout.touch { (layout.target() - 4.0, 6) } else { (TOP_BAR_H, 10) };
     egui::TopBottomPanel::top("top")
@@ -179,7 +180,7 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         if !tight_touch
                             && ui
                                 .button("Reconnect")
-                                .on_hover_text("Reconnect ToneX One USB MIDI")
+                                .on_hover_text(format!("Reconnect {pedal} USB MIDI"))
                                 .clicked()
                         {
                             out.push(Intent::Tonex(TonexIntent::Reconnect));
@@ -334,6 +335,7 @@ fn app_bar(
     chrome: &mut Chrome,
     out: &mut Vec<Intent>,
 ) {
+    let pedal = tonex.pedal_name();
     let h = layout.target().max(32.0);
     egui::TopBottomPanel::top("top")
         .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 4)))
@@ -370,7 +372,7 @@ fn app_bar(
                 if dirty
                     && ui
                         .add(egui::Button::new(RichText::new("Save").strong().color(theme::OK)).min_size(egui::vec2(64.0, h)))
-                        .on_hover_text("Save this preset's edits to ToneX One")
+                        .on_hover_text(format!("Save this preset's edits to {pedal}"))
                         .clicked()
                 {
                     out.push(Intent::Tonex(TonexIntent::SaveSlot(slot)));

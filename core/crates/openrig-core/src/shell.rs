@@ -681,6 +681,8 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
         self.rig.update(ctx, &mut self.shell);
         self.shell
             .show_modals_with(ctx, |shell| self.rig.before_app_update(shell));
+        #[cfg(target_os = "android")]
+        crate::android::window::copy_requested(ctx);
     }
 
     /// A tap or click that closes a context menu from outside does nothing else (#41). Android:

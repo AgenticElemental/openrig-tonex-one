@@ -29,7 +29,7 @@ pub const BPM_MAX: f32 = 240.0;
 pub const BPM_DEFAULT: f32 = 120.0;
 
 /// A beat division, numbered as the firmware numbers it (`TEMPO_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TempoSubdiv {
     /// The block keeps its own Time / Rate.
     #[default]

@@ -51,6 +51,36 @@ pub(crate) fn haptic(h: Haptic) {
     }
 }
 
+/// What the app copied this frame (`ctx.copy_text`, a text field's copy) goes to Android's
+/// clipboard: egui's Android backend has none, so every Copy button did nothing there.
+pub(crate) fn copy_requested(ctx: &eframe::egui::Context) {
+    let texts: Vec<String> = ctx.output(|o| {
+        o.commands
+            .iter()
+            .filter_map(|c| match c {
+                eframe::egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    for t in texts {
+        let r = jvm::with_env(|env, j| {
+            let Some(c) = &j.share else { return Ok(()) };
+            let t = env.new_string(&t)?;
+            env.call_static_method(
+                jvm::class(c),
+                "copyText",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[JValue::Object(j.app_context.as_obj()), JValue::Object(&t)],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            log::warn!("copy: {e}");
+        }
+    }
+}
+
 /// `platform::share_text`: Android's share sheet.
 pub(crate) fn share_text(subject: &str, text: &str) -> bool {
     let Some((activity, _)) = jvm::activity() else { return false };
