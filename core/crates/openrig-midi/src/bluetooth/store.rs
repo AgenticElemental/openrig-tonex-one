@@ -46,20 +46,35 @@ impl Store {
     }
 }
 
+static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("openrig"));
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = path.with_file_name(tmp_name);
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let res = (|| -> std::io::Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path) // replaces the old file (MoveFileEx REPLACE_EXISTING on Windows)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path) // replaces the old file (MoveFileEx REPLACE_EXISTING on Windows)
+    res
 }
 
 #[cfg(test)]
@@ -84,7 +99,11 @@ mod tests {
         s.save(&[r("A", true)]).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), t1, "no change, no write");
         s.save(&[r("A", false), r("B", true)]).unwrap();
-        assert!(!dir.join("sub").join("bt.json.tmp").exists());
+        let leftover_tmp = std::fs::read_dir(dir.join("sub"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
 
         let (mut s2, list) = Store::open(Some(path.clone()));
         assert_eq!(list, vec![r("A", false), r("B", true)]);

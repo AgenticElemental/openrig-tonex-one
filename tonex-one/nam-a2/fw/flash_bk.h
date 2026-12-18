@@ -55,6 +55,8 @@ COLD_CALL int flash_bk_ready(uint32_t flash_size);
 COLD_CALL int flash_bk_check_pass(const flash_bk_io_t *io, uint32_t flash_size, void (*tick)(void));
 /* Loads sector `sec` (verified, voted where the reads disagree) unless it is already loaded. */
 COLD_CALL int flash_bk_load_sector(const flash_bk_io_t *io, uint32_t flash_size, uint32_t sec);
+/* Invalidates the cached sector index so the next load re-reads hardware (e.g. after a mode switch). */
+COLD_CALL void flash_bk_invalidate(void);
 COLD_CALL const uint8_t *flash_bk_sector(void);
 /* The loaded sector's weak bits. */
 COLD_CALL uint32_t flash_bk_weak(const flash_bk_weak_t **out);

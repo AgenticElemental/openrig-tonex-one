@@ -78,7 +78,10 @@ pub struct DisplaySend {
 /// The template placeholders, for help texts.
 pub const PLACEHOLDERS: &[(&str, &str)] = &[
     ("{name}", "the preset name"),
-    ("{name:16}", "the preset name cut or padded with spaces to 16 characters (any length)"),
+    (
+        "{name:16}",
+        "the preset name cut or padded with spaces to 16 characters (any length)",
+    ),
     ("{num}", "the preset number from 0 (0-127)"),
     ("{num1}", "the preset number from 1"),
     ("{setlist}", "the setlist name ({setlist:16} works too)"),
@@ -149,10 +152,17 @@ pub fn render(template: &str, vars: &DisplayVars) -> Result<Vec<u8>, String> {
                 _ => return Err(format!("unknown placeholder {tok}")),
             }
         } else {
-            let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+            let hex = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
             match u8::from_str_radix(hex, 16) {
                 Ok(b) if hex.len() <= 2 => out.push(b),
-                _ => return Err(format!("\"{tok}\" isn't a byte (write bytes in hex: F0 7D 00) or a placeholder")),
+                _ => {
+                    return Err(format!(
+                        "\"{tok}\" isn't a byte (write bytes in hex: F0 7D 00) or a placeholder"
+                    ))
+                }
             }
         }
     }
@@ -167,14 +177,20 @@ fn check_message(b: &[u8]) -> Result<(), String> {
         [0xF0, .., 0xF7] => Err("inside a SysEx message every byte must be below 80 (hex)".into()),
         [0xF0, ..] => Err("a SysEx message must end with F7".into()),
         [s, rest @ ..] if (0x80..0xF0).contains(s) && rest.iter().all(|&x| x < 0x80) => Ok(()),
-        [s, ..] if (0x80..0xF0).contains(s) => Err("after the status byte every byte must be below 80 (hex)".into()),
+        [s, ..] if (0x80..0xF0).contains(s) => {
+            Err("after the status byte every byte must be below 80 (hex)".into())
+        }
         _ => Err("a message starts with a status byte (80-EF) or F0 for SysEx".into()),
     }
 }
 
 /// Bytes as "F0 7D 01 …" for previews.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Default)]
@@ -194,7 +210,12 @@ pub struct DisplayFeed {
 
 impl DisplayFeed {
     /// What to send now for `vars` and `lights` (each a 3-byte light message of the mapped buttons).
-    pub fn update(&mut self, settings: &DisplaySettings, vars: &DisplayVars, lights: &[[u8; 3]]) -> Vec<DisplaySend> {
+    pub fn update(
+        &mut self,
+        settings: &DisplaySettings,
+        vars: &DisplayVars,
+        lights: &[[u8; 3]],
+    ) -> Vec<DisplaySend> {
         self.sent.resize_with(settings.outputs.len(), Sent::default);
         let mut out = Vec::new();
         for (o, sent) in settings.outputs.iter().zip(self.sent.iter_mut()) {
@@ -206,9 +227,14 @@ impl DisplayFeed {
             let new_preset = sent.preset.as_ref() != Some(&preset);
             let new_setlist = sent.setlist.as_deref() != Some(vars.setlist_name.as_str());
             for m in &o.messages {
-                if (m.when == When::Preset && new_preset) || (m.when == When::Setlist && new_setlist) {
+                if (m.when == When::Preset && new_preset)
+                    || (m.when == When::Setlist && new_setlist)
+                {
                     if let Ok(bytes) = render(&m.template, vars) {
-                        out.push(DisplaySend { port: o.port.clone(), bytes });
+                        out.push(DisplaySend {
+                            port: o.port.clone(),
+                            bytes,
+                        });
                     }
                 }
             }
@@ -217,7 +243,10 @@ impl DisplayFeed {
             if o.lights {
                 for l in lights {
                     if sent.lights.insert([l[0], l[1]], l[2]) != Some(l[2]) {
-                        out.push(DisplaySend { port: o.port.clone(), bytes: l.to_vec() });
+                        out.push(DisplaySend {
+                            port: o.port.clone(),
+                            bytes: l.to_vec(),
+                        });
                     }
                 }
             } else {
@@ -234,11 +263,16 @@ impl DisplayFeed {
 
     /// Every message of output `i` now, for its Test button.
     pub fn test(settings: &DisplaySettings, i: usize, vars: &DisplayVars) -> Vec<DisplaySend> {
-        let Some(o) = settings.outputs.get(i) else { return Vec::new() };
+        let Some(o) = settings.outputs.get(i) else {
+            return Vec::new();
+        };
         o.messages
             .iter()
             .filter_map(|m| render(&m.template, vars).ok())
-            .map(|bytes| DisplaySend { port: o.port.clone(), bytes })
+            .map(|bytes| DisplaySend {
+                port: o.port.clone(),
+                bytes,
+            })
             .collect()
     }
 }
@@ -256,10 +290,18 @@ pub struct DisplayAction {
 
 /// Examples the "Add message" menu starts from; the user edits them to their controller's manual.
 const EXAMPLES: &[(&str, When, &str)] = &[
-    ("Preset name as SysEx", When::Preset, "F0 7D 01 {name:16} F7"),
+    (
+        "Preset name as SysEx",
+        When::Preset,
+        "F0 7D 01 {name:16} F7",
+    ),
     ("Preset number as Program Change", When::Preset, "C0 {num}"),
     ("Preset number as CC", When::Preset, "B0 20 {num}"),
-    ("Setlist name as SysEx", When::Setlist, "F0 7D 02 {setlist:16} F7"),
+    (
+        "Setlist name as SysEx",
+        When::Setlist,
+        "F0 7D 02 {setlist:16} F7",
+    ),
 ];
 
 /// The "Send to controller displays" window, while `open`. `ports`: output port names to pick
@@ -404,7 +446,11 @@ mod tests {
     use super::*;
 
     fn vars() -> DisplayVars {
-        DisplayVars { preset_name: "Crème Lead".into(), preset_number: 4, setlist_name: "Gig".into() }
+        DisplayVars {
+            preset_name: "Crème Lead".into(),
+            preset_number: 4,
+            setlist_name: "Gig".into(),
+        }
     }
 
     #[test]
@@ -415,13 +461,22 @@ mod tests {
         let b = render("F0 7D 01 {name:12} F7", &v).unwrap();
         assert_eq!(&b[3..15], b"Creme Lead  ", "accents dropped, padded to 12");
         assert_eq!(b.len(), 16);
-        assert_eq!(render("F0 7D {name:4} F7", &v).unwrap()[2..6], *b"Crem", "cut to 4");
+        assert_eq!(
+            render("F0 7D {name:4} F7", &v).unwrap()[2..6],
+            *b"Crem",
+            "cut to 4"
+        );
         assert_eq!(&render("F0 7D {setlist} F7", &v).unwrap()[2..5], b"Gig");
-        assert!(render("F0 7D {name}", &v).unwrap_err().contains("end with F7"));
+        assert!(render("F0 7D {name}", &v)
+            .unwrap_err()
+            .contains("end with F7"));
         assert!(render("F0 7D 80 F7", &v).unwrap_err().contains("below 80"));
         assert!(render("C0 GG", &v).unwrap_err().contains("isn't a byte"));
         assert!(render("C0 {colour}", &v).unwrap_err().contains("unknown"));
-        assert!(render("7F 01", &v).is_err(), "a message starts with a status byte");
+        assert!(
+            render("7F 01", &v).is_err(),
+            "a message starts with a status byte"
+        );
         assert!(render("", &v).is_err());
         assert_eq!(ascii("日本"), b"??");
     }
@@ -434,33 +489,81 @@ mod tests {
             port: "Board".into(),
             enabled: true,
             messages: vec![
-                DisplayMessage { when: When::Preset, template: "C0 {num}".into() },
-                DisplayMessage { when: When::Setlist, template: "F0 7D {setlist:3} F7".into() },
-                DisplayMessage { when: When::Preset, template: "broken".into() },
+                DisplayMessage {
+                    when: When::Preset,
+                    template: "C0 {num}".into(),
+                },
+                DisplayMessage {
+                    when: When::Setlist,
+                    template: "F0 7D {setlist:3} F7".into(),
+                },
+                DisplayMessage {
+                    when: When::Preset,
+                    template: "broken".into(),
+                },
             ],
             lights: true,
         });
-        s.outputs.push(DisplayOutput { label: "off".into(), port: "Other".into(), enabled: false, messages: s.outputs[0].messages.clone(), lights: true });
+        s.outputs.push(DisplayOutput {
+            label: "off".into(),
+            port: "Other".into(),
+            enabled: false,
+            messages: s.outputs[0].messages.clone(),
+            lights: true,
+        });
         let mut f = DisplayFeed::default();
         let mut v = vars();
         let first = f.update(&s, &v, &[[0xB0, 80, 127]]);
         assert_eq!(first.len(), 3, "preset, setlist and the light, once; the broken template and the disabled output send nothing");
         assert!(first.iter().all(|x| x.port == "Board"));
-        assert!(f.update(&s, &v, &[[0xB0, 80, 127]]).is_empty(), "nothing changed");
+        assert!(
+            f.update(&s, &v, &[[0xB0, 80, 127]]).is_empty(),
+            "nothing changed"
+        );
         v.preset_number = 5;
-        assert_eq!(f.update(&s, &v, &[[0xB0, 80, 127]]), vec![DisplaySend { port: "Board".into(), bytes: vec![0xC0, 5] }]);
-        assert_eq!(f.update(&s, &v, &[[0xB0, 80, 0]]), vec![DisplaySend { port: "Board".into(), bytes: vec![0xB0, 80, 0] }]);
+        assert_eq!(
+            f.update(&s, &v, &[[0xB0, 80, 127]]),
+            vec![DisplaySend {
+                port: "Board".into(),
+                bytes: vec![0xC0, 5]
+            }]
+        );
+        assert_eq!(
+            f.update(&s, &v, &[[0xB0, 80, 0]]),
+            vec![DisplaySend {
+                port: "Board".into(),
+                bytes: vec![0xB0, 80, 0]
+            }]
+        );
         v.preset_name = "Renamed".into();
-        assert_eq!(f.update(&s, &v, &[[0xB0, 80, 0]]).len(), 1, "a rename is a preset change");
+        assert_eq!(
+            f.update(&s, &v, &[[0xB0, 80, 0]]).len(),
+            1,
+            "a rename is a preset change"
+        );
         f.resend();
-        assert_eq!(f.update(&s, &v, &[[0xB0, 80, 0]]).len(), 3, "everything again after resend");
-        assert_eq!(DisplayFeed::test(&s, 0, &v).len(), 2, "Test sends every working message");
+        assert_eq!(
+            f.update(&s, &v, &[[0xB0, 80, 0]]).len(),
+            3,
+            "everything again after resend"
+        );
+        assert_eq!(
+            DisplayFeed::test(&s, 0, &v).len(),
+            2,
+            "Test sends every working message"
+        );
     }
 
     #[test]
     fn settings_save_and_load() {
         let mut s = DisplaySettings::default();
-        s.outputs.push(DisplayOutput { label: "A".into(), port: "P".into(), enabled: true, messages: vec![DisplayMessage::default()], lights: false });
+        s.outputs.push(DisplayOutput {
+            label: "A".into(),
+            port: "P".into(),
+            enabled: true,
+            messages: vec![DisplayMessage::default()],
+            lights: false,
+        });
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<DisplaySettings>(&json).unwrap(), s);
         for (_, _, t) in EXAMPLES {

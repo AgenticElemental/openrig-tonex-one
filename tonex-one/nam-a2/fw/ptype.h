@@ -52,7 +52,6 @@ enum {
 };
 
 COLD_TEXT void pt_init(void);                     /* dsp_init: no memory (factory) */
-COLD_TEXT int  pt_ready(void);                    /* 1 when SDRAM holds the store */
 COLD_TEXT void pt_load_flash(int from_flash);     /* boot: the saved slots' memory from PT_FLASH_OFF */
 COLD_TEXT int  pt_save_flash(uint16_t draft_mask);/* with a preset save: 1 ok/unchanged, 0 failed */
 COLD_TEXT void pt_slot_load(int slot);            /* dsp_select_slot: live := slot */

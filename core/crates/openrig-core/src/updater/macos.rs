@@ -25,7 +25,8 @@ const MIN_PACKAGE_BYTES: usize = 512 * 1024;
 
 /// The running `.app` bundle (`…/X.app/Contents/MacOS/<exe>` → `…/X.app`).
 fn current_bundle() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Could not locate the running app: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Could not locate the running app: {e}"))?;
     let exe = exe.canonicalize().unwrap_or(exe);
     exe.ancestors()
         .nth(3)
@@ -41,7 +42,10 @@ fn plist_value(app: &Path, key: &str) -> Option<String> {
         .arg(app.join("Contents/Info.plist"))
         .output()
         .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|v| !v.is_empty())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
@@ -50,7 +54,14 @@ fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!("{what} failed{}", if err.is_empty() { String::new() } else { format!(": {err}") }))
+        Err(format!(
+            "{what} failed{}",
+            if err.is_empty() {
+                String::new()
+            } else {
+                format!(": {err}")
+            }
+        ))
     }
 }
 
@@ -61,7 +72,10 @@ pub(super) fn download_and_install(
     ctx: &egui::Context,
 ) -> Result<(), String> {
     let bundle = current_bundle()?;
-    let install_dir = bundle.parent().ok_or("The app has no parent folder.")?.to_path_buf();
+    let install_dir = bundle
+        .parent()
+        .ok_or("The app has no parent folder.")?
+        .to_path_buf();
     let probe = install_dir.join(format!(".openrig-update-probe-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(|_| {
         format!(
@@ -73,7 +87,8 @@ pub(super) fn download_and_install(
 
     let staging = std::env::temp_dir().join(format!("openrig-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create a staging folder: {e}"))?;
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Could not create a staging folder: {e}"))?;
     let result = stage(info, user_agent, shared, ctx, &bundle, &staging);
     match result {
         Ok(new_app) => spawn_swap(&new_app, &bundle, &staging),
@@ -95,25 +110,39 @@ fn stage(
 ) -> Result<PathBuf, String> {
     let set_phase = |downloaded: u64, total: u64, phase: &str| {
         if let Ok(mut st) = shared.lock() {
-            *st = UpdateStatus::Downloading { info: info.clone(), downloaded, total, phase: phase.to_string() };
+            *st = UpdateStatus::Downloading {
+                info: info.clone(),
+                downloaded,
+                total,
+                phase: phase.to_string(),
+            };
         }
         ctx.request_repaint();
     };
 
     if info.sha256_url.is_none() {
-        return Err("This release has no SHA-256 checksum, so it can't be installed automatically.".into());
+        return Err(
+            "This release has no SHA-256 checksum, so it can't be installed automatically.".into(),
+        );
     }
     let zip = staging.join("package.zip");
     let mut last_ui = Instant::now() - Duration::from_secs(1);
-    let total = http::download_to_file(&info.asset_url, user_agent, &zip, info.asset_size, |done, total| {
-        if last_ui.elapsed() >= Duration::from_millis(40) || (total > 0 && done >= total) {
-            last_ui = Instant::now();
-            set_phase(done, total, "Downloading update…");
-        }
-    })?;
+    let total = http::download_to_file(
+        &info.asset_url,
+        user_agent,
+        &zip,
+        info.asset_size,
+        |done, total| {
+            if last_ui.elapsed() >= Duration::from_millis(40) || (total > 0 && done >= total) {
+                last_ui = Instant::now();
+                set_phase(done, total, "Downloading update…");
+            }
+        },
+    )?;
 
     set_phase(total, total, "Verifying package…");
-    let bytes = std::fs::read(&zip).map_err(|e| format!("Could not read the downloaded update: {e}"))?;
+    let bytes =
+        std::fs::read(&zip).map_err(|e| format!("Could not read the downloaded update: {e}"))?;
     if bytes.len() < MIN_PACKAGE_BYTES || !bytes.starts_with(b"PK\x03\x04") {
         return Err("The download is not a valid macOS app package (zip check failed).".into());
     }
@@ -123,7 +152,13 @@ fn stage(
 
     set_phase(total, total, "Unpacking…");
     let unpacked = staging.join("unpacked");
-    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&unpacked), "Unpacking the update")?;
+    run(
+        Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&zip)
+            .arg(&unpacked),
+        "Unpacking the update",
+    )?;
     let new_app = std::fs::read_dir(&unpacked)
         .map_err(|e| format!("Could not read the unpacked update: {e}"))?
         .flatten()
@@ -132,7 +167,10 @@ fn stage(
         .ok_or("The update package holds no .app bundle.")?;
 
     set_phase(total, total, "Checking the new app…");
-    match (plist_value(&new_app, "CFBundleIdentifier"), plist_value(bundle, "CFBundleIdentifier")) {
+    match (
+        plist_value(&new_app, "CFBundleIdentifier"),
+        plist_value(bundle, "CFBundleIdentifier"),
+    ) {
         (Some(new), Some(cur)) if new == cur => {}
         (new, cur) => {
             return Err(format!(
@@ -146,14 +184,21 @@ fn stage(
     let expected = format!("{major}.{minor}.{patch}");
     let found = plist_value(&new_app, "CFBundleShortVersionString").unwrap_or_default();
     if found != expected {
-        return Err(format!("The update package holds version {found}, not {expected}; not installed."));
+        return Err(format!(
+            "The update package holds version {found}, not {expected}; not installed."
+        ));
     }
     run(
-        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app),
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&new_app),
         "Checking the new app's signature",
     )?;
     // Nothing the app downloads is quarantined, but never let a stray flag block the relaunch.
-    let _ = Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&new_app).output();
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&new_app)
+        .output();
     let _ = std::fs::remove_file(failure_log());
     set_phase(total, total, "Preparing restart…");
     Ok(new_app)
@@ -212,6 +257,8 @@ mod tests {
         assert!(is_package_asset("OpenRig-for-ToneX-One-v1.4.0-macOS.zip"));
         assert!(!is_package_asset("OpenRig-for-ToneX-One-v1.4.0.exe"));
         assert!(!is_package_asset("OpenRig-for-ToneX-One-v1.4.0-macOS.dmg"));
-        assert!(!is_package_asset("OpenRig-for-ToneX-One-v1.4.0-macOS.zip.sha256"));
+        assert!(!is_package_asset(
+            "OpenRig-for-ToneX-One-v1.4.0-macOS.zip.sha256"
+        ));
     }
 }

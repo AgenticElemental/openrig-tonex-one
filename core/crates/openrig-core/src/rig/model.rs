@@ -147,7 +147,11 @@ pub enum FlowLayout {
     /// One wrapping row: IN → blocks → OUT.
     Serial,
     /// PRE / PATH A / PATH B / POST lanes with SPLIT and MERGE nodes.
-    Parallel { lanes: Vec<LaneSpec>, split: NodeTile, merge: NodeTile },
+    Parallel {
+        lanes: Vec<LaneSpec>,
+        split: NodeTile,
+        merge: NodeTile,
+    },
 }
 
 /// Which inspector cards the stack shows.
@@ -215,7 +219,12 @@ impl FlowView {
         match &self.layout {
             FlowLayout::Serial => order.extend(self.blocks.iter().map(|b| NodeId::Block(b.id))),
             FlowLayout::Parallel { lanes, .. } => {
-                for role in [LaneRole::Pre, LaneRole::PathA, LaneRole::PathB, LaneRole::Post] {
+                for role in [
+                    LaneRole::Pre,
+                    LaneRole::PathA,
+                    LaneRole::PathB,
+                    LaneRole::Post,
+                ] {
                     if role == LaneRole::PathA {
                         order.push(NodeId::Split);
                     }
@@ -240,15 +249,24 @@ pub enum RigEvent {
     /// The power dot of a block was clicked.
     Toggle(BlockId),
     /// `block` was dropped onto `target`: put it at `target`'s place (same lane as `target`).
-    MoveOnto { block: BlockId, target: BlockId },
+    MoveOnto {
+        block: BlockId,
+        target: BlockId,
+    },
     /// `block` was dropped onto a lane's background (parallel layout): append it to that lane.
-    MoveToLane { block: BlockId, lane: LaneId },
+    MoveToLane {
+        block: BlockId,
+        lane: LaneId,
+    },
     /// Copy the block's type and settings to the app's clipboard.
     Copy(BlockId),
     /// Paste the clipboard (type and settings) onto the block.
     Paste(BlockId),
     /// Switch the block to another type (an id from [`BlockActions::types`]).
-    ChangeType { block: BlockId, type_id: u32 },
+    ChangeType {
+        block: BlockId,
+        type_id: u32,
+    },
 }
 
 /// What a block's right-click menu offers, as the app decides for its device.
@@ -292,21 +310,62 @@ mod tests {
     use super::*;
 
     fn io() -> IoTile {
-        IoTile { tag: String::new(), title: String::new(), badge: String::new(), color: Color32::WHITE, fill: Color32::BLACK, peak: 0.0, active: false, hover: String::new() }
+        IoTile {
+            tag: String::new(),
+            title: String::new(),
+            badge: String::new(),
+            color: Color32::WHITE,
+            fill: Color32::BLACK,
+            peak: 0.0,
+            active: false,
+            hover: String::new(),
+        }
     }
 
     fn blk(id: BlockId, lane: LaneId) -> BlockTile {
-        BlockTile { id, lane, category: String::new(), name: String::new(), color: Color32::WHITE, enabled: true, lit: true, toggleable: true, draggable: true, peak: None, hover: String::new() }
+        BlockTile {
+            id,
+            lane,
+            category: String::new(),
+            name: String::new(),
+            color: Color32::WHITE,
+            enabled: true,
+            lit: true,
+            toggleable: true,
+            draggable: true,
+            peak: None,
+            hover: String::new(),
+        }
     }
 
     fn node() -> NodeTile {
-        NodeTile { label: String::new(), color: Color32::WHITE, fill: Color32::BLACK, hover: String::new() }
+        NodeTile {
+            label: String::new(),
+            color: Color32::WHITE,
+            fill: Color32::BLACK,
+            hover: String::new(),
+        }
     }
 
     #[test]
     fn serial_order_is_in_blocks_out() {
-        let v = FlowView { id_salt: "t", input: io(), output: io(), blocks: vec![blk(3, 0), blk(1, 0)], layout: FlowLayout::Serial, selected: None };
-        assert_eq!(v.signal_order(), vec![NodeId::Input, NodeId::Block(3), NodeId::Block(1), NodeId::Output]);
+        let v = FlowView {
+            id_salt: "t",
+            input: io(),
+            output: io(),
+            blocks: vec![blk(3, 0), blk(1, 0)],
+            layout: FlowLayout::Serial,
+            selected: None,
+        };
+        assert_eq!(
+            v.signal_order(),
+            vec![
+                NodeId::Input,
+                NodeId::Block(3),
+                NodeId::Block(1),
+                NodeId::Output
+            ]
+        );
     }
 
     #[test]
@@ -318,11 +377,28 @@ mod tests {
             output: io(),
             // Signal order within each lane; lanes may be interleaved in the list.
             blocks: vec![blk(1, 13), blk(2, 10), blk(3, 12), blk(4, 11), blk(5, 10)],
-            layout: FlowLayout::Parallel { lanes, split: node(), merge: node() },
+            layout: FlowLayout::Parallel {
+                lanes,
+                split: node(),
+                merge: node(),
+            },
             selected: None,
         };
         use NodeId::*;
-        assert_eq!(v.signal_order(), vec![Input, Block(2), Block(5), Split, Block(4), Block(3), Merge, Block(1), Output]);
+        assert_eq!(
+            v.signal_order(),
+            vec![
+                Input,
+                Block(2),
+                Block(5),
+                Split,
+                Block(4),
+                Block(3),
+                Merge,
+                Block(1),
+                Output
+            ]
+        );
     }
 
     /// Renders the flow and the inspector stack headlessly for both layouts: no panics, every
@@ -351,9 +427,17 @@ mod tests {
                 self.saw(node);
             }
             // Block tiles ask how they are mapped (menu + badges) every frame.
-            fn mapping(&self, _ctx: &egui::Context, node: NodeId) -> Option<crate::mapping::MappingInfo> {
+            fn mapping(
+                &self,
+                _ctx: &egui::Context,
+                node: NodeId,
+            ) -> Option<crate::mapping::MappingInfo> {
                 self.saw(node);
-                Some(crate::mapping::MappingInfo { key: Some("1".into()), midi: Some("CC 20".into()), ..Default::default() })
+                Some(crate::mapping::MappingInfo {
+                    key: Some("1".into()),
+                    midi: Some("CC 20".into()),
+                    ..Default::default()
+                })
             }
         }
         impl InspectorHost for Host {
@@ -363,28 +447,57 @@ mod tests {
             }
         }
 
-        let serial = FlowView { id_salt: "t", input: io(), output: io(), blocks: vec![blk(3, 0), blk(1, 0)], layout: FlowLayout::Serial, selected: Some(NodeId::Block(1)) };
+        let serial = FlowView {
+            id_salt: "t",
+            input: io(),
+            output: io(),
+            blocks: vec![blk(3, 0), blk(1, 0)],
+            layout: FlowLayout::Serial,
+            selected: Some(NodeId::Block(1)),
+        };
         let parallel = FlowView {
             id_salt: "t",
             input: io(),
             output: io(),
             blocks: vec![blk(2, 10), blk(4, 11), blk(1, 13)],
-            layout: FlowLayout::Parallel { lanes: LaneSpec::standard(10, 11, 12, 13), split: node(), merge: node() },
+            layout: FlowLayout::Parallel {
+                lanes: LaneSpec::standard(10, 11, 12, 13),
+                split: node(),
+                merge: node(),
+            },
             selected: Some(NodeId::Split),
         };
         for view in [serial, parallel] {
             let ctx = egui::Context::default();
             let mut host = Host::default();
             let mut scroll = true;
-            let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    show_signal_flow(ui, &view, &mut host);
-                    show_inspector_stack(ui, &view, InspectorFilter::All, &mut scroll, &mut host);
-                });
-            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show_signal_flow(ui, &view, &mut host);
+                        show_inspector_stack(
+                            ui,
+                            &view,
+                            InspectorFilter::All,
+                            &mut scroll,
+                            &mut host,
+                        );
+                    });
+                },
+            );
             let mut want = view.signal_order();
             assert_eq!(host.cards, want, "inspector cards in signal order");
-            want.retain(|n| matches!(n, NodeId::Block(_) | NodeId::Input | NodeId::Output) || matches!(view.layout, FlowLayout::Parallel { .. }));
+            want.retain(|n| {
+                matches!(n, NodeId::Block(_) | NodeId::Input | NodeId::Output)
+                    || matches!(view.layout, FlowLayout::Parallel { .. })
+            });
             for n in &want {
                 assert!(host.decorated.borrow().contains(n), "{n:?} tile not drawn");
             }
@@ -399,7 +512,11 @@ mod tests {
         struct Host(std::cell::RefCell<Vec<BlockId>>);
         impl FlowHost for Host {
             fn event(&mut self, _ev: RigEvent) {}
-            fn mapping(&self, _ctx: &egui::Context, node: NodeId) -> Option<crate::mapping::MappingInfo> {
+            fn mapping(
+                &self,
+                _ctx: &egui::Context,
+                node: NodeId,
+            ) -> Option<crate::mapping::MappingInfo> {
                 if let NodeId::Block(id) = node {
                     if !self.0.borrow().contains(&id) {
                         self.0.borrow_mut().push(id);
@@ -408,7 +525,11 @@ mod tests {
                 None
             }
         }
-        let off = |id| BlockTile { enabled: false, lit: false, ..blk(id, 0) };
+        let off = |id| BlockTile {
+            enabled: false,
+            lit: false,
+            ..blk(id, 0)
+        };
         let view = FlowView {
             id_salt: "flow-filter",
             input: io(),
@@ -420,25 +541,64 @@ mod tests {
         // #60: block 3 was already off when it was selected: Active Only hides it too.
         assert_eq!(view.active_only_keep(None), None);
         let (active, hidden) = view.active_only(None);
-        assert_eq!((active.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), hidden), (vec![1, 4], 2), "an off block goes, selected or not");
+        assert_eq!(
+            (
+                active.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+                hidden
+            ),
+            (vec![1, 4], 2),
+            "an off block goes, selected or not"
+        );
         // Turned off while Active Only showed it (kept last frame): it stays until another is picked.
         assert_eq!(view.active_only_keep(Some(3)), Some(3));
         let (active, _) = view.active_only(Some(3));
-        assert_eq!(active.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![1, 3, 4], "the block being edited stays");
-        let on_selected = FlowView { selected: Some(NodeId::Block(4)), ..view.clone() };
-        assert_eq!(on_selected.active_only_keep(Some(3)), Some(4), "picking another block lets the old one go");
-        assert_eq!(FlowView { selected: Some(NodeId::Input), ..view.clone() }.active_only_keep(Some(3)), None);
+        assert_eq!(
+            active.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![1, 3, 4],
+            "the block being edited stays"
+        );
+        let on_selected = FlowView {
+            selected: Some(NodeId::Block(4)),
+            ..view.clone()
+        };
+        assert_eq!(
+            on_selected.active_only_keep(Some(3)),
+            Some(4),
+            "picking another block lets the old one go"
+        );
+        assert_eq!(
+            FlowView {
+                selected: Some(NodeId::Input),
+                ..view.clone()
+            }
+            .active_only_keep(Some(3)),
+            None
+        );
 
         let drawn = |active_only: bool| {
             let ctx = egui::Context::default();
             crate::ui_prefs::set_flow_active_only(&ctx, view.id_salt, active_only);
             let mut host = Host(Default::default());
-            let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| show_signal_flow(ui, &view, &mut host));
-            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| show_signal_flow(ui, &view, &mut host));
+                },
+            );
             host.0.into_inner()
         };
         assert_eq!(drawn(false), vec![1, 2, 3, 4]);
-        assert_eq!(drawn(true), vec![1, 4], "#60: the selected block was already off");
+        assert_eq!(
+            drawn(true),
+            vec![1, 4],
+            "#60: the selected block was already off"
+        );
     }
 }

@@ -70,10 +70,26 @@ pub struct IoAudioStats {
 }
 
 const CHANNELS: [(ChannelMix, &str, &str); 4] = [
-    (ChannelMix::LeftMono, "Input 1", "The guitar is on input 1 (left): heard on both sides"),
-    (ChannelMix::RightMono, "Input 2", "The guitar is on input 2 (right): heard on both sides"),
-    (ChannelMix::SumMono, "1 + 2", "Inputs 1 and 2 mixed to one mono signal"),
-    (ChannelMix::Stereo, "Stereo", "Inputs 1 and 2 as a stereo pair"),
+    (
+        ChannelMix::LeftMono,
+        "Input 1",
+        "The guitar is on input 1 (left): heard on both sides",
+    ),
+    (
+        ChannelMix::RightMono,
+        "Input 2",
+        "The guitar is on input 2 (right): heard on both sides",
+    ),
+    (
+        ChannelMix::SumMono,
+        "1 + 2",
+        "Inputs 1 and 2 mixed to one mono signal",
+    ),
+    (
+        ChannelMix::Stereo,
+        "Stereo",
+        "Inputs 1 and 2 as a stereo pair",
+    ),
 ];
 
 const BUFFERS: [BufferPreference; 6] = [
@@ -89,25 +105,58 @@ fn caption(ui: &mut egui::Ui, text: &str) -> egui::Response {
     crate::rig::inline_label(ui, RichText::new(text).size(12.0).color(theme::MUTED))
 }
 
-fn device_combo(ui: &mut egui::Ui, salt: &str, width: f32, current: &mut Option<String>, devices: &[AudioEndpoint], default_label: &str) -> bool {
+fn device_combo(
+    ui: &mut egui::Ui,
+    salt: &str,
+    width: f32,
+    current: &mut Option<String>,
+    devices: &[AudioEndpoint],
+    default_label: &str,
+) -> bool {
     let mut changed = false;
-    let shown = current.as_deref().and_then(|id| devices.iter().find(|d| d.id == id)).map_or_else(
-        || if current.is_some() { "(device not connected)".to_string() } else { default_label.to_string() },
-        |d| d.name.clone(),
-    );
-    egui::ComboBox::from_id_salt(salt).fit_width(ui, width).selected_text(shown).truncate().show_ui(ui, |ui| {
-        if ui.selectable_label(current.is_none(), default_label).clicked() {
-            *current = None;
-            changed = true;
-        }
-        for d in devices {
-            let tag = if d.likely_bluetooth { "  (Bluetooth)" } else { "" };
-            if ui.selectable_label(current.as_deref() == Some(d.id.as_str()), format!("{}{tag}", d.name)).clicked() {
-                *current = Some(d.id.clone());
+    let shown = current
+        .as_deref()
+        .and_then(|id| devices.iter().find(|d| d.id == id))
+        .map_or_else(
+            || {
+                if current.is_some() {
+                    "(device not connected)".to_string()
+                } else {
+                    default_label.to_string()
+                }
+            },
+            |d| d.name.clone(),
+        );
+    egui::ComboBox::from_id_salt(salt)
+        .fit_width(ui, width)
+        .selected_text(shown)
+        .truncate()
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(current.is_none(), default_label)
+                .clicked()
+            {
+                *current = None;
                 changed = true;
             }
-        }
-    });
+            for d in devices {
+                let tag = if d.likely_bluetooth {
+                    "  (Bluetooth)"
+                } else {
+                    ""
+                };
+                if ui
+                    .selectable_label(
+                        current.as_deref() == Some(d.id.as_str()),
+                        format!("{}{tag}", d.name),
+                    )
+                    .clicked()
+                {
+                    *current = Some(d.id.clone());
+                    changed = true;
+                }
+            }
+        });
     changed
 }
 
@@ -119,12 +168,26 @@ fn combo_width(ui: &egui::Ui, reserve: f32) -> f32 {
 /// The Start / Stop audio button; `full_width` for a panel, compact for a card row. Returns
 /// whether it was clicked (`cfg.enabled` is flipped).
 pub fn io_power_button(ui: &mut egui::Ui, cfg: &mut IoAudioConfig, full_width: bool) -> bool {
-    let (txt, col) = if cfg.enabled { ("■  Stop Audio", theme::OK) } else { ("▶  Start Audio", theme::CYAN) };
-    let mut btn = egui::Button::new(RichText::new(txt).strong().size(12.0).color(if full_width { theme::TEXT } else { col })).fill(col.gamma_multiply(0.22)).stroke(Stroke::new(1.0_f32, col));
+    let (txt, col) = if cfg.enabled {
+        ("■  Stop Audio", theme::OK)
+    } else {
+        ("▶  Start Audio", theme::CYAN)
+    };
+    let mut btn = egui::Button::new(RichText::new(txt).strong().size(12.0).color(if full_width {
+        theme::TEXT
+    } else {
+        col
+    }))
+    .fill(col.gamma_multiply(0.22))
+    .stroke(Stroke::new(1.0_f32, col));
     if full_width {
         btn = btn.min_size(Vec2::new(ui.available_width(), 32.0));
     }
-    let hover = if cfg.enabled { "Stop the audio interface (frees it for other apps)" } else { "Start the audio interface: guitar in → rig → output" };
+    let hover = if cfg.enabled {
+        "Stop the audio interface (frees it for other apps)"
+    } else {
+        "Start the audio interface: guitar in → rig → output"
+    };
     let clicked = ui.add(btn).on_hover_text(hover).clicked();
     if clicked {
         cfg.enabled = !cfg.enabled;
@@ -134,14 +197,31 @@ pub fn io_power_button(ui: &mut egui::Ui, cfg: &mut IoAudioConfig, full_width: b
 
 /// The guitar input rows of an INPUT card: "Input Source:" (the interface input, with Refresh)
 /// and "Channel:" (which input the guitar is on).
-pub fn io_input_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig, inputs: &[AudioEndpoint], listing: bool) -> IoAudioResponse {
+pub fn io_input_rows(
+    ui: &mut egui::Ui,
+    salt: &str,
+    cfg: &mut IoAudioConfig,
+    inputs: &[AudioEndpoint],
+    listing: bool,
+) -> IoAudioResponse {
     let mut r = IoAudioResponse::default();
     ui.horizontal_wrapped(|ui| {
         caption(ui, "Input Source:");
         let w = combo_width(ui, 70.0);
-        r.changed |= device_combo(ui, &format!("{salt}_in"), w, &mut cfg.input_device_id, inputs, "System default input");
+        r.changed |= device_combo(
+            ui,
+            &format!("{salt}_in"),
+            w,
+            &mut cfg.input_device_id,
+            inputs,
+            "System default input",
+        );
         let label = if listing { "Listing…" } else { "Refresh" };
-        if ui.add_enabled(!listing, egui::Button::new(label).small()).on_hover_text("List the audio devices again").clicked() {
+        if ui
+            .add_enabled(!listing, egui::Button::new(label).small())
+            .on_hover_text("List the audio devices again")
+            .clicked()
+        {
             r.refresh = true;
         }
     });
@@ -149,7 +229,11 @@ pub fn io_input_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig, inp
     ui.horizontal_wrapped(|ui| {
         caption(ui, "Channel:");
         for (m, label, hover) in CHANNELS {
-            if ui.selectable_label(cfg.input_channel == m, label).on_hover_text(hover).clicked() && cfg.input_channel != m {
+            if crate::widgets::choice_chip(ui, cfg.input_channel == m, label, theme::CYAN)
+                .on_hover_text(hover)
+                .clicked()
+                && cfg.input_channel != m
+            {
                 cfg.input_channel = m;
                 r.changed = true;
             }
@@ -159,12 +243,24 @@ pub fn io_input_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig, inp
 }
 
 /// The output row of an OUTPUT card: "Output:" (speakers / headphones).
-pub fn io_output_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig, outputs: &[AudioEndpoint]) -> IoAudioResponse {
+pub fn io_output_rows(
+    ui: &mut egui::Ui,
+    salt: &str,
+    cfg: &mut IoAudioConfig,
+    outputs: &[AudioEndpoint],
+) -> IoAudioResponse {
     let mut r = IoAudioResponse::default();
     ui.horizontal_wrapped(|ui| {
         caption(ui, "Output:");
         let w = combo_width(ui, 0.0);
-        r.changed |= device_combo(ui, &format!("{salt}_out"), w, &mut cfg.output_device_id, outputs, "System default output");
+        r.changed |= device_combo(
+            ui,
+            &format!("{salt}_out"),
+            w,
+            &mut cfg.output_device_id,
+            outputs,
+            "System default output",
+        );
     });
     r
 }
@@ -174,41 +270,76 @@ pub fn io_driver_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig) ->
     let mut r = IoAudioResponse::default();
     ui.horizontal_wrapped(|ui| {
         caption(ui, "Engine:");
-        egui::ComboBox::from_id_salt(format!("{salt}_mode")).fit_width(ui, 185.0).selected_text(cfg.latency_mode.label()).show_ui(ui, |ui| {
-            for &m in LatencyMode::available() {
-                if ui.selectable_label(cfg.latency_mode == m, m.label()).clicked() && cfg.latency_mode != m {
-                    cfg.latency_mode = m;
-                    r.changed = true;
+        egui::ComboBox::from_id_salt(format!("{salt}_mode"))
+            .fit_width(ui, 185.0)
+            .selected_text(cfg.latency_mode.label())
+            .show_ui(ui, |ui| {
+                for &m in LatencyMode::available() {
+                    if ui
+                        .selectable_label(cfg.latency_mode == m, m.label())
+                        .clicked()
+                        && cfg.latency_mode != m
+                    {
+                        cfg.latency_mode = m;
+                        r.changed = true;
+                    }
                 }
-            }
-        });
+            });
         caption(ui, "Buffer:");
-        egui::ComboBox::from_id_salt(format!("{salt}_buf")).fit_width(ui, 110.0).selected_text(cfg.buffer_preference.label()).show_ui(ui, |ui| {
-            for b in BUFFERS {
-                if ui.selectable_label(cfg.buffer_preference == b, b.label()).clicked() && cfg.buffer_preference != b {
-                    cfg.buffer_preference = b;
-                    r.changed = true;
+        egui::ComboBox::from_id_salt(format!("{salt}_buf"))
+            .fit_width(ui, 110.0)
+            .selected_text(cfg.buffer_preference.label())
+            .show_ui(ui, |ui| {
+                for b in BUFFERS {
+                    if ui
+                        .selectable_label(cfg.buffer_preference == b, b.label())
+                        .clicked()
+                        && cfg.buffer_preference != b
+                    {
+                        cfg.buffer_preference = b;
+                        r.changed = true;
+                    }
                 }
-            }
-        });
+            });
     });
     if cfg.latency_mode == LatencyMode::Exclusive && cfg!(windows) {
         r.changed |= ui
-            .checkbox(&mut cfg.keep_input_shareable, "Keep the input shared (a DAW can record it too)")
-            .on_hover_text("Leave unchecked for the lowest latency (input and output both exclusive)")
+            .checkbox(
+                &mut cfg.keep_input_shareable,
+                "Keep the input shared (a DAW can record it too)",
+            )
+            .on_hover_text(
+                "Leave unchecked for the lowest latency (input and output both exclusive)",
+            )
             .changed();
     }
     r
 }
 
 /// The engine's state in a few muted lines: round trip, buffers, rates, dropouts, effects load.
-pub fn io_engine_status(ui: &mut egui::Ui, cfg: &IoAudioConfig, tel: &RouteTelemetry, stats: IoAudioStats) {
+pub fn io_engine_status(
+    ui: &mut egui::Ui,
+    cfg: &IoAudioConfig,
+    tel: &RouteTelemetry,
+    stats: IoAudioStats,
+) {
     let small = |s: String| RichText::new(s).size(11.5).color(theme::MUTED);
     if tel.active {
         let total = tel.estimated_latency_ms + stats.extra_latency_ms;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{total:.1} ms round trip")).strong().size(13.0).color(theme::TEXT));
-            ui.label(small(format!("· buffers {} / {} frames · {} → {} Hz", tel.capture_period_frames, tel.render_period_frames, tel.capture_rate, tel.render_rate)));
+            ui.label(
+                RichText::new(format!("{total:.1} ms round trip"))
+                    .strong()
+                    .size(13.0)
+                    .color(theme::TEXT),
+            );
+            ui.label(small(format!(
+                "· buffers {} / {} frames · {} → {} Hz",
+                tel.capture_period_frames,
+                tel.render_period_frames,
+                tel.capture_rate,
+                tel.render_rate
+            )));
         });
         ui.label(small(format!(
             "{} → {} · drift {:+.1} ppm · dropouts {} · effects {:.0}%",
@@ -219,10 +350,22 @@ pub fn io_engine_status(ui: &mut egui::Ui, cfg: &IoAudioConfig, tel: &RouteTelem
             stats.dsp_pct
         )));
         if tel.destination_is_bluetooth {
-            ui.label(RichText::new("Bluetooth adds about 120–250 ms. Use wired headphones or monitors to play.").size(11.0).color(theme::WARN));
+            ui.label(
+                RichText::new(
+                    "Bluetooth adds about 120–250 ms. Use wired headphones or monitors to play.",
+                )
+                .size(11.0)
+                .color(theme::WARN),
+            );
         }
     } else {
-        ui.label(small(tel.status_note.clone().unwrap_or_else(|| if cfg.enabled { "Starting…".into() } else { "Audio is stopped".into() })));
+        ui.label(small(tel.status_note.clone().unwrap_or_else(|| {
+            if cfg.enabled {
+                "Starting…".into()
+            } else {
+                "Audio is stopped".into()
+            }
+        })));
     }
 }
 
@@ -271,7 +414,15 @@ mod tests {
         let mut cfg = IoAudioConfig::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let r = show_io_audio_panel(ui, "t", &mut cfg, &RouteTelemetry::default(), &[], &[], IoAudioStats::default());
+                let r = show_io_audio_panel(
+                    ui,
+                    "t",
+                    &mut cfg,
+                    &RouteTelemetry::default(),
+                    &[],
+                    &[],
+                    IoAudioStats::default(),
+                );
                 assert!(!r.changed);
             });
         });

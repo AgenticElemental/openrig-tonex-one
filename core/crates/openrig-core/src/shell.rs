@@ -190,7 +190,10 @@ impl CoreShell {
                 .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b));
                 if ui
                     .add(upd_btn)
-                    .on_hover_text(format!("{} is downloaded and verified", self.updater.release_label(&info)))
+                    .on_hover_text(format!(
+                        "{} is downloaded and verified",
+                        self.updater.release_label(&info)
+                    ))
                     .clicked()
                 {
                     self.open_updater(ctx);
@@ -205,7 +208,10 @@ impl CoreShell {
                 .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b));
                 if ui
                     .add(upd_btn)
-                    .on_hover_text(format!("{} is built and ready; restarting takes a second", info.tag))
+                    .on_hover_text(format!(
+                        "{} is built and ready; restarting takes a second",
+                        info.tag
+                    ))
                     .clicked()
                 {
                     self.open_updater(ctx);
@@ -217,12 +223,8 @@ impl CoreShell {
 
     /// The top-bar "Updating…" pill (opens the updater window).
     fn show_updating_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let upd_btn = egui::Button::new(
-            RichText::new("Updating…")
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(0x19, 0x6f, 0x8a));
+        let upd_btn = egui::Button::new(RichText::new("Updating…").strong().color(Color32::WHITE))
+            .fill(Color32::from_rgb(0x19, 0x6f, 0x8a));
         if ui
             .add(upd_btn)
             .on_hover_text("View update progress")
@@ -253,8 +255,11 @@ impl CoreShell {
             // gone when there is almost none), so a long status message never runs under it.
             if !shortcuts_hint.is_empty() && ui.available_width() > 80.0 {
                 ui.separator();
-                ui.add(egui::Label::new(RichText::new(shortcuts_hint).size(12.0).color(theme::MUTED)).truncate())
-                    .on_hover_text(shortcuts_hint);
+                ui.add(
+                    egui::Label::new(RichText::new(shortcuts_hint).size(12.0).color(theme::MUTED))
+                        .truncate(),
+                )
+                .on_hover_text(shortcuts_hint);
             }
         });
     }
@@ -263,7 +268,9 @@ impl CoreShell {
     /// sheet or menu on screens that have no status bar (phones).
     pub fn show_footer_links(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.footer_links_rtl(ui, ctx));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.footer_links_rtl(ui, ctx)
+            });
         });
     }
 
@@ -283,7 +290,10 @@ impl CoreShell {
             #[cfg(not(target_os = "android"))]
             UpdateStatus::Available(info) => (format!("Update {}", info.tag), theme::OK),
             #[cfg(target_os = "android")]
-            UpdateStatus::Available(info) => (format!("Update {}", self.updater.status_label(info)), theme::OK),
+            UpdateStatus::Available(info) => (
+                format!("Update {}", self.updater.status_label(info)),
+                theme::OK,
+            ),
             #[cfg(target_os = "android")]
             UpdateStatus::ReadyToInstall { .. } => ("Install update".to_string(), theme::OK),
             #[cfg(target_os = "android")]
@@ -436,10 +446,16 @@ impl CoreShell {
                 let mut kept = Vec::with_capacity(i.events.len());
                 for ev in i.events.drain(..) {
                     match ev {
-                        egui::Event::MouseWheel { unit, delta, modifiers }
-                            if modifiers.ctrl || modifiers.command =>
-                        {
-                            let d = if delta.y.abs() >= delta.x.abs() { delta.y } else { delta.x };
+                        egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } if modifiers.ctrl || modifiers.command => {
+                            let d = if delta.y.abs() >= delta.x.abs() {
+                                delta.y
+                            } else {
+                                delta.x
+                            };
                             if d != 0.0 {
                                 match unit {
                                     egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
@@ -504,7 +520,11 @@ impl CoreShell {
         // The remembered zoom (the same as egui's, except while a screenshot run owns the zoom).
         let zoom = ui_prefs::get(ctx).zoom;
         let pct = (zoom * 100.0).round() as i32;
-        let col = if pct == 100 { theme::MUTED } else { theme::CYAN };
+        let col = if pct == 100 {
+            theme::MUTED
+        } else {
+            theme::CYAN
+        };
         let btn = ui
             .add(egui::Button::new(RichText::new(format!("Zoom {pct}%")).size(11.5).color(col)).frame(false))
             .on_hover_text("Make everything smaller or larger (Ctrl + scroll / Ctrl - / Ctrl + / Ctrl 0). Remembered.");
@@ -512,19 +532,44 @@ impl CoreShell {
         if btn.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup));
         }
-        egui::popup_above_or_below_widget(ui, popup, &btn, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.horizontal(|ui| {
-                if ui.add_enabled(zoom > ui_prefs::MIN_ZOOM + 0.001, egui::Button::new(RichText::new(" − ").strong())).on_hover_text("Smaller (Ctrl −)").clicked() {
-                    ui_prefs::set_zoom(ctx, zoom - 0.1);
-                }
-                if ui.button("100%").on_hover_text("As the operating system scales it (Ctrl 0)").clicked() {
-                    ui_prefs::set_zoom(ctx, 1.0);
-                }
-                if ui.add_enabled(zoom < ui_prefs::MAX_ZOOM - 0.001, egui::Button::new(RichText::new(" + ").strong())).on_hover_text("Larger (Ctrl +)").clicked() {
-                    ui_prefs::set_zoom(ctx, zoom + 0.1);
-                }
-            });
-        });
+        egui::popup_above_or_below_widget(
+            ui,
+            popup,
+            &btn,
+            egui::AboveOrBelow::Above,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            zoom > ui_prefs::MIN_ZOOM + 0.001,
+                            egui::Button::new(RichText::new(" − ").strong()),
+                        )
+                        .on_hover_text("Smaller (Ctrl −)")
+                        .clicked()
+                    {
+                        ui_prefs::set_zoom(ctx, zoom - 0.1);
+                    }
+                    if ui
+                        .button("100%")
+                        .on_hover_text("As the operating system scales it (Ctrl 0)")
+                        .clicked()
+                    {
+                        ui_prefs::set_zoom(ctx, 1.0);
+                    }
+                    if ui
+                        .add_enabled(
+                            zoom < ui_prefs::MAX_ZOOM - 0.001,
+                            egui::Button::new(RichText::new(" + ").strong()),
+                        )
+                        .on_hover_text("Larger (Ctrl +)")
+                        .clicked()
+                    {
+                        ui_prefs::set_zoom(ctx, zoom + 0.1);
+                    }
+                });
+            },
+        );
     }
 
     /// "Interface size  −  100 %  +" as a row, finger-sized: the status bar's zoom read-out for a
@@ -532,18 +577,31 @@ impl CoreShell {
     pub fn show_size_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let zoom = ui_prefs::get(ctx).zoom;
         let pct = (zoom * 100.0).round() as i32;
-        let side = crate::layout::get(ctx).target().max(ui.spacing().interact_size.y);
+        let side = crate::layout::get(ctx)
+            .target()
+            .max(ui.spacing().interact_size.y);
         ui.horizontal(|ui| {
             ui.label("Interface size");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn = |ui: &mut egui::Ui, text: &str, enabled: bool| {
-                    ui.add_enabled(enabled, egui::Button::new(RichText::new(text).strong()).min_size(egui::vec2(side, side)))
+                    ui.add_enabled(
+                        enabled,
+                        egui::Button::new(RichText::new(text).strong())
+                            .min_size(egui::vec2(side, side)),
+                    )
                 };
                 if btn(ui, "+", zoom < ui_prefs::MAX_ZOOM - 0.001).clicked() {
                     ui_prefs::set_zoom(ctx, zoom + 0.1);
                 }
                 let col = if pct == 100 { theme::TEXT } else { theme::CYAN };
-                if ui.add(egui::Button::new(RichText::new(format!("{pct}%")).color(col)).frame(false).min_size(egui::vec2(56.0, side))).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(format!("{pct}%")).color(col))
+                            .frame(false)
+                            .min_size(egui::vec2(56.0, side)),
+                    )
+                    .clicked()
+                {
                     ui_prefs::set_zoom(ctx, 1.0);
                 }
                 if btn(ui, "−", zoom > ui_prefs::MIN_ZOOM + 0.001).clicked() {
@@ -627,27 +685,49 @@ struct OpenRigHost<R: RigModule> {
 
 impl<R: RigModule> OpenRigHost<R> {
     /// `persist_window`: remember the window's geometry (desktop).
-    fn new(cc: &eframe::CreationContext<'_>, meta: AppMeta, persist_window: bool, shot_size: Option<[f32; 2]>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        meta: AppMeta,
+        persist_window: bool,
+        shot_size: Option<[f32; 2]>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         crate::wake::set(&cc.egui_ctx);
         let mut shell = CoreShell::new(meta);
         shell.persist_window = persist_window;
         shell.license_notices = R::license_notices();
+        shell
+            .license_notices
+            .extend(crate::fonts::license_notices());
         shell.updater.set_source_build(R::source_build());
         #[cfg(target_os = "android")]
         shell.updater.set_backup_hint(R::update_backup_hint());
         let rig = R::init(cc, &mut shell);
         // Screenshot (demo) runs use the defaults, plus whatever the scene set (a view switch, say),
         // and never write the file.
-        let prefs = if shell.demo_mode { ui_prefs::get(&cc.egui_ctx) } else { UiPrefs::load(&shell.meta.ui_prefs_path()) };
+        let prefs = if shell.demo_mode {
+            ui_prefs::get(&cc.egui_ctx)
+        } else {
+            UiPrefs::load(&shell.meta.ui_prefs_path())
+        };
         shell.ui_prefs_saved = prefs.clone();
         ui_prefs::install(&cc.egui_ctx, prefs);
         if !shell.demo_mode && shell.updater.supported() {
             shell.updater.start_check(cc.egui_ctx.clone(), true);
         }
-        let shot = if shell.demo_mode { crate::shot::ShotCapture::from_env(shot_size) } else { None };
+        let shot = if shell.demo_mode {
+            crate::shot::ShotCapture::from_env(shot_size)
+        } else {
+            None
+        };
         shell.capturing = shot.is_some();
-        Self { shell, rig, ctx: cc.egui_ctx.clone(), shot, menu_guard: Default::default() }
+        Self {
+            shell,
+            rig,
+            ctx: cc.egui_ctx.clone(),
+            shot,
+            menu_guard: Default::default(),
+        }
     }
 
     /// Android's Back: an open menu or dropdown (#41), else the top core modal, else the app, else
@@ -719,14 +799,22 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
     let mut base_vp = egui::ViewportBuilder::default()
         .with_title(meta.window_title())
         // Screenshot runs may ask for a phone-sized window, below the app's desktop minimum.
-        .with_min_inner_size(if viewport_size_override.is_some() { [100.0, 100.0] } else { meta.min_window_size });
+        .with_min_inner_size(if viewport_size_override.is_some() {
+            [100.0, 100.0]
+        } else {
+            meta.min_window_size
+        });
     if let Some(icon) = R::icon() {
         base_vp = base_vp.with_icon(icon);
     }
     let viewport = if let Some(size) = viewport_size_override {
         base_vp.with_inner_size(size)
     } else {
-        window_state::apply_to_viewport(base_vp, &meta.window_state_path(), meta.default_window_size)
+        window_state::apply_to_viewport(
+            base_vp,
+            &meta.window_state_path(),
+            meta.default_window_size,
+        )
     };
 
     let app_name = meta.product_name.clone();
@@ -737,7 +825,14 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
     eframe::run_native(
         &app_name,
         options,
-        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, true, viewport_size_override)))),
+        Box::new(move |cc| {
+            Ok(Box::new(OpenRigHost::<R>::new(
+                cc,
+                meta,
+                true,
+                viewport_size_override,
+            )))
+        }),
     )
 }
 

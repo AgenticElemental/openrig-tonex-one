@@ -35,7 +35,16 @@ pub fn show(
         let connected = tonex.is_connected();
         ui.horizontal(|ui| {
             ui.label(RichText::new("OpenRig").size(18.0).strong());
-            ui.label(RichText::new(&shell.meta.target_subtitle).size(13.0).color(theme::MUTED));
+            if !shell.meta.target_subtitle.is_empty() {
+                ui.label(RichText::new(&shell.meta.target_subtitle).size(13.0).color(theme::MUTED));
+            }
+            if !shell.meta.version.is_empty() {
+                ui.label(
+                    RichText::new(format!("v{}", shell.meta.version))
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
             });
@@ -70,6 +79,16 @@ pub fn show(
         }
         if adaptive::sheet_button(ui, layout, "Reconnect").clicked() {
             out.push(Intent::Tonex(TonexIntent::Reconnect));
+            done = true;
+        }
+        let meters_paused = openrig_core::ui_prefs::live_meters_paused(ctx);
+        let meter_row = if meters_paused {
+            RichText::new("Live meters: Paused (DAW mode - tap to resume)").color(theme::WARN)
+        } else {
+            RichText::new("Pause live meters & spectrum (DAW mode)").color(theme::TEXT)
+        };
+        if adaptive::sheet_button(ui, layout, meter_row).clicked() {
+            out.push(Intent::SetLiveMetersPaused(!meters_paused));
             done = true;
         }
 

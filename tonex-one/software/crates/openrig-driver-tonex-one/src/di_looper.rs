@@ -303,6 +303,8 @@ impl DiLooper {
             let _ = thread::Builder::new()
                 .name("tonex-di-drop".into())
                 .spawn(move || {
+                    // Runs on a detached background drop thread off the UI/exit path.
+                    #[allow(clippy::disallowed_methods)]
                     let _ = h.join();
                 });
         }

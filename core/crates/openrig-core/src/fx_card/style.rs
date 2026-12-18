@@ -16,11 +16,17 @@ pub struct FamilyStyle {
 
 impl FamilyStyle {
     /// A block whose family this build doesn't know.
-    pub const UNKNOWN: FamilyStyle = FamilyStyle { overline: "FX", color: theme::MUTED };
+    pub const UNKNOWN: FamilyStyle = FamilyStyle {
+        overline: "FX",
+        color: theme::MUTED,
+    };
 }
 
 const fn s(overline: &'static str, r: u8, g: u8, b: u8) -> FamilyStyle {
-    FamilyStyle { overline, color: Color32::from_rgb(r, g, b) }
+    FamilyStyle {
+        overline,
+        color: Color32::from_rgb(r, g, b),
+    }
 }
 
 /// The look of family `f`.

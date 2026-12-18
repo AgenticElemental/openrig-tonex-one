@@ -45,8 +45,11 @@ int      autosave_host_present(void);
 
 /* 100 Hz, with the DSP's decaying input / output peaks (0..1). Returns 1 when the caller must write
  * the presets to flash now (the output has faded to silence): autosave_commit_begin(), the write,
- * then autosave_commit_end(). */
-int      autosave_tick(float in_peak, float out_peak);
+ * then autosave_commit_end(). When `flash_busy` is non-zero, waits cleanly without fading audio or
+ * dropping pending edits. */
+int      autosave_tick(float in_peak, float out_peak, int flash_busy);
+/* Aborts an active output hold/fade without marking a flash-write failure (used when flash turns busy). */
+void     autosave_abort_hold(void);
 
 /* Puts the live edits into their slot and returns the slots this write saves (already counted in
  * autosave_saved_mask(), so the header written with them carries it). */

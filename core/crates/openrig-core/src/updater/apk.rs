@@ -37,7 +37,10 @@ impl AndroidVersion {
 
     pub fn version_code(&self) -> i64 {
         let (major, minor, patch) = self.version;
-        major as i64 * 10_000_000 + minor as i64 * 100_000 + patch as i64 * 1_000 + self.build as i64
+        major as i64 * 10_000_000
+            + minor as i64 * 100_000
+            + patch as i64 * 1_000
+            + self.build as i64
     }
 
     /// `v1.4.91` (or legacy `v1.4.81-android.3` when `build > 0`).
@@ -146,7 +149,10 @@ pub(super) fn decide(
 
 /// The release's Android build, if its asset is this app's APK.
 pub fn release_build(info: &ReleaseInfo, exe_prefix: &str) -> Option<AndroidVersion> {
-    apk_build(&info.asset_name, exe_prefix, info.version).map(|build| AndroidVersion { version: info.version, build })
+    apk_build(&info.asset_name, exe_prefix, info.version).map(|build| AndroidVersion {
+        version: info.version,
+        build,
+    })
 }
 
 /// How the updater window names a release: its full Android version (`v1.4.81-android.3`).
@@ -156,7 +162,11 @@ pub fn window_label(info: &ReleaseInfo, exe_prefix: &str) -> String {
 
 /// How the status bar names a release: the tag (`v1.4.82`), with the build only when the version
 /// is the installed one (a rebuild: `v1.4.81-android.3`), so it never reads like the current version.
-pub fn status_label(info: &ReleaseInfo, exe_prefix: &str, installed_version: (u32, u32, u32)) -> String {
+pub fn status_label(
+    info: &ReleaseInfo,
+    exe_prefix: &str,
+    installed_version: (u32, u32, u32),
+) -> String {
     if info.version == installed_version {
         window_label(info, exe_prefix)
     } else {
@@ -214,7 +224,8 @@ impl CachedApk {
 
     /// The installed build's name once this APK is in (`v1.4.81-android.3`).
     pub fn label(&self) -> String {
-        AndroidVersion::from_version_code(self.version_code).map_or_else(|| self.tag.clone(), |v| v.label())
+        AndroidVersion::from_version_code(self.version_code)
+            .map_or_else(|| self.tag.clone(), |v| v.label())
     }
 }
 
@@ -244,7 +255,11 @@ pub struct Names {
 
 /// Title and text for "the update is signed with another key than the installed app".
 pub fn signature_mismatch(names: &Names) -> (String, String) {
-    let package = if names.package.is_empty() { "<package>" } else { names.package.as_str() };
+    let package = if names.package.is_empty() {
+        "<package>"
+    } else {
+        names.package.as_str()
+    };
     let backup = names.backup_hint.clone().unwrap_or_else(|| {
         "Export a full backup to a place outside the app first (for example Downloads, through the app's backup export).".to_string()
     });
@@ -304,7 +319,11 @@ mod tests {
     const PREFIX: &str = "OpenRig-for-ToneX-One-v";
 
     fn asset(name: &str) -> GhAsset {
-        GhAsset { name: name.into(), browser_download_url: format!("https://example.com/{name}"), size: 1234 }
+        GhAsset {
+            name: name.into(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 1234,
+        }
     }
 
     fn release(tag: &str, names: &[&str]) -> GhRelease {
@@ -317,22 +336,34 @@ mod tests {
     }
 
     fn v(major: u32, minor: u32, patch: u32, build: u32) -> AndroidVersion {
-        AndroidVersion { version: (major, minor, patch), build }
+        AndroidVersion {
+            version: (major, minor, patch),
+            build,
+        }
     }
 
     #[test]
     fn version_codes_round_trip_and_order() {
         assert_eq!(v(1, 4, 81, 3).version_code(), 10_481_003);
-        assert_eq!(AndroidVersion::from_version_code(10_481_003), Some(v(1, 4, 81, 3)));
+        assert_eq!(
+            AndroidVersion::from_version_code(10_481_003),
+            Some(v(1, 4, 81, 3))
+        );
         assert_eq!(AndroidVersion::from_version_code(0), None);
         assert_eq!(AndroidVersion::from_version_code(-5), None);
         assert_eq!(v(12, 99, 99, 999).version_code(), 129_999_999);
-        assert_eq!(AndroidVersion::from_version_code(129_999_999), Some(v(12, 99, 99, 999)));
+        assert_eq!(
+            AndroidVersion::from_version_code(129_999_999),
+            Some(v(12, 99, 99, 999))
+        );
         // Ordering is versionCode ordering.
         assert!(v(1, 4, 81, 3) > v(1, 4, 81, 2));
         assert!(v(1, 4, 82, 1) > v(1, 4, 81, 999));
         assert!(v(2, 0, 0, 1) > v(1, 99, 99, 999));
-        for (a, b) in [(v(1, 4, 81, 3), v(1, 4, 81, 2)), (v(1, 5, 0, 1), v(1, 4, 99, 9))] {
+        for (a, b) in [
+            (v(1, 4, 81, 3), v(1, 4, 81, 2)),
+            (v(1, 5, 0, 1), v(1, 4, 99, 9)),
+        ] {
             assert_eq!(a > b, a.version_code() > b.version_code());
         }
         assert_eq!(v(1, 4, 81, 0).label(), "v1.4.81");
@@ -351,11 +382,26 @@ mod tests {
     #[test]
     fn apk_names_match_exactly() {
         let ver = (1, 4, 81);
-        assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81.apk", PREFIX, ver), Some(0));
-        assert_eq!(apk_build("openrig-for-tonex-one-V1.4.81.APK", PREFIX, ver), Some(0));
-        assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81-android.3.apk", PREFIX, ver), Some(3));
-        assert_eq!(apk_build("openrig-for-tonex-one-V1.4.81-ANDROID.12.APK", PREFIX, ver), Some(12));
-        assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81-android.999.apk", PREFIX, ver), Some(999));
+        assert_eq!(
+            apk_build("OpenRig-for-ToneX-One-v1.4.81.apk", PREFIX, ver),
+            Some(0)
+        );
+        assert_eq!(
+            apk_build("openrig-for-tonex-one-V1.4.81.APK", PREFIX, ver),
+            Some(0)
+        );
+        assert_eq!(
+            apk_build("OpenRig-for-ToneX-One-v1.4.81-android.3.apk", PREFIX, ver),
+            Some(3)
+        );
+        assert_eq!(
+            apk_build("openrig-for-tonex-one-V1.4.81-ANDROID.12.APK", PREFIX, ver),
+            Some(12)
+        );
+        assert_eq!(
+            apk_build("OpenRig-for-ToneX-One-v1.4.81-android.999.apk", PREFIX, ver),
+            Some(999)
+        );
         for bad in [
             "OpenRig-for-ToneX-One-v1.4.81-android.1000.apk", // beyond the versionCode's 3 digits
             "OpenRig-for-ToneX-One-v1.4.81-android..apk",
@@ -363,10 +409,10 @@ mod tests {
             "OpenRig-for-ToneX-One-v1.4.81.apk.sha256",
             "OpenRig-for-ToneX-One-v1.4.81-android.3a.apk",
             "OpenRig-for-ToneX-One-v1.4.80-android.3.apk", // another version than the tag
-            "OpenRig-for-ToneX-One-v1.4.80.apk", // another version than the tag
+            "OpenRig-for-ToneX-One-v1.4.80.apk",           // another version than the tag
             "OpenRig-for-ToneX-One-v1.4.81.exe",
             "OpenRig-for-POD-HD-Pro-v1.4.81-android.3.apk", // another app
-            "OpenRig-for-POD-HD-Pro-v1.4.81.apk", // another app
+            "OpenRig-for-POD-HD-Pro-v1.4.81.apk",           // another app
             "x-OpenRig-for-ToneX-One-v1.4.81-android.3.apk",
         ] {
             assert_eq!(apk_build(bad, PREFIX, ver), None, "{bad}");
@@ -389,10 +435,15 @@ mod tests {
         .map(|n| asset(n))
         .collect();
         let (apk, n) = pick_apk(&assets, PREFIX, (1, 4, 81)).unwrap();
-        assert_eq!((apk.name.as_str(), n), ("OpenRig-for-ToneX-One-v1.4.81-android.10.apk", 10));
+        assert_eq!(
+            (apk.name.as_str(), n),
+            ("OpenRig-for-ToneX-One-v1.4.81-android.10.apk", 10)
+        );
         assert!(sha256_asset(&assets, &apk.name).is_none());
         assert_eq!(
-            sha256_asset(&assets, "OpenRig-for-ToneX-One-v1.4.81-android.9.apk").unwrap().name,
+            sha256_asset(&assets, "OpenRig-for-ToneX-One-v1.4.81-android.9.apk")
+                .unwrap()
+                .name,
             "OpenRig-for-ToneX-One-v1.4.81-android.9.apk.sha256"
         );
         assert!(pick_apk(&assets, PREFIX, (1, 4, 82)).is_none());
@@ -400,9 +451,19 @@ mod tests {
 
     #[test]
     fn decisions_compare_version_then_build() {
-        let names = ["OpenRig-for-ToneX-One-v1.4.81-android.3.apk", "OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256"];
+        let names = [
+            "OpenRig-for-ToneX-One-v1.4.81-android.3.apk",
+            "OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256",
+        ];
         let slug = "askitcommv-bit/openrig-tonex-one";
-        let available = |installed| match decide(release("v1.4.81", &names), slug, PREFIX, installed).unwrap() {
+        let available = |installed| match decide(
+            release("v1.4.81", &names),
+            slug,
+            PREFIX,
+            installed,
+        )
+        .unwrap()
+        {
             Decision::Available(info) => Some(info),
             Decision::UpToDate { note } => {
                 assert_eq!(note, None);
@@ -412,8 +473,14 @@ mod tests {
         // Same version, older build: a rebuild to install.
         let info = available(v(1, 4, 81, 2)).expect("newer build");
         assert_eq!(info.asset_name, names[0]);
-        assert_eq!(info.sha256_url.as_deref(), Some("https://example.com/OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256"));
-        assert_eq!(info.html_url, "https://github.com/askitcommv-bit/openrig-tonex-one/releases/tag/v1.4.81");
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://example.com/OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256")
+        );
+        assert_eq!(
+            info.html_url,
+            "https://github.com/askitcommv-bit/openrig-tonex-one/releases/tag/v1.4.81"
+        );
         assert_eq!(info.notes, "notes");
         assert_eq!(info.version, (1, 4, 81));
         // Older version: available. Same build or newer installed: up to date.
@@ -423,7 +490,10 @@ mod tests {
         assert!(available(v(1, 4, 82, 1)).is_none());
 
         // Plain <prefix><version>.apk upgrades seamlessly from a legacy -android.N install.
-        let plain = ["OpenRig-for-ToneX-One-v1.4.91.apk", "OpenRig-for-ToneX-One-v1.4.91.apk.sha256"];
+        let plain = [
+            "OpenRig-for-ToneX-One-v1.4.91.apk",
+            "OpenRig-for-ToneX-One-v1.4.91.apk.sha256",
+        ];
         match decide(release("v1.4.91", &plain), slug, PREFIX, v(1, 4, 90, 1)).unwrap() {
             Decision::Available(info) => {
                 assert_eq!(info.asset_name, "OpenRig-for-ToneX-One-v1.4.91.apk");
@@ -439,9 +509,17 @@ mod tests {
 
     #[test]
     fn a_release_without_this_apps_apk_is_up_to_date_with_a_note() {
-        let rel = release("v1.4.82", &["OpenRig-for-ToneX-One-v1.4.82.exe", "OpenRig-for-POD-HD-Pro-v1.4.82-android.1.apk"]);
+        let rel = release(
+            "v1.4.82",
+            &[
+                "OpenRig-for-ToneX-One-v1.4.82.exe",
+                "OpenRig-for-POD-HD-Pro-v1.4.82-android.1.apk",
+            ],
+        );
         match decide(rel, "o/r", PREFIX, v(1, 4, 81, 3)).unwrap() {
-            Decision::UpToDate { note } => assert_eq!(note.as_deref(), Some("v1.4.82 has no Android build yet.")),
+            Decision::UpToDate { note } => {
+                assert_eq!(note.as_deref(), Some("v1.4.82 has no Android build yet."))
+            }
             other => panic!("{other:?}"),
         }
         // The installed version itself without an APK: no note.
@@ -473,11 +551,22 @@ mod tests {
             asset_size: 0,
             sha256_url: None,
         };
-        let rebuild = info("v1.4.81", (1, 4, 81), "OpenRig-for-ToneX-One-v1.4.81-android.3.apk");
-        let newer = info("v1.4.82", (1, 4, 82), "OpenRig-for-ToneX-One-v1.4.82-android.1.apk");
+        let rebuild = info(
+            "v1.4.81",
+            (1, 4, 81),
+            "OpenRig-for-ToneX-One-v1.4.81-android.3.apk",
+        );
+        let newer = info(
+            "v1.4.82",
+            (1, 4, 82),
+            "OpenRig-for-ToneX-One-v1.4.82-android.1.apk",
+        );
         assert_eq!(window_label(&rebuild, PREFIX), "v1.4.81-android.3");
         assert_eq!(window_label(&newer, PREFIX), "v1.4.82-android.1");
-        assert_eq!(status_label(&rebuild, PREFIX, (1, 4, 81)), "v1.4.81-android.3");
+        assert_eq!(
+            status_label(&rebuild, PREFIX, (1, 4, 81)),
+            "v1.4.81-android.3"
+        );
         assert_eq!(status_label(&newer, PREFIX, (1, 4, 81)), "v1.4.82");
         assert_eq!(release_build(&newer, PREFIX), Some(v(1, 4, 82, 1)));
         let cached = CachedApk::new(&newer, "ab".repeat(32), 10_482_001);
@@ -489,19 +578,38 @@ mod tests {
 
     #[test]
     fn installer_failures_read_plainly() {
-        let names = Names { product: "OpenRig for ToneX One".into(), package: "fun.askit.openrig.tonexone".into(), backup_hint: None };
+        let names = Names {
+            product: "OpenRig for ToneX One".into(),
+            package: "fun.askit.openrig.tonexone".into(),
+            backup_hint: None,
+        };
         let sig = "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package fun.askit.openrig.tonexone signatures do not match newer version; ignoring!";
         let (title, text) = install_failure(status::CONFLICT, Some(sig), &names);
         assert_eq!(title, "This update is signed with a different key");
         assert!(text.contains("Android/data/fun.askit.openrig.tonexone"));
         assert!(text.contains("settings, setlists and auto-backups"));
         assert!(text.contains("Downloads"));
-        let hinted = Names { backup_hint: Some("Use Backups → Export all.".into()), ..names.clone() };
-        assert!(signature_mismatch(&hinted).1.contains("Use Backups → Export all."));
-        let (title, text) = install_failure(status::STORAGE, Some("INSTALL_FAILED_INSUFFICIENT_STORAGE"), &names);
+        let hinted = Names {
+            backup_hint: Some("Use Backups → Export all.".into()),
+            ..names.clone()
+        };
+        assert!(signature_mismatch(&hinted)
+            .1
+            .contains("Use Backups → Export all."));
+        let (title, text) = install_failure(
+            status::STORAGE,
+            Some("INSTALL_FAILED_INSUFFICIENT_STORAGE"),
+            &names,
+        );
         assert_eq!(title, "Not enough storage");
         assert!(text.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE"));
-        assert_eq!(install_failure(status::CONFLICT, None, &names).0, "Android refused the update");
-        assert_eq!(install_failure(42, None, &names).0, "The update wasn't installed");
+        assert_eq!(
+            install_failure(status::CONFLICT, None, &names).0,
+            "Android refused the update"
+        );
+        assert_eq!(
+            install_failure(42, None, &names).0,
+            "The update wasn't installed"
+        );
     }
 }

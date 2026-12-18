@@ -35,7 +35,10 @@ pub(crate) fn setting_row(
     let lim = limit.map_or(p.max, |l| l.max.min(p.max));
     let saved = saved.filter(|s| *s != before);
     let mut changed = false;
-    let mut rects = RowRects { slider: egui::Rect::NOTHING, readout: egui::Rect::NOTHING };
+    let mut rects = RowRects {
+        slider: egui::Rect::NOTHING,
+        readout: egui::Rect::NOTHING,
+    };
     ui.horizontal(|ui| {
         let saved_text = saved.map(|s| p.format(s));
         let lbl = unsaved::setting_label(ui, LABEL_W, label, 12.0, saved_text.as_deref());
@@ -56,14 +59,26 @@ pub(crate) fn setting_row(
             }
             let rect = r.rect;
             let hr = rect.height() / 2.5; // egui's slider handle radius: the rail ends this far in
-            let x = egui::lerp((rect.left() + hr)..=(rect.right() - hr), lim as f32 / p.max as f32);
+            let x = egui::lerp(
+                (rect.left() + hr)..=(rect.right() - hr),
+                lim as f32 / p.max as f32,
+            );
             let painter = ui.painter();
             painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x, rect.center().y - 3.0), egui::pos2(rect.right() - hr, rect.center().y + 3.0)),
+                egui::Rect::from_min_max(
+                    egui::pos2(x, rect.center().y - 3.0),
+                    egui::pos2(rect.right() - hr, rect.center().y + 3.0),
+                ),
                 2.0,
                 theme::BG.gamma_multiply(0.85),
             );
-            painter.line_segment([egui::pos2(x, rect.top() + 1.0), egui::pos2(x, rect.bottom() - 1.0)], egui::Stroke::new(2.0_f32, theme::WARN));
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.top() + 1.0),
+                    egui::pos2(x, rect.bottom() - 1.0),
+                ],
+                egui::Stroke::new(2.0_f32, theme::WARN),
+            );
             if let Some(l) = limit {
                 r = r.on_hover_text(l.hover.as_str());
             }
@@ -102,12 +117,27 @@ pub(crate) fn setting_row(
 
 /// Knob `pidx` of the block's model. Moving the tempo knob (or typing into it) turns sync off.
 pub(crate) fn knob_row(card: &mut Card, ui: &mut egui::Ui, pidx: usize) -> RowRects {
-    let Some(spec) = card.spec else { return RowRects { slider: egui::Rect::NOTHING, readout: egui::Rect::NOTHING } };
+    let Some(spec) = card.spec else {
+        return RowRects {
+            slider: egui::Rect::NOTHING,
+            readout: egui::Rect::NOTHING,
+        };
+    };
     let p = &spec.params[pidx];
     let saved = card.saved().map(|s| s.p[pidx]);
     let limit = card.host.knob_limit(card.block, pidx);
     let mut v = card.block.p[pidx];
-    let (changed, rects) = setting_row(card, ui, ("knob", pidx), p.label, p, &mut v, saved, limit.as_ref(), Some(MapTarget::Knob(pidx)));
+    let (changed, rects) = setting_row(
+        card,
+        ui,
+        ("knob", pidx),
+        p.label,
+        p,
+        &mut v,
+        saved,
+        limit.as_ref(),
+        Some(MapTarget::Knob(pidx)),
+    );
     if changed {
         card.block.p[pidx] = v;
         if p.tempo.is_some() {

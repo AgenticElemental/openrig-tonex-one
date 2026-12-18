@@ -190,6 +190,26 @@ enum { MM_PRESS_ANY = 0, MM_PRESS_TAP = 1, MM_PRESS_HOLD = 2 };
 #define MIDI_HOLD_TICKS 60u /* 10 ms UI ticks: 0.6 s */
 #define MIDI_PRESS_MAX  4u  /* buttons timed at once */
 
+/* Program Change and MMC fire presses with no release event. */
+static inline int midi_map_has_release(uint8_t msg_type) {
+    return msg_type != MM_TYPE_PC && msg_type != MM_TYPE_MMC;
+}
+
+/* Applies MM_ACT_FREEZE_TRIGGER to a set_trigger(0/1) callback: press-and-release types
+ * (CC, Note) hold across press..release, while trigger-only types (PC, MMC) pulse 1 then 0
+ * so Latch mode toggles on every message without leaving the trigger held forever.
+ * Returns 1 when triggered (for LED cue). */
+static inline int midi_map_apply_freeze_trigger(uint8_t msg_type, int pressed, void (*set_trigger)(int)) {
+    if (!midi_map_has_release(msg_type)) {
+        if (!pressed) return 0;
+        set_trigger(1);
+        set_trigger(0);
+        return 1;
+    }
+    set_trigger(pressed ? 1 : 0);
+    return pressed ? 1 : 0;
+}
+
 /* Functions that take a value (a fader or knob) rather than a press. */
 static inline int midi_map_is_continuous(uint8_t action) {
     switch (action) {

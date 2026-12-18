@@ -9,7 +9,12 @@ use openrig_fx::dsp::cab::CAB_FLAG_DUAL_IR_MIX;
 use openrig_fx::dsp::delay::MtapUnit;
 
 /// Unsaved changes of `b` against `saved`.
-pub(crate) fn list(b: &ChainBlock, saved: &ChainBlock, spec: Option<&ModelSpec>, lanes: bool) -> Vec<String> {
+pub(crate) fn list(
+    b: &ChainBlock,
+    saved: &ChainBlock,
+    spec: Option<&ModelSpec>,
+    lanes: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |s: &str| out.push(s.to_string());
     let same_family = b.family() == saved.family();
@@ -70,7 +75,10 @@ pub(crate) fn list(b: &ChainBlock, saved: &ChainBlock, spec: Option<&ModelSpec>,
     if e.level_cc != se.level_cc {
         add("Output Level");
     }
-    let (c, sc) = (b.eq_cut.unwrap_or_default(), saved.eq_cut.unwrap_or_default());
+    let (c, sc) = (
+        b.eq_cut.unwrap_or_default(),
+        saved.eq_cut.unwrap_or_default(),
+    );
     if c.lo_cc != sc.lo_cc || t.eq_lo_slope() != st.eq_lo_slope() {
         add("Low Cut");
     }
@@ -78,12 +86,19 @@ pub(crate) fn list(b: &ChainBlock, saved: &ChainBlock, spec: Option<&ModelSpec>,
         add("High Cut");
     }
 
-    let (m, sm) = (b.cab_mic.unwrap_or_default(), saved.cab_mic.unwrap_or_default());
+    let (m, sm) = (
+        b.cab_mic.unwrap_or_default(),
+        saved.cab_mic.unwrap_or_default(),
+    );
     let dual = m.flags & CAB_FLAG_DUAL_IR_MIX != 0;
-    if (m.mic1_type, m.mic1_pos, m.mic1_angle, m.mic1_dist) != (sm.mic1_type, sm.mic1_pos, sm.mic1_angle, sm.mic1_dist) {
+    if (m.mic1_type, m.mic1_pos, m.mic1_angle, m.mic1_dist)
+        != (sm.mic1_type, sm.mic1_pos, sm.mic1_angle, sm.mic1_dist)
+    {
         add("Mic 1");
     }
-    if (m.mic2_type, m.mic2_pos, m.mic2_angle, m.mic2_dist) != (sm.mic2_type, sm.mic2_pos, sm.mic2_angle, sm.mic2_dist) {
+    if (m.mic2_type, m.mic2_pos, m.mic2_angle, m.mic2_dist)
+        != (sm.mic2_type, sm.mic2_pos, sm.mic2_angle, sm.mic2_dist)
+    {
         add("Mic 2");
     }
     if m.mic_blend != sm.mic_blend {

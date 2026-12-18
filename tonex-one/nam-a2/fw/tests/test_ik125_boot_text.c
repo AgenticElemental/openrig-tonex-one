@@ -30,15 +30,13 @@ static void test_tuner_or_readout_ends_it(void) {
     assert(ik125_boot_text_step(IK125_BOOT_TEXT_TICKS, k_released, 1) == 0u);
 }
 
-static void test_fits_without_scrolling(void) {
-    assert(strlen(IK125_BOOT_TEXT) <= 8u);
-}
+_Static_assert(sizeof(IK125_BOOT_TEXT) - 1u <= 8u,
+               "IK125_BOOT_TEXT must fit without scrolling");
 
 int main(void) {
     test_runs_out_once();
     test_any_button_ends_it();
     test_tuner_or_readout_ends_it();
-    test_fits_without_scrolling();
     printf("test_ik125_boot_text: OK\n");
     return 0;
 }

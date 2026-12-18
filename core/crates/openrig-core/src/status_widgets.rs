@@ -1,5 +1,4 @@
-//! Status-bar system widgets: local clock (`HH:MM`) and vector battery indicator (with live
-//! fill level, charging bolt, and percentage — automatically hidden on AC-only desktops).
+//! Status-bar widgets for the local clock, battery level and processor die temperature.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -196,19 +195,29 @@ pub fn paint_battery_icon(painter: &egui::Painter, rect: egui::Rect, info: Batte
 /// Render the local clock (`HH:MM`) and battery icon + percentage (if host or device has a battery).
 /// Designed to be placed inside a `right_to_left` status bar row.
 pub fn show_status_clock_and_battery(ui: &mut egui::Ui, device_battery_pct: Option<u8>) {
+    show_status_clock_and_battery_sized(ui, device_battery_pct, 11.5);
+}
+
+/// Same as [`show_status_clock_and_battery`] with an explicit monospace font size so adjacent
+/// status readouts (e.g. temperature) share an identical visual weight and text baseline.
+pub fn show_status_clock_and_battery_sized(
+    ui: &mut egui::Ui,
+    device_battery_pct: Option<u8>,
+    font_size: f32,
+) {
     // 1. Local clock (HH:MM)
     let clock = local_clock_hhmm();
     ui.label(
         RichText::new(clock)
             .monospace()
-            .size(11.5)
+            .size(font_size)
             .color(theme::MUTED),
     )
     .on_hover_text("Local time");
 
     // 2. Host device battery (tablet / phone / laptop; hidden on AC-only desktop)
     if let Some(bat) = host_battery() {
-        ui.label(RichText::new("·").size(11.0).color(theme::MUTED));
+        ui.label(RichText::new("·").size(font_size).color(theme::MUTED));
         let tip = if bat.charging {
             format!("Device battery: {}% (Charging)", bat.percent)
         } else {
@@ -226,7 +235,7 @@ pub fn show_status_clock_and_battery(ui: &mut egui::Ui, device_battery_pct: Opti
         ui.label(
             RichText::new(format!("{}%", bat.percent))
                 .monospace()
-                .size(11.5)
+                .size(font_size)
                 .color(txt_col),
         )
         .on_hover_text(&tip);
@@ -241,17 +250,115 @@ pub fn show_status_clock_and_battery(ui: &mut egui::Ui, device_battery_pct: Opti
             percent: pct.min(100),
             charging: false,
         };
-        ui.label(RichText::new("·").size(11.0).color(theme::MUTED));
+        ui.label(RichText::new("·").size(font_size).color(theme::MUTED));
         let tip = format!("Pedal battery: {}%", info.percent);
         ui.label(
             RichText::new(format!("Pedal {}%", info.percent))
                 .monospace()
-                .size(11.5)
-                .color(if info.percent <= 15 { theme::ERR } else { theme::MUTED }),
+                .size(font_size)
+                .color(if info.percent <= 15 {
+                    theme::ERR
+                } else {
+                    theme::MUTED
+                }),
         )
         .on_hover_text(&tip);
         let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 11.0), Sense::hover());
         paint_battery_icon(ui.painter(), rect, info);
         resp.on_hover_text(&tip);
+    }
+}
+
+/// Convert whole degrees Celsius to the nearest whole degree Fahrenheit.
+pub fn celsius_to_fahrenheit(c: u8) -> i32 {
+    ((c as i32) * 9 + 2) / 5 + 32
+}
+
+pub fn format_die_temp(temp_c: u8, fahrenheit: bool) -> String {
+    if fahrenheit {
+        format!("{}°F", celsius_to_fahrenheit(temp_c))
+    } else {
+        format!("{temp_c}°C")
+    }
+}
+
+pub fn die_temp_color(temp_c: u8, normal: Color32) -> Color32 {
+    if temp_c >= 85 {
+        theme::ERR
+    } else if temp_c >= 75 {
+        theme::WARN
+    } else {
+        normal
+    }
+}
+
+/// Show the processor die temperature with a persistent choice of display unit.
+pub fn show_die_temp(
+    ui: &mut egui::Ui,
+    temp_c: u8,
+    font_size: f32,
+    normal_color: Color32,
+) -> egui::Response {
+    let is_f = crate::ui_prefs::temp_unit_fahrenheit(ui.ctx());
+    let col = die_temp_color(temp_c, normal_color);
+    let resp = ui
+        .add(
+            egui::Label::new(
+                RichText::new(format_die_temp(temp_c, is_f))
+                    .monospace()
+                    .size(font_size)
+                    .strong()
+                    .color(col),
+            )
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        crate::ui_prefs::set_temp_unit_fahrenheit(ui.ctx(), !is_f);
+    }
+    resp.context_menu(|ui| {
+        for (fahrenheit, label) in [(false, "Celsius (°C)"), (true, "Fahrenheit (°F)")] {
+            if ui.selectable_label(is_f == fahrenheit, label).clicked() {
+                crate::ui_prefs::set_temp_unit_fahrenheit(ui.ctx(), fahrenheit);
+                ui.close_menu();
+            }
+        }
+    });
+    resp.on_hover_text(format!(
+        "{temp_c}°C / {}°F\n\
+         Internal processor silicon die temperature, typically 15-25°C warmer than the outer chassis.\n\
+         Warm at >= 75°C, hot at >= 85°C.\n\
+         Click to toggle °C / °F, or right-click for units",
+        celsius_to_fahrenheit(temp_c)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn celsius_to_fahrenheit_rounds_to_nearest_degree() {
+        assert_eq!(celsius_to_fahrenheit(0), 32);
+        assert_eq!(celsius_to_fahrenheit(1), 34);
+        assert_eq!(celsius_to_fahrenheit(48), 118);
+        assert_eq!(celsius_to_fahrenheit(100), 212);
+        assert_eq!(celsius_to_fahrenheit(u8::MAX), 491);
+    }
+
+    #[test]
+    fn format_die_temp_uses_selected_unit() {
+        assert_eq!(format_die_temp(48, false), "48°C");
+        assert_eq!(format_die_temp(48, true), "118°F");
+    }
+
+    #[test]
+    fn die_temp_color_uses_celsius_thresholds() {
+        let normal = Color32::WHITE;
+        assert_eq!(die_temp_color(74, normal), normal);
+        assert_eq!(die_temp_color(75, normal), theme::WARN);
+        assert_eq!(die_temp_color(84, normal), theme::WARN);
+        assert_eq!(die_temp_color(85, normal), theme::ERR);
+        assert_eq!(die_temp_color(100, normal), theme::ERR);
     }
 }

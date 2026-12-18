@@ -353,6 +353,8 @@ impl Drop for DiLooper {
                 thread::sleep(Duration::from_millis(5));
             }
             if h.is_finished() {
+                // Already bounded by the 350 ms wait loop above and verified finished.
+                #[allow(clippy::disallowed_methods)]
                 let _ = h.join();
             }
         }

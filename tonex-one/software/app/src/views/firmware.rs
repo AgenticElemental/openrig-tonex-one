@@ -1,6 +1,6 @@
 //! Clean, structured 3-step Firmware Manager (`1 → 2 → 3`) with locked uniform widths.
-//!   Step 1 — Test in RAM (Zero Risk, native USB HID FastSDP)
-//!   Step 2 — Stock Firmware Backup (`Backup Now` + `Restore Stock`)
+//!   Step 1 - Test in RAM (RAM Only, native USB HID FastSDP)
+//!   Step 2 - Stock Firmware Backup (`Back Up Now` + `Restore Stock`)
 //!   Step 3 — Install OpenRig to Pedal (Reversible anytime via Step 2)
 
 use crate::flash_backup::BackupStatus;
@@ -15,8 +15,21 @@ use pod_midi::tonex::InstalledFirmware;
 mod hw_check;
 pub use hw_check::HwCheckUi;
 
-/// The hardware check card is for testers on the experimental pedal track, not public releases.
-const SHOW_HW_CHECK: bool = cfg!(feature = "hw-check");
+/// The hardware check card is for testers, not public releases: a build with the `hw-check` feature,
+/// or any pre-release (v1.5.17-pedal.10), so every platform's test build has it with no build flag.
+const SHOW_HW_CHECK: bool = cfg!(feature = "hw-check") || is_prerelease(env!("CARGO_PKG_VERSION"));
+
+const fn is_prerelease(version: &str) -> bool {
+    let b = version.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'-' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 const MODAL_W: f32 = 500.0;
 
@@ -181,6 +194,28 @@ fn action_button(
     .inner
 }
 
+fn backup_disabled_reason(
+    connected: bool,
+    busy: bool,
+    openrig_in_flash: bool,
+    fw_label: &str,
+) -> Option<String> {
+    if openrig_in_flash && connected {
+        Some(
+            "OpenRig is already installed in flash, not factory stock. Step 2 only backs up \
+             factory stock firmware so Restore Stock stays safe. Use Load... to import your \
+             stock backup, or Restore Stock first to take a fresh stock backup."
+                .into(),
+        )
+    } else if !connected {
+        Some(format!("Connect the pedal and boot {fw_label} in Step 1 first."))
+    } else if busy {
+        Some("Wait for the current firmware operation to finish.".into())
+    } else {
+        None
+    }
+}
+
 fn inline_callout(ui: &mut egui::Ui, col: Color32, text: &str) {
     egui::Frame::NONE
         .fill(col.gamma_multiply(0.10))
@@ -246,7 +281,7 @@ fn pending_backup_card(ui: &mut egui::Ui, busy: bool, path: &std::path::Path, no
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new("Discard"))
-                    .on_hover_text("Delete this backup; then run Backup Now to read the flash again")
+                    .on_hover_text("Delete this backup; then run Back Up Now to read the flash again")
                     .clicked()
                 {
                     out.push(Intent::FirmwareSettleBackup(path.to_path_buf(), false));
@@ -546,7 +581,7 @@ fn backup_status_view(
 fn pedal_backup_step(
     ui: &mut egui::Ui,
     backup_st: &BackupStatus,
-    fw: &FirmwareBootState,
+    fw: &mut FirmwareBootState,
     busy: bool,
     can_back_up: bool,
     fw_label: &str,
@@ -560,7 +595,7 @@ fn pedal_backup_step(
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Reads the pedal's boot flash (IK's firmware, 16 MB) into a verified file on this computer, \
+                    "Reads the pedal's boot flash (IK's firmware, 16 MB) into a verified file on this device, \
                      about 1½ minutes. Nothing is written to the pedal.",
                 )
                 .size(11.5)
@@ -572,14 +607,22 @@ fn pedal_backup_step(
             ui.add_space(4.0);
         }
         let running = matches!(backup_st, BackupStatus::Running { .. });
-        let label = if running { "Backing Up…" } else { "Backup Now" };
+        let label = if running { "Backing Up…" } else { "Back Up Now" };
         let style = if done { BtnStyle::Secondary } else { BtnStyle::PrimaryCyan };
-        let resp = action_button(ui, ui.available_width(), label, can_back_up && !busy, style);
+        let enabled = can_back_up && !busy;
+        let resp = action_button(ui, ui.available_width(), label, enabled, style);
         if resp.clicked() {
             out.push(Intent::FirmwareBackupStock);
+        } else if !enabled {
+            let reason = if !can_back_up {
+                format!("Boot {fw_label} in Step 1 first.")
+            } else {
+                "Wait for the current firmware operation to finish.".to_string()
+            };
+            openrig_core::widgets::disabled_hint(ui, resp, &reason, Some(&mut fw.backup_notice));
         }
-        if !can_back_up {
-            resp.on_disabled_hover_text(format!("Boot {fw_label} in Step 1 first."));
+        if let Some(note) = &fw.backup_notice {
+            inline_callout(ui, theme::WARN, note);
         }
     });
 }
@@ -826,11 +869,13 @@ pub fn show(
                 } else if needs_v24_update {
                     ("UPDATE NEEDED", theme::WARN)
                 } else {
-                    ("ZERO RISK", theme::CYAN)
+                    ("RAM ONLY", theme::CYAN)
                 };
                 step_header(ui, "1", s1_tone, "Test Firmware in RAM", theme::TEXT, badge, badge_col);
 
-                let s1_desc = if ram_only {
+                let s1_desc = if ram_only && !is_pedal {
+                    "This test build runs in RAM only. Nothing is written to the pedal: unplugging it brings back the firmware installed on it."
+                } else if ram_only {
                     "Runs in RAM only, the only way OpenRig runs on the ToneX Pedal for now. Nothing is written to it: unplugging its power brings back IK's firmware and presets."
                 } else if already_installed {
                     "Loads into RAM for testing or reflashing — does not write to flash."
@@ -908,9 +953,15 @@ pub fn show(
                 inline_callout(
                     ui,
                     theme::CYAN,
-                    "ToneX Pedal test build: presets and settings last until the pedal powers off. Nothing is \
-                     ever written to this pedal: no install or restore yet, so its flash and IK's presets are never \
-                     touched. Please report what works and what doesn't in GitHub issue #32.",
+                    if is_pedal {
+                        "ToneX Pedal test build: presets and settings last until the pedal powers off. Nothing is \
+                         ever written to this pedal: no install or restore yet, so its flash and IK's presets are \
+                         never touched. Please report what works and what doesn't in GitHub issue #32."
+                    } else {
+                        "ToneX One test build, for the hardware check: it runs from RAM and is never installed, so \
+                         the firmware on your pedal stays as it is. Please paste your hardware report in GitHub \
+                         issue #25."
+                    },
                 );
                 if connected && SHOW_HW_CHECK {
                     ui.add_space(6.0);
@@ -983,7 +1034,7 @@ pub fn show(
                             let empty_msg = if openrig_in_flash {
                                 "OpenRig already in flash · use Load... to import your stock backup."
                             } else {
-                                "No local backup yet - run Backup Now or load a saved one."
+                                "No local backup yet - run Back Up Now or load a saved one."
                             };
                             backup_file_strip(
                                 ui,
@@ -1006,7 +1057,7 @@ pub fn show(
                 let half_w = (ui.available_width() - gap) * 0.5;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    let b_lbl = if backup_running { "Backing Up…" } else { "Backup Now" };
+                    let b_lbl = if backup_running { "Backing Up…" } else { "Back Up Now" };
                     let b_enabled = connected && !busy && !openrig_in_flash;
                     let b_style = if !has_backup && b_enabled {
                         BtnStyle::PrimaryWarn
@@ -1016,11 +1067,10 @@ pub fn show(
                     let b_resp = action_button(ui, half_w, b_lbl, b_enabled, b_style);
                     if b_resp.clicked() {
                         out.push(Intent::FirmwareBackupStock);
-                    }
-                    if openrig_in_flash && connected {
-                        b_resp.on_disabled_hover_text(
-                            "OpenRig is already installed in flash (not factory stock). Use Load... to import your original stock backup.",
-                        );
+                    } else if !b_enabled {
+                        if let Some(reason) = backup_disabled_reason(connected, busy, openrig_in_flash, &fw_label) {
+                            openrig_core::widgets::disabled_hint(ui, b_resp, &reason, Some(&mut fw.backup_notice));
+                        }
                     }
 
                     let r_lbl = if restore_running { "Restoring…" } else { "Restore Stock" };
@@ -1030,14 +1080,15 @@ pub fn show(
                         fw.confirm_restore = true;
                         fw.confirm_install = false;
                         fw.risk_accepted = false;
-                    }
-                    if !r_enabled {
+                    } else if !r_enabled {
                         let tip = if !has_backup {
                             "Create or load a verified stock backup first.".to_string()
-                        } else {
+                        } else if !fw_ready_v24 {
                             format!("Load OpenRig {fw_label} in Step 1 first.")
+                        } else {
+                            "Wait for the current firmware operation to finish.".to_string()
                         };
-                        r_resp.on_disabled_hover_text(tip);
+                        openrig_core::widgets::disabled_hint(ui, r_resp, &tip, Some(&mut fw.backup_notice));
                     }
                 });
 
@@ -1272,4 +1323,25 @@ pub fn show(
     }
 
     fw.open = open && !close_clicked;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup_disabled_reason;
+
+    #[test]
+    fn backup_disabled_reason_covers_all_states() {
+        let installed = backup_disabled_reason(true, false, true, "v1.3.79").unwrap();
+        assert!(installed.contains("already installed in flash"), "{installed}");
+        assert!(installed.contains("Restore Stock"), "{installed}");
+
+        let disconnected = backup_disabled_reason(false, false, false, "v1.3.79").unwrap();
+        assert!(disconnected.contains("Connect the pedal"), "{disconnected}");
+        assert!(disconnected.contains("v1.3.79"), "{disconnected}");
+
+        let busy = backup_disabled_reason(true, true, false, "v1.3.79").unwrap();
+        assert!(busy.contains("Wait for the current firmware operation"), "{busy}");
+
+        assert_eq!(backup_disabled_reason(true, false, false, "v1.3.79"), None);
+    }
 }

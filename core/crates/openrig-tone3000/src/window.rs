@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 /// Where this app loads files, as the bottom bar shows it.
 pub struct TargetSpec<'a> {
-    /// The device, for "loads into your ToneX One".
+    /// The device name shown in load instructions.
     pub device: &'a str,
     /// The preset slots' names, in order; empty: no slot to choose.
     pub slots: &'a [String],
-    /// Per unit: its name for a capture, then for an IR (ToneX One: "NAM 1", "Cab 1"). One unit
+    /// Per unit: its name for a capture, then for an IR (e.g. "NAM 1", "Cab 1"). One unit
     /// or none: nothing to choose.
     pub units: &'a [[&'a str; 2]],
     /// One line under the title (what runs on the device).
@@ -124,6 +124,7 @@ pub struct BrowserUi {
     seen_open: Option<u64>,
     /// Phone: the tone fills the sheet.
     detail: bool,
+    was_signed_out: bool,
     focus_query: bool,
 }
 
@@ -152,6 +153,7 @@ impl Default for BrowserUi {
             selected: None,
             seen_open: None,
             detail: false,
+            was_signed_out: false,
             focus_query: false,
         }
     }
@@ -258,6 +260,15 @@ pub fn show(ctx: &egui::Context, b: &Browser, st: &mut BrowserUi, target: &Targe
     }
     let layout = openrig_core::layout::get(ctx);
     let phone = layout.compact();
+    // All catalog tabs share the sign-in screen. Return to search once on login.
+    if st.was_signed_out && b.signed_in && !b.picking {
+        st.tab = Tab::Search;
+        st.detail = false;
+        st.pane = Pane::Results;
+        st.hop = 0;
+        st.focus_query = true;
+    }
+    st.was_signed_out = !b.signed_in;
     // A tone the worker opened by itself (top match, the browser picker) is the one shown.
     let open_id = b.opened.as_ref().map(|(t, _)| t.id);
     if open_id != st.seen_open {
@@ -329,7 +340,7 @@ fn header(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSpe
             if phone && ui.button(RichText::new("Close").strong()).clicked() {
                 *close = true;
             }
-            if b.signed_in && ui.small_button("Sign out").on_hover_text("Forget the TONE3000 sign-in on this computer").clicked() {
+            if b.signed_in && ui.small_button("Sign out").on_hover_text("Forget the TONE3000 sign-in on this device").clicked() {
                 out.push(Action::Request(Request::SignOut));
                 st.selected = None;
                 st.detail = false;
@@ -341,8 +352,7 @@ fn header(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSpe
 
 fn tabs(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
-        let local = if b.scanned { format!("On this computer ({})", b.local.len()) } else { "On this computer".into() };
-        let local = if cfg!(target_os = "android") { local.replace("computer", "device") } else { local };
+        let local = if b.scanned { format!("On this device ({})", b.local.len()) } else { "On this device".into() };
         for (tab, label) in [(Tab::Search, "Search".to_string()), (Tab::Favorites, "Favorites".into()), (Tab::Downloads, "Download history".into()), (Tab::Local, local)] {
             let tip = match tab {
                 Tab::Search => "Search the TONE3000 catalog",
@@ -350,7 +360,11 @@ fn tabs(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action
                 Tab::Downloads => "Your download history on TONE3000, from any device: files may need downloading here",
                 Tab::Local => "Files saved here: click one to load it (Up / Down: the next one), no sign-in needed",
             };
-            if ui.selectable_label(st.tab == tab, RichText::new(label).strong()).on_hover_text(tip).clicked() && st.tab != tab {
+            if openrig_core::widgets::choice_chip(ui, st.tab == tab, RichText::new(label).strong(), theme::CYAN)
+                .on_hover_text(tip)
+                .clicked()
+                && st.tab != tab
+            {
                 st.tab = tab;
                 st.detail = false;
                 if matches!(tab, Tab::Favorites | Tab::Downloads) && b.signed_in && b.listing(tab).is_none() && b.busy.is_none() {
@@ -364,7 +378,7 @@ fn tabs(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action
 
 fn status(ui: &mut egui::Ui, b: &Browser, target: &TargetSpec, out: &mut Vec<Action>) {
     if let Some(url) = &b.waiting {
-        waiting(ui, url, target, out);
+        waiting(ui, url, b.picking, target, out);
     } else if let Some(busy) = &b.busy {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -388,7 +402,7 @@ fn two_panes(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
         return;
     }
     if !b.signed_in {
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| sign_in(ui, b, st, target, out));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| sign_in(ui, b, target, out));
         return;
     }
     if st.tab == Tab::Search {
@@ -423,7 +437,7 @@ fn phone_body(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     if st.tab == Tab::Local {
         local_list(ui, b, st, target, out);
     } else if !b.signed_in {
-        sign_in(ui, b, st, target, out);
+        sign_in(ui, b, target, out);
     } else {
         // One pane at a time: Right opens the tone, Left goes back to the list.
         match st.hop.signum() {
@@ -448,7 +462,7 @@ fn phone_body(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     }
 }
 
-fn sign_in(ui: &mut egui::Ui, b: &Browser, st: &BrowserUi, target: &TargetSpec, out: &mut Vec<Action>) {
+fn sign_in(ui: &mut egui::Ui, b: &Browser, target: &TargetSpec, out: &mut Vec<Action>) {
     ui.add_space(8.0);
     card(ui, |ui| {
         ui.label(RichText::new("Sign in to TONE3000").size(16.0).strong());
@@ -458,8 +472,15 @@ fn sign_in(ui: &mut egui::Ui, b: &Browser, st: &BrowserUi, target: &TargetSpec, 
             target.device
         ));
         ui.add_space(8.0);
-        if ui.add_enabled(b.busy.is_none(), egui::Button::new(RichText::new("Sign in or create a free account…").strong()).min_size(egui::vec2(0.0, 30.0))).clicked() {
-            out.push(Action::Request(Request::Pick(st.filter())));
+        // Sign in only: it comes back as soon as the user is in, and the search is here (TONE3000's
+        // own picker is "Browse on tone3000.com…" after it). The picker as the sign-in waited
+        // for a tone to be downloaded there, and being signed in on the page looked stuck.
+        let btn = egui::Button::new(RichText::new("Sign in or create a free account…").strong().color(Color32::WHITE))
+            .fill(Color32::from_rgb(0x19, 0x6f, 0x8a))
+            .stroke(Stroke::new(1.0_f32, theme::CYAN))
+            .min_size(egui::vec2(0.0, 30.0));
+        if ui.add_enabled(b.busy.is_none(), btn).clicked() {
+            out.push(Action::Request(Request::SignIn));
         }
         ui.label(RichText::new("Opens TONE3000 in your browser. Your password never passes through this app.").size(11.0).color(theme::MUTED));
     });
@@ -494,8 +515,18 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.selectable_value(&mut st.format, Format::Nam, "Captures").on_hover_text("NAM captures: amps, pedals, full rigs");
-        ui.selectable_value(&mut st.format, Format::Ir, "IRs").on_hover_text("Impulse responses: cabinets and rooms");
+        if openrig_core::widgets::choice_chip(ui, st.format == Format::Nam, "Captures", theme::CYAN)
+            .on_hover_text("NAM captures: amps, pedals, full rigs")
+            .clicked()
+        {
+            st.format = Format::Nam;
+        }
+        if openrig_core::widgets::choice_chip(ui, st.format == Format::Ir, "IRs", theme::CYAN)
+            .on_hover_text("Impulse responses: cabinets and rooms")
+            .clicked()
+        {
+            st.format = Format::Ir;
+        }
         ui.add_space(4.0);
         if st.format == Format::Nam {
             ui.checkbox(&mut st.a2, "A2 only").on_hover_text("NAM A2 captures only. Off: the A1 and custom ones too.");
@@ -512,7 +543,7 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
                 Gear::Cab => "Speaker cabinets",
                 Gear::Space => "Rooms and spaces",
             };
-            if ui.selectable_label(on, g.label()).on_hover_text(tip).clicked() {
+            if openrig_core::widgets::choice_chip(ui, on, g.label(), theme::CYAN).on_hover_text(tip).clicked() {
                 if on {
                     st.gears.retain(|x| x != g);
                 } else {
@@ -675,7 +706,7 @@ fn tone_row(ui: &mut egui::Ui, tone: &Tone, selected: bool, here: bool, held: bo
         let by_g = galley(ui, &by, 11.5, theme::MUTED, inner.width() - stats_w - 10.0);
         ui.painter().galley(egui::pos2(inner.left(), inner.top() + 20.0), by_g, theme::MUTED);
         if here {
-            let g = galley(ui, "✓ On this computer", 11.0, theme::OK, inner.width());
+            let g = galley(ui, "✓ On this device", 11.0, theme::OK, inner.width());
             let w = g.size().x;
             ui.painter().galley(egui::pos2(inner.left(), inner.top() + 36.0), g, theme::OK);
             if held {
@@ -857,7 +888,7 @@ fn file_row(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetS
         if b.downloading == Some(m.id) {
             detail = if detail.is_empty() { "Downloading…".into() } else { format!("{detail} · Downloading…") };
         } else if local.is_some() {
-            detail = if detail.is_empty() { "✓ on this computer".into() } else { format!("{detail} · ✓ on this computer") };
+            detail = if detail.is_empty() { "✓ on this device".into() } else { format!("{detail} · ✓ on this device") };
         }
         let (line, c) = match &why {
             Some(w) => (format!("{detail} · {w}"), theme::WARN),
@@ -917,7 +948,7 @@ fn local_list(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     egui::ScrollArea::vertical().id_salt("t3k_local_scroll").auto_shrink(false).show(ui, |ui| {
         for (i, l) in files.iter().enumerate() {
             if starred > 0 && (i == 0 || i == starred) {
-                let title = if i == 0 { "Starred" } else { "All files" };
+                let title = if i == 0 { "Locally Starred" } else { "All files" };
                 ui.add_space(if i == 0 { 0.0 } else { 6.0 });
                 ui.label(RichText::new(title).size(11.0).strong().color(theme::MUTED));
             }
@@ -1043,7 +1074,7 @@ fn local_row(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
         }
     });
     if let Some(s) = star {
-        let tip = if starred { "Starred: listed first, and in the app's model menus. Click to unstar" } else { "Star it: starred files are listed first, and in the app's model menus" };
+        let tip = if starred { "Locally Starred: listed first, and in the app's model menus. Click to unstar" } else { "Star locally: starred files are listed first, and in the app's model menus" };
         if s.on_hover_text(tip).clicked() {
             out.push(Action::Request(Request::Star(l.path.clone())));
         }
@@ -1070,9 +1101,9 @@ fn remove_words() -> (&'static str, &'static str) {
     if cfg!(target_os = "android") {
         ("Delete from this device", "Delete it from this device (TONE3000 still has it)")
     } else if cfg!(windows) {
-        ("Remove from this computer", "Remove it from this computer: it goes to the Recycle Bin")
+        ("Remove from this device", "Remove it from this device: it goes to the Recycle Bin")
     } else {
-        ("Remove from this computer", "Remove it from this computer: it goes to the Trash")
+        ("Remove from this device", "Remove it from this device: it goes to the Trash")
     }
 }
 
@@ -1143,7 +1174,12 @@ fn target_bar(ui: &mut egui::Ui, st: &mut BrowserUi, target: &TargetSpec, out: &
             let kind = kind_of_search(st);
             for (i, u) in target.units.iter().enumerate() {
                 let label = if kind == FileKind::Ir { u[1] } else { u[0] };
-                ui.selectable_value(&mut st.into.unit, i as u8, label).on_hover_text(format!("A capture goes into {}, an IR into {}", u[0], u[1]));
+                if openrig_core::widgets::choice_chip(ui, st.into.unit == i as u8, label, theme::CYAN)
+                    .on_hover_text(format!("A capture goes into {}, an IR into {}", u[0], u[1]))
+                    .clicked()
+                {
+                    st.into.unit = i as u8;
+                }
             }
         }
         if n > 1 {
@@ -1170,17 +1206,22 @@ fn key_setup(ui: &mut egui::Ui, st: &mut BrowserUi, out: &mut Vec<Action>) {
 }
 
 /// While TONE3000's page is open in the browser: what to do there, step by step.
-fn waiting(ui: &mut egui::Ui, url: &str, target: &TargetSpec, out: &mut Vec<Action>) {
+fn waiting(ui: &mut egui::Ui, url: &str, picking: bool, target: &TargetSpec, out: &mut Vec<Action>) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new("TONE3000 is open in your browser").strong());
         });
         ui.add_space(4.0);
-        ui.label("1. Sign in, or create an account: your email, then the code they send.");
-        ui.label("2. Find a tone. Its Sample player lets you hear it.");
-        ui.label("3. Click its picture or title to open its page.");
-        ui.label(RichText::new(format!("4. Click Download Tone: it comes back here, ready to load into your {}.", target.device)).strong());
+        if picking {
+            ui.label("1. Sign in, or create an account: your email, then the code they send.");
+            ui.label("2. Find a tone. Its Sample player lets you hear it.");
+            ui.label("3. Click its picture or title to open its page.");
+            ui.label(RichText::new(format!("4. Click Download Tone: it comes back here, ready to load into your {}.", target.device)).strong());
+        } else {
+            ui.label("Sign in there, or create a free account: your email, then the code they send.");
+            ui.label(RichText::new("Then allow this app: it comes back here by itself, signed in.").strong());
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.hyperlink_to("Open the page again", url).on_hover_text("If the tab was closed or didn't open");
@@ -1318,7 +1359,7 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, size: egui::Vec2, b: &Browser, st: &mut BrowserUi, slots: &[String], click: Option<egui::Pos2>) -> Vec<Action> {
-        let target = TargetSpec { device: "ToneX One", slots, units: UNITS, note: None, loaded: [None, None], sending: false };
+        let target = TargetSpec { device: "Test Rig", slots, units: UNITS, note: None, loaded: [None, None], sending: false };
         let mut out = Vec::new();
         // A click as a person makes it: move there, press, release (one frame each).
         let steps: Vec<Vec<egui::Event>> = match click {
@@ -1339,7 +1380,7 @@ mod tests {
     #[test]
     fn the_bar_says_where_a_file_goes_and_steps_to_the_next_slot_after_a_load() {
         let slots: Vec<String> = ["Clean", "", "Lead"].iter().map(|s| s.to_string()).collect();
-        let target = TargetSpec { device: "ToneX One", slots: &slots, units: UNITS, note: None, loaded: [None, None], sending: false };
+        let target = TargetSpec { device: "Test Rig", slots: &slots, units: UNITS, note: None, loaded: [None, None], sending: false };
         assert_eq!(target.place_label(Placement { slot: 0, unit: 1 }, FileKind::Ir), "01 · Clean · Cab 2");
         assert_eq!(target.place_label(Placement { slot: 1, unit: 0 }, FileKind::Nam), "Slot 02 · NAM 1");
         let mut st = BrowserUi { advance: true, into: Placement { slot: 1, unit: 0 }, ..BrowserUi::default() };
@@ -1430,7 +1471,7 @@ mod tests {
     fn up_and_down_step_through_the_playable_files() {
         let files = [local("a.nam", FileKind::Nam, false), local("b.nam", FileKind::Nam, true), local("c.wav", FileKind::Ir, false), local("d.nam", FileKind::Nam, false)];
         let refs: Vec<&Local> = files.iter().collect();
-        let mut target = TargetSpec { device: "ToneX One", slots: &[], units: UNITS, note: None, loaded: [None, None], sending: false };
+        let mut target = TargetSpec { device: "Test Rig", slots: &[], units: UNITS, note: None, loaded: [None, None], sending: false };
         let name = |l: Option<&Local>| l.map(|l| l.name());
         // Nothing loaded: Down takes the first, Up the last.
         assert_eq!(name(step_from(&refs, None, &target, 1)), Some("a".into()));
@@ -1541,5 +1582,46 @@ mod tests {
         assert_eq!(count(1000), "1k");
         assert_eq!(count(34_200), "34k");
         assert_eq!(count(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn sign_in_button_has_interactive_chrome_and_requests_sign_in() {
+        let (mut b, data) = browser("signin");
+        b.signed_in = false;
+        let ctx = egui::Context::default();
+        openrig_core::theme::apply(&ctx);
+        let mut st = BrowserUi { open: true, ..BrowserUi::default() };
+        let slots = vec!["Preset".to_string(); 16];
+        let size = egui::vec2(1000.0, 600.0);
+        let target = TargetSpec { device: "Test Rig", slots: &slots, units: UNITS, note: None, loaded: [None, None], sending: false };
+        let mut shapes = Vec::new();
+        for i in 0..3 {
+            let mut out = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(i as f64 * 0.5),
+                ..Default::default()
+            };
+            shapes = ctx.run(raw, |ctx| show(ctx, &b, &mut st, &target, &mut out)).shapes;
+        }
+        let rects: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some((r.fill, r.stroke)),
+                _ => None,
+            })
+            .collect();
+        let has_cta_chrome = rects.iter().any(|&(fill, stroke)| fill == Color32::from_rgb(0x19, 0x6f, 0x8a) && stroke.color == theme::CYAN && stroke.width >= 1.0);
+        assert!(has_cta_chrome, "sign-in CTA must paint distinct fill and CYAN stroke on CARD; got {rects:?}");
+        let btn_pos = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Sign in or create") => Some(t.pos + t.galley.rect.center().to_vec2()),
+                _ => None,
+            })
+            .expect("sign-in button drawn");
+        let out = frame(&ctx, size, &b, &mut st, &slots, Some(btn_pos));
+        assert!(out.iter().any(|a| matches!(a, Action::Request(Request::SignIn))), "clicked sign-in requests SignIn: {out:?}");
+        let _ = std::fs::remove_dir_all(data);
     }
 }

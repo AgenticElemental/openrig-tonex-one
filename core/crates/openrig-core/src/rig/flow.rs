@@ -2,7 +2,10 @@
 //! PATH B / POST lanes of a parallel layout. Drawn from a [`FlowView`]; clicks, power dots and
 //! drag-and-drop come back through a [`FlowHost`] as [`RigEvent`]s.
 
-use super::model::{BlockActions, BlockId, BlockTile, ChainActions, ChainEvent, FlowLayout, FlowView, InspectorFilter, IoTile, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};
+use super::model::{
+    BlockActions, BlockId, BlockTile, ChainActions, ChainEvent, FlowLayout, FlowView,
+    InspectorFilter, IoTile, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent,
+};
 use crate::mapping::{mapping_menu_items, MappingAction, MappingInfo};
 use crate::theme;
 use crate::widgets::section;
@@ -300,17 +303,41 @@ pub trait FlowHost {
 /// Lays `text` out on one line (cut with "…") and paints it at `pos`, followed by a red `*` when
 /// `unsaved`; the `*` always shows, the text is cut first.
 #[allow(clippy::too_many_arguments)]
-fn paint_title(ui: &egui::Ui, painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32, color: Color32, max_w: f32, unsaved: bool) {
+fn paint_title(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+    unsaved: bool,
+) {
     let star_w = if unsaved { 12.0 } else { 0.0 };
-    let color = if unsaved { super::unsaved::UNSAVED } else { color };
-    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(size), color, (max_w - star_w).max(10.0));
+    let color = if unsaved {
+        super::unsaved::UNSAVED
+    } else {
+        color
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_string(),
+        egui::FontId::proportional(size),
+        color,
+        (max_w - star_w).max(10.0),
+    );
     job.wrap.max_rows = 1;
     job.wrap.overflow_character = Some('…');
     let galley = ui.fonts(|f| f.layout_job(job));
     let w = galley.size().x;
     painter.galley(pos, galley, color);
     if unsaved {
-        painter.text(pos2(pos.x + w + 3.0, pos.y), egui::Align2::LEFT_TOP, "*", egui::FontId::proportional(size), super::unsaved::UNSAVED);
+        painter.text(
+            pos2(pos.x + w + 3.0, pos.y),
+            egui::Align2::LEFT_TOP,
+            "*",
+            egui::FontId::proportional(size),
+            super::unsaved::UNSAVED,
+        );
     }
 }
 
@@ -333,7 +360,11 @@ fn block_menu(
         }
     }
     if let Some(what) = &actions.paste {
-        if ui.button(format!("Paste {what} Here")).on_hover_text("Paste the copied block's type and all its settings onto this one").clicked() {
+        if ui
+            .button(format!("Paste {what} Here"))
+            .on_hover_text("Paste the copied block's type and all its settings onto this one")
+            .clicked()
+        {
             events.push(RigEvent::Paste(block));
             ui.close_menu();
         }
@@ -343,7 +374,10 @@ fn block_menu(
             ui.set_min_width(190.0);
             for t in &actions.types {
                 if ui.selectable_label(t.current, &t.label).clicked() && !t.current {
-                    events.push(RigEvent::ChangeType { block, type_id: t.id });
+                    events.push(RigEvent::ChangeType {
+                        block,
+                        type_id: t.id,
+                    });
                     ui.close_menu();
                 }
             }
@@ -354,7 +388,10 @@ fn block_menu(
             ui.set_min_width(190.0);
             for t in &chain.insert {
                 if ui.button(&t.label).clicked() {
-                    chain_events.push(ChainEvent::InsertAfter { block, type_id: t.id });
+                    chain_events.push(ChainEvent::InsertAfter {
+                        block,
+                        type_id: t.id,
+                    });
                     ui.close_menu();
                 }
             }
@@ -364,11 +401,20 @@ fn block_menu(
         chain_events.push(ChainEvent::Duplicate(block));
         ui.close_menu();
     }
-    if chain.remove && ui.button("Remove").on_hover_text("Take this block out of the chain (Delete)").clicked() {
+    if chain.remove
+        && ui
+            .button(RichText::new("Delete Block").color(theme::ERR))
+            .on_hover_text("Delete this block from the active signal flow (Del)")
+            .clicked()
+    {
         chain_events.push(ChainEvent::Remove(block));
         ui.close_menu();
     }
-    if actions.copy_name.is_some() || actions.paste.is_some() || !actions.types.is_empty() || chain != &ChainActions::default() {
+    if actions.copy_name.is_some()
+        || actions.paste.is_some()
+        || !actions.types.is_empty()
+        || chain != &ChainActions::default()
+    {
         ui.separator();
     }
     if let Some(info) = info {
@@ -395,13 +441,39 @@ pub fn flow_title_row(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut eg
     });
 }
 
-/// "Blocks: Active Only · All" on its own line, left, then [`flow_title_row`]: which blocks the
-/// signal flow of `view` shows. Remembered per screen; [`show_signal_flow_with`] follows it.
-pub fn flow_title_bar(ui: &mut egui::Ui, title: &str, view: &FlowView, extra: impl FnOnce(&mut egui::Ui)) {
+/// "Blocks: Active Only · All" together with `extra` (`Split A/B`, `+ Add Block`, ...) on a
+/// relaxed toolbar row, then the muted uppercase `title` vertically centered between that row and
+/// the Signal Flow tiles below.
+pub fn flow_title_bar(
+    ui: &mut egui::Ui,
+    title: &str,
+    view: &FlowView,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
+    let outer_gap = ui.spacing().item_spacing.y;
+    let gap = outer_gap.max(8.0);
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0; // the two lines read as one header
-        ui.horizontal(|ui| flow_blocks_choice(ui, view));
-        flow_title_row(ui, title, extra);
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            flow_blocks_choice(ui, view);
+            ui.separator();
+            extra(ui);
+        });
+        ui.add_space(gap);
+        ui.add(
+            egui::Label::new(
+                RichText::new(title.to_uppercase())
+                    .size(11.0)
+                    .strong()
+                    .color(theme::MUTED),
+            )
+            .wrap(),
+        );
+        let below = (gap - outer_gap).max(0.0);
+        if below > 0.0 {
+            ui.add_space(below);
+        }
     });
 }
 
@@ -411,13 +483,37 @@ pub fn flow_blocks_choice(ui: &mut egui::Ui, view: &FlowView) {
     let ctx = ui.ctx().clone();
     let mut active = crate::ui_prefs::flow_active_only(&ctx, view.id_salt);
     let was = active;
-    let keep = if active { active_only_keep(&ctx, view, "flow") } else { None };
-    let hidden = view.blocks.iter().filter(|b| !view.is_active(b, keep)).count();
-    let all = if active && hidden > 0 { format!("All ({hidden} off)") } else { "All".to_string() };
+    let keep = if active {
+        active_only_keep(&ctx, view, "flow")
+    } else {
+        None
+    };
+    let hidden = view
+        .blocks
+        .iter()
+        .filter(|b| !view.is_active(b, keep))
+        .count();
+    let all = if active && hidden > 0 {
+        format!("All ({hidden} off)")
+    } else {
+        "All".to_string()
+    };
+    let accent = ui.visuals().selection.bg_fill;
     crate::widgets::choice_label(ui, "Blocks:");
-    crate::widgets::choice(ui, &mut active, true, "Active Only")
-        .on_hover_text("Show only the blocks that are on (a block you turn off stays until you pick another)");
-    crate::widgets::choice(ui, &mut active, false, &all).on_hover_text("Show every block in the signal flow, on or off");
+    if crate::widgets::choice_chip(ui, active, "Active Only", accent)
+        .on_hover_text(
+            "Show only the blocks that are on (a block you turn off stays until you pick another)",
+        )
+        .clicked()
+    {
+        active = true;
+    }
+    if crate::widgets::choice_chip(ui, !active, &all, accent)
+        .on_hover_text("Show every block in the signal flow, on or off")
+        .clicked()
+    {
+        active = false;
+    }
     if active != was {
         crate::ui_prefs::set_flow_active_only(&ctx, view.id_salt, active);
     }
@@ -426,7 +522,12 @@ pub fn flow_blocks_choice(ui: &mut egui::Ui, view: &FlowView) {
 /// Older layout (still used by OpenRig for POD HD Pro): title on the left; on the right the
 /// inspector filter and, left of it, `extra`. New screens use [`flow_title_row`] +
 /// [`super::inspector_view_bar`].
-pub fn flow_header(ui: &mut egui::Ui, title: &str, filter: &mut InspectorFilter, extra: impl FnOnce(&mut egui::Ui)) {
+pub fn flow_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    filter: &mut InspectorFilter,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
     ui.horizontal_wrapped(|ui| {
         section(ui, title);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -449,7 +550,12 @@ pub fn show_signal_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowH
 
 /// Draws the whole signal flow in `density` (see [`super::FlowSplit`]) and says how it came out.
 /// With "Active Only" ([`flow_blocks_choice`]) the blocks that are off are left out.
-pub fn show_signal_flow_with(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
+pub fn show_signal_flow_with(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    host: &mut dyn FlowHost,
+    density: FlowDensity,
+) -> FlowMetrics {
     if crate::ui_prefs::flow_active_only(ui.ctx(), view.id_salt) {
         let keep = active_only_keep(ui.ctx(), view, "flow");
         let (active, hidden) = view.active_only(keep);
@@ -469,7 +575,11 @@ fn keep_id(view: &FlowView, scope: &'static str) -> egui::Id {
 /// The off block "Active Only" keeps drawing in `scope` ("flow", "inspector"): see
 /// [`FlowView::active_only_keep`]. Remembered from frame to frame, so calling it again in the
 /// same frame gives the same answer.
-pub(crate) fn active_only_keep(ctx: &egui::Context, view: &FlowView, scope: &'static str) -> Option<BlockId> {
+pub(crate) fn active_only_keep(
+    ctx: &egui::Context,
+    view: &FlowView,
+    scope: &'static str,
+) -> Option<BlockId> {
     let id = keep_id(view, scope);
     let prev = ctx.data(|d| d.get_temp::<Option<BlockId>>(id)).flatten();
     let keep = view.active_only_keep(prev);
@@ -482,11 +592,20 @@ pub(crate) fn forget_active_only_keep(ctx: &egui::Context, view: &FlowView, scop
     ctx.data_mut(|d| d.remove::<Option<BlockId>>(keep_id(view, scope)));
 }
 
-fn draw_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
+fn draw_flow(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    host: &mut dyn FlowHost,
+    density: FlowDensity,
+) -> FlowMetrics {
     let tdrag = step_touch_drag(ui.ctx(), view.id_salt);
     match &view.layout {
         FlowLayout::Serial => serial(ui, view, host, density, tdrag),
-        FlowLayout::Parallel { lanes, split, merge } => parallel(ui, view, lanes, split, merge, host, density, tdrag),
+        FlowLayout::Parallel {
+            lanes,
+            split,
+            merge,
+        } => parallel(ui, view, lanes, split, merge, host, density, tdrag),
     }
 }
 
@@ -512,7 +631,13 @@ fn serial_card_w(avail_w: f32, compact: bool) -> f32 {
     two.floor().clamp(80.0, CARD_W)
 }
 
-fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> FlowMetrics {
+fn serial(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+    tdrag: TouchDragFrame,
+) -> FlowMetrics {
     let (card_h, row_gap) = (d.card_h(), d.row_gap());
     let total_tiles = view.blocks.len() + 2;
     let compact = crate::layout::get(ui.ctx()).compact();
@@ -522,10 +647,16 @@ fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDe
     } else {
         ui.available_width()
     };
-    let min_w = if compact { 200.0 } else { CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0 };
+    let min_w = if compact {
+        200.0
+    } else {
+        CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0
+    };
     let avail_w = raw_w.max(min_w);
     let card_w = serial_card_w(avail_w, compact);
-    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (card_w + ARROW_W)).floor().clamp(2.0, total_tiles as f32) as usize;
+    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (card_w + ARROW_W))
+        .floor()
+        .clamp(2.0, total_tiles as f32) as usize;
     let num_rows = total_tiles.div_ceil(cols);
     let total_h = num_rows as f32 * card_h + (num_rows.saturating_sub(1)) as f32 * row_gap;
     let (flow_rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
@@ -573,12 +704,34 @@ fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDe
         }
     }
 
-    io_tile(ui, tile_rect_for(0), view, NodeId::Input, &view.input, host, d);
+    io_tile(
+        ui,
+        tile_rect_for(0),
+        view,
+        NodeId::Input,
+        &view.input,
+        host,
+        d,
+    );
     for (pos, b) in view.blocks.iter().enumerate() {
         block_tile(ui, tile_rect_for(pos + 1), view, b, host, d, tdrag);
     }
-    io_tile(ui, tile_rect_for(total_tiles - 1), view, NodeId::Output, &view.output, host, d);
-    FlowMetrics { density: d, height: total_h, tile_rows: num_rows as u32, row_gaps: num_rows.saturating_sub(1) as u32, lanes: 0 }
+    io_tile(
+        ui,
+        tile_rect_for(total_tiles - 1),
+        view,
+        NodeId::Output,
+        &view.output,
+        host,
+        d,
+    );
+    FlowMetrics {
+        density: d,
+        height: total_h,
+        tile_rows: num_rows as u32,
+        row_gaps: num_rows.saturating_sub(1) as u32,
+        lanes: 0,
+    }
 }
 
 /// Where a lane row and its SPLIT / MERGE tile ended up, for the connectors.
@@ -592,28 +745,65 @@ struct LaneRects {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parallel(ui: &mut egui::Ui, view: &FlowView, lanes: &[LaneSpec], split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> FlowMetrics {
+fn parallel(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    lanes: &[LaneSpec],
+    split: &NodeTile,
+    merge: &NodeTile,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+    tdrag: TouchDragFrame,
+) -> FlowMetrics {
     let top = ui.cursor().top();
     let mut rects = [LaneRects::default(); 4];
     let (mut tile_rows, mut lane_count) = (0, 0);
-    for (i, role) in [LaneRole::Pre, LaneRole::PathA, LaneRole::PathB, LaneRole::Post].into_iter().enumerate() {
+    for (i, role) in [
+        LaneRole::Pre,
+        LaneRole::PathA,
+        LaneRole::PathB,
+        LaneRole::Post,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         for lane in lanes.iter().filter(|l| l.role == role) {
             let path = matches!(role, LaneRole::PathA | LaneRole::PathB);
-            let margin = egui::Margin { left: if path { PATH_GUTTER as i8 } else { 0 }, right: if path { PATH_GUTTER as i8 } else { 0 }, top: 0, bottom: 0 };
-            rects[i] = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| lane_row(ui, view, lane, split, merge, host, d, tdrag)).inner;
+            let margin = egui::Margin {
+                left: if path { PATH_GUTTER as i8 } else { 0 },
+                right: if path { PATH_GUTTER as i8 } else { 0 },
+                top: 0,
+                bottom: 0,
+            };
+            rects[i] = egui::Frame::NONE
+                .inner_margin(margin)
+                .show(ui, |ui| {
+                    lane_row(ui, view, lane, split, merge, host, d, tdrag)
+                })
+                .inner;
             tile_rows += rects[i].rows;
             lane_count += 1;
             ui.add_space(d.lane_gap());
         }
     }
     paint_connectors(ui, &rects, split.color, merge.color);
-    FlowMetrics { density: d, height: ui.cursor().top() - top, tile_rows, row_gaps: 0, lanes: lane_count }
+    FlowMetrics {
+        density: d,
+        height: ui.cursor().top() - top,
+        tile_rows,
+        row_gaps: 0,
+        lanes: lane_count,
+    }
 }
 
 /// SPLIT branches down the left gutter into PATH A and PATH B; both paths leave through the
 /// right gutter and join on the way down into MERGE. Arrow heads mark every entry.
 fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge_col: Color32) {
-    let (Some(pre), Some(a), Some(b), Some(post)) = (r[0].frame, r[1].frame, r[2].frame, r[3].frame) else { return };
+    let (Some(pre), Some(a), Some(b), Some(post)) =
+        (r[0].frame, r[1].frame, r[2].frame, r[3].frame)
+    else {
+        return;
+    };
     let p = ui.painter();
     let (ya, yb) = (a.center().y, b.center().y);
     if let Some(sp) = r[0].split {
@@ -621,7 +811,11 @@ fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge
         let x_l = a.left() - PATH_GUTTER * 0.5;
         let y1 = (pre.bottom() + a.top()) * 0.5;
         let sx = sp.center().x;
-        for seg in [[pos2(sx, sp.bottom() + 1.0), pos2(sx, y1)], [pos2(sx, y1), pos2(x_l, y1)], [pos2(x_l, y1), pos2(x_l, yb)]] {
+        for seg in [
+            [pos2(sx, sp.bottom() + 1.0), pos2(sx, y1)],
+            [pos2(sx, y1), pos2(x_l, y1)],
+            [pos2(x_l, y1), pos2(x_l, yb)],
+        ] {
             p.line_segment(seg, st);
         }
         for y in [ya, yb] {
@@ -638,7 +832,11 @@ fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge
         for y in [ya, yb] {
             p.line_segment([pos2(a.right() + 1.0, y), pos2(x_r, y)], st);
         }
-        for seg in [[pos2(x_r, ya), pos2(x_r, y2)], [pos2(x_r, y2), pos2(mx, y2)], [pos2(mx, y2), pos2(mx, mg.top() - 1.0)]] {
+        for seg in [
+            [pos2(x_r, ya), pos2(x_r, y2)],
+            [pos2(x_r, y2), pos2(mx, y2)],
+            [pos2(mx, y2), pos2(mx, mg.top() - 1.0)],
+        ] {
             p.line_segment(seg, st);
         }
         p.circle_filled(pos2(x_r, yb), 2.2, st.color);
@@ -649,7 +847,16 @@ fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> LaneRects {
+fn lane_row(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    lane: &LaneSpec,
+    split: &NodeTile,
+    merge: &NodeTile,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+    tdrag: TouchDragFrame,
+) -> LaneRects {
     let card_h = d.card_h();
     let mut out = LaneRects::default();
     let frame = egui::Frame::default()
@@ -659,65 +866,94 @@ fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTil
         .inner_margin(egui::Margin::symmetric(8, d.lane_pad()));
     let blocks: Vec<&BlockTile> = view.lane_blocks(lane.id).collect();
     let row_resp = frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let rows = ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.add_sized([56.0, card_h], egui::Label::new(RichText::new(&lane.tag).strong().size(10.5).color(lane.color)));
+        ui.set_width(ui.available_width());
+        let rows = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add_sized(
+                [56.0, card_h],
+                egui::Label::new(
+                    RichText::new(&lane.tag)
+                        .strong()
+                        .size(10.5)
+                        .color(lane.color),
+                ),
+            );
 
-                match lane.role {
-                    LaneRole::Pre => {
-                        let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, card_h), Sense::hover());
-                        io_tile(ui, r, view, NodeId::Input, &view.input, host, d);
-                        arrow(ui, card_h);
-                    }
-                    LaneRole::Post => {
-                        out.merge = Some(node_tile(ui, view, NodeId::Merge, merge, 82.0, host, d));
-                        arrow(ui, card_h);
-                    }
-                    _ => {}
+            match lane.role {
+                LaneRole::Pre => {
+                    let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, card_h), Sense::hover());
+                    io_tile(ui, r, view, NodeId::Input, &view.input, host, d);
+                    arrow(ui, card_h);
                 }
+                LaneRole::Post => {
+                    out.merge = Some(node_tile(ui, view, NodeId::Merge, merge, 82.0, host, d));
+                    arrow(ui, card_h);
+                }
+                _ => {}
+            }
 
-                if blocks.is_empty() {
-                    let (er, _) = ui.allocate_exact_size(vec2(260.0, card_h.min(44.0)), Sense::hover());
-                    ui.painter().rect_stroke(er, CornerRadius::same(6), Stroke::new(1.0_f32, lane.color.gamma_multiply(0.35)), egui::StrokeKind::Inside);
-                    ui.painter().text(er.center(), egui::Align2::CENTER_CENTER, &lane.empty_hint, egui::FontId::proportional(10.5), theme::MUTED);
-                } else {
-                    for (i, b) in blocks.iter().enumerate() {
-                        let (r, _) = ui.allocate_exact_size(vec2(LANE_CARD_W, card_h), Sense::hover());
-                        block_tile(ui, r, view, b, host, d, tdrag);
-                        if i + 1 < blocks.len() {
-                            arrow(ui, card_h);
-                        }
+            if blocks.is_empty() {
+                let (er, _) = ui.allocate_exact_size(vec2(260.0, card_h.min(44.0)), Sense::hover());
+                ui.painter().rect_stroke(
+                    er,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, lane.color.gamma_multiply(0.35)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    er.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &lane.empty_hint,
+                    egui::FontId::proportional(10.5),
+                    theme::MUTED,
+                );
+            } else {
+                for (i, b) in blocks.iter().enumerate() {
+                    let (r, _) = ui.allocate_exact_size(vec2(LANE_CARD_W, card_h), Sense::hover());
+                    block_tile(ui, r, view, b, host, d, tdrag);
+                    if i + 1 < blocks.len() {
+                        arrow(ui, card_h);
                     }
                 }
+            }
 
-                match lane.role {
-                    LaneRole::Pre => {
-                        arrow(ui, card_h);
-                        out.split = Some(node_tile(ui, view, NodeId::Split, split, 76.0, host, d));
-                    }
-                    LaneRole::Post => {
-                        arrow(ui, card_h);
-                        let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, card_h), Sense::hover());
-                        io_tile(ui, r, view, NodeId::Output, &view.output, host, d);
-                    }
-                    _ => {}
+            match lane.role {
+                LaneRole::Pre => {
+                    arrow(ui, card_h);
+                    out.split = Some(node_tile(ui, view, NodeId::Split, split, 76.0, host, d));
                 }
-            });
-            // Wrapped rows: every row is one tile tall, rows are 6 apart.
-            ((rows.response.rect.height() + 6.0) / (card_h + 6.0)).round().max(1.0) as u32
+                LaneRole::Post => {
+                    arrow(ui, card_h);
+                    let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, card_h), Sense::hover());
+                    io_tile(ui, r, view, NodeId::Output, &view.output, host, d);
+                }
+                _ => {}
+            }
         });
+        // Wrapped rows: every row is one tile tall, rows are 6 apart.
+        ((rows.response.rect.height() + 6.0) / (card_h + 6.0))
+            .round()
+            .max(1.0) as u32
+    });
     out.rows = row_resp.inner;
     let row_resp = row_resp.response;
 
     // The whole lane accepts a dragged block (desktop DnD or touch hold-drag).
     if let Some(d) = row_resp.dnd_release_payload::<DraggedRigBlock>() {
         if view.block(d.0).is_some_and(|b| b.lane != lane.id) {
-            host.event(RigEvent::MoveToLane { block: d.0, lane: lane.id });
+            host.event(RigEvent::MoveToLane {
+                block: d.0,
+                lane: lane.id,
+            });
         }
     } else if let Some((drag_id, drop_pos)) = tdrag.released {
-        if row_resp.rect.contains(drop_pos) && view.block(drag_id).is_some_and(|b| b.lane != lane.id) {
-            host.event(RigEvent::MoveToLane { block: drag_id, lane: lane.id });
+        if row_resp.rect.contains(drop_pos)
+            && view.block(drag_id).is_some_and(|b| b.lane != lane.id)
+        {
+            host.event(RigEvent::MoveToLane {
+                block: drag_id,
+                lane: lane.id,
+            });
         }
     }
     let touch_lane_hover = tdrag.active.is_some_and(|(id, moved)| {
@@ -726,26 +962,47 @@ fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTil
             && view.block(id).is_some_and(|b| b.lane != lane.id)
     });
     if row_resp.dnd_hover_payload::<DraggedRigBlock>().is_some() || touch_lane_hover {
-        ui.painter().rect_stroke(row_resp.rect, CornerRadius::same(8), Stroke::new(2.0_f32, lane.color), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            row_resp.rect,
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, lane.color),
+            egui::StrokeKind::Inside,
+        );
     }
     out.frame = Some(row_resp.rect);
     out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn node_tile(ui: &mut egui::Ui, view: &FlowView, node: NodeId, tile: &NodeTile, width: f32, host: &mut dyn FlowHost, d: FlowDensity) -> egui::Rect {
+fn node_tile(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    node: NodeId,
+    tile: &NodeTile,
+    width: f32,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+) -> egui::Rect {
     let sel = view.selected == Some(node);
     let changes = host.unsaved(ui.ctx(), node);
     let label = if changes.is_empty() {
-        RichText::new(&tile.label).strong().size(11.0).color(tile.color)
+        RichText::new(&tile.label)
+            .strong()
+            .size(11.0)
+            .color(tile.color)
     } else {
-        RichText::new(format!("{} *", tile.label)).strong().size(11.0).color(super::unsaved::UNSAVED)
+        RichText::new(format!("{} *", tile.label))
+            .strong()
+            .size(11.0)
+            .color(super::unsaved::UNSAVED)
     };
     let btn = egui::Button::new(label)
         .min_size(vec2(width, d.card_h()))
         .fill(tile.fill)
         .stroke(Stroke::new(if sel { 2.0_f32 } else { 1.1_f32 }, tile.color));
-    let resp = ui.add(btn).on_hover_text(super::unsaved::with_hover(&tile.hover, &changes));
+    let resp = ui
+        .add(btn)
+        .on_hover_text(super::unsaved::with_hover(&tile.hover, &changes));
     if resp.clicked() {
         host.event(RigEvent::Select(node));
     }
@@ -753,46 +1010,123 @@ fn node_tile(ui: &mut egui::Ui, view: &FlowView, node: NodeId, tile: &NodeTile, 
     resp.rect
 }
 
-fn io_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, node: NodeId, t: &IoTile, host: &mut dyn FlowHost, d: FlowDensity) {
+fn io_tile(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    view: &FlowView,
+    node: NodeId,
+    t: &IoTile,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+) {
     let compact = d == FlowDensity::Compact;
     let (head_y, title_y) = if compact { (5.0, 18.0) } else { (7.0, 23.0) };
     let selected = view.selected == Some(node);
-    let resp = ui.interact(rect, ui.make_persistent_id((view.id_salt, "io", node == NodeId::Input)), Sense::click());
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id((view.id_salt, "io", node == NodeId::Input)),
+        Sense::click(),
+    );
     if resp.clicked() {
         host.event(RigEvent::Select(node));
     }
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { theme::CARD_HOVER } else { t.fill });
+    p.rect_filled(
+        rect,
+        CornerRadius::same(8),
+        if resp.hovered() {
+            theme::CARD_HOVER
+        } else {
+            t.fill
+        },
+    );
     p.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(if selected { 2.0_f32 } else { 1.1_f32 }, if selected { t.color } else { t.color.gamma_multiply(0.6) }),
+        Stroke::new(
+            if selected { 2.0_f32 } else { 1.1_f32 },
+            if selected {
+                t.color
+            } else {
+                t.color.gamma_multiply(0.6)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
-    p.text(pos2(rect.left() + 9.0, rect.top() + head_y), egui::Align2::LEFT_TOP, &t.tag, egui::FontId::proportional(9.5), t.color);
-    p.text(pos2(rect.right() - 8.0, rect.top() + head_y), egui::Align2::RIGHT_TOP, &t.badge, egui::FontId::monospace(9.5), theme::MUTED);
+    p.text(
+        pos2(rect.left() + 9.0, rect.top() + head_y),
+        egui::Align2::LEFT_TOP,
+        &t.tag,
+        egui::FontId::proportional(9.5),
+        t.color,
+    );
+    p.text(
+        pos2(rect.right() - 8.0, rect.top() + head_y),
+        egui::Align2::RIGHT_TOP,
+        &t.badge,
+        egui::FontId::monospace(9.5),
+        theme::MUTED,
+    );
     let changes = host.unsaved(ui.ctx(), node);
-    paint_title(ui, p, pos2(rect.left() + 9.0, rect.top() + title_y), &t.title, 12.5, theme::TEXT, rect.width() - 18.0, !changes.is_empty());
+    paint_title(
+        ui,
+        p,
+        pos2(rect.left() + 9.0, rect.top() + title_y),
+        &t.title,
+        12.5,
+        theme::TEXT,
+        rect.width() - 18.0,
+        !changes.is_empty(),
+    );
     let vu = if compact {
-        egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 8.0), pos2(rect.right() - 9.0, rect.bottom() - 4.0))
+        egui::Rect::from_min_max(
+            pos2(rect.left() + 9.0, rect.bottom() - 8.0),
+            pos2(rect.right() - 9.0, rect.bottom() - 4.0),
+        )
     } else {
-        egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0))
+        egui::Rect::from_min_max(
+            pos2(rect.left() + 9.0, rect.bottom() - 17.0),
+            pos2(rect.right() - 9.0, rect.bottom() - 8.0),
+        )
     };
     paint_inline_vu(p, vu, t.peak, t.active);
     let resp = resp.on_hover_text(super::unsaved::with_hover(&t.hover, &changes));
     host.decorate(node, &resp);
 }
 
-fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) {
+fn block_tile(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    view: &FlowView,
+    b: &BlockTile,
+    host: &mut dyn FlowHost,
+    d: FlowDensity,
+    tdrag: TouchDragFrame,
+) {
     let compact = d == FlowDensity::Compact;
-    let (head_y, title_y, power_y) = if compact { (5.0, 19.0, 12.0) } else { (8.0, 26.0, 15.0) };
+    let (head_y, title_y, power_y) = if compact {
+        (5.0, 19.0, 12.0)
+    } else {
+        (8.0, 26.0, 15.0)
+    };
     let node = NodeId::Block(b.id);
     let selected = view.selected == Some(node);
     // On touch screens, use Sense::click() so immediate finger swipes scroll the parent ScrollArea
     // naturally instead of claiming the drag. Reordering arms after holding ~320 ms.
-    let sense = if b.draggable && !tdrag.touch { Sense::click_and_drag() } else { Sense::click() };
-    let resp = ui.interact(rect, ui.make_persistent_id((view.id_salt, "blk", b.id)), sense);
-    let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + power_y), vec2(18.0, 18.0));
+    let sense = if b.draggable && !tdrag.touch {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id((view.id_salt, "blk", b.id)),
+        sense,
+    );
+    let power_rect = egui::Rect::from_center_size(
+        pos2(rect.right() - 14.0, rect.top() + power_y),
+        vec2(18.0, 18.0),
+    );
 
     if tdrag.touch && b.draggable {
         let (pressed, pos, now) = ui.input(|i| {
@@ -817,7 +1151,8 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
                             },
                         );
                     });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(32));
                 }
             }
         }
@@ -834,11 +1169,17 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     }
     if let Some(d) = resp.dnd_release_payload::<DraggedRigBlock>() {
         if d.0 != b.id {
-            host.event(RigEvent::MoveOnto { block: d.0, target: b.id });
+            host.event(RigEvent::MoveOnto {
+                block: d.0,
+                target: b.id,
+            });
         }
     } else if let Some((drag_id, drop_pos)) = tdrag.released {
         if drag_id != b.id && rect.contains(drop_pos) {
-            host.event(RigEvent::MoveOnto { block: drag_id, target: b.id });
+            host.event(RigEvent::MoveOnto {
+                block: drag_id,
+                target: b.id,
+            });
         }
     }
     let pos_of = |id: BlockId| view.blocks.iter().position(|x| x.id == id);
@@ -849,7 +1190,9 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
         .or_else(|| {
             tdrag
                 .active
-                .filter(|&(id, moved)| moved && id != b.id && tdrag.pointer_pos.is_some_and(|p| rect.contains(p)))
+                .filter(|&(id, moved)| {
+                    moved && id != b.id && tdrag.pointer_pos.is_some_and(|p| rect.contains(p))
+                })
                 .and_then(|(id, _)| pos_of(id))
         });
 
@@ -871,7 +1214,18 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     }
     let suppress_touch_ctx = tdrag.touch && tdrag.active.is_some() && !open_touch_menu;
     if !suppress_touch_ctx {
-        resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+        resp.context_menu(|ui| {
+            block_menu(
+                ui,
+                &actions,
+                &chain_actions,
+                info.as_ref(),
+                b.id,
+                &mut menu_events,
+                &mut chain_events,
+                &mut mapping_pick,
+            )
+        });
         if tdrag.touch && resp.context_menu_opened() {
             clear_touch_drag(ui.ctx());
         }
@@ -883,7 +1237,18 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
             host.event(RigEvent::Toggle(b.id));
         }
         if !suppress_touch_ctx {
-            power_resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+            power_resp.context_menu(|ui| {
+                block_menu(
+                    ui,
+                    &actions,
+                    &chain_actions,
+                    info.as_ref(),
+                    b.id,
+                    &mut menu_events,
+                    &mut chain_events,
+                    &mut mapping_pick,
+                )
+            });
         }
     }
     for ev in menu_events {
@@ -907,52 +1272,144 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     } else {
         Color32::from_rgb(65, 68, 76)
     };
-    let fill = if dragged { theme::CARD.gamma_multiply(0.55) } else if resp.hovered() { theme::CARD_HOVER } else { theme::CARD };
+    let fill = if dragged {
+        theme::CARD.gamma_multiply(0.55)
+    } else if resp.hovered() {
+        theme::CARD_HOVER
+    } else {
+        theme::CARD
+    };
     painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(if selected || hover_from.is_some() || touch_dragged { 2.0_f32 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(
+            if selected || hover_from.is_some() || touch_dragged {
+                2.0_f32
+            } else {
+                1.0_f32
+            },
+            border,
+        ),
+        egui::StrokeKind::Inside,
+    );
     if let (Some(from), Some(here)) = (hover_from, pos_of(b.id)) {
-        let bar_x = if from < here { rect.right() + 2.0 } else { rect.left() - 2.0 };
-        painter.line_segment([pos2(bar_x, rect.top() + 4.0), pos2(bar_x, rect.bottom() - 4.0)], Stroke::new(3.0_f32, b.color));
+        let bar_x = if from < here {
+            rect.right() + 2.0
+        } else {
+            rect.left() - 2.0
+        };
+        painter.line_segment(
+            [
+                pos2(bar_x, rect.top() + 4.0),
+                pos2(bar_x, rect.bottom() - 4.0),
+            ],
+            Stroke::new(3.0_f32, b.color),
+        );
     }
 
-    painter.text(pos2(rect.left() + 10.0, rect.top() + head_y), egui::Align2::LEFT_TOP, &b.category, egui::FontId::proportional(9.5), if b.enabled { b.color } else { theme::MUTED });
+    painter.text(
+        pos2(rect.left() + 10.0, rect.top() + head_y),
+        egui::Align2::LEFT_TOP,
+        &b.category,
+        egui::FontId::proportional(9.5),
+        if b.enabled { b.color } else { theme::MUTED },
+    );
     let changes = host.unsaved(ui.ctx(), node);
-    paint_title(ui, painter, pos2(rect.left() + 10.0, rect.top() + title_y), &b.name, 12.5, if b.enabled { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0, !changes.is_empty());
+    paint_title(
+        ui,
+        painter,
+        pos2(rect.left() + 10.0, rect.top() + title_y),
+        &b.name,
+        12.5,
+        if b.enabled { theme::TEXT } else { theme::MUTED },
+        rect.width() - 18.0,
+        !changes.is_empty(),
+    );
 
     let show_vu = b.enabled && b.peak.is_some();
     if let Some(peak) = b.peak.filter(|_| b.enabled) {
         let vu = if compact {
-            egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 8.0), pos2(rect.right() - 9.0, rect.bottom() - 4.0))
+            egui::Rect::from_min_max(
+                pos2(rect.left() + 9.0, rect.bottom() - 8.0),
+                pos2(rect.right() - 9.0, rect.bottom() - 4.0),
+            )
         } else {
-            egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0))
+            egui::Rect::from_min_max(
+                pos2(rect.left() + 9.0, rect.bottom() - 17.0),
+                pos2(rect.right() - 9.0, rect.bottom() - 8.0),
+            )
         };
         paint_inline_vu(painter, vu, peak, b.lit);
     }
     if let Some(m) = &info {
         if compact || show_vu {
             // Top right, left of the power dot (bottom band carries the name on compact or the VU meter).
-            crate::widgets::paint_mapping_badges(painter, pos2(power_rect.left() - 2.0, rect.top() + head_y + 6.0), true, m.key.as_deref(), m.midi.as_deref());
+            crate::widgets::paint_mapping_badges(
+                painter,
+                pos2(power_rect.left() - 2.0, rect.top() + head_y + 6.0),
+                true,
+                m.key.as_deref(),
+                m.midi.as_deref(),
+            );
         } else {
-            crate::widgets::paint_mapping_badges(painter, pos2(rect.left() + 8.0, rect.bottom() - 11.5), false, m.key.as_deref(), m.midi.as_deref());
+            crate::widgets::paint_mapping_badges(
+                painter,
+                pos2(rect.left() + 8.0, rect.bottom() - 11.5),
+                false,
+                m.key.as_deref(),
+                m.midi.as_deref(),
+            );
         }
     }
     if b.toggleable {
         // Switched on is a solid dot. A hollow grey ring is bypassed. `lit` (a loaded
         // model actually sounding) is stricter and was leaving an enabled amp looking off.
-        painter.circle_filled(power_rect.center(), 5.5, if b.enabled { b.color } else { theme::BG });
-        painter.circle_stroke(power_rect.center(), 5.5, Stroke::new(if b.enabled { 2.0_f32 } else { 1.5_f32 }, if b.enabled { b.color } else { theme::MUTED }));
+        painter.circle_filled(
+            power_rect.center(),
+            5.5,
+            if b.enabled { b.color } else { theme::BG },
+        );
+        painter.circle_stroke(
+            power_rect.center(),
+            5.5,
+            Stroke::new(
+                if b.enabled { 2.0_f32 } else { 1.5_f32 },
+                if b.enabled { b.color } else { theme::MUTED },
+            ),
+        );
     }
 
     if dragged {
         let ghost_ptr = ui.ctx().pointer_interact_pos().or(tdrag.pointer_pos);
         if let Some(ptr) = ghost_ptr {
-            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new((view.id_salt, "drag_ghost")));
+            let layer = egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new((view.id_salt, "drag_ghost")),
+            );
             let gp = ui.ctx().layer_painter(layer);
-            let g = gp.layout_no_wrap(b.name.clone(), egui::FontId::proportional(12.0), theme::TEXT);
-            let offset = if touch_dragged { vec2(-g.size().x * 0.5, -42.0) } else { vec2(12.0, 10.0) };
+            let g = gp.layout_no_wrap(
+                b.name.clone(),
+                egui::FontId::proportional(12.0),
+                theme::TEXT,
+            );
+            let offset = if touch_dragged {
+                vec2(-g.size().x * 0.5, -42.0)
+            } else {
+                vec2(12.0, 10.0)
+            };
             let grect = egui::Rect::from_min_size(ptr + offset, g.size() + vec2(18.0, 10.0));
-            gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
-            gp.rect_stroke(grect, CornerRadius::same(6), Stroke::new(1.5_f32, b.color), egui::StrokeKind::Inside);
+            gp.rect_filled(
+                grect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(30, 34, 44, 235),
+            );
+            gp.rect_stroke(
+                grect,
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, b.color),
+                egui::StrokeKind::Inside,
+            );
             gp.galley(grect.min + vec2(9.0, 5.0), g, theme::TEXT);
         }
     }
@@ -998,7 +1455,11 @@ pub fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
 /// Compact live level bar, as in the IN / OUT tiles.
 pub fn paint_inline_vu(painter: &egui::Painter, rect: egui::Rect, peak: f32, active: bool) {
     painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(18, 20, 26));
-    let db = if peak > 1e-5 { (20.0 * peak.log10()).clamp(-54.0, 0.0) } else { -54.0 };
+    let db = if peak > 1e-5 {
+        (20.0 * peak.log10()).clamp(-54.0, 0.0)
+    } else {
+        -54.0
+    };
     let norm = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
     if norm > 0.005 {
         let fill_w = (rect.width() * norm).max(2.0);
@@ -1014,7 +1475,12 @@ pub fn paint_inline_vu(painter: &egui::Painter, rect: egui::Rect, peak: f32, act
         };
         painter.rect_filled(fill_rect, CornerRadius::same(3), col);
     }
-    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(0.8_f32, Color32::from_rgb(48, 52, 62)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(0.8_f32, Color32::from_rgb(48, 52, 62)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]
@@ -1028,15 +1494,27 @@ mod card_width_tests {
         assert!((COMPACT_CARD_MIN_W..CARD_W).contains(&w), "{w}");
         let cols = (((388.0 - BUS_PAD * 2.0) + ARROW_W) / (w + ARROW_W)).floor();
         assert_eq!(cols, 3.0);
-        assert_eq!(serial_card_w(388.0, false), CARD_W, "a narrow desktop chain is unchanged");
-        assert_eq!(serial_card_w(1200.0, true), CARD_W, "room for three already");
-        assert_eq!(serial_card_w(300.0, true), CARD_W, "too narrow for three readable tiles: two a row");
+        assert_eq!(
+            serial_card_w(388.0, false),
+            CARD_W,
+            "a narrow desktop chain is unchanged"
+        );
+        assert_eq!(
+            serial_card_w(1200.0, true),
+            CARD_W,
+            "room for three already"
+        );
+        assert_eq!(
+            serial_card_w(300.0, true),
+            CARD_W,
+            "too narrow for three readable tiles: two a row"
+        );
     }
 
     #[test]
     fn touch_swipe_scrolls_and_hold_then_drag_reorders() {
-        use crate::rig::model::{BlockTile, FlowLayout, FlowView, IoTile, NodeId, RigEvent};
         use crate::layout::{Layout, SizeClass};
+        use crate::rig::model::{BlockTile, FlowLayout, FlowView, IoTile, NodeId, RigEvent};
 
         struct Collect(Vec<RigEvent>);
         impl FlowHost for Collect {
@@ -1157,9 +1635,18 @@ mod card_width_tests {
                 },
             ],
         );
-        assert!(!touch_drag_active(&ctx), "immediate swipe must not arm touch-drag");
-        assert!(ev1.is_empty() && ev2.is_empty(), "immediate swipe must not trigger reorder/select");
-        assert!(y1 > 0.0 || y2 > 0.0, "ScrollArea must scroll on touch swipe over chain tile (y1={y1}, y2={y2})");
+        assert!(
+            !touch_drag_active(&ctx),
+            "immediate swipe must not arm touch-drag"
+        );
+        assert!(
+            ev1.is_empty() && ev2.is_empty(),
+            "immediate swipe must not trigger reorder/select"
+        );
+        assert!(
+            y1 > 0.0 || y2 > 0.0,
+            "ScrollArea must scroll on touch swipe over chain tile (y1={y1}, y2={y2})"
+        );
 
         // Reset scroll to top by creating a fresh context for hold-and-drag reorder test.
         let ctx2 = egui::Context::default();
@@ -1213,7 +1700,10 @@ mod card_width_tests {
         );
         assert!(!touch_drag_active(&ctx2));
         let _ = run2(2.36, vec![egui::Event::PointerMoved(tile0)]);
-        assert!(touch_drag_active(&ctx2), "holding >= 320 ms must arm touch-drag and pause ScrollArea");
+        assert!(
+            touch_drag_active(&ctx2),
+            "holding >= 320 ms must arm touch-drag and pause ScrollArea"
+        );
 
         // Drag onto Block 1 (col 2, row 0) and release.
         let tile1 = pos2(300.0, 40.0);
@@ -1230,9 +1720,15 @@ mod card_width_tests {
                 },
             ],
         );
-        assert!(!touch_drag_active(&ctx2), "touch-drag must disarm on release");
         assert!(
-            drop_events.contains(&RigEvent::MoveOnto { block: 0, target: 1 }),
+            !touch_drag_active(&ctx2),
+            "touch-drag must disarm on release"
+        );
+        assert!(
+            drop_events.contains(&RigEvent::MoveOnto {
+                block: 0,
+                target: 1
+            }),
             "hold-drag onto Block 1 must emit MoveOnto(0 -> 1), got {drop_events:?}"
         );
 
@@ -1254,9 +1750,15 @@ mod card_width_tests {
         let _ = run2(5.35, vec![egui::Event::PointerMoved(tile0)]);
         assert!(touch_drag_active(&ctx2), "350 ms hold arms drag");
         let _ = run2(5.60, vec![egui::Event::PointerMoved(jitter)]);
-        assert!(touch_drag_active(&ctx2), "600 ms hold within jitter buffer must keep drag armed, not pop menu yet");
+        assert!(
+            touch_drag_active(&ctx2),
+            "600 ms hold within jitter buffer must keep drag armed, not pop menu yet"
+        );
         let _ = run2(5.90, vec![egui::Event::PointerMoved(jitter)]);
-        assert!(!touch_drag_active(&ctx2), "holding +500 ms past pickup within jitter buffer opens menu & disarms drag");
+        assert!(
+            !touch_drag_active(&ctx2),
+            "holding +500 ms past pickup within jitter buffer opens menu & disarms drag"
+        );
     }
 
     #[test]
@@ -1310,7 +1812,10 @@ mod card_width_tests {
             let ctx = egui::Context::default();
             let mut max_used_x = 0.0_f32;
             let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 700.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(width, 700.0),
+                )),
                 ..Default::default()
             };
             // Run 3 frames so ScrollArea::vertical caches content_size from frame 1 (repro for #52).
@@ -1327,14 +1832,16 @@ mod card_width_tests {
                             },
                         );
                     });
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                        let max_w = ui.available_width();
-                        egui::ScrollArea::vertical()
-                            .id_salt(("portrait_chain_test", width as u32))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_max_width(max_w);
-                                flow_title_bar(
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let max_w = ui.available_width();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("portrait_chain_test", width as u32))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(max_w);
+                                    flow_title_bar(
                                     ui,
                                     "Signal Flow (tap a block to edit · hold & drag to reorder)",
                                     &view,
@@ -1342,11 +1849,16 @@ mod card_width_tests {
                                         let _ = ui.button("Split A/B");
                                     },
                                 );
-                                let mut host = NoopHost;
-                                let _ = show_signal_flow_with(ui, &view, &mut host, FlowDensity::Full);
-                                max_used_x = ui.min_rect().right();
-                            });
-                    });
+                                    let mut host = NoopHost;
+                                    let _ = show_signal_flow_with(
+                                        ui,
+                                        &view,
+                                        &mut host,
+                                        FlowDensity::Full,
+                                    );
+                                    max_used_x = ui.min_rect().right();
+                                });
+                        });
                 });
             }
             assert!(
@@ -1354,5 +1866,99 @@ mod card_width_tests {
                 "portrait chain at {width} dp overflowed right edge: min_rect.right = {max_used_x}"
             );
         }
+    }
+
+    #[test]
+    fn flow_title_bar_centers_label_vertically_between_controls_and_tiles() {
+        struct NoopHost;
+        impl FlowHost for NoopHost {
+            fn event(&mut self, _: RigEvent) {}
+        }
+        let view = FlowView {
+            id_salt: "title_center_test",
+            layout: FlowLayout::Serial,
+            input: IoTile {
+                tag: "INPUT".into(),
+                badge: "".into(),
+                title: "Guitar In".into(),
+                color: theme::CYAN,
+                fill: theme::CARD,
+                peak: 0.0,
+                active: true,
+                hover: String::new(),
+            },
+            output: IoTile {
+                tag: "OUTPUT".into(),
+                badge: "".into(),
+                title: "Out".into(),
+                color: theme::OK,
+                fill: theme::CARD,
+                peak: 0.0,
+                active: true,
+                hover: String::new(),
+            },
+            blocks: vec![BlockTile {
+                id: 0,
+                category: "FX".into(),
+                name: "Gate".into(),
+                color: theme::CYAN,
+                enabled: true,
+                lit: true,
+                lane: 0,
+                toggleable: true,
+                draggable: true,
+                peak: None,
+                hover: String::new(),
+            }],
+            selected: None,
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(900.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut tiles_top = 0.0_f32;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                flow_title_bar(ui, "Signal Flow", &view, |ui| {
+                    let _ = ui.button("+ Add Block");
+                });
+                tiles_top = ui.cursor().top();
+                let mut host = NoopHost;
+                show_signal_flow(ui, &view, &mut host);
+            });
+        });
+        let text_rect = |needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(s.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle:?}"))
+        };
+        let active_text = text_rect("Active Only");
+        let controls_bottom = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(active_text.center()) && r.rect.height() < 40.0 => {
+                    Some(r.rect.bottom())
+                }
+                _ => None,
+            })
+            .fold(active_text.bottom(), f32::max);
+        let label_rect = text_rect("SIGNAL FLOW");
+        let above = label_rect.top() - controls_bottom;
+        let below = tiles_top - label_rect.bottom();
+        assert!(
+            (above - below).abs() <= 1.5,
+            "SIGNAL FLOW label must be vertically centered: above={above:.2}, below={below:.2} (controls_bottom={controls_bottom:.2}, label={label_rect:?}, tiles_top={tiles_top:.2})"
+        );
     }
 }

@@ -62,7 +62,12 @@ pub struct Layout {
 impl Default for Layout {
     /// A desktop window (expanded, mouse).
     fn default() -> Self {
-        Self { class: SizeClass::Expanded, portrait: false, touch: false, size: egui::vec2(1280.0, 800.0) }
+        Self {
+            class: SizeClass::Expanded,
+            portrait: false,
+            touch: false,
+            size: egui::vec2(1280.0, 800.0),
+        }
     }
 }
 
@@ -76,7 +81,12 @@ impl Layout {
         } else {
             SizeClass::Expanded
         };
-        Self { class, portrait: size.y > size.x, touch, size }
+        Self {
+            class,
+            portrait: size.y > size.x,
+            touch,
+            size,
+        }
     }
 
     pub fn compact(self) -> bool {
@@ -169,9 +179,20 @@ mod tests {
     #[test]
     fn phones_are_compact_either_way_up() {
         assert_eq!(class(412.0, 915.0), SizeClass::Compact, "phone upright");
-        assert_eq!(class(360.0, 740.0), SizeClass::Compact, "small phone upright");
-        assert_eq!(class(915.0, 412.0), SizeClass::Compact, "phone sideways: short, though wide");
-        assert_eq!(Layout::classify(vec2(412.0, 915.0), true).nav(), Nav::BottomBar);
+        assert_eq!(
+            class(360.0, 740.0),
+            SizeClass::Compact,
+            "small phone upright"
+        );
+        assert_eq!(
+            class(915.0, 412.0),
+            SizeClass::Compact,
+            "phone sideways: short, though wide"
+        );
+        assert_eq!(
+            Layout::classify(vec2(412.0, 915.0), true).nav(),
+            Nav::BottomBar
+        );
         assert_eq!(Layout::classify(vec2(915.0, 412.0), true).nav(), Nav::Rail);
     }
 
@@ -179,14 +200,23 @@ mod tests {
     fn tablets_are_medium_upright_and_expanded_sideways() {
         assert_eq!(class(800.0, 1280.0), SizeClass::Medium);
         assert_eq!(class(1280.0, 800.0), SizeClass::Expanded);
-        assert_eq!(class(1333.0, 800.0), SizeClass::Expanded, "HONOR Pad 8 at 1.5 px per point");
+        assert_eq!(
+            class(1333.0, 800.0),
+            SizeClass::Expanded,
+            "HONOR Pad 8 at 1.5 px per point"
+        );
         assert_eq!(Layout::classify(vec2(800.0, 1280.0), true).nav(), Nav::None);
     }
 
     #[test]
     fn every_desktop_window_keeps_the_desktop_layout() {
         // The apps' smallest desktop window is 900 x 560.
-        for (w, h) in [(900.0, 560.0), (1280.0, 800.0), (1440.0, 900.0), (3840.0, 2160.0)] {
+        for (w, h) in [
+            (900.0, 560.0),
+            (1280.0, 800.0),
+            (1440.0, 900.0),
+            (3840.0, 2160.0),
+        ] {
             let l = Layout::classify(vec2(w, h), false);
             assert!(l.desktop(), "{w}x{h}");
             assert_eq!(l.target(), 0.0);
@@ -206,11 +236,20 @@ mod tests {
     fn the_layout_is_read_back_and_defaults_to_desktop() {
         let ctx = egui::Context::default();
         assert!(get(&ctx).desktop(), "before the shell publishes one");
-        let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(412.0, 915.0))), ..Default::default() }, |ctx| {
-            publish(ctx);
-            let l = get(ctx);
-            assert!(l.compact() && l.portrait);
-            assert_eq!(l.touch, touch_input());
-        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(412.0, 915.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                publish(ctx);
+                let l = get(ctx);
+                assert!(l.compact() && l.portrait);
+                assert_eq!(l.touch, touch_input());
+            },
+        );
     }
 }

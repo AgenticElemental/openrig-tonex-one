@@ -19,12 +19,21 @@ pub(crate) fn available() -> bool {
 }
 
 pub(crate) fn request(p: TextPrompt) -> Result<(), String> {
-    let Some((activity, _)) = jvm::activity() else { return Err("the app isn't on screen".into()) };
+    let Some((activity, _)) = jvm::activity() else {
+        return Err("the app isn't on screen".into());
+    };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    OPEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, p.tag.clone());
+    OPEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(id, p.tag.clone());
     let r = jvm::with_env(|env, j| {
         let Some(c) = &j.prompt else { return Ok(false) };
-        let (t, i, h) = (env.new_string(&p.title)?, env.new_string(&p.initial)?, env.new_string(&p.hint)?);
+        let (t, i, h) = (
+            env.new_string(&p.title)?,
+            env.new_string(&p.initial)?,
+            env.new_string(&p.hint)?,
+        );
         env.call_static_method(
             jvm::class(c),
             "show",
@@ -48,17 +57,35 @@ pub(crate) fn request(p: TextPrompt) -> Result<(), String> {
     match r {
         Ok(true) => Ok(()),
         Ok(false) | Err(_) => {
-            OPEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&id);
-            Err(r.err().unwrap_or_else(|| "this APK has no native text prompt (older core Java)".into()))
+            OPEN.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .remove(&id);
+            Err(r
+                .err()
+                .unwrap_or_else(|| "this APK has no native text prompt (older core Java)".into()))
         }
     }
 }
 
 /// `OpenRigPrompt.nativePromptResult`, on Android's main thread: `text` null when cancelled.
-pub(crate) extern "system" fn native_result<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, id: jlong, text: JString<'l>) {
+pub(crate) extern "system" fn native_result<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    text: JString<'l>,
+) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let text = if text.is_null() { None } else { env.get_string(&text).ok().map(String::from) };
-        let tag = OPEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&id);
+        let text = if text.is_null() {
+            None
+        } else {
+            env.get_string(&text).ok().map(String::from)
+        };
+        let tag = OPEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .remove(&id);
         if let Some(tag) = tag {
             push(tag, text);
         }

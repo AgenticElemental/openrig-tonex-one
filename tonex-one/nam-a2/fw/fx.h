@@ -95,12 +95,14 @@ static inline float fx_onoff_step(float v, float tgt) {
  *   bit 0 (0x01): Delay Kill Dry (0% dry)
  *   bit 1 (0x02): Gate Clean-Input Sidechain
  *   bits 2..3 (0x0C): EQ Low Cut Slope  (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB)
- *   bits 4..5 (0x30): EQ High Cut Slope (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB) */
-#define FX_TONE_MAGIC          0x54u /* 'T' */
-#define FX_TONE_FLAG_KILL_DRY  0x01u /* Delay: output wet repeats only (0% dry) */
-#define FX_TONE_FLAG_GATE_SC   0x02u /* Gate: detect envelope from pre-chain clean Guitar In */
-#define FX_TONE_EQ_LO_SLOPE_SH 2u
-#define FX_TONE_EQ_HI_SLOPE_SH 4u
+ *   bits 4..5 (0x30): EQ High Cut Slope (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB)
+ *   bit 6 (0x40): Compressor Hiss Guard OFF (0=ON default, 1=OFF) */
+#define FX_TONE_MAGIC             0x54u /* 'T' */
+#define FX_TONE_FLAG_KILL_DRY     0x01u /* Delay: output wet repeats only (0% dry) */
+#define FX_TONE_FLAG_GATE_SC      0x02u /* Gate: detect envelope from pre-chain clean Guitar In */
+#define FX_TONE_EQ_LO_SLOPE_SH    2u
+#define FX_TONE_EQ_HI_SLOPE_SH    4u
+#define FX_TONE_FLAG_COMP_NO_HISS 0x40u /* Compressor: disable -60 dB hiss guard (1=OFF) */
 typedef struct {
     uint8_t magic;       /* FX_TONE_MAGIC when valid */
     uint8_t dly_lo_cc;   /* 0 = Off, 1..127 -> 20..1000 Hz Delay wet Low Cut */
@@ -293,6 +295,7 @@ int  fx_delay_sdram_ready(void); /* 1 when each delay instance owns its own 2000
 void fx_set_time_fx_level(float g);
 void fx_begin_block(void); /* Reset per-48-sample dynamic buffer pool counters (Mod1 / Rotary dual-instance) */
 void fx_eq_ext_default(eq_ext_cfg_t *cfg);
+void fx_set_eq_ext_block(int sidx, const eq_ext_cfg_t *cfg);
 void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
@@ -318,11 +321,8 @@ void fx_mod_line_clear(void);
 void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
-void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b);
 /* Delay line memory a delay with these settings needs (its time + margin), in samples. */
 uint32_t fx_delay_need(const fx_block_t *b, int inst);
-/* Delay Time in ms that p0 would give delay block b now (sub-model, SDRAM or not; v1.3.52). */
-float fx_delay_ms_at(const fx_block_t *b, uint8_t p0);
 /* What each delay instance needs now (0 = not playing): they share the delay line, A from the
  * start and B from the end, so together they get up to 435 ms. */
 void fx_set_delay_needs(uint32_t n0, uint32_t n1);

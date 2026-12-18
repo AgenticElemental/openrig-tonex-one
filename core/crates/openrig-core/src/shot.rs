@@ -31,7 +31,13 @@ impl ShotCapture {
         }
         let path = std::env::var_os("OPENRIG_SHOT_PNG").filter(|p| !p.is_empty())?;
         let [w, h] = size?;
-        Some(Self { path: PathBuf::from(path), size: egui::vec2(w, h), frame: 0, sized_at: None, requested: false })
+        Some(Self {
+            path: PathBuf::from(path),
+            size: egui::vec2(w, h),
+            frame: 0,
+            sized_at: None,
+            requested: false,
+        })
     }
 
     /// Runs once per frame, before the app draws.
@@ -45,14 +51,22 @@ impl ShotCapture {
             })
         }) {
             match write_png(&self.path, &image) {
-                Ok(()) => eprintln!("openrig shot: wrote {} ({}x{})", self.path.display(), image.width(), image.height()),
+                Ok(()) => eprintln!(
+                    "openrig shot: wrote {} ({}x{})",
+                    self.path.display(),
+                    image.width(),
+                    image.height()
+                ),
                 Err(e) => eprintln!("openrig shot: couldn't write {}: {e}", self.path.display()),
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         if self.frame > MAX_FRAMES {
-            eprintln!("openrig shot: gave up waiting for the window to reach {:?}", self.size);
+            eprintln!(
+                "openrig shot: gave up waiting for the window to reach {:?}",
+                self.size
+            );
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -96,6 +110,7 @@ fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().map_err(std::io::Error::other)?;
-    w.write_image_data(image.as_raw()).map_err(std::io::Error::other)?;
+    w.write_image_data(image.as_raw())
+        .map_err(std::io::Error::other)?;
     w.finish().map_err(std::io::Error::other)
 }

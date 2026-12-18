@@ -44,7 +44,7 @@ You might also need to run this command after you have allowed it in security se
 xattr -cr "/Applications/OpenRig for ToneX One.app"
 ```
 
-**Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-OTG pedal control, Bluetooth LE MIDI controllers, TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
+**Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-C / USB-OTG connection to the ToneX One pedal, Bluetooth LE MIDI for wireless controllers (such as M-VAVE Chocolate or OpenRig BT Midi on another device - USB-C still connects the pedal to the app), TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
 - `OpenRig-for-ToneX-One-v1.5.16.apk`
 - `OpenRig-for-ToneX-One-v1.5.16.apk.sha256`
 
@@ -59,6 +59,7 @@ The app has a built-in updater: it checks this repository's releases and verifie
 - **2-Path Parallel Split & Merge** — Y-Split or Frequency Crossover routing with Path A/B Level, Stereo Pan, Phase 180°, and Blend.
 - **Gapless Trails & Extended Footswitch Cycle** — Delay/reverb trails across preset switches, A/B, Stomp, and 2–16 slot Extended Cycle with 4-LED bank colors and long-press chromatic tuner.
 - **Low-Latency PC Audio Mirroring & Dry DI Looper (Windows)** — WASAPI Exclusive / `IAudioClient3` Shared monitoring with live Monitor Volume (`-24` to `+24 dB` soft-limited), USB Re-Amp send, and built-in PC Dry DI Riff Looper.
+- **Starter Pack: a Ready Setlist of NAM Captures** - Sixteen well-known full-rig captures from TONE3000, clean to metal and bass, as a setlist of their own with fitting effects and levels matched. Find it in the **TONEX Setlists** panel: **... menu -> Starter pack... (TONE3000)**. It downloads with your own TONE3000 sign-in (nothing is shipped with the app); then **Push to Pedal**.
 - **Built-In TONE3000 Browser & 3-Step Reversible Firmware Installer** — Try the firmware in RAM first, back up your factory flash before writing, and restore anytime.
 - **Precision Controls** — Mouse-wheel smallest-step fine-tuning on every hovered slider, plus keyboard & MIDI CC/footswitch mapping.
 - **Eight Classic-Pedal Compressors with Live Meters** — Opto, VCA Studio, Dyna, Ross, Blend, CS-3, FET and Squeezer, voiced after the pedals they're named for, with a live Gain bar and In / Out meters on the card.

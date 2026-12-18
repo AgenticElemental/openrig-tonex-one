@@ -36,7 +36,8 @@ impl Url {
         let (host, port) = match authority.rsplit_once(':') {
             Some((h, p)) if !h.is_empty() => (
                 h,
-                p.parse().map_err(|_| format!("Invalid port in URL: {url}"))?,
+                p.parse()
+                    .map_err(|_| format!("Invalid port in URL: {url}"))?,
             ),
             _ => (authority, if secure { 443 } else { 80 }),
         };
@@ -258,7 +259,11 @@ mod imp {
         if !(200..300).contains(&status) {
             return Err(format!("Download failed (HTTP {status})."));
         }
-        let total = if content_len > 0 { content_len } else { expected_size };
+        let total = if content_len > 0 {
+            content_len
+        } else {
+            expected_size
+        };
         let file = File::create(dst)
             .map_err(|e| format!("Could not open staging file for writing: {e}"))?;
         let mut writer = BufWriter::new(file);
@@ -337,7 +342,16 @@ mod imp {
     ) -> Result<(u16, Vec<u8>), String> {
         let secs = ((timeout_ms.max(1000) + 999) / 1000).to_string();
         let mut cmd = Command::new("curl");
-        cmd.args(["-sS", "-L", "--max-time", &secs, "-A", user_agent, "-w", "\n%{http_code}"]);
+        cmd.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            &secs,
+            "-A",
+            user_agent,
+            "-w",
+            "\n%{http_code}",
+        ]);
         if let Some(limit) = max_bytes {
             cmd.args(["--max-filesize", &limit.to_string()]);
         }
@@ -397,8 +411,16 @@ mod imp {
         use std::time::Duration;
         let mut child = Command::new("/usr/bin/curl")
             .args([
-                "-sS", "-f", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time",
-                "600", "-A",
+                "-sS",
+                "-f",
+                "-L",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "600",
+                "-A",
             ])
             .arg(user_agent)
             .arg("-o")

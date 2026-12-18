@@ -29,7 +29,6 @@ enum {
 };
 
 void amp_sim_init(void);
-void amp_sim_reset(int unit);
 void amp_sim_reset_all(void);
 
 /* Process 48-sample stereo block through built-in Amp Model (unit 0=AMP1, 1=AMP2).

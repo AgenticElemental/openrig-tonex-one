@@ -10,9 +10,7 @@
 //! - askit.fun Support & About modal + one-time welcome card
 
 use openrig_core::eframe::{self, egui};
-use openrig_core::openrig_audio::{
-    AudioEndpoint, DualRigBridge, DualRigConfig, RigAudioProfile,
-};
+use openrig_core::openrig_audio::{AudioEndpoint, DualRigBridge, DualRigConfig, RigAudioProfile};
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
 use openrig_core::{run_app, theme, AppMeta, CoreShell, CreditEntry, RigModule};
 
@@ -70,7 +68,11 @@ impl RigModule for GenericRig {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     shell.show_brand_badge(ui, ctx, self.connected, |ui| {
-                        let status = if self.connected { "(Connected)" } else { "(No hardware module loaded)" };
+                        let status = if self.connected {
+                            "(Connected)"
+                        } else {
+                            "(No hardware module loaded)"
+                        };
                         ui.label(egui::RichText::new(status).size(12.0).color(theme::MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -89,9 +91,11 @@ impl RigModule for GenericRig {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("OpenRig Core — add any pedal module to target hardware")
-                            .size(12.0)
-                            .color(theme::MUTED),
+                        egui::RichText::new(
+                            "OpenRig Core — add any pedal module to target hardware",
+                        )
+                        .size(12.0)
+                        .color(theme::MUTED),
                     );
                     shell.show_footer_right(ui, ctx, "");
                 });
@@ -123,11 +127,7 @@ impl RigModule for GenericRig {
 
         // Main Workspace (Low-latency PC Audio Bridge ready out of the box)
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::default()
-                    .fill(theme::BG)
-                    .inner_margin(16.0),
-            )
+            .frame(egui::Frame::default().fill(theme::BG).inner_margin(16.0))
             .show(ctx, |ui| {
                 openrig_core::widgets::section(ui, "Low-Latency PC Audio Bridge (openrig-audio)");
                 ui.add_space(6.0);

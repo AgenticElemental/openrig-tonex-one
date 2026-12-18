@@ -1,7 +1,9 @@
 //! ToneX One v1.4.90 baseline Setlists & Presets sidebar, capability-driven for every OpenRig
 //! driver (ToneX One, Standalone, POD HD Pro, and future pedals).
 
-use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke};
+use eframe::egui::{
+    self, pos2, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke,
+};
 use openrig_device::{DeviceCommand, PresetSlot, PresetSlots, RigState};
 
 use super::capabilities_ui::VisibleControls;
@@ -17,9 +19,17 @@ struct DraggedPresetSlot(u16);
 /// Action requested by the sidebar that needs a file dialog or host OS folder action.
 #[derive(Debug, Clone)]
 pub enum SidebarFileAction {
-    ExportPreset { slot: u16, suggested_name: String },
-    ImportPreset { slot: Option<u16> },
-    ExportSetlist { index: usize, suggested_name: String },
+    ExportPreset {
+        slot: u16,
+        suggested_name: String,
+    },
+    ImportPreset {
+        slot: Option<u16>,
+    },
+    ExportSetlist {
+        index: usize,
+        suggested_name: String,
+    },
     ImportSetlist,
     ExportBackup,
     ImportBackup,
@@ -187,10 +197,7 @@ impl SidebarState {
 
         // --- 2. Presets header + Search bar + New preset (+) ---
         let presets_title = match slots_cap {
-            PresetSlots::Fixed {
-                count,
-                banks: None,
-            } => format!("{count} Hardware Preset Slots"),
+            PresetSlots::Fixed { count, banks: None } => format!("{count} Hardware Preset Slots"),
             PresetSlots::Fixed {
                 count,
                 banks: Some(b),
@@ -233,9 +240,13 @@ impl SidebarState {
                 let per_bank = (count / banks).max(1);
                 ui.horizontal_wrapped(|ui| {
                     for b in 0..banks {
-                        if ui
-                            .selectable_label(self.selected_bank == b, format!("B{}", b + 1))
-                            .clicked()
+                        if crate::widgets::choice_chip(
+                            ui,
+                            self.selected_bank == b,
+                            format!("B{}", b + 1),
+                            ui.visuals().selection.bg_fill,
+                        )
+                        .clicked()
                         {
                             self.selected_bank = b;
                         }
@@ -657,7 +668,12 @@ impl SidebarState {
                 egui::StrokeKind::Inside,
             );
         } else if stroke != Stroke::NONE {
-            painter.rect_stroke(rect, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
 
         // LED / status dot + slot number
@@ -806,10 +822,8 @@ impl SidebarState {
             if ui
                 .put(
                     reset_rect,
-                    egui::Button::new(
-                        RichText::new("Reset").size(btn_text).color(theme::WARN),
-                    )
-                    .small(),
+                    egui::Button::new(RichText::new("Reset").size(btn_text).color(theme::WARN))
+                        .small(),
                 )
                 .on_hover_text("Discard unsaved edits and revert to saved preset")
                 .clicked()
@@ -820,11 +834,10 @@ impl SidebarState {
         }
 
         if touch && !is_renaming {
-            let more_rect = egui::Rect::from_center_size(
-                pos2(rect.right() - 20.0, top_cy),
-                vec2(36.0, 40.0),
-            );
-            let more = crate::adaptive::more_button_over(ui, more_rect, ("u_slot_more", slot.index));
+            let more_rect =
+                egui::Rect::from_center_size(pos2(rect.right() - 20.0, top_cy), vec2(36.0, 40.0));
+            let more =
+                crate::adaptive::more_button_over(ui, more_rect, ("u_slot_more", slot.index));
             if more.clicked() {
                 crate::adaptive::open_context_menu(&resp, more.rect.left_bottom());
                 row_action_clicked = true;

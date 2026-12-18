@@ -7,6 +7,7 @@
  * so this loader follows engine updates and always writes exactly what the vendor loader would. */
 
 #include "nam_loader.h"
+#include "cold.h"
 #include <stdint.h>
 
 typedef struct {
@@ -18,7 +19,7 @@ typedef struct {
 
 #include "nam_loader_table.h" /* generated: NAM_LOADER_NUM_WEIGHTS, k_nam_loader_ops[] */
 
-int nam_loader_load(nam_a2lite_weights_t *dst, const float *weights, int num_weights) {
+COLD_TEXT int nam_loader_load(nam_a2lite_weights_t *dst, const float *weights, int num_weights) {
     if (num_weights != NAM_LOADER_NUM_WEIGHTS) return -1;
     const float *w = weights;
     for (uint32_t e = 0; e < sizeof(k_nam_loader_ops) / sizeof(k_nam_loader_ops[0]); e++) {

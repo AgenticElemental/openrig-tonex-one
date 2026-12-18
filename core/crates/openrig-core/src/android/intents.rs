@@ -24,8 +24,9 @@ pub fn open_url(url: &str) {
 
 /// Shows Android's `RECORD_AUDIO` permission dialog on the Activity's UI thread.
 pub(crate) fn request_record_permission() -> anyhow::Result<()> {
-    let (act, _) = super::jvm::activity()
-        .ok_or_else(|| anyhow::anyhow!("no Android activity available to request microphone permission"))?;
+    let (act, _) = super::jvm::activity().ok_or_else(|| {
+        anyhow::anyhow!("no Android activity available to request microphone permission")
+    })?;
     let shown = super::jvm::with_env(|env, j| {
         let p = env.new_string("android.permission.RECORD_AUDIO")?;
         let arr = env.new_object_array(1, "java/lang/String", &p)?;
@@ -33,13 +34,19 @@ pub(crate) fn request_record_permission() -> anyhow::Result<()> {
             super::jvm::class(&j.platform),
             "requestPermissions",
             "(Landroid/content/Context;[Ljava/lang/String;I)Z",
-            &[JValue::Object(act.as_obj()), JValue::Object(&arr), JValue::Int(0x0A5D)],
+            &[
+                JValue::Object(act.as_obj()),
+                JValue::Object(&arr),
+                JValue::Int(0x0A5D),
+            ],
         )?
         .z()
     })
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     if !shown {
-        anyhow::bail!("Android context is not an Activity; cannot prompt for microphone permission");
+        anyhow::bail!(
+            "Android context is not an Activity; cannot prompt for microphone permission"
+        );
     }
     Ok(())
 }

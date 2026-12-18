@@ -12,9 +12,9 @@
 //! The same app runs on Windows, macOS and Linux ([`run_app`]) and on Android
 //! ([`run_app_android`], see [`android`] for what the APK needs).
 
+pub mod adaptive;
 #[cfg(target_os = "android")]
 pub mod android;
-pub mod adaptive;
 pub mod auto_backup;
 pub mod bluetooth_panel;
 pub mod controller_display;
@@ -23,6 +23,7 @@ pub mod controllers;
 pub mod device_claim;
 #[cfg(feature = "files")]
 pub mod files;
+pub mod fonts;
 #[cfg(feature = "fx")]
 pub mod fx_card;
 pub mod icons;
@@ -40,8 +41,8 @@ pub mod rig;
 pub mod rig_app;
 mod safe_area;
 pub mod shell;
-pub mod single_instance;
 mod shot;
+pub mod single_instance;
 pub mod status_widgets;
 pub mod store;
 pub mod support;
@@ -62,8 +63,8 @@ pub use openrig_device;
 pub use openrig_fx;
 
 pub use key_map::{KeyBinding, KeyMap, KeyMapData, KeyMapping, KeyPollOutcome};
-pub use press::{Press, PressTimer, Timed};
 pub use meta::{AppMeta, CreditEntry, LicenseNotice, WelcomeCreditLink};
+pub use press::{Press, PressTimer, Timed};
 #[cfg(target_os = "android")]
 pub use shell::run_app_android;
 pub use shell::{run_app, CoreShell, RigModule};

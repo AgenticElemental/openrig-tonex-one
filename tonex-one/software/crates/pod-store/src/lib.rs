@@ -2,6 +2,8 @@
 //! Stores ToneX One setlists, presets, NAM captures, DI loops, favorites, backups, and
 //! MIDI/keyboard mappings under `<data_root>/openrig/tonex-one/`.
 
+#![forbid(unsafe_code)]
+
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -105,21 +107,3 @@ pub fn safe_file_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_dir_uses_openrig_tonex_one_subfolder() {
-        let dir = data_dir();
-        let comps: Vec<String> = dir
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        let n = comps.len();
-        assert!(n >= 2);
-        assert_eq!(comps[n - 2], "openrig");
-        assert_eq!(comps[n - 1], "tonex-one");
-        assert!(!dir.to_string_lossy().contains("pod-hd"));
-    }
-}

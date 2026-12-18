@@ -15,11 +15,21 @@ pub const PROTO_MINOR: u8 = 0;
 
 /// Host -> pedal.
 pub const CMD_PING: u8 = 0x01;
+pub const CMD_LOOPER: u8 = 0x0B;
+pub const CMD_SET_PARAM: u8 = 0x26;
+pub const CMD_SELECT_PRESET: u8 = 0x27;
 pub const CMD_HELLO: u8 = 0x28;
+pub const CMD_SUBSCRIBE: u8 = 0x29;
 pub const CMD_PRESETS_GET: u8 = 0x2A;
 pub const CMD_PRESET_SET_NAME: u8 = 0x2B;
+pub const CMD_BLOCKS_GET: u8 = 0x2C;
+pub const CMD_PARAMS_GET: u8 = 0x2D;
+pub const CMD_BLOCK_SET_PARAM: u8 = 0x30;
+pub const CMD_BLOCK_SET_ENABLE: u8 = 0x31;
+pub const CMD_CHAIN_GET: u8 = 0x50;
 
 /// Pedal -> host.
+pub const REPLY_CHAIN: u8 = 0x4F;
 pub const REPLY_ERROR: u8 = 0x5F;
 pub const REPLY_HELLO: u8 = 0x65;
 pub const REPLY_PRESETS: u8 = 0x66;
@@ -32,6 +42,12 @@ pub const REPLY_PARAMS: u8 = 0x77;
 pub const ROLE_CONTROLLER: u8 = 0;
 pub const ROLE_EDITOR: u8 = 1;
 
+/// Stream subscription bits (`HELLO` / `SUBSCRIBE` `0x29`).
+pub const STREAM_TUNER: u8 = 1 << 0;
+pub const STREAM_METERS: u8 = 1 << 1;
+pub const STREAM_LOOPER: u8 = 1 << 2;
+pub const STREAMS_ALL: u8 = STREAM_TUNER | STREAM_METERS | STREAM_LOOPER;
+
 /// Longest name a HELLO carries, and longest preset name the pedal stores.
 pub const HELLO_NAME_MAX: usize = 16;
 pub const PRESET_NAME_MAX: usize = 19;
@@ -42,6 +58,7 @@ pub const FEATURE_TUNER_STREAM: u16 = 1 << 1;
 pub const FEATURE_METERS: u16 = 1 << 2;
 pub const FEATURE_PRESET_NAMES: u16 = 1 << 3;
 pub const FEATURE_BLOCKS: u16 = 1 << 4;
+pub const FEATURE_CHAIN: u16 = 1 << 5;
 
 /// First firmware with HELLO, roles, preset names and errors.
 pub const SESSION_FW: (u8, u8, u8) = (1, 3, 46);
@@ -69,6 +86,11 @@ pub fn editor_opening(name: &str) -> [Vec<u8>; 2] {
 /// PRESETS_GET (`0x2A`): asks for every slot's name and state.
 pub fn presets_get_msg() -> Vec<u8> {
     sysex(CMD_PRESETS_GET, &[])
+}
+
+/// SUBSCRIBE (`0x29`): sets the host's live stream bitmask (`STREAM_TUNER | STREAM_METERS | STREAM_LOOPER`, or `0` to pause all streams).
+pub fn subscribe_msg(streams: u8) -> Vec<u8> {
+    sysex(CMD_SUBSCRIBE, &[streams & STREAMS_ALL])
 }
 
 /// PRESET_SET_NAME (`0x2B`, editor only): `name` is made pedal-safe and cut to 19 characters.
@@ -504,5 +526,14 @@ mod tests {
     fn other_messages_are_not_protocol_replies() {
         assert_eq!(parse_reply(&[0xF0, 0x7D, 0x4E, 0x32, 0x41, 1, 2, 3, 0xF7]), None);
         assert_eq!(parse_reply(&[0xF0, 0x7E, 0x4E, 0x32, 0x5F, 0x20, 0x02, 0xF7]), None);
+    }
+
+    #[test]
+    fn subscribe_message_masks_stream_bits() {
+        assert_eq!(subscribe_msg(0), [0xF0, 0x7D, 0x4E, 0x32, CMD_SUBSCRIBE, 0x00, 0xF7]);
+        assert_eq!(
+            subscribe_msg(0xFF),
+            [0xF0, 0x7D, 0x4E, 0x32, CMD_SUBSCRIBE, STREAMS_ALL, 0xF7]
+        );
     }
 }

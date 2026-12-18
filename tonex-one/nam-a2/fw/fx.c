@@ -604,11 +604,6 @@ static float dly_time_ms(const fx_block_t *b) {
     return fx_curve_delay_ms(fx_sub_model(b->model), b->p[0], g_dly_sdram_ok != 0u); /* fx_curves.h */
 }
 
-/* Delay Time in ms that p0 would give block b now (tempo sync inverts this, v1.3.52). */
-COLD_TEXT float fx_delay_ms_at(const fx_block_t *b, uint8_t p0) {
-    return fx_curve_delay_ms(fx_sub_model(b->model), p0, g_dly_sdram_ok != 0u);
-}
-
 /* ---- 4-Tap Modulated per-tap settings (v1.3.46) ------------------------------------------ */
 /* The original fixed taps: shares of Time and per-side gains (also the defaults of a new unit). */
 static const float MTAP_LEGACY_RAT[MTAP_TAPS] = { 0.25f, 0.50f, 0.75f, 1.00f };
@@ -835,18 +830,23 @@ static int fx_reset_region(uint32_t r, uint8_t **p, uint32_t *n) {
     return 0;
 }
 
-int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
+/* Advances `job` by clearing up to `max_bytes` of its current memory region.
+ * Returns 1 while regions remain (0 once every region has been stepped past). */
+static int fx_reset_clear_region_step(fx_reset_job_t *job, uint32_t max_bytes) {
     uint8_t *p;
     uint32_t n;
-    if (fx_reset_region(job->region, &p, &n)) {
-        if (n == 0u || !p) { job->region++; job->off = 0u; return 0; }
-        uint32_t c = n - job->off;
-        if (c > max_bytes) c = max_bytes;
-        memset(p + job->off, 0, c);
-        job->off += c;
-        if (job->off >= n) { job->region++; job->off = 0u; }
-        return 0;
-    }
+    if (!fx_reset_region(job->region, &p, &n)) return 0;
+    if (n == 0u || !p) { job->region++; job->off = 0u; return 1; }
+    uint32_t c = n - job->off;
+    if (c > max_bytes) c = max_bytes;
+    memset(p + job->off, 0, c);
+    job->off += c;
+    if (job->off >= n) { job->region++; job->off = 0u; }
+    return 1;
+}
+
+int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
+    if (fx_reset_clear_region_step(job, max_bytes)) return 0;
     /* Everything cleared: the small state and its buffer pointers, in one go. */
     memset(g_pitch, 0, sizeof(g_pitch));
     memset(g_rev, 0, sizeof(g_rev));
@@ -897,9 +897,23 @@ static void plate_sdram_claim(void) {
     }
 }
 
+typedef struct {
+    eq_ext_cfg_t cfg;
+    eq_biquad_t  bq[EQ_EXT_MAX_BANDS];
+    float        out_gain;
+    uint8_t      cached_mode;
+    uint8_t      dirty;
+} eq_slot_cache_t;
+
+static eq_slot_cache_t  g_eq_fallback __attribute__((section(".dtcm")));
+static eq_slot_cache_t *g_eq_slots;
+
 void fx_init(void) {
     if (!g_dly_sdram_ok && sdram_ok()) g_dly_sdram_ok = dly_sdram_claim() ? 1u : 0u;
     if (sdram_ok()) plate_sdram_claim();
+    if (!g_eq_slots && sdram_ok()) {
+        g_eq_slots = (eq_slot_cache_t *)sdram_alloc(FX_ASSIGNABLE_SLOTS * sizeof(eq_slot_cache_t));
+    }
     fx_set_eq_ext(NULL);
     fx_set_tone_cfg(NULL);
     fx_reset_state();
@@ -1032,7 +1046,8 @@ static comp_meter_t g_comp_meter[FX_ASSIGNABLE_SLOTS];
 
 void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
-    comp_process(&st->comp, fx_sub_model(b->model), b->p, l, r);
+    comp_process(&st->comp, fx_sub_model(b->model), b->p,
+                 (uint8_t)((g_fx_tone.flags & FX_TONE_FLAG_COMP_NO_HISS) == 0u), l, r);
     comp_meter_t *m = &g_comp_meter[(slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0];
     const comp_state_t *c = &st->comp;
     if (c->m_in_pk > m->in_pk) m->in_pk = c->m_in_pk;
@@ -1677,14 +1692,8 @@ void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t 
  *    p0=Bass, p1=Mid, p2=Treble, p3=Presence (classic modes 0..3)
  *    Extended 32-byte eq_ext_cfg_t drives unified 10-band RBJ biquad engine (modes 4..6)
  * ---------------------------------------------------------------------------- */
-/* eq_biquad_t is defined near the top of fx.c (shared with Delay/Reverb 12 dB/oct wet cuts). */
-static eq_ext_cfg_t g_eq_ext      __attribute__((section(".dtcm")));
-static eq_biquad_t  g_eq_bq[EQ_EXT_MAX_BANDS] __attribute__((section(".dtcm")));
-/* Initialized state lives in .data (also DTCM, copied at boot): the .dtcm section is NOLOAD/zeroed,
- * so initializers placed there are silently lost. */
-static float        g_eq_out_gain    = 1.0f;
-static uint8_t      g_eq_cached_mode = 0xFFu;
-static uint8_t      g_eq_dirty       = 1u;
+/* eq_biquad_t is defined near the top of fx.c (shared with Delay/Reverb 12 dB/oct wet cuts).
+ * eq_slot_cache_t / g_eq_slots are declared above fx_init(). */
 
 static const uint8_t k_iso10_freq_cc[EQ_EXT_MAX_BANDS] = {
     8u, 21u, 34u, 46u, 59u, 72u, 85u, 97u, 110u, 123u
@@ -1709,20 +1718,34 @@ void fx_eq_ext_default(eq_ext_cfg_t *cfg) {
     cfg->flags    = EQ_FLAG_VALID;
 }
 
-void fx_set_eq_ext(const eq_ext_cfg_t *cfg) {
+__attribute__((optimize("Os")))
+void fx_set_eq_ext_block(int sidx, const eq_ext_cfg_t *cfg) {
+    if (sidx < 0 || sidx >= FX_ASSIGNABLE_SLOTS) return;
+    eq_slot_cache_t *ec = g_eq_slots ? &g_eq_slots[sidx] : &g_eq_fallback;
     if (!cfg || (cfg->flags & EQ_FLAG_VALID) == 0u) {
-        fx_eq_ext_default(&g_eq_ext);
+        fx_eq_ext_default(&ec->cfg);
     } else {
         for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
-            g_eq_ext.bands[i].freq_cc = cfg->bands[i].freq_cc & 0x7Fu;
-            g_eq_ext.bands[i].gain_cc = cfg->bands[i].gain_cc & 0x7Fu;
-            g_eq_ext.bands[i].q_cc    = cfg->bands[i].q_cc & 0x7Fu;
+            ec->cfg.bands[i].freq_cc = cfg->bands[i].freq_cc & 0x7Fu;
+            ec->cfg.bands[i].gain_cc = cfg->bands[i].gain_cc & 0x7Fu;
+            ec->cfg.bands[i].q_cc    = cfg->bands[i].q_cc & 0x7Fu;
         }
-        g_eq_ext.level_cc = cfg->level_cc & 0x7Fu;
-        g_eq_ext.flags    = (cfg->flags | EQ_FLAG_VALID) & 0x7Fu;
+        ec->cfg.level_cc = cfg->level_cc & 0x7Fu;
+        ec->cfg.flags    = (cfg->flags | EQ_FLAG_VALID) & 0x7Fu;
     }
-    g_eq_dirty = 1u;
-    g_eq_cached_mode = 0xFFu;
+    ec->dirty = 1u;
+    ec->cached_mode = 0xFFu;
+}
+
+__attribute__((optimize("Os")))
+void fx_set_eq_ext(const eq_ext_cfg_t *cfg) {
+    if (!g_eq_slots) {
+        fx_set_eq_ext_block(0, cfg);
+        return;
+    }
+    for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+        fx_set_eq_ext_block(s, cfg);
+    }
 }
 
 /* Accurate freestanding sin/cos for w in [0, pi] (< 1e-6 error, zero libm!) */
@@ -1747,46 +1770,48 @@ static inline float eq_cc_to_db(uint8_t cc) {
                      : ((float)((int)v - 64) * (12.0f / 63.0f));
 }
 
-static int eq_ext_band_count(uint8_t mode) {
+static inline int eq_ext_band_count(const eq_ext_cfg_t *cfg, uint8_t mode) {
     if (mode == 4u) return 3;
     if (mode == 7u) return 5;
-    if (mode == 6u && (g_eq_ext.flags & EQ_FLAG_PARAM5) != 0u) return 5;
+    if (mode == 6u && (cfg->flags & EQ_FLAG_PARAM5) != 0u) return 5;
     return EQ_EXT_MAX_BANDS;
 }
 
-static void eq_ext_update_coeffs(uint8_t mode) {
-    int n_bands = eq_ext_band_count(mode);
-    int is_mesa = (mode == 7u && (g_eq_ext.flags & EQ_FLAG_PARAM5) == 0u);
+__attribute__((noinline, optimize("Os")))
+static void eq_ext_update_coeffs(eq_slot_cache_t *ec, uint8_t mode) {
+    const eq_ext_cfg_t *cfg = &ec->cfg;
+    int n_bands = eq_ext_band_count(cfg, mode);
+    int is_mesa = (mode == 7u && (cfg->flags & EQ_FLAG_PARAM5) == 0u);
     int is_geq  = (mode == 5u) || is_mesa;
-    float trim_db = eq_cc_to_db(g_eq_ext.level_cc);
-    g_eq_out_gain = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
+    float trim_db = eq_cc_to_db(cfg->level_cc);
+    ec->out_gain = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
 
     for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
         if (i >= n_bands) {
-            g_eq_bq[i].active = 0u;
+            ec->bq[i].active = 0u;
             continue;
         }
-        float gain_db = eq_cc_to_db(g_eq_ext.bands[i].gain_cc);
+        float gain_db = eq_cc_to_db(cfg->bands[i].gain_cc);
         if (f_abs(gain_db) < 0.05f) {
-            g_eq_bq[i].active = 0u;
+            ec->bq[i].active = 0u;
             continue;
         }
         float f0 = is_mesa ? k_mesa5_hz[i]
                  : is_geq  ? k_iso10_hz[i]
-                           : (20.0f * fast_exp2((float)g_eq_ext.bands[i].freq_cc * (9.9657843f / 127.0f)));
+                           : (20.0f * fast_exp2((float)cfg->bands[i].freq_cc * (9.9657843f / 127.0f)));
         if (f0 < 20.0f) f0 = 20.0f;
         if (f0 > 21000.0f) f0 = 21000.0f;
 
         float q = is_geq ? 1.414f
-                         : (0.4f * fast_exp2((float)g_eq_ext.bands[i].q_cc * (4.6438562f / 127.0f)));
+                         : (0.4f * fast_exp2((float)cfg->bands[i].q_cc * (4.6438562f / 127.0f)));
         if (q < 0.4f) q = 0.4f;
         if (q > 10.0f) q = 10.0f;
 
         /* kind: 0 = Peak, 1 = Low Shelf, 2 = High Shelf */
         int kind = 0;
         if (!is_geq) {
-            if (i == 0 && (g_eq_ext.flags & EQ_FLAG_LOW_SHELF) != 0u) kind = 1;
-            else if (i == n_bands - 1 && (g_eq_ext.flags & EQ_FLAG_HIGH_SHELF) != 0u) kind = 2;
+            if (i == 0 && (cfg->flags & EQ_FLAG_LOW_SHELF) != 0u) kind = 1;
+            else if (i == n_bands - 1 && (cfg->flags & EQ_FLAG_HIGH_SHELF) != 0u) kind = 2;
         }
 
         float A     = fast_exp2(gain_db * 0.08304820f); /* 10^(gain_db/40) */
@@ -1821,15 +1846,15 @@ static void eq_ext_update_coeffs(uint8_t mode) {
             a2 =  1.0f - alpha / A;
         }
         float inv_a0 = 1.0f / a0;
-        g_eq_bq[i].b0 = b0 * inv_a0;
-        g_eq_bq[i].b1 = b1 * inv_a0;
-        g_eq_bq[i].b2 = b2 * inv_a0;
-        g_eq_bq[i].a1 = a1 * inv_a0;
-        g_eq_bq[i].a2 = a2 * inv_a0;
-        g_eq_bq[i].active = 1u;
+        ec->bq[i].b0 = b0 * inv_a0;
+        ec->bq[i].b1 = b1 * inv_a0;
+        ec->bq[i].b2 = b2 * inv_a0;
+        ec->bq[i].a1 = a1 * inv_a0;
+        ec->bq[i].a2 = a2 * inv_a0;
+        ec->bq[i].active = 1u;
     }
-    g_eq_cached_mode = mode;
-    g_eq_dirty = 0u;
+    ec->cached_mode = mode;
+    ec->dirty = 0u;
 }
 
 /* EQ block Low Cut (HPF) / High Cut (LPF), 6/12/18/24 dB/oct Butterworth, per assignable slot (v1.3.62). */
@@ -1955,14 +1980,16 @@ void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) 
     uint8_t m = fx_sub_model(b->model);
 
     if (m >= 4u && m <= 7u) {
-        if (g_eq_dirty || g_eq_cached_mode != m) {
-            eq_ext_update_coeffs(m);
+        int sidx = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0;
+        eq_slot_cache_t *ec = g_eq_slots ? &g_eq_slots[sidx] : &g_eq_fallback;
+        if (ec->dirty || ec->cached_mode != m) {
+            eq_ext_update_coeffs(ec, m);
         }
-        int n_bands = eq_ext_band_count(m);
+        int n_bands = eq_ext_band_count(&ec->cfg, m);
         for (int band = 0; band < n_bands; band++) {
-            if (!g_eq_bq[band].active) continue;
-            float b0 = g_eq_bq[band].b0, b1 = g_eq_bq[band].b1, b2 = g_eq_bq[band].b2;
-            float a1 = g_eq_bq[band].a1, a2 = g_eq_bq[band].a2;
+            if (!ec->bq[band].active) continue;
+            float b0 = ec->bq[band].b0, b1 = ec->bq[band].b1, b2 = ec->bq[band].b2;
+            float a1 = ec->bq[band].a1, a2 = ec->bq[band].a2;
             float z1l = st->eq_z1_l[band], z2l = st->eq_z2_l[band];
             float z1r = st->eq_z1_r[band], z2r = st->eq_z2_r[band];
             for (int i = 0; i < 48; i++) {
@@ -1981,7 +2008,7 @@ void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) 
             st->eq_z1_l[band] = z1l; st->eq_z2_l[band] = z2l;
             st->eq_z1_r[band] = z1r; st->eq_z2_r[band] = z2r;
         }
-        float og = g_eq_out_gain;
+        float og = ec->out_gain;
         if (og != 1.0f) {
             for (int i = 0; i < 48; i++) {
                 l[i] *= og;
@@ -2978,8 +3005,4 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
     R->shim_wr = swr;
     R->shim_lp = slp; R->shim_dc_x = sdx; R->shim_dc_y = sdy;
     rev_finish(R, l, r, wbl, wbr, in_pk, input_en);
-}
-
-void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b) {
-    fx_process_reverb_trails(inst, l, r, b, 1);
 }

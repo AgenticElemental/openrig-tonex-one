@@ -226,3 +226,23 @@ fn bluetooth_controllers_each_run_their_own_map_beside_the_wired_one() {
     assert!(s.menu().entries.is_empty(), "one map left: nothing to pick");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preferred_wired_port_persists_unignores_and_switches_from_interface() {
+    let dir = temp_dir("openrig_pref_wired");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = MidiSurface::open_in(&dir);
+    s.ports = vec![device("usb:0", "MOTU M2 MIDI"), device("usb:1", "Launchkey Mini MK3")];
+    s.repick();
+    assert_eq!(s.wired_pick.as_deref(), Some("MOTU M2 MIDI"));
+
+    s.set_port_ignored("Launchkey Mini MK3", true);
+    s.set_preferred_wired_port(Some("Launchkey Mini MK3".into()));
+    assert_eq!(s.wired_pick.as_deref(), Some("Launchkey Mini MK3"));
+    assert!(!s.ignored_ports.iter().any(|p| p == "Launchkey Mini MK3"));
+    assert_eq!(s.menu().preferred_wired.as_deref(), Some("Launchkey Mini MK3"));
+
+    let reloaded = MidiSurface::open_in(&dir);
+    assert_eq!(reloaded.preferred_wired.as_deref(), Some("Launchkey Mini MK3"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

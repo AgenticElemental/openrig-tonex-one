@@ -60,20 +60,42 @@ fn plan(avail: f32, m: Option<Measured>, user_share: Option<f32>) -> Plan {
     let ceiling = (avail - inspector_floor).max(MIN_FLOW);
     let Some(m) = m else {
         // Nothing measured yet: draw full-size once to measure (that frame is discarded).
-        return Plan { density: FlowDensity::Full, max_top: (avail * AUTO_MAX_SHARE).max(MIN_FLOW), fill: false };
+        return Plan {
+            density: FlowDensity::Full,
+            max_top: (avail * AUTO_MAX_SHARE).max(MIN_FLOW),
+            fill: false,
+        };
     };
     let full = m.top_h_at(FlowDensity::Full);
     match user_share {
         None => {
-            let density = if full <= avail * AUTO_SHARE { FlowDensity::Full } else { FlowDensity::Compact };
-            Plan { density, max_top: (avail * AUTO_MAX_SHARE).clamp(MIN_FLOW, ceiling), fill: false }
+            let density = if full <= avail * AUTO_SHARE {
+                FlowDensity::Full
+            } else {
+                FlowDensity::Compact
+            };
+            Plan {
+                density,
+                max_top: (avail * AUTO_MAX_SHARE).clamp(MIN_FLOW, ceiling),
+                fill: false,
+            }
         }
         Some(share) => {
             // Never taller than the full-size chain: below that the divider follows the pointer,
             // and the tiles turn full-size as soon as they fit.
-            let target = (share * avail).clamp(MIN_FLOW, ceiling).min(full.max(MIN_FLOW));
-            let density = if full <= target + 0.5 { FlowDensity::Full } else { FlowDensity::Compact };
-            Plan { density, max_top: target, fill: true }
+            let target = (share * avail)
+                .clamp(MIN_FLOW, ceiling)
+                .min(full.max(MIN_FLOW));
+            let density = if full <= target + 0.5 {
+                FlowDensity::Full
+            } else {
+                FlowDensity::Compact
+            };
+            Plan {
+                density,
+                max_top: target,
+                fill: true,
+            }
         }
     }
 }
@@ -99,7 +121,15 @@ impl FlowSplit {
         let measured: Option<Measured> = ui.ctx().data(|d| d.get_temp(id));
         let user_share = ui_prefs::get(ui.ctx()).flow_split.get(salt).copied();
         let plan = plan(avail, measured, user_share);
-        Self { salt, id, body_top: body.top(), avail, plan, measured, user_share }
+        Self {
+            salt,
+            id,
+            body_top: body.top(),
+            avail,
+            plan,
+            measured,
+            user_share,
+        }
     }
 
     /// The tile density the flow is drawn in this frame.
@@ -109,7 +139,11 @@ impl FlowSplit {
 
     /// The top area: draw the flow's title row and [`super::show_signal_flow_with`] in the given
     /// density, and return its [`FlowMetrics`].
-    pub fn top(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, FlowDensity) -> FlowMetrics) {
+    pub fn top(
+        &self,
+        ui: &mut egui::Ui,
+        add: impl FnOnce(&mut egui::Ui, FlowDensity) -> FlowMetrics,
+    ) {
         let density = self.plan.density;
         let mut flow = FlowMetrics::default();
         let out = egui::ScrollArea::vertical()
@@ -118,7 +152,10 @@ impl FlowSplit {
             .auto_shrink([false, !self.plan.fill])
             .enable_scrolling(!super::flow::touch_drag_active(ui.ctx()))
             .show(ui, |ui| flow = add(ui, density));
-        let m = Measured { top_h: out.content_size.y, flow };
+        let m = Measured {
+            top_h: out.content_size.y,
+            flow,
+        };
         if self.measured != Some(m) {
             ui.ctx().data_mut(|d| d.insert_temp(self.id, m));
             // Redo the frame before it is shown if the new measurement changes the layout.
@@ -135,8 +172,13 @@ impl FlowSplit {
     }
 
     fn divider(&self, ui: &mut egui::Ui) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HANDLE_H), Sense::click_and_drag());
-        let resp = resp.on_hover_text("Drag to give the chain or the settings more room · double-click: automatic");
+        let (rect, resp) = ui.allocate_exact_size(
+            vec2(ui.available_width(), HANDLE_H),
+            Sense::click_and_drag(),
+        );
+        let resp = resp.on_hover_text(
+            "Drag to give the chain or the settings more room · double-click: automatic",
+        );
         let active = resp.hovered() || resp.dragged();
         if active {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
@@ -146,17 +188,38 @@ impl FlowSplit {
         } else if resp.dragged() {
             if let Some(y) = ui.ctx().pointer_interact_pos().map(|p| p.y) {
                 if self.avail > 1.0 {
-                    let share = ((y - self.body_top - HANDLE_H * 0.5) / self.avail).clamp(0.05, 0.95);
-                    ui_prefs::update(ui.ctx(), |p| p.flow_split.insert(self.salt.to_string(), share));
+                    let share =
+                        ((y - self.body_top - HANDLE_H * 0.5) / self.avail).clamp(0.05, 0.95);
+                    ui_prefs::update(ui.ctx(), |p| {
+                        p.flow_split.insert(self.salt.to_string(), share)
+                    });
                 }
             }
         }
         let p = ui.painter();
         let y = rect.center().y;
-        let line = if active { theme::MUTED } else { theme::MUTED.gamma_multiply(0.35) };
-        p.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], Stroke::new(1.0_f32, line));
-        let grip = egui::Rect::from_center_size(pos2(rect.center().x, y), vec2(if active { 54.0 } else { 40.0 }, 4.0));
-        p.rect_filled(grip, CornerRadius::same(2), if active { theme::TEXT } else { theme::MUTED.gamma_multiply(0.8) });
+        let line = if active {
+            theme::MUTED
+        } else {
+            theme::MUTED.gamma_multiply(0.35)
+        };
+        p.line_segment(
+            [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)],
+            Stroke::new(1.0_f32, line),
+        );
+        let grip = egui::Rect::from_center_size(
+            pos2(rect.center().x, y),
+            vec2(if active { 54.0 } else { 40.0 }, 4.0),
+        );
+        p.rect_filled(
+            grip,
+            CornerRadius::same(2),
+            if active {
+                theme::TEXT
+            } else {
+                theme::MUTED.gamma_multiply(0.8)
+            },
+        );
     }
 }
 
@@ -165,13 +228,25 @@ mod tests {
     use super::*;
 
     fn m(full_flow: f32, rows: u32) -> Measured {
-        Measured { top_h: 30.0 + full_flow, flow: FlowMetrics { density: FlowDensity::Full, height: full_flow, tile_rows: rows, row_gaps: rows.saturating_sub(1), lanes: 0 } }
+        Measured {
+            top_h: 30.0 + full_flow,
+            flow: FlowMetrics {
+                density: FlowDensity::Full,
+                height: full_flow,
+                tile_rows: rows,
+                row_gaps: rows.saturating_sub(1),
+                lanes: 0,
+            },
+        }
     }
 
     #[test]
     fn tall_screens_keep_full_tiles() {
         // 2 rows (158 px + 30 px title) in an 850 px body: 22 %.
-        assert_eq!(plan(850.0, Some(m(158.0, 2)), None).density, FlowDensity::Full);
+        assert_eq!(
+            plan(850.0, Some(m(158.0, 2)), None).density,
+            FlowDensity::Full
+        );
     }
 
     #[test]
@@ -185,15 +260,31 @@ mod tests {
     #[test]
     fn compact_height_is_exact() {
         // 3 rows: 3 × (68 − 44) + 2 × (22 − 14) = 88 px shorter.
-        assert_eq!(m(248.0, 3).top_h_at(FlowDensity::Compact), 30.0 + 248.0 - 88.0);
+        assert_eq!(
+            m(248.0, 3).top_h_at(FlowDensity::Compact),
+            30.0 + 248.0 - 88.0
+        );
     }
 
     #[test]
     fn parallel_lanes_shrink_too() {
         // 4 lanes of one row: 4 × (68 − 44) + 4 × (24 − 12) = 144 px shorter.
-        let f = FlowMetrics { density: FlowDensity::Full, height: 376.0, tile_rows: 4, row_gaps: 0, lanes: 4 };
+        let f = FlowMetrics {
+            density: FlowDensity::Full,
+            height: 376.0,
+            tile_rows: 4,
+            row_gaps: 0,
+            lanes: 4,
+        };
         assert_eq!(f.height_at(FlowDensity::Compact), 376.0 - 144.0);
-        assert_eq!(f.height_at(FlowDensity::Compact) - 376.0 + 376.0, Measured { top_h: 376.0, flow: f }.top_h_at(FlowDensity::Compact));
+        assert_eq!(
+            f.height_at(FlowDensity::Compact) - 376.0 + 376.0,
+            Measured {
+                top_h: 376.0,
+                flow: f
+            }
+            .top_h_at(FlowDensity::Compact)
+        );
     }
 
     #[test]
@@ -201,12 +292,18 @@ mod tests {
         let p = plan(600.0, Some(m(158.0, 2)), Some(0.9));
         assert_eq!(p.density, FlowDensity::Full);
         assert!(p.max_top <= 600.0 - MIN_INSPECTOR);
-        assert_eq!(plan(600.0, Some(m(158.0, 2)), Some(0.15)).density, FlowDensity::Compact);
+        assert_eq!(
+            plan(600.0, Some(m(158.0, 2)), Some(0.15)).density,
+            FlowDensity::Compact
+        );
         // Between the compact and full heights the area is exactly where the user dropped it.
         let mid = plan(600.0, Some(m(158.0, 2)), Some(160.0 / 600.0));
         assert_eq!((mid.density, mid.fill), (FlowDensity::Compact, true));
         assert!((mid.max_top - 160.0).abs() < 0.01);
         // Dragged past the full-size chain: no empty space below it.
-        assert_eq!(plan(600.0, Some(m(158.0, 2)), Some(0.6)).max_top, 30.0 + 158.0);
+        assert_eq!(
+            plan(600.0, Some(m(158.0, 2)), Some(0.6)).max_top,
+            30.0 + 158.0
+        );
     }
 }

@@ -52,9 +52,6 @@ COLD_CALL uint8_t qspi_ro_get_mode(void);
 /* Reclaims SD_B1_10/11 for FlexSPI after codec I2C borrowed them, without re-running api->init. */
 COLD_CALL void qspi_ro_reclaim_pins(void);
 
-/* Reads cached Winbond/GD status registers SR1 (0x05), SR2 (0x35), SR3 (0x15) captured at init. */
-COLD_CALL void qspi_ro_get_sr(uint8_t out_sr[3]);
-
 /* Fast 256 KB double-read stability check across 4 spread-out 64 KB slices (0, 1/4, 1/2, 3/4).
  * Returns 1 if both passes match byte-for-byte; 0 on first mismatch (recording offset & words). */
 COLD_CALL int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2);

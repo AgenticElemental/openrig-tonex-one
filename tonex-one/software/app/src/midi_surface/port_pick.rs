@@ -42,12 +42,27 @@ pub fn pick_wired(ports: &[(&str, bool)], current: Option<&str>) -> Option<Strin
 }
 
 /// Like [`pick_wired`], skipping any port name in `ignored`.
+#[cfg(test)]
 pub fn pick_wired_ignoring(ports: &[(&str, bool)], current: Option<&str>, ignored: &[String]) -> Option<String> {
+    pick_wired_with_preference(ports, None, current, ignored)
+}
+
+/// Like [`pick_wired_ignoring`], prioritizing `preferred` whenever that wired port is present
+/// (and not ignored), so an explicit user choice wins over automatic audio-interface ordering.
+pub fn pick_wired_with_preference(
+    ports: &[(&str, bool)],
+    preferred: Option<&str>,
+    current: Option<&str>,
+    ignored: &[String],
+) -> Option<String> {
     let wired: Vec<&str> = ports
         .iter()
         .filter(|(n, bt)| !bt && !ignored.iter().any(|ig| ig == n))
         .map(|(n, _)| *n)
         .collect();
+    if let Some(pref) = preferred.filter(|p| wired.contains(p)) {
+        return Some(pref.to_string());
+    }
     match current {
         Some(c) if wired.contains(&c) => Some(c.to_string()),
         _ => preferred_controller(&wired),
@@ -132,5 +147,25 @@ mod tests {
         assert!(f.allows("M-VAVE Chocolate"));
         assert!(!f.allows("Keystation 61"));
         assert!(!f.allows("AXE I/O MIDI"));
+    }
+
+    #[test]
+    fn preferred_wired_port_overrides_auto_selection() {
+        let ports = [("MOTU M2 MIDI", false), ("Launchkey Mini", false), ("BT Pedal", true)];
+        // Auto-pick chooses MOTU M2 first because it appears before Launchkey.
+        assert_eq!(
+            pick_wired_with_preference(&ports, None, None, &[]).as_deref(),
+            Some("MOTU M2 MIDI")
+        );
+        // Explicit preference switches immediately even if MOTU M2 was currently open.
+        assert_eq!(
+            pick_wired_with_preference(&ports, Some("Launchkey Mini"), Some("MOTU M2 MIDI"), &[]).as_deref(),
+            Some("Launchkey Mini")
+        );
+        // If preferred is unplugged, falls back cleanly without failing.
+        assert_eq!(
+            pick_wired_with_preference(&ports, Some("Unplugged Pad"), None, &[]).as_deref(),
+            Some("MOTU M2 MIDI")
+        );
     }
 }

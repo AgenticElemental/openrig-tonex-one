@@ -26,7 +26,9 @@ pub(crate) fn take() -> bool {
 /// Sends the app to the background (`moveTaskToBack`, posted to Android's main thread), as Home
 /// would: it keeps running.
 pub(crate) fn to_background() {
-    let Some((activity, _)) = super::jvm::activity() else { return };
+    let Some((activity, _)) = super::jvm::activity() else {
+        return;
+    };
     if let Err(e) = super::jvm::with_env(|env, j| {
         env.call_static_method(
             super::jvm::class(&j.activity_class),

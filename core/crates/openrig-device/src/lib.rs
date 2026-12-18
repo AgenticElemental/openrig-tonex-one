@@ -15,6 +15,8 @@
 //! - **Standalone fallback:** Exactly one driver marks [`DriverInfo::is_fallback`] = `true`. When
 //!   no physical device is connected or selected, [`resolve_startup`] opens the fallback driver.
 
+#![forbid(unsafe_code)]
+
 pub mod caps;
 pub mod cmd;
 pub mod driver;

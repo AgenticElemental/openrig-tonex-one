@@ -63,8 +63,10 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
     openrig_core::adaptive::row(ui, |ui| {
         rig::unsaved::setting_label(ui, LABEL_W, "Taps", 12.0, None);
         let mut free = unit.is_free();
-        let r_sync = ui.selectable_label(!free, "Sync").on_hover_text("Tap times follow the delay's Time (share of it)");
-        let r_free = ui.selectable_label(free, "Free").on_hover_text("Tap times in milliseconds, whatever the delay's Time");
+        let r_sync = openrig_core::widgets::choice_chip(ui, !free, "Sync", theme::CYAN)
+            .on_hover_text("Tap times follow the delay's Time (share of it)");
+        let r_free = openrig_core::widgets::choice_chip(ui, free, "Free", theme::CYAN)
+            .on_hover_text("Tap times in milliseconds, whatever the delay's Time");
         if r_sync.clicked() {
             free = false;
         }

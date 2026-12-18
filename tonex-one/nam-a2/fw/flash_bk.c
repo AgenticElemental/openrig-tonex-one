@@ -86,6 +86,10 @@ COLD_TEXT static int vote_chunk(const flash_bk_io_t *io, uint32_t off, uint32_t 
     return FLASH_BK_OK;
 }
 
+COLD_TEXT void flash_bk_invalidate(void) {
+    g_idx = 0xFFFFFFFFu;
+}
+
 COLD_TEXT int flash_bk_load_sector(const flash_bk_io_t *io, uint32_t flash_size, uint32_t sec) {
     if (sec == g_idx) return g_status;
     g_idx = 0xFFFFFFFFu;

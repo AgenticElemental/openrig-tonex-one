@@ -70,6 +70,8 @@ pub struct ControllersMenu<'a> {
     pub pedal_map_shown: bool,
     /// Detected non-pedal MIDI inputs on this computer/device (check/uncheck to ignore).
     pub ports: Vec<PortChoice>,
+    /// Explicitly chosen preferred wired MIDI input port (`None` = Auto).
+    pub preferred_wired: Option<String>,
     /// Remembered ignored ports that are currently unplugged.
     pub ignored_unplugged: Vec<String>,
     pub bluetooth: Option<&'a openrig_midi::bluetooth::Bluetooth>,
@@ -91,6 +93,8 @@ pub struct MidiSurface {
     ports: Vec<DeviceId>,
     /// Exact OS MIDI input port names the user chose to ignore (persisted across restarts, #37).
     ignored_ports: Vec<String>,
+    /// Explicitly chosen wired MIDI input port name (`None` = Auto: APC first, else first connected).
+    preferred_wired: Option<String>,
     /// The wired controller picked (port name), open or opening.
     wired_pick: Option<String>,
     /// The pick made from the very first port list: its connection is no news.
@@ -151,13 +155,14 @@ impl MidiSurface {
     fn open_in(data_dir: &Path) -> MidiSurface {
         let last = last_controller(data_dir);
         let pedal = ControllerMap::offline(data_dir, last.as_deref().unwrap_or(NO_CONTROLLER_YET));
-        let ignored_ports = openrig_core::midi_ports::load_ignored_ports(&data_dir.join("midi"));
+        let selection = openrig_core::midi_ports::load_selection(&data_dir.join("midi"));
         MidiSurface {
             data_dir: data_dir.to_path_buf(),
             service: None,
             bluetooth: None,
             ports: Vec::new(),
-            ignored_ports,
+            ignored_ports: selection.ignored_ports,
+            preferred_wired: selection.preferred_wired_port,
             wired_pick: None,
             quiet_pick: None,
             quiet_unplug: false,
@@ -296,16 +301,42 @@ impl MidiSurface {
             entries,
             pedal_map_shown: self.shows_pedal_map(),
             ports,
+            preferred_wired: self.preferred_wired.clone(),
             ignored_unplugged,
             bluetooth: self.bluetooth.as_ref().and_then(BluetoothControllers::handle),
         }
+    }
+
+    fn save_port_selection(&self) {
+        openrig_core::midi_ports::save_selection(
+            &self.data_dir.join("midi"),
+            &openrig_core::midi_ports::ControllerSelection {
+                ignored_ports: self.ignored_ports.clone(),
+                preferred_wired_port: self.preferred_wired.clone(),
+            },
+        );
+    }
+
+    /// Selects a preferred wired MIDI input port (`None` = Auto), clears ignored if explicitly chosen,
+    /// persists the choice, and immediately updates the background service filter.
+    pub fn set_preferred_wired_port(&mut self, port: Option<String>) {
+        let normalized = port.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(ref p) = normalized {
+            openrig_core::midi_ports::set_ignored(&mut self.ignored_ports, p, false);
+        }
+        self.preferred_wired = normalized;
+        self.save_port_selection();
+        self.repick();
     }
 
     /// Ignores or re-enables a host MIDI controller port, persists the choice in
     /// `midi/controller_selection.json`, and immediately re-applies the port filter (#37).
     pub fn set_port_ignored(&mut self, port_name: &str, ignored: bool) {
         if openrig_core::midi_ports::set_ignored(&mut self.ignored_ports, port_name, ignored) {
-            openrig_core::midi_ports::save_ignored_ports(&self.data_dir.join("midi"), &self.ignored_ports);
+            if ignored && self.preferred_wired.as_deref() == Some(port_name) {
+                self.preferred_wired = None;
+            }
+            self.save_port_selection();
             self.repick();
         }
     }
@@ -314,7 +345,7 @@ impl MidiSurface {
     pub fn clear_ignored_ports(&mut self) {
         if !self.ignored_ports.is_empty() {
             self.ignored_ports.clear();
-            openrig_core::midi_ports::save_ignored_ports(&self.data_dir.join("midi"), &self.ignored_ports);
+            self.save_port_selection();
             self.repick();
         }
     }
@@ -413,7 +444,12 @@ impl MidiSurface {
     /// Picks the wired controller from the ports present and gives the service its filter.
     fn repick(&mut self) {
         let ports: Vec<(&str, bool)> = self.ports.iter().map(|p| (p.name(), self.is_bluetooth_port(p))).collect();
-        let pick = port_pick::pick_wired_ignoring(&ports, self.wired_pick.as_deref(), &self.ignored_ports);
+        let pick = port_pick::pick_wired_with_preference(
+            &ports,
+            self.preferred_wired.as_deref(),
+            self.wired_pick.as_deref(),
+            &self.ignored_ports,
+        );
         let filter = port_pick::filter_for_ignoring(pick.as_deref(), &ports, &self.ignored_ports);
         if pick != self.wired_pick {
             self.retry_at = None;

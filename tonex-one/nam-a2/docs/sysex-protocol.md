@@ -112,6 +112,7 @@ OpenRig firmware".
 | `0x2D` | PARAMS_GET | (none) | `PARAMS` | v1.3.46 |
 | `0x2A` | PRESETS_GET | (none) | `PRESETS` | v1.3.46 |
 | `0x2C` | BLOCKS_GET | (none) | `BLOCKS` | v1.3.46 |
+| `0x50` | CHAIN_GET | (none) | `CHAIN` | v1.3.77 |
 | `0x31` | BLOCK_SET_ENABLE | `<block 0..13> <bool>` | (nothing) | v1.3.46 |
 | `0x30` | BLOCK_SET_PARAM | `<block 0..13> <index 0..3> <value>` | (nothing) | v1.3.46 |
 | `0x0B` | LOOPER | `<op> [a] [b]` | `LOOPER_STATE` (except op 6: state only) | v1.3.46 |
@@ -133,6 +134,7 @@ Editor only (listed because it feeds what controllers show):
 | `0x66` | PRESETS | see below | after `PRESETS_GET`, and after a preset is renamed or cleared | v1.3.46 |
 | `0x70` | BLOCKS | see below | after `BLOCKS_GET`, and after a preset change | v1.3.46 |
 | `0x71` | BLOCK | one block record (8 bytes, below) | a block changed on the pedal | v1.3.46 |
+| `0x4F` | CHAIN | see below | after `CHAIN_GET` | v1.3.77 |
 | `0x49` | TUNER | `<active> <note> <cents+64> <locked>` | stream, 25 per second while the tuner is on | v1.3.46 |
 | `0x42` | METERS | `<in dB7> <out dB7> [private bytes]` | stream, 25 per second | v1.3.46 |
 | `0x5C` | LOOPER_STATE | see below | after `LOOPER`, and on looper changes | v1.3.46 |
@@ -168,7 +170,8 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks. Check a bit before using its messages; other bits are reserved and read as 0.
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
+  bits are reserved and read as 0.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
@@ -384,6 +387,30 @@ refuses `PRESET_SET_NAME` in every role, and a non-editor's `SET_PARAM`, `SELECT
 `LOOPER` and `BLOCK_SET_*`; reads, `HELLO`, `SUBSCRIBE` and `PING` still work. The pedal never
 answers an `ERROR` it receives (so a MIDI loop can't ping-pong).
 
+### 4.10 Chain topology: CHAIN_GET (`0x50`) and CHAIN (`0x4F`)
+
+Read-only query for the active preset's signal-chain order, parallel split lanes, and split/merge
+settings (requires feature bit 5, `PROTO_FEAT_CHAIN = 0x20`).
+
+```
+host  F0 7D 4E 32 50 F7
+pedal F0 7D 4E 32 4F <active_slot> <count=14>
+                     <order[0..13]> <lanes[0..13]>
+                     <split_enabled> <split_type> <xover_cc>
+                     <level_a> <level_b> <pan_a> <pan_b> <split_flags> <blend_cc>
+                  F7
+```
+
+- `order[0..13]`: block ids (`0..13`) in signal-chain execution order.
+- `lanes[id]`: routing lane for block id `id` (`0..13`): `0` pre-split (PRE), `1` Path A, `2` Path B, `3` post-merge (POST).
+- `split_enabled`: `0` serial (all blocks run in `order`), `1` parallel split (`PRE -> A // B -> POST`).
+- `split_type`: `0` Y-split, `1` crossover.
+- `xover_cc`: `0..127` crossover frequency (80 Hz - 4000 Hz).
+- `level_a`, `level_b`: `0..127` Path A / Path B output level (96 = 0 dB, 127 = +6 dB).
+- `pan_a`, `pan_b`: `0..127` Path A / Path B stereo pan (0 = left, 64 = center, 127 = right).
+- `split_flags`: bit 0 = invert Path B phase (180 degrees).
+- `blend_cc`: `0..127` A/B blend (0 = 100% A, 64 = 100% A + 100% B, 127 = 100% B).
+
 ## 5. A typical controller session
 
 ```
@@ -430,3 +457,6 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
 - firmware v1.3.74 (still 1.0): parameter 44 is a knob lock, on (43–127, reported 64) or off; ALT
   and the footswitch are never locked. Holding ALT 3 s toggles it on the pedal, every change blinks
   the lights, and MIDI map action 26 flips it. Nothing new for controllers to send.
+- firmware v1.3.78 (still 1.0): added read-only `CHAIN_GET` (`0x50`) returning `CHAIN` (`0x4F`) with
+  chain order, per-block routing lanes, and parallel split/merge settings (advertised via feature bit 5,
+  `0x20`).

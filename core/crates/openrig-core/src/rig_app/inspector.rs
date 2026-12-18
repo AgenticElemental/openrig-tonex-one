@@ -121,9 +121,8 @@ fn draw_param_row(
                 }
                 _ => {
                     let mut v = p.value;
-                    let r = ui.add(
-                        egui::Slider::new(&mut v, p.spec.min..=p.spec.max).show_value(false),
-                    );
+                    let r = ui
+                        .add(egui::Slider::new(&mut v, p.spec.min..=p.spec.max).show_value(false));
                     if let Some(info) = mapping {
                         if let Some(a) = attach_mapping_menu(&r, info, |_| {}) {
                             mapped_action = Some(a);
@@ -181,9 +180,15 @@ pub enum InspectorAction {
     LoadIr(u32),
     LoadIr2(u32),
     ImportDiWav,
-    BrowseTone3000 { block: u32, is_ir: bool },
+    BrowseTone3000 {
+        block: u32,
+        is_ir: bool,
+    },
     #[cfg(feature = "fx")]
-    SaveFavorite { name: String, block: openrig_fx::chain::ChainBlock },
+    SaveFavorite {
+        name: String,
+        block: openrig_fx::chain::ChainBlock,
+    },
     DeleteFavorite(String),
 }
 
@@ -206,8 +211,10 @@ pub fn show_selected_inspector(
         NodeId::Block(id) => {
             let Some(block) = state.chain.blocks.iter().find(|b| b.id as usize == id) else {
                 ui.label(
-                    RichText::new("Select a block in the signal chain above to edit its parameters.")
-                        .color(theme::MUTED),
+                    RichText::new(
+                        "Select a block in the signal chain above to edit its parameters.",
+                    )
+                    .color(theme::MUTED),
                 );
                 return;
             };
@@ -329,7 +336,11 @@ impl crate::fx_card::CardHost for UnifiedCardHost<'_> {
             });
             ui.label(RichText::new("Pedal knob").strong().size(12.0));
             for layer in 0..2u8 {
-                let layer_hdr = if layer == 0 { "Main layer" } else { "ALT layer" };
+                let layer_hdr = if layer == 0 {
+                    "Main layer"
+                } else {
+                    "ALT layer"
+                };
                 ui.label(RichText::new(layer_hdr).size(10.5).color(theme::MUTED));
                 for k in [3u8, 0, 1, 2] {
                     if let Some(slot) = knobs.slots.iter().find(|s| s.layer == layer && s.knob == k)
@@ -469,7 +480,8 @@ impl crate::fx_card::CardHost for UnifiedCardHost<'_> {
                     .on_hover_text("Load a custom cabinet impulse response (.wav)")
                     .clicked()
                 {
-                    self.extra_actions.push(InspectorAction::LoadIr(self.block_id));
+                    self.extra_actions
+                        .push(InspectorAction::LoadIr(self.block_id));
                 }
                 if self.can_tone3000
                     && ui
@@ -609,7 +621,11 @@ fn show_rich_fx_card(
     let position = state.chain.blocks.iter().position(|b| b.id == block.id);
     let card_ctx = crate::fx_card::CardCtx {
         saved: saved_cb.as_ref(),
-        bpm: if vis.tempo_sync { state.tempo_bpm } else { None },
+        bpm: if vis.tempo_sync {
+            state.tempo_bpm
+        } else {
+            None
+        },
         selected: true,
         lanes: vis.parallel_split && state.chain.split.as_ref().is_some_and(|s| s.enabled),
         lock: block.locked,
@@ -757,7 +773,9 @@ fn show_block_card(
                 let btn_col = if block.on { color } else { theme::MUTED };
                 let target = UnifiedTarget::ToggleBlock(block.id);
                 let info = controls.mapping_info(&target);
-                let r = ui.add(egui::Button::new(RichText::new(btn_txt).strong().color(btn_col)));
+                let r = ui.add(egui::Button::new(
+                    RichText::new(btn_txt).strong().color(btn_col),
+                ));
                 if r.clicked() {
                     cmds.push(DeviceCommand::SetBlockOn {
                         block: block.id,
@@ -777,7 +795,12 @@ fn show_block_card(
             );
             ui.label(RichText::new(&title).size(14.5).strong().color(theme::TEXT));
             if dirty {
-                ui.label(RichText::new("*").size(14.0).strong().color(rig::unsaved::UNSAVED));
+                ui.label(
+                    RichText::new("*")
+                        .size(14.0)
+                        .strong()
+                        .color(rig::unsaved::UNSAVED),
+                );
             }
             if vis.per_type_settings && !block.unsaved_types.is_empty() {
                 ui.label(
@@ -809,13 +832,23 @@ fn show_block_card(
                 if let Some(cur_model) = openrig_fx::catalog::model(cur_id) {
                     let family = cur_model.family;
                     ui.horizontal(|ui| {
-                        rig::left_label(ui, 128.0, RichText::new("Model").size(12.0).color(theme::MUTED));
+                        rig::left_label(
+                            ui,
+                            128.0,
+                            RichText::new("Model").size(12.0).color(theme::MUTED),
+                        );
                         egui::ComboBox::from_id_salt(("fx_model_pick", block.id))
                             .selected_text(cur_model.name)
                             .show_ui(ui, |ui| {
-                                for m in openrig_fx::catalog::models().filter(|m| m.family == family) {
+                                for m in
+                                    openrig_fx::catalog::models().filter(|m| m.family == family)
+                                {
                                     let sel = m.id == cur_id.as_str();
-                                    let lbl = if block.unsaved_types.iter().any(|u| u == m.id || u.contains(m.name)) {
+                                    let lbl = if block
+                                        .unsaved_types
+                                        .iter()
+                                        .any(|u| u == m.id || u.contains(m.name))
+                                    {
                                         format!("{} *", m.name)
                                     } else {
                                         m.name.to_string()
@@ -823,7 +856,9 @@ fn show_block_card(
                                     if ui.selectable_label(sel, lbl).clicked() && !sel {
                                         cmds.push(DeviceCommand::ChangeModel {
                                             block: block.id,
-                                            model: ModelRef::Fx { id: m.id.to_string() },
+                                            model: ModelRef::Fx {
+                                                id: m.id.to_string(),
+                                            },
                                         });
                                     }
                                 }
@@ -837,7 +872,11 @@ fn show_block_card(
         if (vis.nam_load || vis.ir_load) && block.asset.is_some() {
             if let Some(asset) = &block.asset {
                 ui.horizontal(|ui| {
-                    rig::left_label(ui, 128.0, RichText::new("Loaded File").size(12.0).color(theme::MUTED));
+                    rig::left_label(
+                        ui,
+                        128.0,
+                        RichText::new("Loaded File").size(12.0).color(theme::MUTED),
+                    );
                     ui.label(RichText::new(&asset.name).size(12.0).color(theme::TEXT));
                 });
                 ui.add_space(4.0);
@@ -850,7 +889,11 @@ fn show_block_card(
                     let bpm_lbl = tempo_bpm
                         .map(|b| format!("Tempo Sync ({b:.0} BPM)"))
                         .unwrap_or_else(|| "Tempo Sync".into());
-                    rig::left_label(ui, 128.0, RichText::new(bpm_lbl).size(12.0).color(theme::MUTED));
+                    rig::left_label(
+                        ui,
+                        128.0,
+                        RichText::new(bpm_lbl).size(12.0).color(theme::MUTED),
+                    );
                     for opt in [
                         TempoDiv::Free,
                         TempoDiv::Quarter,
@@ -859,9 +902,13 @@ fn show_block_card(
                         TempoDiv::TripletEighth,
                         TempoDiv::Half,
                     ] {
-                        if ui
-                            .selectable_label(cur_div == opt, tempo_div_label(opt))
-                            .clicked()
+                        if crate::widgets::choice_chip(
+                            ui,
+                            cur_div == opt,
+                            tempo_div_label(opt),
+                            theme::CYAN,
+                        )
+                        .clicked()
                             && cur_div != opt
                         {
                             cmds.push(DeviceCommand::SetBlockTempoDiv {
@@ -919,7 +966,12 @@ fn show_input_card(
     mapping_picks: &mut Vec<(UnifiedTarget, String, MappingAction)>,
     inspector_actions: &mut Vec<InspectorAction>,
 ) {
-    let di_mode = state.io.di_looper.as_ref().map(|d| d.mode).unwrap_or(DiLooperMode::Idle);
+    let di_mode = state
+        .io
+        .di_looper
+        .as_ref()
+        .map(|d| d.mode)
+        .unwrap_or(DiLooperMode::Idle);
     let color = match di_mode {
         DiLooperMode::Recording => theme::ERR,
         DiLooperMode::Armed => theme::WARN,
@@ -939,7 +991,11 @@ fn show_input_card(
             ui.painter()
                 .rect_filled(bar, egui::CornerRadius::same(3), color);
             ui.vertical(|ui| {
-                ui.label(RichText::new("INPUT · STAGE 0").size(10.0).color(theme::MUTED));
+                ui.label(
+                    RichText::new("INPUT · STAGE 0")
+                        .size(10.0)
+                        .color(theme::MUTED),
+                );
                 ui.label(
                     RichText::new(if state.io.di_looper.is_some() {
                         "Guitar Input, Test Riff & DI Riff Looper"
@@ -969,13 +1025,20 @@ fn show_input_card(
         if state.io.has_test_riff {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                rig::inline_label(ui, RichText::new("Input Source:").size(12.0).color(theme::MUTED));
+                rig::inline_label(
+                    ui,
+                    RichText::new("Input Source:")
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
                 let mut is_riff = state.test_riff;
                 let prev = is_riff;
-                ui.selectable_value(&mut is_riff, false, "1/4\" Guitar Jack")
+                crate::widgets::choice(ui, &mut is_riff, false, "1/4\" Guitar Jack")
                     .on_hover_text("Process live guitar from the 1/4\" instrument input");
-                ui.selectable_value(&mut is_riff, true, "Test Riff -> Chain")
-                    .on_hover_text("Feed built-in dry rock guitar DI riff straight into the signal chain");
+                crate::widgets::choice(ui, &mut is_riff, true, "Test Riff -> Chain")
+                    .on_hover_text(
+                        "Feed built-in dry rock guitar DI riff straight into the signal chain",
+                    );
                 if is_riff != prev {
                     if di_mode != DiLooperMode::Idle {
                         cmds.push(DeviceCommand::DiLooper(DiLooperCmd::Stop));
@@ -1045,11 +1108,11 @@ fn show_input_card(
                     } else {
                         "Stopped".into()
                     };
-                    ui.label(
-                        RichText::new(status)
-                            .size(12.0)
-                            .color(if audio.running { theme::OK } else { theme::MUTED }),
-                    );
+                    ui.label(RichText::new(status).size(12.0).color(if audio.running {
+                        theme::OK
+                    } else {
+                        theme::MUTED
+                    }));
                 });
             }
         }
@@ -1243,17 +1306,26 @@ fn show_di_looper_section(
             }
         }
         p.line_segment(
-            [egui::pos2(x_s, wf_rect.top()), egui::pos2(x_s, wf_rect.bottom())],
+            [
+                egui::pos2(x_s, wf_rect.top()),
+                egui::pos2(x_s, wf_rect.bottom()),
+            ],
             egui::Stroke::new(1.5_f32, theme::WARN),
         );
         p.line_segment(
-            [egui::pos2(x_e, wf_rect.top()), egui::pos2(x_e, wf_rect.bottom())],
+            [
+                egui::pos2(x_e, wf_rect.top()),
+                egui::pos2(x_e, wf_rect.bottom()),
+            ],
             egui::Stroke::new(1.5_f32, theme::WARN),
         );
         if di.mode == DiLooperMode::Playing {
             let px = wf_rect.left() + wf_rect.width() * di.playhead;
             p.line_segment(
-                [egui::pos2(px, wf_rect.top()), egui::pos2(px, wf_rect.bottom())],
+                [
+                    egui::pos2(px, wf_rect.top()),
+                    egui::pos2(px, wf_rect.bottom()),
+                ],
                 egui::Stroke::new(2.0_f32, theme::OK),
             );
         }
@@ -1278,10 +1350,13 @@ fn show_di_looper_section(
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&v.label).size(11.0).color(theme::MUTED));
                 let mut pct = (v.level * 100.0).round();
-                let mut r = ui.add(rig::primary_slider(ui, &mut pct, 0.0..=100.0).show_value(false));
+                let mut r =
+                    ui.add(rig::primary_slider(ui, &mut pct, 0.0..=100.0).show_value(false));
                 rig::reset_on_double_click(ui, &mut r, &mut pct, 100.0);
                 if r.changed() {
-                    cmds.push(DeviceCommand::DiLooper(DiLooperCmd::SetOsVolume(pct / 100.0)));
+                    cmds.push(DeviceCommand::DiLooper(DiLooperCmd::SetOsVolume(
+                        pct / 100.0,
+                    )));
                 }
                 ui.label(
                     RichText::new(format!("{pct:.0}%"))
@@ -1425,11 +1500,7 @@ fn dual_cfg_to_pc_mirror(c: &openrig_audio::DualRigConfig) -> PcMirrorConfig {
     }
 }
 
-fn show_pc_mirror_card(
-    ui: &mut egui::Ui,
-    mirror: &PcMirrorState,
-    cmds: &mut Vec<DeviceCommand>,
-) {
+fn show_pc_mirror_card(ui: &mut egui::Ui, mirror: &PcMirrorState, cmds: &mut Vec<DeviceCommand>) {
     let mut cfg = pc_mirror_to_dual_cfg(&mirror.config);
     let mut tel = openrig_audio::DualRigTelemetry::default();
     tel.monitor.active = mirror.telemetry.monitor_active;
@@ -1470,12 +1541,7 @@ fn show_pc_mirror_card(
     };
 
     let resp = crate::views::audio_panel::show_dual_rig_panel(
-        ui,
-        &labels,
-        &mut cfg,
-        &tel,
-        &outputs,
-        &inputs,
+        ui, &labels, &mut cfg, &tel, &outputs, &inputs,
     );
     if mirror.telemetry.monitor_active && !mirror.telemetry.monitor_summary.is_empty() {
         let col = if mirror.telemetry.monitor_is_bt {
@@ -1497,7 +1563,9 @@ fn show_pc_mirror_card(
         );
     }
     if resp.config_changed {
-        cmds.push(DeviceCommand::SetPcMirrorConfig(dual_cfg_to_pc_mirror(&cfg)));
+        cmds.push(DeviceCommand::SetPcMirrorConfig(dual_cfg_to_pc_mirror(
+            &cfg,
+        )));
     }
     if resp.refresh_requested {
         cmds.push(DeviceCommand::RefreshPcMirrorDevices);
@@ -1677,7 +1745,13 @@ fn show_output_card(
                             for (idx, lbl) in
                                 [(0u8, "Input 1"), (1, "Input 2"), (2, "1 + 2"), (3, "Stereo")]
                             {
-                                if ui.selectable_label(audio.input_channel == idx, lbl).clicked()
+                                if crate::widgets::choice_chip(
+                                    ui,
+                                    audio.input_channel == idx,
+                                    lbl,
+                                    theme::CYAN,
+                                )
+                                .clicked()
                                     && audio.input_channel != idx
                                 {
                                     cmds.push(DeviceCommand::AudioEngine(
@@ -1693,7 +1767,13 @@ fn show_output_card(
                                 RichText::new("Latency Mode").size(12.0).color(theme::MUTED),
                             );
                             for (idx, lbl) in [(0u8, "Shared Low-Latency"), (1, "Exclusive")] {
-                                if ui.selectable_label(audio.latency_mode == idx, lbl).clicked()
+                                if crate::widgets::choice_chip(
+                                    ui,
+                                    audio.latency_mode == idx,
+                                    lbl,
+                                    theme::CYAN,
+                                )
+                                .clicked()
                                     && audio.latency_mode != idx
                                 {
                                     cmds.push(DeviceCommand::AudioEngine(
@@ -1709,12 +1789,13 @@ fn show_output_card(
                                 RichText::new("Buffer Size").size(12.0).color(theme::MUTED),
                             );
                             for frames in [32u32, 64, 128, 256, 512] {
-                                if ui
-                                    .selectable_label(
-                                        audio.buffer_frames == frames,
-                                        format!("{frames}"),
-                                    )
-                                    .clicked()
+                                if crate::widgets::choice_chip(
+                                    ui,
+                                    audio.buffer_frames == frames,
+                                    format!("{frames}"),
+                                    theme::CYAN,
+                                )
+                                .clicked()
                                     && audio.buffer_frames != frames
                                 {
                                     cmds.push(DeviceCommand::AudioEngine(
@@ -1762,22 +1843,30 @@ fn show_output_card(
                                 OutputRouteMode::StereoDry,
                                 OutputRouteMode::Off,
                             ] {
-                                ui.selectable_value(&mut next.usb_mode, m, mode_lbl(m));
+                                crate::widgets::choice(ui, &mut next.usb_mode, m, mode_lbl(m));
                             }
                             ui.add_space(10.0);
-                            if ui
-                                .selectable_label(!next.usb_per_preset, "Global")
-                                .on_hover_text(
-                                    "Same on every preset set to Global: a change here changes them all",
-                                )
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                !next.usb_per_preset,
+                                "Global",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text(
+                                "Same on every preset set to Global: a change here changes them all",
+                            )
+                            .clicked()
                             {
                                 next.usb_per_preset = false;
                             }
-                            if ui
-                                .selectable_label(next.usb_per_preset, "Per preset")
-                                .on_hover_text("This preset keeps its own mode (saved with the preset)")
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                next.usb_per_preset,
+                                "Per-Preset",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text("This preset keeps its own mode (saved with the preset)")
+                            .clicked()
                             {
                                 next.usb_per_preset = true;
                             }
@@ -1789,22 +1878,30 @@ fn show_output_card(
                                 OutputRouteMode::StereoDry,
                                 OutputRouteMode::Off,
                             ] {
-                                ui.selectable_value(&mut next.phones_mode, m, mode_lbl(m));
+                                crate::widgets::choice(ui, &mut next.phones_mode, m, mode_lbl(m));
                             }
                             ui.add_space(10.0);
-                            if ui
-                                .selectable_label(!next.phones_per_preset, "Global")
-                                .on_hover_text(
-                                    "Same on every preset set to Global: a change here changes them all",
-                                )
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                !next.phones_per_preset,
+                                "Global",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text(
+                                "Same on every preset set to Global: a change here changes them all",
+                            )
+                            .clicked()
                             {
                                 next.phones_per_preset = false;
                             }
-                            if ui
-                                .selectable_label(next.phones_per_preset, "Per preset")
-                                .on_hover_text("This preset keeps its own mode (saved with the preset)")
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                next.phones_per_preset,
+                                "Per-Preset",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text("This preset keeps its own mode (saved with the preset)")
+                            .clicked()
                             {
                                 next.phones_per_preset = true;
                             }
@@ -1828,22 +1925,30 @@ fn show_output_card(
                     if let Some(fmt) = &state.io.usb_audio_format {
                         ui.add_space(4.0);
                         crate::widgets::form_row(ui, label_w, "USB audio format", |ui| {
-                            if ui
-                                .selectable_label(fmt.high_speed_24bit, "24-bit · High-Speed")
-                                .on_hover_text(
-                                    "USB Audio Class 2: 24-bit / 48 kHz over High-Speed USB. Switching reconnects the pedal (~2 s)",
-                                )
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                fmt.high_speed_24bit,
+                                "24-bit · High-Speed",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text(
+                                "USB Audio Class 2: 24-bit / 48 kHz over High-Speed USB. Switching reconnects the pedal (~2 s)",
+                            )
+                            .clicked()
                                 && !fmt.high_speed_24bit
                             {
                                 cmds.push(DeviceCommand::SetUsbAudioHighSpeed24Bit(true));
                             }
-                            if ui
-                                .selectable_label(!fmt.high_speed_24bit, "16-bit · Compatibility")
-                                .on_hover_text(
-                                    "USB Audio Class 1: 16-bit / 48 kHz over Full-Speed USB for older hubs or hosts",
-                                )
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                !fmt.high_speed_24bit,
+                                "16-bit · Compatibility",
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text(
+                                "USB Audio Class 1: 16-bit / 48 kHz over Full-Speed USB for older hubs or hosts",
+                            )
+                            .clicked()
                                 && fmt.high_speed_24bit
                             {
                                 cmds.push(DeviceCommand::SetUsbAudioHighSpeed24Bit(false));
@@ -1873,20 +1978,28 @@ fn show_output_card(
                             RichText::new("Split preset:").size(12.0).color(theme::MUTED),
                         );
                         let is_foh = state.io.foh_amp_split_active;
-                        if ui
-                            .selectable_label(!is_foh, "None")
-                            .on_hover_text("No split: one signal path, in stereo")
-                            .clicked()
+                        if crate::widgets::choice_chip(
+                            ui,
+                            !is_foh,
+                            "None",
+                            ui.visuals().selection.bg_fill,
+                        )
+                        .on_hover_text("No split: one signal path, in stereo")
+                        .clicked()
                             && is_foh
                         {
                             cmds.push(DeviceCommand::SetOutputStereoWet);
                         }
-                        if ui
-                            .selectable_label(is_foh, "FOH L (Cab) · Stage Amp R (No Cab)")
-                            .on_hover_text(
-                                "Parallel Split: Left output goes through Cab 1 to FOH, Right output bypasses Cab for a stage power amp / cab",
-                            )
-                            .clicked()
+                        if crate::widgets::choice_chip(
+                            ui,
+                            is_foh,
+                            "FOH L (Cab) · Stage Amp R (No Cab)",
+                            ui.visuals().selection.bg_fill,
+                        )
+                        .on_hover_text(
+                            "Parallel Split: Left output goes through Cab 1 to FOH, Right output bypasses Cab for a stage power amp / cab",
+                        )
+                        .clicked()
                             && !is_foh
                         {
                             cmds.push(DeviceCommand::ApplyFohAmpSplit);
@@ -1903,9 +2016,9 @@ fn show_output_card(
                             RichText::new("Volume Mode:").size(12.0).color(theme::MUTED),
                         );
                         let mut follow = follow_cur;
-                        ui.selectable_value(&mut follow, true, "Follow Knob")
+                        crate::widgets::choice(ui, &mut follow, true, "Follow Knob")
                             .on_hover_text("Keep current Master Volume level across preset switches");
-                        ui.selectable_value(&mut follow, false, "Per-Preset")
+                        crate::widgets::choice(ui, &mut follow, false, "Per-Preset")
                             .on_hover_text("Recall each preset's saved output volume on switch");
                         if follow != follow_cur {
                             cmds.push(DeviceCommand::SetVolFollowKnob(follow));
@@ -1998,8 +2111,8 @@ fn show_split_card(ui: &mut egui::Ui, state: &RigState, cmds: &mut Vec<DeviceCom
                 .on_hover_text("Quickly pan Path A Left and Path B Right for wide stereo")
                 .clicked()
             {
-                split.pan_a = -0.8;
-                split.pan_b = 0.8;
+                split.pan_a = -1.0;
+                split.pan_b = 1.0;
             }
             if ui.small_button("Center Both").clicked() {
                 split.pan_a = 0.0;
@@ -2308,9 +2421,18 @@ fn wiz_step_connector(ui: &mut egui::Ui, width: f32, complete: bool) {
     let p = ui.painter();
     let y0 = rect.top() + 1.5;
     let y1 = rect.bottom() - 2.0;
-    p.line_segment([Pos2::new(cx, y0), Pos2::new(cx, y1)], Stroke::new(1.5_f32, col));
-    p.line_segment([Pos2::new(cx - 3.8, y1 - 3.8), Pos2::new(cx, y1)], Stroke::new(1.5_f32, col));
-    p.line_segment([Pos2::new(cx + 3.8, y1 - 3.8), Pos2::new(cx, y1)], Stroke::new(1.5_f32, col));
+    p.line_segment(
+        [Pos2::new(cx, y0), Pos2::new(cx, y1)],
+        Stroke::new(1.5_f32, col),
+    );
+    p.line_segment(
+        [Pos2::new(cx - 3.8, y1 - 3.8), Pos2::new(cx, y1)],
+        Stroke::new(1.5_f32, col),
+    );
+    p.line_segment(
+        [Pos2::new(cx + 3.8, y1 - 3.8), Pos2::new(cx, y1)],
+        Stroke::new(1.5_f32, col),
+    );
 }
 
 fn wiz_render_file_strip(
@@ -2360,10 +2482,8 @@ fn wiz_render_file_strip(
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if strip.verified {
-                            let (r, _) = ui.allocate_exact_size(
-                                Vec2::new(8.0, 12.0),
-                                egui::Sense::hover(),
-                            );
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 12.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 3.5, theme::OK);
                         }
                         let col = if strip.tone == WizardTone::Muted && strip.verified {
@@ -2479,33 +2599,34 @@ pub fn show_maintenance_modal(
                     ui.horizontal(|ui| {
                         ui.set_min_width(inner_w);
                         if let Some((tag, tag_tone)) = &wiz.status_pill {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                wiz_pill(ui, tag, wiz_tone_color(*tag_tone));
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::new(10.0, 14.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(r.center(), 4.2, dot_col);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&wiz.status_headline)
-                                                    .strong()
-                                                    .size(12.5)
-                                                    .color(theme::TEXT),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                            });
-                        } else {
-                            let (r, _) = ui.allocate_exact_size(
-                                Vec2::new(10.0, 14.0),
-                                egui::Sense::hover(),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    wiz_pill(ui, tag, wiz_tone_color(*tag_tone));
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::new(10.0, 14.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(r.center(), 4.2, dot_col);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&wiz.status_headline)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(theme::TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
                             );
+                        } else {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 4.2, dot_col);
                             ui.add(
                                 egui::Label::new(
@@ -2569,9 +2690,12 @@ pub fn show_maintenance_modal(
                                     .size(13.5)
                                     .color(title_col),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                wiz_pill(ui, &step.badge, wiz_tone_color(step.badge_tone));
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    wiz_pill(ui, &step.badge, wiz_tone_color(step.badge_tone));
+                                },
+                            );
                         });
 
                         ui.add(
@@ -2584,16 +2708,11 @@ pub fn show_maintenance_modal(
                         );
 
                         // Live progress bar inline inside the card whose job is running
-                        let step_prog = running.filter(|p| {
-                            step.progress_job_ids.iter().any(|id| id == &p.job_id)
-                        });
+                        let step_prog = running
+                            .filter(|p| step.progress_job_ids.iter().any(|id| id == &p.job_id));
                         if let Some(prog) = step_prog {
                             let frac = prog.fraction.unwrap_or(0.0).clamp(0.0, 1.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(&prog.stage)
-                                    .animate(true),
-                            );
+                            ui.add(egui::ProgressBar::new(frac).text(&prog.stage).animate(true));
                             ui.horizontal(|ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -2657,13 +2776,8 @@ pub fn show_maintenance_modal(
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for btn in &step.buttons {
                                     let eff_en = btn.enabled && !busy;
-                                    let mut resp = wiz_action_button(
-                                        ui,
-                                        bw,
-                                        &btn.label,
-                                        eff_en,
-                                        btn.style,
-                                    );
+                                    let mut resp =
+                                        wiz_action_button(ui, bw, &btn.label, eff_en, btn.style);
                                     if let Some(tip) = &btn.hover_hint {
                                         resp = resp.on_hover_text(tip);
                                     }
@@ -2872,30 +2986,39 @@ pub fn show_maintenance_modal(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&job.label).strong().color(theme::TEXT));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if modal_state.confirm_job.as_deref() == Some(job.id.as_str()) {
-                                    if ui.button("Cancel").clicked() {
-                                        modal_state.confirm_job = None;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if modal_state.confirm_job.as_deref() == Some(job.id.as_str()) {
+                                        if ui.button("Cancel").clicked() {
+                                            modal_state.confirm_job = None;
+                                        }
+                                        if ui
+                                            .add(egui::Button::new(
+                                                RichText::new("Confirm").strong().color(danger_col),
+                                            ))
+                                            .clicked()
+                                        {
+                                            modal_state.confirm_job = None;
+                                            action =
+                                                Some(MaintenanceAction::StartJob(job.id.clone()));
+                                        }
+                                    } else if ui.button("Run").clicked() {
+                                        if job.needs_confirm {
+                                            modal_state.confirm_job = Some(job.id.clone());
+                                        } else {
+                                            action =
+                                                Some(MaintenanceAction::StartJob(job.id.clone()));
+                                        }
                                     }
-                                    if ui
-                                        .add(egui::Button::new(
-                                            RichText::new("Confirm").strong().color(danger_col),
-                                        ))
-                                        .clicked()
-                                    {
-                                        modal_state.confirm_job = None;
-                                        action = Some(MaintenanceAction::StartJob(job.id.clone()));
-                                    }
-                                } else if ui.button("Run").clicked() {
-                                    if job.needs_confirm {
-                                        modal_state.confirm_job = Some(job.id.clone());
-                                    } else {
-                                        action = Some(MaintenanceAction::StartJob(job.id.clone()));
-                                    }
-                                }
-                            });
+                                },
+                            );
                         });
-                        ui.label(RichText::new(&job.description).size(12.0).color(theme::MUTED));
+                        ui.label(
+                            RichText::new(&job.description)
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
                     });
                 ui.add_space(6.0);
             }
@@ -2910,7 +3033,9 @@ pub fn show_tuner_strip(
     reading: &TunerReading,
     cmds: &mut Vec<DeviceCommand>,
 ) {
-    const NOTES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const NOTES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
     let muted = state
         .footswitch
         .as_ref()
@@ -3084,7 +3209,10 @@ pub fn show_looper_strip(
                         enabled: true,
                     }));
                 }
-                if ui.small_button(RichText::new("Clear All").color(theme::ERR)).clicked() {
+                if ui
+                    .small_button(RichText::new("Clear All").color(theme::ERR))
+                    .clicked()
+                {
                     cmds.push(DeviceCommand::Looper(LooperCmd::ClearAll));
                 }
             });

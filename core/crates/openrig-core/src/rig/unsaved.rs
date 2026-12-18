@@ -31,13 +31,24 @@ pub fn with_hover(hover: &str, changes: &[String]) -> String {
 
 /// [`left_label`](super::left_label) for a setting: red when it differs from the saved preset
 /// (`saved` = the saved value as shown, e.g. "40%"), with "Saved: 40%" on hover.
-pub fn setting_label(ui: &mut egui::Ui, width: f32, text: &str, size: f32, saved: Option<&str>) -> egui::Response {
+pub fn setting_label(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: &str,
+    size: f32,
+    saved: Option<&str>,
+) -> egui::Response {
     let rich = RichText::new(text).size(size);
     let Some(saved) = saved else {
         return super::left_label(ui, width, rich);
     };
     let widget_text: egui::WidgetText = rich.color(UNSAVED).into();
-    let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Body,
+    );
     let row_h = ui.spacing().interact_size.y.max(galley.size().y);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -53,9 +64,15 @@ pub fn setting_label(ui: &mut egui::Ui, width: f32, text: &str, size: f32, saved
 pub fn saved_tick(ui: &egui::Ui, slider: &egui::Response, frac: f32) {
     let rect = slider.rect;
     let hr = rect.height() / 2.5; // egui's slider handle radius: the rail ends this far in
-    let x = egui::lerp((rect.left() + hr)..=(rect.right() - hr), frac.clamp(0.0, 1.0));
+    let x = egui::lerp(
+        (rect.left() + hr)..=(rect.right() - hr),
+        frac.clamp(0.0, 1.0),
+    );
     ui.painter().line_segment(
-        [egui::pos2(x, rect.top() + 2.0), egui::pos2(x, rect.bottom() - 2.0)],
+        [
+            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2(x, rect.bottom() - 2.0),
+        ],
         Stroke::new(2.0_f32, UNSAVED.gamma_multiply(0.8)),
     );
 }

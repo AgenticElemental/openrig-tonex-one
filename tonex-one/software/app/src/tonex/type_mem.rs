@@ -26,6 +26,7 @@ struct PendingSwitch {
     asked: u8,
     before: SavedSnapshot,
     globals: UndoGlobals,
+    flow_before: FlowSlotMasks,
     label: String,
     at: Instant,
     /// The pedal's answer; `None` until 0x1C.
@@ -59,7 +60,7 @@ const SEC_CAB_MIC: u8 = 0x20;
 pub(super) fn capture_record(snap: &SavedSnapshot, block: usize, mask: u8) -> TypeMemRecord {
     let fb = &snap.fx[block];
     let t = &snap.fx_tone;
-    let eq = &snap.eq_ext;
+    let eq = &snap.eq_ext.for_block(block);
     let mut pl = vec![mask];
     pl.extend(fb.p.map(|v| v & 0x7F));
     pl.push(snap.tempo.get(block).wire() & 0x7F);
@@ -170,7 +171,8 @@ fn record_matches_defaults(snap: &SavedSnapshot, block: usize, key: u8, payload:
             return false;
         }
         let got = [rest[off] & 0x7F, rest[off + 1] & 0x7F, rest[off + 2] & 0x7F];
-        let base_cuts = [snap.eq_ext.low_cut_cc & 0x7F, snap.eq_ext.high_cut_cc & 0x7F, (snap.fx_tone.flags >> 2) & 0x0F];
+        let eq = snap.eq_ext.for_block(block);
+        let base_cuts = [eq.low_cut_cc & 0x7F, eq.high_cut_cc & 0x7F, (snap.fx_tone.flags >> 2) & 0x0F];
         if got != [0, 127, 0] && got != base_cuts {
             return false;
         }
@@ -181,7 +183,7 @@ fn record_matches_defaults(snap: &SavedSnapshot, block: usize, key: u8, payload:
             return false;
         }
         let got = &rest[off..off + 32];
-        let base_eq = snap.eq_ext.to_bytes();
+        let base_eq = snap.eq_ext.for_block(block).to_bytes();
         // Either matches base EQ or has flat 0 dB (64) gains and level.
         let flat = (0..10).all(|i| (got[i * 3 + 1] & 0x7F) == 64) && (got[30] & 0x7F) == 64;
         let same_as_base = got.iter().enumerate().all(|(i, &g)| {
@@ -330,6 +332,7 @@ impl TonexManager {
         self.finish_type_switch();
         let before = self.live_snapshot();
         let globals = self.undo_globals();
+        let flow_before = self.flow_slot_masks();
         let m = model & 0x7F;
         if let Some(dev) = self.device.as_mut() {
             if dev.set_block_type(block as u8, m, by_category).is_err() {
@@ -337,7 +340,16 @@ impl TonexManager {
             }
         }
         self.fx[block].model = m;
-        self.types.pending = Some(PendingSwitch { block, asked: m, before, globals, label, at: Instant::now(), status: None });
+        self.types.pending = Some(PendingSwitch {
+            block,
+            asked: m,
+            before,
+            globals,
+            flow_before,
+            label,
+            at: Instant::now(),
+            status: None,
+        });
     }
 
     /// 0x1C: the pedal's answer to a switch (from the app, or one of its own MIDI mappings).
@@ -525,7 +537,7 @@ impl TonexManager {
     /// Records the undo step of the pending switch, if any.
     fn finish_type_switch(&mut self) {
         if let Some(p) = self.types.pending.take() {
-            self.record_undo(p.before, p.globals, p.label, None);
+            self.record_undo(p.before, p.globals, p.flow_before, p.label, None);
             self.stash_active_if_dirty();
         }
     }

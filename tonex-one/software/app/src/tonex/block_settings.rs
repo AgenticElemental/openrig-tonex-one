@@ -58,6 +58,7 @@ pub fn merge_tone(category: usize, from: &TonexFxToneCfg, into: TonexFxToneCfg) 
         }
         FX_FREEZE => t.frz_motion_cc = from.frz_motion_cc,
         FX_GATE => t.set_gate_sidechain(from.gate_sidechain()),
+        FX_COMP => t.set_comp_hiss_guard(from.comp_hiss_guard()),
         _ => {}
     }
     t
@@ -73,10 +74,9 @@ impl TonexManager {
                 x.taps = self.mtap.for_block(block as u8).copied();
                 x.tone = Some(self.fx_tone);
             }
-            FX_REVERB | FX_FREEZE | FX_GATE => x.tone = Some(self.fx_tone),
+            FX_REVERB | FX_FREEZE | FX_GATE | FX_COMP => x.tone = Some(self.fx_tone),
             FX_EQ => {
-                // Every EQ block plays the preset's one set of bands (the EQ editor edits it).
-                x.eq = Some(self.eq_ext);
+                x.eq = Some(self.eq_ext.for_block(block));
                 x.cut = Some(self.eq_cut_for_block(block));
             }
             FX_DYNEQ => x.dyneq = Some(self.dyneq.for_block(block)),
@@ -108,14 +108,14 @@ impl TonexManager {
             }
         }
         if let Some(mut eq) = x.eq {
-            // The bands are shared by every EQ block, but the record also holds the main EQ's cuts:
-            // a secondary EQ block keeps them (its own cuts come with `x.cut` below).
+            let cur_eq = self.eq_ext.for_block(block);
+            // A secondary EQ block keeps its cuts separate in `x.cut`.
             if block != FX_EQ {
-                eq.low_cut_cc = self.eq_ext.low_cut_cc;
-                eq.high_cut_cc = self.eq_ext.high_cut_cc;
+                eq.low_cut_cc = cur_eq.low_cut_cc;
+                eq.high_cut_cc = cur_eq.high_cut_cc;
             }
-            if eq != self.eq_ext {
-                self.apply(TonexIntent::SetEqExt(eq));
+            if eq != cur_eq {
+                self.apply(TonexIntent::SetEqExt { block, cfg: eq });
             }
         }
         if let Some(c) = x.cut {
@@ -287,5 +287,29 @@ mod tests {
         };
         let back: crate::fx_favorites::FxPresetEntry = serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
         assert_eq!(back.extras, entry.extras);
+    }
+
+    #[test]
+    fn comp_hiss_guard_travels_with_favourites_and_copy_paste() {
+        let mut m = mgr();
+        assert!(m.fx_tone.comp_hiss_guard());
+        let mut tone = m.fx_tone;
+        tone.set_comp_hiss_guard(false);
+        m.apply(TonexIntent::SetFxTone(tone));
+        let fav = m.block_extras(FX_COMP);
+        assert!(fav.tone.is_some_and(|t| !t.comp_hiss_guard()));
+
+        let mut m2 = mgr();
+        let (model, p) = (fx_sub_model(FX_COMP, m2.fx[FX_COMP].model), m2.fx[FX_COMP].p);
+        m2.apply(TonexIntent::ApplyFxPreset { block: FX_COMP, model, p, extras: Some(fav) });
+        assert!(!m2.fx_tone.comp_hiss_guard());
+
+        m.apply(TonexIntent::CopyFxBlock(FX_COMP));
+        let mut on = m.fx_tone;
+        on.set_comp_hiss_guard(true);
+        m.apply(TonexIntent::SetFxTone(on));
+        assert!(m.fx_tone.comp_hiss_guard());
+        m.apply(TonexIntent::PasteFxBlock(FX_COMP));
+        assert!(!m.fx_tone.comp_hiss_guard());
     }
 }

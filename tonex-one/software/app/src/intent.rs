@@ -7,9 +7,17 @@ pub enum Intent {
     Tone3000(openrig_tone3000::Request),
     /// A TONE3000 file to load (already on this computer: the window's Load).
     Tone3000Load(openrig_tone3000::Loaded),
+    /// Open the starter-pack window.
+    StarterPackOpen,
+    /// Download the starter pack and make it a setlist.
+    StarterPackInstall,
     MidiReconnect,
     /// Show (and edit) this controller's map in the MIDI menu.
     MidiShowController(crate::midi_surface::Shown),
+    /// Select a preferred wired MIDI input port (`None` = Auto), persisted across restarts.
+    MidiSelectWiredPort(Option<String>),
+    /// Pause (`true`) or resume (`false`) continuous live meter & spectrum SysEx streaming (DAW mode).
+    SetLiveMetersPaused(bool),
     /// Ignore or re-enable a host MIDI input port (remembered across restarts, #37).
     MidiSetPortIgnored { port: String, ignored: bool },
     /// Re-enable all previously ignored host MIDI input ports (#37).
@@ -54,8 +62,10 @@ pub enum Intent {
     KeyCancelLearn,
     KeyForget(Target),
     KeyClear,
-    /// Enter (`true`) or leave Stage view, the full-screen live screen.
+    /// Enter (`true`) or leave Stage view, the live performance screen.
     StageView(bool),
+    /// Switch Stage view between full screen (`true`) and a resizable window (`false`).
+    StageFullscreen(bool),
     Tonex(crate::tonex::TonexIntent),
     /// What a mapped key does: the same as a MIDI button mapped to that function.
     ControlAction(pod_midi::router::TonexAction),
@@ -90,6 +100,7 @@ pub enum PickedFile {
 #[derive(Default)]
 pub struct UiState {
     pub tone3000: openrig_tone3000::BrowserUi,
+    pub starter_pack: crate::views::starter_pack::Draft,
     /// A MIDI learn waiting on "the pedal's MIDI memory is full".
     pub midi_full_prompt: Option<Target>,
     /// The "Assign MIDI manually" dialog, while open.

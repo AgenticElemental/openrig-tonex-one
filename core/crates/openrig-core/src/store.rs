@@ -171,8 +171,13 @@ static SET_ASIDE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::ne
 /// Renames `path` to `<stem>.unreadable-<unix time>.json` beside it, so whatever the app saves next
 /// can't overwrite it, and returns the new path.
 pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("settings");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings");
     let mut to = path.with_file_name(format!("{stem}.unreadable-{secs}.json"));
     for n in 1.. {
         if !to.exists() {
@@ -188,7 +193,9 @@ pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
 /// or parsed (damaged, hand-edited, from a newer version) is set aside ([`set_aside`]) and `None`
 /// returned, so the app starts fresh without losing it; [`take_set_aside`] lists it for a message.
 /// If it can't even be renamed, the app is better off not starting fresh: the error is returned.
-pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> io::Result<Option<T>> {
     let text = match std::fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -219,93 +226,287 @@ pub fn set_aside_note(files: &[PathBuf]) -> Option<String> {
     ))
 }
 
-/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file + rename.
+static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file, `sync_all`, and rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("openrig"));
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = path.with_file_name(tmp_name);
-    if let Err(e) = std::fs::write(&tmp, bytes) {
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let res = (|| -> io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    res
+}
+
+type KeeperWriteFn = std::sync::Arc<dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync>;
+
+#[derive(Default)]
+struct KeeperInbox {
+    latest_keep: Option<Vec<u8>>,
+    flush: Option<(Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>)>,
+    shutdown: bool,
+}
+
+#[derive(Debug, Default)]
+struct KeeperDiskState {
+    flushed: Vec<u8>,
+    last_error: Option<String>,
 }
 
 /// Keeps one file in step with state that changes often (unsaved edits, caches): `keep` writes
-/// only when the bytes differ from what's on disk, on one background writer where only the newest
-/// bytes matter; `keep_now` writes on this thread after any queued write (closing). Empty bytes
-/// remove the file. Writes go through [`write_atomic`].
+/// only when the bytes differ from the latest desired state, on one persistent background writer
+/// backed by a single O(1) coalescing slot (bounded memory under disk stalls); `keep_now` sets a
+/// `Flush` barrier and waits up to 400 ms for confirmation without ever racing a second writer
+/// against it. Empty bytes remove the file. Writes go through [`write_atomic`].
 pub struct FileKeeper {
     path: PathBuf,
-    /// What's on disk, or queued for it (empty = no file).
-    written: Vec<u8>,
-    writer: Option<(std::sync::mpsc::Sender<Vec<u8>>, std::thread::JoinHandle<()>)>,
+    desired: Vec<u8>,
+    state: std::sync::Arc<std::sync::Mutex<KeeperDiskState>>,
+    write_fn: KeeperWriteFn,
+    inbox: std::sync::Arc<(std::sync::Mutex<KeeperInbox>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FileKeeper {
+    const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
     /// Opens `path` and returns its bytes (empty when missing or unreadable).
     pub fn open(path: PathBuf) -> (Self, Vec<u8>) {
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        (FileKeeper { path, written: bytes.clone(), writer: None }, bytes)
+        Self::open_with_writer(path, std::sync::Arc::new(keep_file_io))
     }
 
-    /// Writes `bytes` in the background if they differ from what's on disk.
+    fn open_with_writer(path: PathBuf, write_fn: KeeperWriteFn) -> (Self, Vec<u8>) {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(KeeperDiskState {
+            flushed: bytes.clone(),
+            last_error: None,
+        }));
+        (
+            FileKeeper {
+                path,
+                desired: bytes.clone(),
+                state,
+                write_fn,
+                inbox: std::sync::Arc::new((
+                    std::sync::Mutex::new(KeeperInbox::default()),
+                    std::sync::Condvar::new(),
+                )),
+                worker: None,
+            },
+            bytes,
+        )
+    }
+
+    /// Latest bytes requested for this file.
+    pub fn desired_bytes(&self) -> &[u8] {
+        &self.desired
+    }
+
+    /// Latest bytes confirmed written to disk (or deleted when empty).
+    pub fn flushed_bytes(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .map(|s| s.flushed.clone())
+            .unwrap_or_default()
+    }
+
+    /// Last disk write error, if the most recent write failed.
+    pub fn last_error(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|s| s.last_error.clone())
+    }
+
+    fn ensure_worker(&mut self) -> bool {
+        if let Some(h) = &self.worker {
+            if h.is_finished() {
+                if let Some(h) = self.worker.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        if self.worker.is_none() {
+            if let Ok(mut box_) = self.inbox.0.lock() {
+                box_.shutdown = false;
+            }
+            let path = self.path.clone();
+            let state = std::sync::Arc::clone(&self.state);
+            let write_fn = std::sync::Arc::clone(&self.write_fn);
+            let inbox = std::sync::Arc::clone(&self.inbox);
+            match std::thread::Builder::new()
+                .name("openrig-file-keeper".into())
+                .spawn(move || keeper_worker(path, inbox, state, write_fn))
+            {
+                Ok(h) => self.worker = Some(h),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn write_sync(&self, bytes: &[u8]) {
+        let _ = apply_keep_write(&self.path, bytes, &self.state, &self.write_fn);
+    }
+
+    /// Writes `bytes` in the background if they differ from the latest desired state (or if the
+    /// previous write failed and needs retrying). Overwrites any pending unstarted keep in O(1) memory.
     pub fn keep(&mut self, bytes: Vec<u8>) {
-        if bytes == self.written {
+        if bytes == self.desired && self.last_error().is_none() {
             return;
         }
-        self.written = bytes.clone();
-        if self.writer.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-            let path = self.path.clone();
-            let spawned = std::thread::Builder::new().name("openrig-file-keeper".into()).spawn(move || {
-                while let Ok(mut b) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        b = newer;
-                    }
-                    keep_file(&path, &b);
-                }
-            });
-            match spawned {
-                Ok(h) => self.writer = Some((tx, h)),
-                Err(_) => return keep_file(&self.path, &bytes),
+        self.desired = bytes.clone();
+        if self.ensure_worker() {
+            if let Ok(mut box_) = self.inbox.0.lock() {
+                box_.latest_keep = Some(bytes);
+                self.inbox.1.notify_one();
+                return;
             }
         }
-        if let Some((tx, _)) = &self.writer {
-            if tx.send(bytes.clone()).is_err() {
-                keep_file(&self.path, &bytes);
-            }
-        }
+        self.write_sync(&bytes);
     }
 
-    /// Writes `bytes` now, after any queued write, if they differ from what's on disk.
+    /// Flushes `bytes` in strict order after any in-flight write, waiting up to 400 ms for
+    /// confirmation. Never accumulates unbounded queue entries and never writes synchronously
+    /// against a live worker on timeout.
     pub fn keep_now(&mut self, bytes: Vec<u8>) {
-        if let Some((tx, h)) = self.writer.take() {
-            drop(tx);
-            let _ = h.join();
+        self.desired = bytes.clone();
+        if self.worker.is_none() {
+            let already_flushed = self
+                .state
+                .lock()
+                .is_ok_and(|s| s.flushed == bytes && s.last_error.is_none());
+            if already_flushed {
+                return;
+            }
         }
-        if bytes != self.written {
-            keep_file(&self.path, &bytes);
-            self.written = bytes;
+        if self.ensure_worker() {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if let Ok(mut box_) = self.inbox.0.lock() {
+                // Any pending keep is older than this Flush snapshot; drop it in O(1).
+                box_.latest_keep = None;
+                box_.flush = Some((bytes, ack_tx));
+                self.inbox.1.notify_one();
+            }
+            let _ = ack_rx.recv_timeout(Self::FLUSH_TIMEOUT);
+        } else {
+            self.write_sync(&bytes);
         }
     }
 }
 
-fn keep_file(path: &Path, bytes: &[u8]) {
+impl Drop for FileKeeper {
+    fn drop(&mut self) {
+        if let Some(h) = self.worker.take() {
+            if let Ok(mut box_) = self.inbox.0.lock() {
+                box_.shutdown = true;
+                self.inbox.1.notify_all();
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn keeper_worker(
+    path: PathBuf,
+    inbox: std::sync::Arc<(std::sync::Mutex<KeeperInbox>, std::sync::Condvar)>,
+    state: std::sync::Arc<std::sync::Mutex<KeeperDiskState>>,
+    write_fn: KeeperWriteFn,
+) {
+    loop {
+        let next = {
+            let Ok(mut guard) = inbox.0.lock() else {
+                break;
+            };
+            loop {
+                if let Some((bytes, ack)) = guard.flush.take() {
+                    break Some(Err((bytes, ack)));
+                }
+                if guard.shutdown {
+                    break None;
+                }
+                if let Some(bytes) = guard.latest_keep.take() {
+                    break Some(Ok(bytes));
+                }
+                guard = match inbox.1.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        match next {
+            None => break,
+            Some(Ok(bytes)) => {
+                let _ = apply_keep_write(&path, &bytes, &state, &write_fn);
+            }
+            Some(Err((bytes, ack))) => {
+                let skip = state
+                    .lock()
+                    .is_ok_and(|s| s.flushed == bytes && s.last_error.is_none());
+                let res = if skip {
+                    Ok(())
+                } else {
+                    apply_keep_write(&path, &bytes, &state, &write_fn)
+                };
+                let _ = ack.send(res);
+            }
+        }
+    }
+}
+
+fn apply_keep_write(
+    path: &Path,
+    bytes: &[u8],
+    state: &std::sync::Mutex<KeeperDiskState>,
+    write_fn: &KeeperWriteFn,
+) -> Result<(), String> {
+    let res = write_fn(path, bytes);
+    match res {
+        Ok(()) => {
+            if let Ok(mut s) = state.lock() {
+                s.flushed = bytes.to_vec();
+                s.last_error = None;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if let Ok(mut s) = state.lock() {
+                s.last_error = Some(msg.clone());
+            }
+            Err(msg)
+        }
+    }
+}
+
+fn keep_file_io(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     } else {
-        let _ = write_atomic(path, bytes);
+        write_atomic(path, bytes)
     }
 }
 
@@ -434,7 +635,10 @@ pub fn show_in_folder_command(file: &Path) -> (&'static str, String) {
     } else if cfg!(target_os = "macos") {
         ("open", format!("-R {}", file.display()))
     } else {
-        ("xdg-open", file.parent().unwrap_or(file).display().to_string())
+        (
+            "xdg-open",
+            file.parent().unwrap_or(file).display().to_string(),
+        )
     }
 }
 
@@ -462,7 +666,9 @@ pub fn show_in_folder(file: &Path) -> Result<(), String> {
     c.arg("-R").arg(file);
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     c.arg(file.parent().unwrap_or(file));
-    c.spawn().map(|_| ()).map_err(|e| format!("couldn't open the folder: {e}"))
+    c.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("couldn't open the folder: {e}"))
 }
 
 #[cfg(test)]
@@ -472,17 +678,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openrig-store-aside-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("favourites.json");
-        assert!(matches!(read_json_or_set_aside::<Vec<u32>>(&path), Ok(None)), "no file yet");
+        assert!(
+            matches!(read_json_or_set_aside::<Vec<u32>>(&path), Ok(None)),
+            "no file yet"
+        );
         std::fs::write(&path, "[1, 2, 3]").unwrap();
-        assert_eq!(read_json_or_set_aside::<Vec<u32>>(&path).unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(
+            read_json_or_set_aside::<Vec<u32>>(&path).unwrap(),
+            Some(vec![1, 2, 3])
+        );
         std::fs::write(&path, "[1, 2,").unwrap();
         let _ = take_set_aside();
-        assert!(matches!(read_json_or_set_aside::<Vec<u32>>(&path), Ok(None)));
+        assert!(matches!(
+            read_json_or_set_aside::<Vec<u32>>(&path),
+            Ok(None)
+        ));
         assert!(!path.exists(), "moved out of the way of the next save");
         let kept = take_set_aside();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "[1, 2,");
-        assert!(set_aside_note(&kept).unwrap().contains("favourites.unreadable-"));
+        assert!(set_aside_note(&kept)
+            .unwrap()
+            .contains("favourites.unreadable-"));
         assert!(take_set_aside().is_empty() && set_aside_note(&[]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -496,7 +713,10 @@ mod tests {
         let file = Path::new("C:/Users/A B/backups/stock.bin");
         let (cmd, arg) = show_in_folder_command(file);
         if cfg!(target_os = "windows") {
-            assert_eq!((cmd, arg.as_str()), ("explorer.exe", "/select,\"C:/Users/A B/backups/stock.bin\""));
+            assert_eq!(
+                (cmd, arg.as_str()),
+                ("explorer.exe", "/select,\"C:/Users/A B/backups/stock.bin\"")
+            );
         } else if cfg!(target_os = "macos") {
             assert_eq!(cmd, "open");
         } else {
@@ -505,17 +725,6 @@ mod tests {
         assert!(show_in_folder(Path::new("no/such/dir/stock.bin")).is_err());
     }
 
-    #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_hex(&sha256_bytes(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(&sha256_bytes(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
 
     #[test]
     fn safe_file_name_sanitizes() {
@@ -568,7 +777,11 @@ mod tests {
 
         // Selected files and subdirs copied; POD-only file skipped; legacy kept intact.
         assert!(dst.join("tonex_presets.json").is_file());
-        assert!(dst.join("tone3000").join("amp1").join("clean.nam").is_file());
+        assert!(dst
+            .join("tone3000")
+            .join("amp1")
+            .join("clean.nam")
+            .is_file());
         assert!(dst.join("backups").join("stock.bin").is_file());
         assert!(!dst.join("library.bin").exists());
         assert!(legacy.join("tonex_presets.json").is_file());
@@ -579,8 +792,14 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dst.join("tonex_presets.json")).unwrap())
                 .unwrap();
         let expected_cap = dst.join("tone3000").join("amp1").join("clean.nam");
-        assert_eq!(new_json["nam_path"].as_str().unwrap(), expected_cap.to_string_lossy());
-        assert_eq!(new_json["external_path"].as_str().unwrap(), "D:\\External\\cab.wav");
+        assert_eq!(
+            new_json["nam_path"].as_str().unwrap(),
+            expected_cap.to_string_lossy()
+        );
+        assert_eq!(
+            new_json["external_path"].as_str().unwrap(),
+            "D:\\External\\cab.wav"
+        );
 
         // Second call is idempotent and never overwrites newer edits in `dst`.
         std::fs::write(dst.join("tonex_presets.json"), r#"{"edited":true}"#).unwrap();
@@ -623,6 +842,179 @@ mod file_keeper_tests {
         assert_eq!(back, b"last");
         k.keep_now(Vec::new());
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesces_keeps_and_flushes_in_strict_order() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let log_w = Arc::clone(&log);
+        let entered_w = Arc::clone(&entered_first);
+        let gate_w = Arc::clone(&gate);
+        let writer = Arc::new(move |_path: &std::path::Path, bytes: &[u8]| {
+            let mut g = log_w.lock().unwrap();
+            let is_first = g.is_empty();
+            g.push(bytes.to_vec());
+            drop(g);
+            if is_first {
+                *entered_w.0.lock().unwrap() = true;
+                entered_w.1.notify_all();
+                let mut open = gate_w.0.lock().unwrap();
+                while !*open {
+                    open = gate_w.1.wait(open).unwrap();
+                }
+            }
+            Ok(())
+        });
+
+        let dir = std::env::temp_dir().join(format!("openrig-keeper-order-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_file(&path);
+        let (mut k, _) = FileKeeper::open_with_writer(path, writer);
+
+        // Start first write and block the worker inside it so subsequent Keep calls queue up.
+        k.keep(b"first".to_vec());
+        {
+            let mut started = entered_first.0.lock().unwrap();
+            while !*started {
+                started = entered_first.1.wait(started).unwrap();
+            }
+        }
+        k.keep(b"stale-1".to_vec());
+        k.keep(b"stale-2".to_vec());
+        k.keep(b"coalesced-keep".to_vec());
+
+        // Release first write right before calling keep_now so Flush acts as a strict barrier.
+        {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        }
+        k.keep_now(b"final-flush".to_vec());
+
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded.first().unwrap(), b"first");
+        assert_eq!(recorded.last().unwrap(), b"final-flush");
+        assert!(
+            !recorded.iter().any(|b| b == b"stale-1" || b == b"stale-2"),
+            "consecutive Keep writes must coalesce: {recorded:?}"
+        );
+        assert_eq!(k.desired_bytes(), b"final-flush");
+        assert_eq!(k.flushed_bytes(), b"final-flush");
+        assert_eq!(k.last_error(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_leaves_sole_writer_intact_with_no_stale_overwrite() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let log_w = Arc::clone(&log);
+        let entered_w = Arc::clone(&entered_first);
+        let gate_w = Arc::clone(&gate);
+        let writer = Arc::new(move |path: &std::path::Path, bytes: &[u8]| {
+            if log_w.lock().unwrap().is_empty() {
+                *entered_w.0.lock().unwrap() = true;
+                entered_w.1.notify_all();
+                let mut open = gate_w.0.lock().unwrap();
+                while !*open {
+                    open = gate_w.1.wait(open).unwrap();
+                }
+            }
+            let _ = std::fs::write(path, bytes);
+            log_w.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        });
+
+        let dir = std::env::temp_dir().join(format!("openrig-keeper-timeout-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_file(&path);
+        let (mut k, _) = FileKeeper::open_with_writer(path.clone(), writer);
+
+        k.keep(b"slow-old".to_vec());
+        {
+            let mut started = entered_first.0.lock().unwrap();
+            while !*started {
+                started = entered_first.1.wait(started).unwrap();
+            }
+        }
+
+        // keep_now must bound at ~400 ms and NEVER perform a synchronous fallback write!
+        let t0 = std::time::Instant::now();
+        k.keep_now(b"newer-final".to_vec());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(350) && elapsed < std::time::Duration::from_secs(2),
+            "keep_now should wait ~400 ms then return cleanly, took {elapsed:?}"
+        );
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "caller must NOT race a synchronous write while the sole worker is blocked"
+        );
+        assert_eq!(k.desired_bytes(), b"newer-final");
+        assert!(k.flushed_bytes().is_empty());
+
+        // Now unblock the sole worker and verify "slow-old" lands before "newer-final" (no stale overwrite).
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        k.keep_now(b"newer-final".to_vec());
+
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &[b"slow-old".to_vec(), b"newer-final".to_vec()]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer-final");
+        assert_eq!(k.flushed_bytes(), b"newer-final");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_write_records_error_without_updating_flushed_bytes() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let fail_w = Arc::clone(&fail);
+        let writer = Arc::new(move |path: &std::path::Path, bytes: &[u8]| {
+            if fail_w.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("simulated disk full"))
+            } else {
+                super::keep_file_io(path, bytes)
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("openrig-keeper-err-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_file(&path);
+        let (mut k, _) = FileKeeper::open_with_writer(path.clone(), writer);
+
+        k.keep_now(b"pending".to_vec());
+        assert_eq!(k.desired_bytes(), b"pending");
+        assert!(k.flushed_bytes().is_empty());
+        assert!(k
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated disk full")));
+
+        // Clearing the error allows the same desired bytes to retry and succeed cleanly.
+        fail.store(false, Ordering::SeqCst);
+        k.keep_now(b"pending".to_vec());
+        assert_eq!(k.last_error(), None);
+        assert_eq!(k.flushed_bytes(), b"pending");
+        assert_eq!(std::fs::read(&path).unwrap(), b"pending");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

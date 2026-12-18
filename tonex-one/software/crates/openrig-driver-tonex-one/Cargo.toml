@@ -14,3 +14,6 @@ pod-midi.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tonex-sdp.workspace = true
+
+[lints]
+workspace = true

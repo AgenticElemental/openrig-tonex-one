@@ -39,11 +39,7 @@ pub struct WelcomeCreditLink {
 }
 
 impl WelcomeCreditLink {
-    pub fn new(
-        label: impl Into<String>,
-        url: impl Into<String>,
-        hover: impl Into<String>,
-    ) -> Self {
+    pub fn new(label: impl Into<String>, url: impl Into<String>, hover: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             url: url.into(),
@@ -140,7 +136,11 @@ impl AppMeta {
 
     /// Full OS window title (e.g. `"OpenRig for ToneX One v1.2.5 — by askit.fun"`).
     pub fn window_title(&self) -> String {
-        format!("{} {} — by askit.fun", self.product_name, self.version_tag())
+        format!(
+            "{} {} — by askit.fun",
+            self.product_name,
+            self.version_tag()
+        )
     }
 
     /// Root per-user data directory for this application.

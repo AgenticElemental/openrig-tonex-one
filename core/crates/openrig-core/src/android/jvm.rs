@@ -65,10 +65,15 @@ pub(crate) fn jerr(env: &mut JNIEnv, e: jni::errors::Error) -> String {
 
 /// Runs `f` with this thread attached (permanently: worker threads call again) inside a local
 /// reference frame, so loops don't pile up local references.
-pub(crate) fn with_env<T>(f: impl FnOnce(&mut JNIEnv, &Jvm) -> Result<T, jni::errors::Error>) -> Result<T, String> {
+pub(crate) fn with_env<T>(
+    f: impl FnOnce(&mut JNIEnv, &Jvm) -> Result<T, jni::errors::Error>,
+) -> Result<T, String> {
     let j = get()?;
-    let mut env = j.vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
-    env.with_local_frame(32, |env| f(env, j)).map_err(|e| jerr(&mut env, e))
+    let mut env =
+        j.vm.attach_current_thread_permanently()
+            .map_err(|e| e.to_string())?;
+    env.with_local_frame(32, |env| f(env, j))
+        .map_err(|e| jerr(&mut env, e))
 }
 
 /// A class global ref as the `JClass` JNI calls take.
@@ -109,22 +114,35 @@ fn init() -> Result<Jvm, String> {
     // SAFETY: ndk-context holds the process's JavaVM and the Application, valid for the life of the
     // process once android-activity has started.
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
-    let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+    let mut env = vm
+        .attach_current_thread_permanently()
+        .map_err(|e| e.to_string())?;
     let jvm = load_classes(&mut env, ctx.context(), &vm)?;
     drop(env);
     Ok(jvm)
 }
 
 /// Loads core's classes through the app's class loader and registers their natives.
-fn load_classes(env: &mut JNIEnv, app_context: *mut std::ffi::c_void, vm: &JavaVM) -> Result<Jvm, String> {
+fn load_classes(
+    env: &mut JNIEnv,
+    app_context: *mut std::ffi::c_void,
+    vm: &JavaVM,
+) -> Result<Jvm, String> {
     // SAFETY: ndk-context's Application reference, valid for the life of the process.
     let app = unsafe { JObject::from_raw(app_context.cast()) };
     let r = (|| {
-        let loader = env.call_method(&app, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let loader = env
+            .call_method(&app, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .l()?;
         let mut load = |name: &str| -> Result<GlobalRef, jni::errors::Error> {
             let jname = env.new_string(name)?;
             let class = env
-                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&jname)])?
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&jname)],
+                )?
                 .l()?;
             env.new_global_ref(class)
         };
@@ -141,7 +159,8 @@ fn load_classes(env: &mut JNIEnv, app_context: *mut std::ffi::c_void, vm: &JavaV
         let motion = load(MOTION_CLASS);
         let vault = load(VAULT_CLASS);
         let links = load(LINKS_CLASS);
-        let mut optional = |name: &str, r: Result<GlobalRef, jni::errors::Error>, off: &str| match r {
+        let mut optional = |name: &str, r: Result<GlobalRef, jni::errors::Error>, off: &str| match r
+        {
             Ok(c) => Some(c),
             Err(e) => {
                 let e = jerr(env, e);
@@ -150,7 +169,11 @@ fn load_classes(env: &mut JNIEnv, app_context: *mut std::ffi::c_void, vm: &JavaV
             }
         };
         let installer = optional(INSTALLER_CLASS, installer, "in-app updates");
-        let window = optional(WINDOW_CLASS, window, "window insets from Java, orientation, immersive mode and haptics");
+        let window = optional(
+            WINDOW_CLASS,
+            window,
+            "window insets from Java, orientation, immersive mode and haptics",
+        );
         let prompt = optional(PROMPT_CLASS, prompt, "native text prompts");
         let share = optional(SHARE_CLASS, share, "sharing and files opened with the app");
         let motion = optional(MOTION_CLASS, motion, "tilt readings");
@@ -180,40 +203,84 @@ fn load_classes(env: &mut JNIEnv, app_context: *mut std::ffi::c_void, vm: &JavaV
         )?;
         if let Some(installer) = &installer {
             env.register_native_methods(
-            class(installer),
-            &[
-                NativeMethod {
-                    name: "nativeInstallStatus".into(),
-                    sig: "(ILjava/lang/String;)V".into(),
-                    fn_ptr: super::installer::native_install_status as *mut std::ffi::c_void,
-                },
-                NativeMethod {
-                    name: "nativeResumed".into(),
-                    sig: "()V".into(),
-                    fn_ptr: super::installer::native_resumed as *mut std::ffi::c_void,
-                },
-            ],
+                class(installer),
+                &[
+                    NativeMethod {
+                        name: "nativeInstallStatus".into(),
+                        sig: "(ILjava/lang/String;)V".into(),
+                        fn_ptr: super::installer::native_install_status as *mut std::ffi::c_void,
+                    },
+                    NativeMethod {
+                        name: "nativeResumed".into(),
+                        sig: "()V".into(),
+                        fn_ptr: super::installer::native_resumed as *mut std::ffi::c_void,
+                    },
+                ],
             )?;
         }
-        let native = |name: &str, sig: &str, f: *mut std::ffi::c_void| NativeMethod { name: name.into(), sig: sig.into(), fn_ptr: f };
+        let native = |name: &str, sig: &str, f: *mut std::ffi::c_void| NativeMethod {
+            name: name.into(),
+            sig: sig.into(),
+            fn_ptr: f,
+        };
         if let Some(c) = &window {
-            env.register_native_methods(class(c), &[native("nativeInsets", "(IIII)V", super::insets::native_insets as *mut _)])?;
+            env.register_native_methods(
+                class(c),
+                &[native(
+                    "nativeInsets",
+                    "(IIII)V",
+                    super::insets::native_insets as *mut _,
+                )],
+            )?;
         }
         if let Some(c) = &prompt {
-            env.register_native_methods(class(c), &[native("nativePromptResult", "(JLjava/lang/String;)V", super::prompt::native_result as *mut _)])?;
+            env.register_native_methods(
+                class(c),
+                &[native(
+                    "nativePromptResult",
+                    "(JLjava/lang/String;)V",
+                    super::prompt::native_result as *mut _,
+                )],
+            )?;
         }
         #[cfg(feature = "files")]
         if let Some(c) = &share {
-            env.register_native_methods(class(c), &[native("nativeOpened", "(Ljava/lang/String;Ljava/lang/String;)V", super::files::native_opened as *mut _)])?;
+            env.register_native_methods(
+                class(c),
+                &[native(
+                    "nativeOpened",
+                    "(Ljava/lang/String;Ljava/lang/String;)V",
+                    super::files::native_opened as *mut _,
+                )],
+            )?;
         }
         if let Some(c) = &motion {
-            env.register_native_methods(class(c), &[native("nativeTilt", "(FFJ)V", super::motion::native_tilt as *mut _)])?;
+            env.register_native_methods(
+                class(c),
+                &[native(
+                    "nativeTilt",
+                    "(FFJ)V",
+                    super::motion::native_tilt as *mut _,
+                )],
+            )?;
         }
         if let Some(c) = &links {
-            env.register_native_methods(class(c), &[native("nativeLink", "(Ljava/lang/String;)V", super::links::native_link as *mut _)])?;
+            env.register_native_methods(
+                class(c),
+                &[native(
+                    "nativeLink",
+                    "(Ljava/lang/String;)V",
+                    super::links::native_link as *mut _,
+                )],
+            )?;
         }
         // Java calls the natives only once they're registered.
-        env.call_static_method(class(&activity_class), "nativesReady", "(Z)V", &[JValue::Bool(cfg!(feature = "files") as u8)])?;
+        env.call_static_method(
+            class(&activity_class),
+            "nativesReady",
+            "(Z)V",
+            &[JValue::Bool(cfg!(feature = "files") as u8)],
+        )?;
         if let Some(installer) = &installer {
             env.call_static_method(class(installer), "nativesReady", "()V", &[])?;
         }
@@ -242,5 +309,10 @@ fn load_classes(env: &mut JNIEnv, app_context: *mut std::ffi::c_void, vm: &JavaV
             links,
         })
     })();
-    r.map_err(|e| format!("OpenRig core's Java helpers ({ACTIVITY_CLASS} and co.): {}", jerr(env, e)))
+    r.map_err(|e| {
+        format!(
+            "OpenRig core's Java helpers ({ACTIVITY_CLASS} and co.): {}",
+            jerr(env, e)
+        )
+    })
 }

@@ -37,7 +37,9 @@ pub fn seal(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 /// What [`seal`] sealed under `name`. `Err` when it isn't a sealed blob, the key is gone
 /// ([`forget`], or the app's data was cleared) or the blob was changed.
 pub fn open(name: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(body) = sealed.strip_prefix(MAGIC) else { return Err("not a sealed blob".into()) };
+    let Some(body) = sealed.strip_prefix(MAGIC) else {
+        return Err("not a sealed blob".into());
+    };
     #[cfg(target_os = "android")]
     return crate::android::vault::open(name, body);
     #[cfg(not(target_os = "android"))]

@@ -11,7 +11,8 @@ use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, vec2, Color32, RichText, Sense, Stroke};
 use openrig_core::views::dyneq_graph::{self, DynEqBandView, DynEqGraphEdit, GainLimits};
 use openrig_core::views::eq_panel::{db_to_gain_cc, hz_to_freq_cc};
-use openrig_core::widgets::apply_wheel_u8;
+use openrig_core::views::eq_spectrum::{self, SpectrumShow};
+use openrig_core::rig;
 use pod_midi::tonex::{fx_is_dyneq, TonexDynEqCfg, DYNEQ_BANDS, DYNEQ_STARTER_PRESETS, FX_NUM_BLOCKS};
 
 /// The live curve's colour: the Dynamic EQ card's.
@@ -51,7 +52,15 @@ fn fmt_ms(ms: f32) -> String {
     }
 }
 
-fn u8_slider_row(ui: &mut egui::Ui, label: &str, val: &mut u8, max: u8, readout: String) -> bool {
+fn u8_slider_row(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    val: &mut u8,
+    max: u8,
+    def_v: u8,
+    fmt: impl Fn(u8) -> String,
+) -> bool {
     let mut changed = false;
     openrig_core::adaptive::row(ui, |ui| {
         ui.add_sized(
@@ -60,15 +69,19 @@ fn u8_slider_row(ui: &mut egui::Ui, label: &str, val: &mut u8, max: u8, readout:
         );
         let avail = (ui.available_width() - VALUE_W - 12.0).clamp(110.0, 260.0);
         ui.spacing_mut().slider_width = avail;
-        let mut resp = ui.add(egui::Slider::new(val, 0..=max).show_value(false));
-        let wheel = apply_wheel_u8(ui, &mut resp, val, 0..=max, 1);
-        if resp.changed() || wheel {
+        let prev = *val;
+        let mut resp = ui.add(rig::primary_slider(ui, val, 0..=max).show_value(false));
+        rig::reset_on_double_click(ui, &mut resp, val, def_v.min(max));
+        let wheel = openrig_core::widgets::apply_wheel_u8(ui, &mut resp, val, 0..=max, 1);
+        if resp.changed() && !rig::slider_change_is_primary(ui, &resp) {
+            *val = prev;
+        }
+        let typed = rig::typable_u8(ui, id, VALUE_W, val, 0..=max, &fmt, |t: String| {
+            RichText::new(t).size(12.0).monospace().color(theme::TEXT)
+        });
+        if resp.changed() || wheel || typed {
             changed = true;
         }
-        ui.add_sized(
-            [VALUE_W, 18.0],
-            egui::Label::new(RichText::new(readout).size(12.0).monospace().color(theme::TEXT)),
-        );
     });
     changed
 }
@@ -96,7 +109,12 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
         ui.label(RichText::new("Starter:").size(11.5).color(theme::MUTED));
         for &(name, macros, preset_cfg) in DYNEQ_STARTER_PRESETS {
             let active = cfg == preset_cfg;
-            let btn = ui.selectable_label(active, RichText::new(name).size(11.5));
+            let btn = openrig_core::widgets::choice_chip(
+                ui,
+                active,
+                RichText::new(name).size(11.5),
+                theme::CYAN,
+            );
             if btn.clicked() {
                 cfg = preset_cfg;
                 for (pidx, &val) in macros.iter().enumerate() {
@@ -145,16 +163,22 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
         .collect();
     let amount = tonex.fx.get(blk).map_or(1.0, |b| f32::from(b.p[0] & 0x7F) / 127.0);
     let graph_id = egui::Id::new(("dyneq_graph", blk));
-    match dyneq_graph::show_dyneq_graph(ui, graph_id, LIVE_COLOR, &views, amount, GainLimits::default(), &mut sel, 176.0) {
-        Some(DynEqGraphEdit::Move { band, freq_hz, static_db }) => {
-            cfg.bands[band].freq_cc = hz_to_freq_cc(freq_hz);
-            cfg.bands[band].gain_cc = db_to_gain_cc(static_db);
-        }
-        Some(DynEqGraphEdit::Q { band, steps }) => {
-            let q = &mut cfg.bands[band].q_cc;
-            *q = (i32::from(*q) + steps * 2).clamp(0, 127) as u8;
-        }
-        Some(DynEqGraphEdit::ResetGain { band }) => cfg.bands[band].gain_cc = 64,
+    let live = tonex.pedal_fw().spectrum().then(|| tonex.spectrum_feed(blk as u8));
+    if live.is_some() && eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
+        tonex.want_spectrum(blk as u8);
+    }
+    match dyneq_graph::show_dyneq_graph_live(
+        ui,
+        graph_id,
+        LIVE_COLOR,
+        &views,
+        amount,
+        GainLimits::default(),
+        &mut sel,
+        176.0,
+        live,
+    ) {
+        Some(edit) => apply_graph_edit(&mut cfg, edit),
         None => {}
     }
 
@@ -248,6 +272,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
 
     ui.add_space(6.0);
     // Selected band detail controls
+    let def_band = TonexDynEqCfg::default().bands[sel];
     let b = &mut cfg.bands[sel];
     let live_db = live_db[sel];
     ui.horizontal_wrapped(|ui| {
@@ -271,20 +296,90 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
 
     ui.add_space(2.0);
     let snap = *b;
-    u8_slider_row(ui, "Frequency", &mut b.freq_cc, 127, fmt_hz(snap.freq_hz()));
-    u8_slider_row(ui, "Q (Width)", &mut b.q_cc, 127, format!("{:.2}", snap.q_val()));
-    u8_slider_row(ui, "Dynamic Range", &mut b.range_cc, 127, fmt_signed_db(snap.range_db()));
-    u8_slider_row(ui, "Threshold", &mut b.thr_cc, 127, format!("{:.1} dB", snap.thr_db()));
-    u8_slider_row(ui, "Static Gain", &mut b.gain_cc, 127, fmt_signed_db(snap.gain_db()));
+    u8_slider_row(ui, ("dyneq_freq", blk, sel), "Frequency", &mut b.freq_cc, 127, def_band.freq_cc, |v| {
+        let mut t = snap;
+        t.freq_cc = v;
+        fmt_hz(t.freq_hz())
+    });
+    u8_slider_row(ui, ("dyneq_q", blk, sel), "Q (Width)", &mut b.q_cc, 127, def_band.q_cc, |v| {
+        let mut t = snap;
+        t.q_cc = v;
+        format!("{:.2}", t.q_val())
+    });
+    u8_slider_row(ui, ("dyneq_range", blk, sel), "Dynamic Range", &mut b.range_cc, 127, def_band.range_cc, |v| {
+        let mut t = snap;
+        t.range_cc = v;
+        fmt_signed_db(t.range_db())
+    });
+    u8_slider_row(ui, ("dyneq_thr", blk, sel), "Threshold", &mut b.thr_cc, 127, def_band.thr_cc, |v| {
+        let mut t = snap;
+        t.thr_cc = v;
+        format!("{:.1} dB", t.thr_db())
+    });
+    u8_slider_row(ui, ("dyneq_gain", blk, sel), "Static Gain", &mut b.gain_cc, 127, def_band.gain_cc, |v| {
+        let mut t = snap;
+        t.gain_cc = v;
+        fmt_signed_db(t.gain_db())
+    });
     let mut knee = snap.knee_raw();
-    let knee_txt = format!("{:.1} dB", 1.0 + 0.5 * knee as f32);
-    if u8_slider_row(ui, "Knee", &mut knee, 63, knee_txt) {
+    if u8_slider_row(ui, ("dyneq_knee", blk, sel), "Knee", &mut knee, 63, def_band.knee_raw(), |v| {
+        format!("{:.1} dB", 1.0 + 0.5 * v as f32)
+    }) {
         b.set_knee_raw(knee);
     }
-    u8_slider_row(ui, "Attack", &mut b.att_cc, 127, fmt_ms(snap.att_ms()));
-    u8_slider_row(ui, "Release", &mut b.rel_cc, 127, fmt_ms(snap.rel_ms()));
+    u8_slider_row(ui, ("dyneq_att", blk, sel), "Attack", &mut b.att_cc, 127, def_band.att_cc, |v| {
+        let mut t = snap;
+        t.att_cc = v;
+        fmt_ms(t.att_ms())
+    });
+    u8_slider_row(ui, ("dyneq_rel", blk, sel), "Release", &mut b.rel_cc, 127, def_band.rel_cc, |v| {
+        let mut t = snap;
+        t.rel_cc = v;
+        fmt_ms(t.rel_ms())
+    });
 
     if cfg != before {
         out.push(Intent::Tonex(TonexIntent::SetDynEq { block: blk, cfg }));
+    }
+}
+
+fn apply_graph_edit(cfg: &mut TonexDynEqCfg, edit: DynEqGraphEdit) {
+    match edit {
+        DynEqGraphEdit::Move { band, freq_hz, static_db } => {
+            cfg.bands[band].set_enabled(true);
+            cfg.bands[band].freq_cc = hz_to_freq_cc(freq_hz);
+            cfg.bands[band].gain_cc = db_to_gain_cc(static_db);
+        }
+        DynEqGraphEdit::Q { band, steps } => {
+            let q = &mut cfg.bands[band].q_cc;
+            *q = (i32::from(*q) + steps * 2).clamp(0, 127) as u8;
+        }
+        DynEqGraphEdit::ResetGain { band } => cfg.bands[band].gain_cc = 64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_disabled_band_enables_only_that_band() {
+        let mut cfg = TonexDynEqCfg::default();
+        for b in &mut cfg.bands {
+            b.set_enabled(false);
+        }
+        assert!(cfg.bands.iter().all(|b| !b.enabled()), "default bands start disabled");
+
+        apply_graph_edit(
+            &mut cfg,
+            DynEqGraphEdit::Move { band: 2, freq_hz: 1000.0, static_db: -3.0 },
+        );
+
+        assert!(cfg.bands[2].enabled(), "dragged band must auto-enable");
+        assert!(!cfg.bands[0].enabled());
+        assert!(!cfg.bands[1].enabled());
+        assert!(!cfg.bands[3].enabled());
+        assert_eq!(cfg.bands[2].freq_cc, hz_to_freq_cc(1000.0));
+        assert_eq!(cfg.bands[2].gain_cc, db_to_gain_cc(-3.0));
     }
 }

@@ -160,8 +160,8 @@ pub fn build_flow_view(
         hover: "Click for output and audio settings".into(),
     };
 
-    let split_on = caps.chain.parallel_split
-        && state.chain.split.as_ref().is_some_and(|s| s.enabled);
+    let split_on =
+        caps.chain.parallel_split && state.chain.split.as_ref().is_some_and(|s| s.enabled);
 
     let layout = if split_on {
         let mode_lbl = if state.chain.split.as_ref().is_some_and(|s| s.crossover) {
@@ -222,11 +222,19 @@ impl FlowHost for UnifiedFlowHost<'_> {
         let NodeId::Block(id) = node else {
             return None;
         };
-        let b = self.state.chain.blocks.iter().find(|b| b.id as usize == id)?;
+        let b = self
+            .state
+            .chain
+            .blocks
+            .iter()
+            .find(|b| b.id as usize == id)?;
         if !b.toggleable {
             return None;
         }
-        Some(self.controls.mapping_info(&UnifiedTarget::ToggleBlock(b.id)))
+        Some(
+            self.controls
+                .mapping_info(&UnifiedTarget::ToggleBlock(b.id)),
+        )
     }
 
     fn mapping_action(&mut self, node: NodeId, action: MappingAction) {
@@ -268,7 +276,12 @@ impl FlowHost for UnifiedFlowHost<'_> {
         if !self.caps.chain.block_copy_paste {
             return BlockActions::default();
         }
-        let b = self.state.chain.blocks.iter().find(|b| b.id as usize == block);
+        let b = self
+            .state
+            .chain
+            .blocks
+            .iter()
+            .find(|b| b.id as usize == block);
         let copy_name = b.and_then(|blk| blk.fx_block.as_ref().map(|_| blk.category_label.clone()));
         let paste = b
             .filter(|blk| blk.fx_block.is_some())

@@ -8,7 +8,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The flat `[name, value, name, value, ...]` header array Java takes (User-Agent included).
-fn header_array<'l>(env: &mut JNIEnv<'l>, req: &HttpRequest) -> Result<JObjectArray<'l>, jni::errors::Error> {
+fn header_array<'l>(
+    env: &mut JNIEnv<'l>,
+    req: &HttpRequest,
+) -> Result<JObjectArray<'l>, jni::errors::Error> {
     let mut flat: Vec<&str> = Vec::new();
     if !req.user_agent.is_empty() {
         flat.extend(["User-Agent", req.user_agent.as_str()]);
@@ -36,14 +39,21 @@ fn opt_string(env: &mut JNIEnv, o: JObject) -> Result<Option<String>, jni::error
 }
 
 /// Reads an `OpenRigHttp.Response`: `Err` with its `error` when it has one.
-fn read_response(env: &mut JNIEnv, r: &JObject) -> Result<Result<HttpResponse, String>, jni::errors::Error> {
+fn read_response(
+    env: &mut JNIEnv,
+    r: &JObject,
+) -> Result<Result<HttpResponse, String>, jni::errors::Error> {
     let error = env.get_field(r, "error", "Ljava/lang/String;")?.l()?;
     if let Some(e) = opt_string(env, error)? {
         return Ok(Err(e));
     }
     let status = env.get_field(r, "status", "I")?.i()?;
     let body = env.get_field(r, "body", "[B")?.l()?;
-    let body = if body.is_null() { Vec::new() } else { env.convert_byte_array(JByteArray::from(body))? };
+    let body = if body.is_null() {
+        Vec::new()
+    } else {
+        env.convert_byte_array(JByteArray::from(body))?
+    };
     let final_url = env.get_field(r, "finalUrl", "Ljava/lang/String;")?.l()?;
     let final_url = opt_string(env, final_url)?.unwrap_or_default();
     let ct = env.get_field(r, "contentType", "Ljava/lang/String;")?.l()?;
@@ -56,7 +66,13 @@ fn read_response(env: &mut JNIEnv, r: &JObject) -> Result<Result<HttpResponse, S
             None
         }
     };
-    Ok(Ok(HttpResponse { status: status.clamp(0, u16::MAX as i32) as u16, body, final_url, content_type, location }))
+    Ok(Ok(HttpResponse {
+        status: status.clamp(0, u16::MAX as i32) as u16,
+        body,
+        final_url,
+        content_type,
+        location,
+    }))
 }
 
 pub(crate) fn get(req: &HttpRequest) -> Result<HttpResponse, String> {
@@ -146,9 +162,16 @@ pub(crate) extern "system" fn native_progress<'l>(
         // SAFETY: `token` is the `ProgressCtx` on the stack of `download`, which is blocked in the
         // Java call that is calling us, on this same thread; nothing else touches it meanwhile.
         let ctx = unsafe { &mut *(token as *mut ProgressCtx) };
-        (ctx.progress)(DownloadProgress { received: received.max(0) as u64, total: (total > 0).then_some(total as u64) });
+        (ctx.progress)(DownloadProgress {
+            received: received.max(0) as u64,
+            total: (total > 0).then_some(total as u64),
+        });
         !ctx.cancel.load(Ordering::Relaxed)
     }))
     .unwrap_or(false);
-    if go_on { JNI_TRUE } else { JNI_FALSE }
+    if go_on {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
 }

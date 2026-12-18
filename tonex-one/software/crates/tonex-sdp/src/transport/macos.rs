@@ -172,11 +172,15 @@ unsafe extern "C" fn on_input_report(
     report: *mut u8,
     report_length: CFIndex,
 ) {
-    if result != 0 || report.is_null() || report_length <= 0 {
+    if result != 0 || report.is_null() || report_length <= 0 || context.is_null() {
         return;
     }
-    let inbox = &mut *(context as *mut Inbox);
-    inbox.reports.push_back(std::slice::from_raw_parts(report, report_length as usize).to_vec());
+    // SAFETY: Registered with a boxed `Inbox` that outlives the callback (cleared in `Drop`),
+    // and IOKit provides a readable `report` buffer of `report_length` bytes for this callback.
+    unsafe {
+        let inbox = &mut *(context as *mut Inbox);
+        inbox.reports.push_back(std::slice::from_raw_parts(report, report_length as usize).to_vec());
+    }
 }
 
 /// An opened SDP loader. Must stay on the thread that opened it (its run loop delivers input).

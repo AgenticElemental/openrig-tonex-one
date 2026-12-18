@@ -4,7 +4,7 @@
 //! then the tone with its files), one at a time on a phone.
 //!
 //! The app owns where a file goes: it hands [`window::show`] its load targets (a preset slot and
-//! unit for ToneX One) and gets back [`Loaded`] files to load, each with its [`Provenance`] for a
+//! unit) and gets back [`Loaded`] files to load, each with its [`Provenance`] for a
 //! credit ([`credit_note`]). [`Browser`] runs the blocking calls on a worker thread.
 
 pub mod browser;
@@ -12,7 +12,7 @@ pub mod pick;
 pub mod trash;
 pub mod window;
 
-pub use browser::{app_info, is_return_link, starred, Browser, Check, Dirs, FileKind, Listing, Loaded, Local, Placement, Request, Source, Tab};
+pub use browser::{app_info, is_return_link, starred, unstage, Browser, Check, Dirs, FileKind, Listing, Loaded, Local, PackEnd, PackEvent, Placement, Request, Source, Tab};
 pub use pod_tone3000::{Format, Gear, Provenance, Search, Sort};
 pub use window::{Action, BrowserUi, TargetSpec};
 

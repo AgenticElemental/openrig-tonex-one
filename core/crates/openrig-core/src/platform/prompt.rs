@@ -48,7 +48,11 @@ pub struct TextPrompt {
 
 impl TextPrompt {
     /// A single-line prompt with no hint or limit.
-    pub fn new(tag: impl Into<String>, title: impl Into<String>, initial: impl Into<String>) -> Self {
+    pub fn new(
+        tag: impl Into<String>,
+        title: impl Into<String>,
+        initial: impl Into<String>,
+    ) -> Self {
         Self {
             tag: tag.into(),
             title: title.into(),
@@ -93,7 +97,10 @@ static ANSWERS: Mutex<Vec<TextAnswer>> = Mutex::new(Vec::new());
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn push(tag: String, text: Option<String>) {
-    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push(TextAnswer { tag, text });
+    ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(TextAnswer { tag, text });
     crate::wake::wake();
 }
 
@@ -125,7 +132,9 @@ pub fn take_answers() -> Vec<TextAnswer> {
 /// Takes the answers whose tag passes `keep`, leaving the others queued.
 pub(crate) fn take_where(keep: impl Fn(&str) -> bool) -> Vec<TextAnswer> {
     let mut all = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
-    let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|a| keep(&a.tag));
+    let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *all)
+        .into_iter()
+        .partition(|a| keep(&a.tag));
     *all = left;
     taken
 }

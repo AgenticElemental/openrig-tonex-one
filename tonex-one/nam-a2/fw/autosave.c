@@ -83,7 +83,7 @@ void autosave_note_saved_on_pedal(uint8_t slot) {
     if (!autosave_host_present()) g_saved_mask |= (uint16_t)(1u << slot);
 }
 
-int autosave_tick(float in_peak, float out_peak) {
+int autosave_tick(float in_peak, float out_peak, int flash_busy) {
     g_now++;
     if (in_peak < QUIET_IN_PEAK && out_peak < QUIET_OUT_PEAK) {
         if (g_quiet_ticks < 0xFFFFFFFFu) g_quiet_ticks++;
@@ -92,7 +92,7 @@ int autosave_tick(float in_peak, float out_peak) {
     }
 
     int pending = g_live_dirty || g_ram_mask != 0u;
-    if (!pending || !g_enabled || !g_writable) {
+    if (!pending || !g_enabled || !g_writable || flash_busy) {
         if (g_state == ST_FADING) dsp_set_output_hold(0);
         g_state = ST_IDLE;
         return 0;
@@ -112,6 +112,11 @@ int autosave_tick(float in_peak, float out_peak) {
     /* ST_FADING: write once the output has reached silence. */
     g_fade_ticks++;
     return (dsp_output_silent() || g_fade_ticks >= FADE_MAX_TICKS) ? 1 : 0;
+}
+
+void autosave_abort_hold(void) {
+    if (g_state == ST_FADING) dsp_set_output_hold(0);
+    g_state = ST_IDLE;
 }
 
 uint16_t autosave_commit_begin(void) {

@@ -4,7 +4,8 @@
 # (root holds `core/` and `tonex-one/software/`).
 #
 # Runs on every PR and on pushes to main so Linux-only paths (TONE3000 PKCE SHA-256,
-# Secret Service compile) are checked without a local WSL machine.
+# Secret Service compile, eframe/tonex-one-software unit tests, openrig-fx, openrig-midi)
+# are checked without a local WSL machine.
 
 name: Linux tests
 
@@ -39,16 +40,16 @@ jobs:
           key: linux-cargo-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}
           restore-keys: linux-cargo-
 
-      - name: System deps (D-Bus / ALSA for zbus + midir)
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev pkg-config
+      - name: System deps (GTK / xkbcommon / udev / D-Bus / ALSA for eframe + zbus + midir)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev libgtk-3-dev libxkbcommon-dev libudev-dev pkg-config
 
       - name: "Test shared crates (incl. TONE3000 Linux crypto in core pod-tone3000)"
         working-directory: core
-        run: cargo test -p openrig-audio -p openrig-core -p openrig-usb -p pod-tone3000
+        run: cargo test -p openrig-audio -p openrig-core -p openrig-fx -p openrig-midi -p openrig-usb -p pod-tone3000
 
-      - name: Test MIDI + store + SDP
+      - name: Test app + MIDI + store + SDP
         working-directory: tonex-one/software
-        run: cargo test --locked -p pod-midi -p pod-store -p tonex-sdp
+        run: cargo test --locked -p tonex-one-software -p pod-midi -p pod-store -p tonex-sdp
         env:
           # Publishable key optional for unit tests; empty is fine for crypto/oauth unit tests.
           TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}

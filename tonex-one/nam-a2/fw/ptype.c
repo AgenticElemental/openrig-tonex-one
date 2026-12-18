@@ -7,6 +7,7 @@
 #include "cab_ir.h"
 #include "cold.h"
 #include "dsp.h"
+#include "eq_store.h"
 #include "freeze.h"
 #include "fx.h"
 #include "qspi_ro.h"
@@ -99,8 +100,6 @@ COLD_TEXT static int pt_payload_len(uint8_t mask) {
 }
 
 /* ---- the record store ---- */
-
-COLD_TEXT int pt_ready(void) { return g_pt != 0; }
 
 COLD_TEXT void pt_init(void) {
     if (!g_pt) {
@@ -324,13 +323,15 @@ COLD_TEXT static uint32_t pt_capture(const dsp_state_t *st, uint8_t block, uint8
         pl[n++] = (uint8_t)((st->fx_tone.flags >> FX_TONE_EQ_LO_SLOPE_SH) & 0x0Fu);
     }
     if (mask & PT_SEC_EQ_BAND) {
+        eq_ext_cfg_t eq;
+        dsp_get_eq_ext(-1, (int)block, &eq);
         for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
-            pl[n++] = st->eq_ext.bands[i].freq_cc & 0x7Fu;
-            pl[n++] = st->eq_ext.bands[i].gain_cc & 0x7Fu;
-            pl[n++] = st->eq_ext.bands[i].q_cc & 0x7Fu;
+            pl[n++] = eq.bands[i].freq_cc & 0x7Fu;
+            pl[n++] = eq.bands[i].gain_cc & 0x7Fu;
+            pl[n++] = eq.bands[i].q_cc & 0x7Fu;
         }
-        pl[n++] = st->eq_ext.level_cc & 0x7Fu;
-        pl[n++] = st->eq_ext.flags & 0x7Fu;
+        pl[n++] = eq.level_cc & 0x7Fu;
+        pl[n++] = eq.flags & 0x7Fu;
     }
     if (mask & PT_SEC_CAB_MIC) {
         const cab_mic_cfg_t *m = &st->cab_mic[block == FX_CAB2 ? 1 : 0];
@@ -371,7 +372,9 @@ COLD_TEXT static void pt_apply(dsp_state_t *st, uint8_t block, uint8_t model, co
     for (uint8_t i = 0u; i < 4u; i++) dsp_set_fx_param(block, i, pl[1u + i]);
     st->tempo.div[block] = tempo_div_valid(pl[5]);
     uint8_t own = pt_sections(block, model);
-    if (!pt_owns_shared(st, block, model)) own &= PT_SEC_CAB_MIC; /* the cab's mics are its own */
+    if (!pt_owns_shared(st, block, model)) {
+        own &= (uint8_t)(PT_SEC_CAB_MIC | (eqs_ready() ? PT_SEC_EQ_BAND : 0u)); /* cab mics and per-block EQ bands stay own */
+    }
     fx_tone_cfg_t tone = st->fx_tone;
     int tone_changed = 0;
     int delay = pt_assignable(block) && fx_effective_cat(block, model) == FXCAT_DELAY;
@@ -410,7 +413,7 @@ COLD_TEXT static void pt_apply(dsp_state_t *st, uint8_t block, uint8_t model, co
             }
             eq.level_cc = v[30] & 0x7Fu;
             eq.flags    = (uint8_t)((v[31] | EQ_FLAG_VALID) & 0x7Fu);
-            dsp_set_eq_ext(-1, &eq);
+            dsp_set_eq_ext_block(-1, (int)block, &eq);
             break;
         }
         case PT_SEC_CAB_MIC: {

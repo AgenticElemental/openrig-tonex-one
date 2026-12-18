@@ -355,12 +355,6 @@ void qspi_ro_reclaim_pins(void) {
     }
 }
 
-void qspi_ro_get_sr(uint8_t out_sr[3]) {
-    out_sr[0] = g_sr[0];
-    out_sr[1] = g_sr[1];
-    out_sr[2] = g_sr[2];
-}
-
 #define QSPI_AHB_BASE 0x60000000u
 
 /* 0 = READADDROPT off (aligned AHB start); 1 = READADDROPT on. Flipped between sector passes. */
@@ -486,14 +480,15 @@ void qspi_ro_pause_us(uint32_t us) {
 int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
     if (!g_info.ready || g_info.flash_size < 4096u || !g_verify_sec || !g_pad_sec) return 0;
     uint32_t sz = g_info.flash_size;
-    uint32_t bases[4] = { 0u, sz / 4u, sz / 2u, (sz / 4u) * 3u };
-    for (int r = 0; r < 4; r++) {
+    uint32_t bases[5] = { 0u, 0x00140000u, sz / 4u, sz / 2u, (sz / 4u) * 3u };
+    for (int r = 0; r < 5; r++) {
         uint32_t base = bases[r] & ~4095u;
-        for (uint32_t k = 0; k < 16u; k++) { /* 16 x 4 KB = 64 KB per region (256 KB total) */
+        if (base >= sz) continue;
+        for (uint32_t k = 0; k < 16u; k++) { /* 16 x 4 KB = 64 KB per region (320 KB total) */
             uint32_t off = base + k * 4096u;
             if (off + 4096u > sz) break;
-            if (!qspi_ro_read(off, g_verify_sec, 4096u)) return 0;
-            if (!qspi_ro_read(off, g_pad_sec, 4096u)) return 0;
+            if (!qspi_ro_read_alt(off, g_verify_sec, 4096u, 0u)) return 0;
+            if (!qspi_ro_read_alt(off, g_pad_sec, 4096u, 1u)) return 0;
             const uint32_t *a = (const uint32_t *)g_verify_sec;
             const uint32_t *b = (const uint32_t *)g_pad_sec;
             for (uint32_t j = 0; j < 1024u; j++) {

@@ -300,7 +300,7 @@ static inline float colour(const colour_t *c, float w, float *z1, float *z2) {
 }
 
 __attribute__((section(".itcm")))
-void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4],
+void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4], uint8_t hiss_guard,
                   float l[COMP_BLOCK], float r[COMP_BLOCK]) {
     voicing_t v;
     voice(model, p, &v);
@@ -316,7 +316,7 @@ void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4],
     st->m_in_pk = m_pk;
     st->m_in_e = m_e;
 
-    float env = st->env, fb_env = st->fb_env, gf = st->gf, gs = st->gs, gx = st->gx, g_prev = st->g;
+    float env = st->env, fb_env = st->fb_env, gf = st->gf, gs = st->gs, gx = hiss_guard ? st->gx : 0.0f, g_prev = st->g;
     float z1l = st->z1_l, z1r = st->z1_r, z2l = st->z2_l, z2r = st->z2_r;
     float gr_max = 0.0f;
     const float boost = v.drive_db + v.out_db;            /* gain added in silence */
@@ -354,12 +354,16 @@ void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4],
         float in_db = v.rms ? 3.0103f * fast_log2(env + 1e-12f) : lin_to_db_approx(env + 1e-9f);
 
         /* hiss guard (both engines) */
-        float gx_t = 0.0f;
-        if (in_db < HISS_FLOOR_DB && boost > 0.0f) {
-            gx_t = (HISS_FLOOR_DB - in_db) * HISS_RATIO;
-            if (gx_t > boost) gx_t = boost;
+        if (hiss_guard) {
+            float gx_t = 0.0f;
+            if (in_db < HISS_FLOOR_DB && boost > 0.0f) {
+                gx_t = (HISS_FLOOR_DB - in_db) * HISS_RATIO;
+                if (gx_t > boost) gx_t = boost;
+            }
+            gx += ((gx_t > gx) ? x_chg : x_open) * (gx_t - gx);
+        } else {
+            gx = 0.0f;
         }
-        gx += ((gx_t > gx) ? x_chg : x_open) * (gx_t - gx);
 
         if (v.fb) {
             /* gain cell from the loop's envelope, then run the loop sample by sample */

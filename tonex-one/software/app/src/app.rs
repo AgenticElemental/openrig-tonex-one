@@ -28,6 +28,8 @@ pub struct TonexOneRig {
     tone3000: openrig_tone3000::Browser,
     /// TONE3000 downloads waiting to load into the pedal (they wait while a cab-IR question is open).
     tone3000_loads: crate::tone3000::PendingLoads,
+    /// The starter pack being downloaded (or the last one, for its results).
+    starter_pack: Option<crate::starter_pack::Install>,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
@@ -131,6 +133,7 @@ impl RigModule for TonexOneRig {
             },
             tone3000: openrig_tone3000::Browser::new(cc.egui_ctx.clone(), openrig_tone3000::app_info(&Self::meta()), crate::tone3000::dirs(), Some(crate::tone3000::playable)),
             tone3000_loads: Default::default(),
+            starter_pack: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
@@ -286,6 +289,49 @@ impl RigModule for TonexOneRig {
             self.tone3000_loaded(l);
         }
         self.tone3000.publish(ctx);
+        // The pack's list, read off the UI thread when the window opened.
+        self.ui.starter_pack.poll_items();
+        // "Sign in and download" is for this window only: closed, nothing is left armed (a sign-in
+        // finished later must not start a download nobody sees).
+        if !self.ui.starter_pack.open {
+            self.ui.starter_pack.pending_sign_in = None;
+        }
+        // The download starts when the sign-in comes back; a sign-in that ended without it
+        // (cancelled, failed, or a Starter pack setlist appeared meanwhile) leaves nothing waiting.
+        let exists_now = self.tonex.starter_pack_target().is_some();
+        let has_items = !self.ui.starter_pack.items.is_empty();
+        if self.ui.starter_pack.take_ready_sign_in(self.tone3000.busy.is_none(), self.tone3000.signed_in, exists_now, has_items) {
+            self.apply_starter_pack_install();
+        }
+        // Starter pack: when the downloads run to the end, a worker reads the captures; a stopped
+        // or broken-off download changes nothing.
+        for ev in self.tone3000.take_pack() {
+            if let Some(inst) = self.starter_pack.as_mut().filter(|i| matches!(i.phase, crate::starter_pack::Phase::Downloading)) {
+                match ev {
+                    openrig_tone3000::PackEvent::Item(i, r) => inst.downloaded(i, r),
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Complete) => {
+                        inst.read_in_background(Some(ctx.clone()), self.tonex.nam_cal_supported(), self.tonex.level_ref());
+                    }
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Stopped) => inst.stopped("Stopped"),
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Failed(e)) => inst.stopped(&format!("The download broke off ({e})")),
+                }
+            }
+        }
+        if let Some(inst) = self.starter_pack.as_mut() {
+            match inst.poll() {
+                Some(crate::starter_pack::Decision::Commit(setlist)) => {
+                    let name = self.tonex.commit_starter_pack(setlist, inst.target.as_ref());
+                    inst.installed(name.clone());
+                    self.tonex.status = Some(format!(
+                        "Starter pack: {} of {} presets in the \"{name}\" setlist - click \"Push to Pedal\" to load it",
+                        inst.done_count(),
+                        inst.items.len(),
+                    ));
+                }
+                Some(crate::starter_pack::Decision::Keep(why)) => self.tonex.status = Some(format!("Starter pack: {why}")),
+                None => {}
+            }
+        }
         if let Some(load) = self.tone3000_loads.next(self.tonex.ir_prompt.is_some()) {
             self.tonex.apply(load);
         }
@@ -304,15 +350,11 @@ impl RigModule for TonexOneRig {
             out.push(Intent::MidiCancelLearn);
         }
 
-        if self.ui.stage_view {
-            // Stage view has no text fields: a button focused by Tab would take the keys (and
-            // Space would click it, e.g. Exit), so nothing keeps the focus there.
-            ctx.memory_mut(|m| {
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
-            });
+        let stage = self.ui.stage_view;
+        if stage {
+            views::stage::surrender_non_text_focus(ctx);
         }
+        let stage_blocked = stage && (views::stage::any_text_input_active(ctx) || views::stage::layout_picker_open(ctx));
         // Up / Down in the TONE3000 list load the next file: not the app's shortcuts then.
         self.ui.tone3000.take_keys(ctx);
         let typing = ctx.wants_keyboard_input()
@@ -320,31 +362,38 @@ impl RigModule for TonexOneRig {
             || shell.modal_blocks_shortcuts();
         let key_consumed =
             self.key_map
-                .handle_input(ctx, &self.tonex, typing, &mut out, &mut shell.notice);
+                .handle_input(ctx, &self.tonex, typing || stage_blocked, &mut out, &mut shell.notice);
         let key_learning = self.key_map.learning();
-        let stage = self.ui.stage_view;
+        let menu_open = ctx.memory(|m| m.any_popup_open()) || openrig_core::menu_guard::context_menu_open(ctx);
+        let modal_open = menu_open || ctx.memory(|m| m.top_modal_layer().is_some());
+        let shortcuts = !key_consumed && key_learning.is_none() && !typing && !modal_open && !stage_blocked;
         if stage {
-            // Stage view: Esc leaves; arrows / Page Up / Page Down (page-turner pedals) step presets.
-            // Not while a prompt is open or a MIDI learn waits: Esc belongs to those then.
-            let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
-            if !key_consumed && key_learning.is_none() && learning.is_none() && !typing && !modal_open {
-                // Only a fresh press counts: a held key (or a page-turner that auto-repeats) mustn't
-                // flip bypass or an effect back and forth, or skip through presets. Shift is allowed,
-                // as digits need it on some keyboard layouts (AZERTY).
-                let once = |key: egui::Key| {
-                    ctx.input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
-                                if *k == key && !modifiers.command && !modifiers.ctrl && !modifiers.alt)
-                        })
+            // Ignore repeats from held keys and page-turner pedals. Allow Shift for AZERTY digits.
+            let once = |key: egui::Key| {
+                ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                            if *k == key && !modifiers.command && !modifiers.ctrl && !modifiers.alt)
                     })
-                };
-                let esc = once(egui::Key::Escape);
+                })
+            };
+            // Stage windows can own text focus. Let menus and blocking prompts handle Esc first.
+            if !key_consumed
+                && key_learning.is_none()
+                && learning.is_none()
+                && !shell.modal_blocks_shortcuts()
+                && !menu_open
+                && (!modal_open || views::stage::any_text_modal_open(ctx) || views::stage::layout_picker_open(ctx))
+                && once(egui::Key::Escape)
+            {
+                views::stage::handle_escape(ctx, typing, &mut out);
+            } else if shortcuts && learning.is_none() {
                 let prev = once(egui::Key::ArrowLeft) || once(egui::Key::PageUp);
                 let next = once(egui::Key::ArrowRight) || once(egui::Key::PageDown);
                 let tuner = once(egui::Key::T);
-                if esc {
-                    out.push(Intent::StageView(false));
+                #[cfg(not(target_os = "android"))]
+                if once(egui::Key::F) || once(egui::Key::F11) {
+                    out.push(Intent::StageFullscreen(!openrig_core::ui_prefs::stage_fullscreen(ctx)));
                 }
                 // Like the pedal's footswitch in its current mode: Space taps, arrows step, B bypasses.
                 if let Some(intent) = (prev || next).then(|| views::stage::step_intent(&self.tonex, next)).flatten() {
@@ -355,6 +404,17 @@ impl RigModule for TonexOneRig {
                 }
                 if once(egui::Key::B) {
                     out.push(Intent::Tonex(crate::tonex::TonexIntent::ToggleBypass));
+                }
+                if once(egui::Key::N) {
+                    openrig_core::ui_prefs::update(ctx, |p| {
+                        let key = views::stage::STAGE_PANEL_NOTES;
+                        let folded = p.folded_panels.get(key).copied().unwrap_or(false);
+                        if folded {
+                            p.folded_panels.remove(key);
+                        } else {
+                            p.folded_panels.insert(key.to_string(), true);
+                        }
+                    });
                 }
                 if tuner && self.tonex.is_connected() {
                     let value = if self.tonex.tuner_active { 0 } else { 127 };
@@ -380,12 +440,13 @@ impl RigModule for TonexOneRig {
                 }
             }
         }
-        if !stage && !key_consumed && key_learning.is_none() && !typing {
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-                out.push(Intent::Tonex(crate::tonex::TonexIntent::SaveSlot(
-                    self.tonex.active_slot,
-                )));
-            }
+        if shortcuts && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))
+            && (!stage || (self.tonex.is_slot_dirty(self.tonex.active_slot)
+                && views::stage::preset_save_blocker(&self.tonex).is_none()))
+        {
+            out.push(Intent::Tonex(crate::tonex::TonexIntent::SaveSlot(self.tonex.active_slot)));
+        }
+        if shortcuts && (!stage || !views::stage::layout::edit_layout_mode(ctx)) {
             let (undo, redo) = ctx.input(|i| {
                 let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
                 let y = i.modifiers.command && i.key_pressed(egui::Key::Y);
@@ -395,6 +456,34 @@ impl RigModule for TonexOneRig {
                 out.push(Intent::Tonex(crate::tonex::TonexIntent::Undo));
             } else if redo {
                 out.push(Intent::Tonex(crate::tonex::TonexIntent::Redo));
+            }
+        }
+        if shortcuts
+            && !self.ui.tone3000.open
+            && !self.ui.starter_pack.open
+            && !self.fw_boot.open
+            && (!stage
+                || (!views::stage::layout::edit_layout_mode(ctx)
+                    && views::stage::signal_flow_visible(ctx)))
+        {
+            let del = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Delete,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if !modifiers.command && !modifiers.ctrl && !modifiers.alt
+                    )
+                })
+            });
+            if del {
+                if let crate::tonex::TonexSelection::Block(blk) = self.tonex.selected_node {
+                    out.push(Intent::Tonex(crate::tonex::TonexIntent::RemoveFlowBlock(blk)));
+                }
             }
         }
 
@@ -464,15 +553,16 @@ impl RigModule for TonexOneRig {
         if stage {
             // ◀ / ▶ take a mapping (right-click): their menus read the map published here.
             views::midi_menu::publish(ctx, router);
+            views::unsaved::publish(ctx, &self.tonex);
             views::stage::show(ctx, &self.tonex, &mut out);
         } else {
             views::panes::show_editor(ctx, layout, shell, &mut self.tonex, router, &mut self.ui.chrome, &mut out);
             views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
             views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_pull_popup(ctx, &self.tonex, &mut out);
-            views::tonex::show_push_setlist_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
         }
+        views::tonex::show_push_setlist_popup(ctx, &self.tonex, &mut out);
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
         views::tonex::show_limit_popup(ctx, &mut self.tonex);
         views::tonex::show_delay_cap_popup(ctx, &self.tonex, &mut out);
@@ -519,6 +609,9 @@ impl RigModule for TonexOneRig {
         if self.ui.tone3000.open {
             views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &self.tonex, &mut out);
         }
+        if self.ui.starter_pack.open {
+            views::starter_pack::show(ctx, &self.tonex, &self.tone3000, self.starter_pack.as_ref(), &mut self.ui.starter_pack, &mut out);
+        }
 
         for intent in out {
             self.apply(intent, shell);
@@ -533,11 +626,23 @@ impl RigModule for TonexOneRig {
         }
     }
 
+    /// The bank is written on a thread of its own: it is on disk before the window goes, whether
+    /// or not the manager is dropped after this.
+    fn on_exit(&mut self, _shell: &mut CoreShell) {
+        self.tonex.flush_bank();
+    }
+
     /// Android's Back: leaves Stage view, closes the "more" sheet or the setlist drawer, or goes
     /// from a block's settings back to the chain (phone); else the app goes to the background.
     fn on_back(&mut self, ctx: &egui::Context, shell: &mut CoreShell) -> bool {
         if self.tonex.push_setlist_prompt.is_some() {
             self.tonex.push_setlist_prompt = None;
+            return true;
+        }
+        if self.ui.starter_pack.open {
+            if !self.starter_pack.as_ref().is_some_and(crate::starter_pack::Install::running) {
+                self.ui.starter_pack.open = false;
+            }
             return true;
         }
         if self.ui.tone3000.open {
@@ -548,7 +653,9 @@ impl RigModule for TonexOneRig {
             return true;
         }
         if self.ui.stage_view {
-            self.apply(Intent::StageView(false), shell);
+            if !views::stage::dismiss_top_layer(ctx) {
+                self.apply(Intent::StageView(false), shell);
+            }
             return true;
         }
         self.ui.chrome.back(openrig_core::layout::get(ctx))
@@ -733,6 +840,20 @@ impl TonexOneRig {
         }
     }
 
+    /// Starts the starter pack's downloads (one at a time: not while TONE3000 is busy).
+    /// The setlist it replaces is taken now, as the user confirmed it (see
+    /// [`crate::starter_pack::Target`]).
+    fn apply_starter_pack_install(&mut self) {
+        let items = self.ui.starter_pack.items.clone();
+        if self.tone3000.busy.is_none() && !items.is_empty() {
+            let inst = crate::starter_pack::Install::new(items, self.tonex.starter_pack_target(), crate::tone3000::dirs());
+            self.tone3000.request(openrig_tone3000::Request::DownloadPack(inst.jobs()));
+            if self.tone3000.busy.is_some() {
+                self.starter_pack = Some(inst);
+            }
+        }
+    }
+
     /// A TONE3000 file to load (a finished download, or one on this computer): queue it (it waits
     /// while a cab-IR question is open), note it in the window, and select the next slot when the
     /// window's "then the next slot" is on.
@@ -748,6 +869,11 @@ impl TonexOneRig {
         match intent {
             Intent::Tone3000(r) => self.tone3000.request(r),
             Intent::Tone3000Load(l) => self.tone3000_loaded(l),
+            Intent::StarterPackOpen => {
+                self.ui.starter_pack.read_items(self.ctx.clone());
+                self.ui.starter_pack.open = true;
+            }
+            Intent::StarterPackInstall => self.apply_starter_pack_install(),
             Intent::MidiReconnect => match self.midi.as_mut() {
                 Some(m) => m.rescan(),
                 None => self.connect_midi(),
@@ -756,6 +882,14 @@ impl TonexOneRig {
                 if let Some(m) = self.midi.as_mut() {
                     m.show(shown);
                 }
+            }
+            Intent::MidiSelectWiredPort(port) => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.set_preferred_wired_port(port);
+                }
+            }
+            Intent::SetLiveMetersPaused(paused) => {
+                self.tonex.set_live_meters_paused(paused);
             }
             Intent::MidiSetPortIgnored { port, ignored } => {
                 if let Some(m) = self.midi.as_mut() {
@@ -856,13 +990,25 @@ impl TonexOneRig {
                 }
                 self.ui.stage_view = on;
                 // Leaving goes back to how the window was (it may have been full screen already).
-                let fullscreen = if on {
+                if on {
                     self.ui.was_fullscreen = self.ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                    true
+                    let want_fs = openrig_core::ui_prefs::stage_fullscreen(&self.ctx);
+                    if want_fs != self.ui.was_fullscreen {
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fs));
+                    }
                 } else {
-                    self.ui.was_fullscreen
-                };
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+                    views::stage::close_layout_picker(&self.ctx);
+                    let cur_fs = self.ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    if cur_fs != self.ui.was_fullscreen {
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.ui.was_fullscreen));
+                    }
+                }
+            }
+            Intent::StageFullscreen(fs) => {
+                openrig_core::ui_prefs::set_stage_fullscreen(&self.ctx, fs);
+                if self.ui.stage_view {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+                }
             }
             Intent::Tonex(crate::tonex::TonexIntent::BrowseTone3000 { slot, nam_unit }) => {
                 let into = openrig_tone3000::Placement { slot: slot.min(15) as usize, unit: nam_unit & 1 };
@@ -933,7 +1079,7 @@ impl TonexOneRig {
                         }
                         self.fw_boot.refresh_backup_status();
                         self.fw_boot.backup_notice = (!keep).then(|| {
-                            "Backup discarded. Run Backup Now to read the flash again.".to_string()
+                            "Backup discarded. Run Back Up Now to read the flash again.".to_string()
                         });
                     }
                     Err(e) => self.fw_boot.backup_notice = Some(e),

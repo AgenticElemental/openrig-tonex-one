@@ -54,6 +54,7 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x4C] = PRIV(1),
     [0x4D] = PRIV(1),  /* CLEAR_SLOT (v1.3.49) */
     [0x4F] = PRIV(1),  /* TEMPO (v1.3.52): BPM, tap, tempo sync */
+    [0x50] = PUB(0),   /* CHAIN_GET */
     [0x51] = PRIV(0),  /* USB_AUDIO (v1.3.53): mode get / set, stream stats */
     [0x53] = PRIV(1),  /* SPECTRUM (v1.3.54): live spectrum of one block for the EQ graph */
     [0x54] = PRIV(0),  /* FLUSH_PERSIST (v1.3.60): write RAM preset bank to QSPI flash once */
@@ -203,6 +204,38 @@ COLD_TEXT int proto_blocks_msg(uint8_t out[PROTO_BLOCKS_LEN], uint8_t active_slo
         uint8_t id = order[i];
         if (id >= PROTO_BLOCKS) id = (uint8_t)i; /* never send a record from outside the table */
         for (uint32_t k = 0; k < PROTO_BLOCK_REC_LEN; k++) out[n++] = recs[id][k];
+    }
+    out[n++] = 0xF7u;
+    return n;
+}
+
+COLD_TEXT int proto_chain_msg(uint8_t out[PROTO_CHAIN_LEN], uint8_t active_slot,
+                              const uint8_t order[PROTO_BLOCKS],
+                              const uint8_t lanes[PROTO_BLOCKS],
+                              const proto_split_t *split) {
+    int n = msg_head(out, PROTO_MSG_CHAIN);
+    out[n++] = active_slot & 0x0Fu;
+    out[n++] = PROTO_BLOCKS;
+    for (uint32_t i = 0; i < PROTO_BLOCKS; i++) {
+        uint8_t id = order ? order[i] : (uint8_t)i;
+        if (id >= PROTO_BLOCKS) id = (uint8_t)i;
+        out[n++] = id;
+    }
+    for (uint32_t i = 0; i < PROTO_BLOCKS; i++) {
+        out[n++] = lanes ? (lanes[i] & 3u) : 0u;
+    }
+    if (split) {
+        out[n++] = split->enabled    & 1u;
+        out[n++] = split->split_type & 1u;
+        out[n++] = split->xover_cc   & 0x7Fu;
+        out[n++] = split->level_a    & 0x7Fu;
+        out[n++] = split->level_b    & 0x7Fu;
+        out[n++] = split->pan_a      & 0x7Fu;
+        out[n++] = split->pan_b      & 0x7Fu;
+        out[n++] = split->flags      & 0x7Fu;
+        out[n++] = split->blend_cc   & 0x7Fu;
+    } else {
+        for (uint32_t i = 0; i < PROTO_SPLIT_LEN; i++) out[n++] = 0u;
     }
     out[n++] = 0xF7u;
     return n;

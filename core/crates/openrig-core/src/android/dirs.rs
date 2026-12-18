@@ -41,7 +41,12 @@ pub(crate) fn set_up(app: &AndroidApp) -> Dirs {
         .or_else(|| internal.clone())
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/openrig"));
     let cache = java_cache_dir()
-        .or_else(|| internal.as_ref().and_then(|i| i.parent()).map(|p| p.join("cache")))
+        .or_else(|| {
+            internal
+                .as_ref()
+                .and_then(|i| i.parent())
+                .map(|p| p.join("cache"))
+        })
         .unwrap_or_else(|| data_root.join("cache"));
     let tmp = cache.join("tmp");
     let _ = std::fs::create_dir_all(&tmp);
@@ -50,7 +55,11 @@ pub(crate) fn set_up(app: &AndroidApp) -> Dirs {
     std::env::set_var("TMPDIR", &tmp);
     std::env::set_var("HOME", internal.as_deref().unwrap_or(&data_root));
     let _ = CACHE.set(cache.clone());
-    Dirs { data_root, internal_fallback, cache }
+    Dirs {
+        data_root,
+        internal_fallback,
+        cache,
+    }
 }
 
 fn writable(dir: &Path) -> bool {

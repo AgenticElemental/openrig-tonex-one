@@ -46,9 +46,9 @@ pub enum UnifiedTarget {
 impl MidiTarget for UnifiedTarget {
     fn kind(&self) -> TargetKind {
         match self {
-            UnifiedTarget::Preset(_)
-            | UnifiedTarget::LooperToggle
-            | UnifiedTarget::TapTempo => TargetKind::Trigger,
+            UnifiedTarget::Preset(_) | UnifiedTarget::LooperToggle | UnifiedTarget::TapTempo => {
+                TargetKind::Trigger
+            }
             UnifiedTarget::ToggleBlock(_)
             | UnifiedTarget::Bypass
             | UnifiedTarget::Tuner
@@ -99,7 +99,11 @@ impl UnifiedTarget {
             }
             UnifiedTarget::ToggleBlock(id) => {
                 if let Some(b) = state.and_then(|s| s.chain.blocks.iter().find(|b| b.id == *id)) {
-                    format!("{} ({}) On/Off", b.category_label, super::flow::block_display_name(b))
+                    format!(
+                        "{} ({}) On/Off",
+                        b.category_label,
+                        super::flow::block_display_name(b)
+                    )
                 } else {
                     format!("Block {id} On/Off")
                 }
@@ -161,12 +165,7 @@ impl UnifiedControls {
     ///
     /// `exclude_ports` lists non-fallback hardware driver display names so the controller service
     /// never opens an active pedal's own protocol MIDI port.
-    pub fn start(
-        data_dir: &Path,
-        demo_mode: bool,
-        exclude_ports: &[String],
-        wake: Waker,
-    ) -> Self {
+    pub fn start(data_dir: &Path, demo_mode: bool, exclude_ports: &[String], wake: Waker) -> Self {
         let key_path = if demo_mode {
             data_dir.join("key_map_demo.json")
         } else {
@@ -465,9 +464,7 @@ impl UnifiedControls {
         self.keys.publish(ctx);
 
         // Allow Esc to cancel active MIDI learn cleanly.
-        if self.midi_maps.learning().is_some()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
+        if self.midi_maps.learning().is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.midi_maps.cancel_learn();
             self.midi_learn_label = None;
             ui_out.notice = Some("MIDI learn cancelled".into());
@@ -475,9 +472,7 @@ impl UnifiedControls {
 
         // 1. Poll keyboard bindings (skip shortcuts while user is typing in a text box).
         let typing = ctx.wants_keyboard_input();
-        let key_outcome = self
-            .keys
-            .poll(ctx, typing, |t| t.label(state));
+        let key_outcome = self.keys.poll(ctx, typing, |t| t.label(state));
         if let Some(msg) = key_outcome.notice {
             self.key_learn_label = None;
             ui_out.notice = Some(msg);
@@ -560,10 +555,7 @@ impl UnifiedControls {
         let cancel_label = if touch { "Cancel" } else { "Cancel (Esc)" };
 
         if self.keys.learning().is_some() {
-            let what = self
-                .key_learn_label
-                .as_deref()
-                .unwrap_or("control");
+            let what = self.key_learn_label.as_deref().unwrap_or("control");
             let hold = if self.keys.learning_press() == Some(Press::Hold) {
                 " (Hold 0.6 s)"
             } else {
@@ -581,11 +573,12 @@ impl UnifiedControls {
             return true;
         }
         if self.midi_maps.learning().is_some() {
-            let what = self
-                .midi_learn_label
-                .as_deref()
-                .unwrap_or("control");
-            let hold = if self.midi_learn_hold { " (Hold 0.6 s)" } else { "" };
+            let what = self.midi_learn_label.as_deref().unwrap_or("control");
+            let hold = if self.midi_learn_hold {
+                " (Hold 0.6 s)"
+            } else {
+                ""
+            };
             ui.label(
                 RichText::new(format!(
                     "Touch a pad, footswitch, knob or fader for {what}{hold}..."
@@ -604,7 +597,11 @@ impl UnifiedControls {
     }
 
     /// Draw the "Assign MIDI manually" modal if open.
-    pub fn show_manual_dialog(&mut self, ctx: &egui::Context, state: Option<&RigState>) -> Option<String> {
+    pub fn show_manual_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        state: Option<&RigState>,
+    ) -> Option<String> {
         let (target, mut dialog) = self.manual_dialog.take()?;
         let ctrl = manual_to_control(dialog.value);
         let notes = ManualMidiNotes {
@@ -693,7 +690,10 @@ impl UnifiedControls {
         };
 
         let mut tip = if n_conn > 0 {
-            format!("MIDI controllers: {}", self.connected_controllers.join(", "))
+            format!(
+                "MIDI controllers: {}",
+                self.connected_controllers.join(", ")
+            )
         } else {
             "MIDI devices & keyboard mappings".into()
         };
@@ -701,7 +701,9 @@ impl UnifiedControls {
             tip.push_str(&format!("\n{n_ignored} MIDI device(s) ignored"));
         }
         if total > 0 {
-            tip.push_str(&format!("\n{key_count} keyboard, {midi_count} MIDI mapping(s)"));
+            tip.push_str(&format!(
+                "\n{key_count} keyboard, {midi_count} MIDI mapping(s)"
+            ));
         }
 
         let mut set_ignored: Option<(String, bool)> = None;
@@ -1342,7 +1344,12 @@ mod tests {
 
         let mut cmds = Vec::new();
         let mut ui = ControlUiActions::default();
-        dispatch_target(Action::Toggle(UnifiedTarget::Bypass), None, &mut cmds, &mut ui);
+        dispatch_target(
+            Action::Toggle(UnifiedTarget::Bypass),
+            None,
+            &mut cmds,
+            &mut ui,
+        );
         assert!(matches!(cmds.as_slice(), [DeviceCommand::SetBypass(true)]));
     }
 
@@ -1370,7 +1377,10 @@ mod tests {
         let filtered = build_port_filter(&excludes, ctrl.ignored_midi_ports());
         assert!(filtered.allows("M-VAVE Chocolate"));
         assert!(filtered.allows("Brand New Foot Controller"));
-        assert!(filtered.allows("MIDI 10"), "exact ignore must not block MIDI 10");
+        assert!(
+            filtered.allows("MIDI 10"),
+            "exact ignore must not block MIDI 10"
+        );
         assert!(!filtered.allows("MIDI 1"));
         assert!(!filtered.allows("Arturia KeyStep"));
         assert!(!filtered.allows("ToneX One NAM A2-Lite"));

@@ -135,6 +135,8 @@ static inline uint8_t ik125_param_step(uint8_t cur_cc, int delta, uint32_t tick_
  * (tuner open, another readout on the display) stops it at once; at 0 it stays 0. */
 #define IK125_BOOT_TEXT       "OPENRIG"
 #define IK125_BOOT_TEXT_TICKS 100u /* 1 s */
+_Static_assert(sizeof(IK125_BOOT_TEXT) - 1u <= 8u,
+               "IK125_BOOT_TEXT must fit 8-char display without scrolling");
 static inline uint8_t ik125_boot_text_step(uint8_t left, const uint8_t btns[IK125_NUM_BTNS], int end) {
     if (left == 0u || end) return 0u;
     for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {

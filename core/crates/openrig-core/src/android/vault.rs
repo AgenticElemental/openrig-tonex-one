@@ -13,7 +13,14 @@ fn call(method: &str, name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
         let Some(c) = &j.vault else { return Ok(None) };
         let n = env.new_string(name)?;
         let d = env.byte_array_from_slice(data)?;
-        let out = env.call_static_method(jvm::class(c), method, "(Ljava/lang/String;[B)[B", &[JValue::Object(&n), JValue::Object(&d)])?.l()?;
+        let out = env
+            .call_static_method(
+                jvm::class(c),
+                method,
+                "(Ljava/lang/String;[B)[B",
+                &[JValue::Object(&n), JValue::Object(&d)],
+            )?
+            .l()?;
         if out.is_null() {
             return Ok(Some(None));
         }
@@ -37,16 +44,23 @@ pub(crate) fn open(name: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
 pub(crate) fn forget(name: &str) {
     let name = name.to_string();
     // Keystore calls can be slow: never on the caller's (maybe UI) thread.
-    let _ = std::thread::Builder::new().name("openrig-vault".into()).spawn(move || {
-        let r = jvm::with_env(|env, j| {
-            if let Some(c) = &j.vault {
-                let n = env.new_string(&name)?;
-                env.call_static_method(jvm::class(c), "forget", "(Ljava/lang/String;)V", &[JValue::Object(&n)])?;
+    let _ = std::thread::Builder::new()
+        .name("openrig-vault".into())
+        .spawn(move || {
+            let r = jvm::with_env(|env, j| {
+                if let Some(c) = &j.vault {
+                    let n = env.new_string(&name)?;
+                    env.call_static_method(
+                        jvm::class(c),
+                        "forget",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&n)],
+                    )?;
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                log::warn!("vault forget: {e}");
             }
-            Ok(())
         });
-        if let Err(e) = r {
-            log::warn!("vault forget: {e}");
-        }
-    });
 }

@@ -60,7 +60,12 @@ pub fn paint_sized(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
             let b = s * 0.26;
             for i in -1..=1 {
                 let x = c.x + i as f32 * s * 0.38;
-                painter.rect_stroke(Rect::from_center_size(pos2(x, c.y), vec2(b, b)), 1.5, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(
+                    Rect::from_center_size(pos2(x, c.y), vec2(b, b)),
+                    1.5,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
                 if i < 1 {
                     seg(pos2(x + b * 0.5, c.y), pos2(x + s * 0.38 - b * 0.5, c.y));
                 }
@@ -76,13 +81,26 @@ pub fn paint_sized(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
         Icon::Stage => {
             // A light at the top casting a cone onto a floor line.
             painter.circle_filled(pos2(c.x, c.y - s * 0.38), stroke.width * 1.4, color);
-            seg(pos2(c.x - s * 0.06, c.y - s * 0.28), pos2(c.x - s * 0.36, c.y + s * 0.30));
-            seg(pos2(c.x + s * 0.06, c.y - s * 0.28), pos2(c.x + s * 0.36, c.y + s * 0.30));
-            seg(pos2(c.x - s * 0.50, c.y + s * 0.42), pos2(c.x + s * 0.50, c.y + s * 0.42));
+            seg(
+                pos2(c.x - s * 0.06, c.y - s * 0.28),
+                pos2(c.x - s * 0.36, c.y + s * 0.30),
+            );
+            seg(
+                pos2(c.x + s * 0.06, c.y - s * 0.28),
+                pos2(c.x + s * 0.36, c.y + s * 0.30),
+            );
+            seg(
+                pos2(c.x - s * 0.50, c.y + s * 0.42),
+                pos2(c.x + s * 0.50, c.y + s * 0.42),
+            );
         }
         Icon::More => {
             for i in -1..=1 {
-                painter.circle_filled(pos2(c.x + i as f32 * s * 0.36, c.y), stroke.width * 1.15, color);
+                painter.circle_filled(
+                    pos2(c.x + i as f32 * s * 0.36, c.y),
+                    stroke.width * 1.15,
+                    color,
+                );
             }
         }
         Icon::Menu => {
@@ -93,13 +111,23 @@ pub fn paint_sized(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
         }
         Icon::Back => {
             seg(pos2(c.x - s * 0.42, c.y), pos2(c.x + s * 0.44, c.y));
-            seg(pos2(c.x - s * 0.42, c.y), pos2(c.x - s * 0.06, c.y - s * 0.36));
-            seg(pos2(c.x - s * 0.42, c.y), pos2(c.x - s * 0.06, c.y + s * 0.36));
+            seg(
+                pos2(c.x - s * 0.42, c.y),
+                pos2(c.x - s * 0.06, c.y - s * 0.36),
+            );
+            seg(
+                pos2(c.x - s * 0.42, c.y),
+                pos2(c.x - s * 0.06, c.y + s * 0.36),
+            );
         }
         Icon::Grip => {
             for col in [-1.0, 1.0] {
                 for row in -1..=1 {
-                    painter.circle_filled(pos2(c.x + col * s * 0.16, c.y + row as f32 * s * 0.30), stroke.width * 0.9, color);
+                    painter.circle_filled(
+                        pos2(c.x + col * s * 0.16, c.y + row as f32 * s * 0.30),
+                        stroke.width * 0.9,
+                        color,
+                    );
                 }
             }
         }
@@ -136,7 +164,14 @@ fn paint_turn_arrow(painter: &egui::Painter, c: Pos2, s: f32, stroke: Stroke, fo
     // Arrow head at the start of the top line.
     let tip = pos2(mx(-s * 0.44), top);
     let h = s * 0.24;
-    painter.add(Shape::line(vec![pos2(mx(-s * 0.44 + h), top - h), tip, pos2(mx(-s * 0.44 + h), top + h)], stroke));
+    painter.add(Shape::line(
+        vec![
+            pos2(mx(-s * 0.44 + h), top - h),
+            tip,
+            pos2(mx(-s * 0.44 + h), top + h),
+        ],
+        stroke,
+    ));
 }
 
 /// A button showing `icon` instead of text, as tall as a text button beside it. Disabled when
@@ -147,7 +182,12 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Respon
 
 /// Like [`icon_button`], with the icon in `color` instead of the button's text colour (e.g. a
 /// warning tint while something is hidden).
-pub fn icon_button_colored(ui: &mut egui::Ui, icon: Icon, enabled: bool, color: Option<Color32>) -> egui::Response {
+pub fn icon_button_colored(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    enabled: bool,
+    color: Option<Color32>,
+) -> egui::Response {
     let h = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
     let h = h.max(ui.spacing().interact_size.y);
     let w = h + 2.0 * ui.spacing().button_padding.x.min(6.0);
@@ -186,12 +226,18 @@ mod tests {
                 for icon in [Icon::Undo, Icon::Redo, Icon::Panels] {
                     let r = icon_button(ui, icon, true);
                     heights.1 = r.rect.height();
-                    assert!(r.rect.width() >= r.rect.height(), "{icon:?} button is at least square");
+                    assert!(
+                        r.rect.width() >= r.rect.height(),
+                        "{icon:?} button is at least square"
+                    );
                 }
                 icon_button(ui, Icon::Undo, false);
             });
         });
-        assert_eq!(heights.0, heights.1, "icon buttons line up with text buttons");
+        assert_eq!(
+            heights.0, heights.1,
+            "icon buttons line up with text buttons"
+        );
         assert!(!out.shapes.is_empty());
     }
 
@@ -202,7 +248,12 @@ mod tests {
             let mut v = Vec::new();
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                paint(&painter, Rect::from_center_size(Pos2::ZERO, vec2(20.0, 20.0)), icon, Color32::WHITE);
+                paint(
+                    &painter,
+                    Rect::from_center_size(Pos2::ZERO, vec2(20.0, 20.0)),
+                    icon,
+                    Color32::WHITE,
+                );
             });
             for s in out.shapes {
                 if let Shape::Path(p) = s.shape {
@@ -216,7 +267,10 @@ mod tests {
         assert!(!undo.is_empty());
         assert_eq!(undo.len(), redo.len());
         for (u, r) in undo.iter().zip(&redo) {
-            assert!((u.x + r.x).abs() < 1e-3 && (u.y - r.y).abs() < 1e-3, "{u:?} vs {r:?}");
+            assert!(
+                (u.x + r.x).abs() < 1e-3 && (u.y - r.y).abs() < 1e-3,
+                "{u:?} vs {r:?}"
+            );
         }
         // Undo's arrow head points left (the leftmost point is the tip), redo's right.
         let min_x = undo.iter().map(|p| p.x).fold(f32::MAX, f32::min);

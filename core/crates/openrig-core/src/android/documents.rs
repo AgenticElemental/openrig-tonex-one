@@ -22,7 +22,11 @@ pub(crate) fn configure(root: &Path, title: &str) {
             super::jvm::class(&j.documents),
             "configure",
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(j.app_context.as_obj()), JValue::Object(&root), JValue::Object(&title)],
+            &[
+                JValue::Object(j.app_context.as_obj()),
+                JValue::Object(&root),
+                JValue::Object(&title),
+            ],
         )?;
         Ok(())
     });

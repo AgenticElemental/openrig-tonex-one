@@ -252,12 +252,18 @@ pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
     } else {
         RichText::new(format!("Pedal knobs: {} {arrow}", tonex.knob_mode.label()))
     };
-    if ui
-        .selectable_label(tonex.show_knob_drawer, label)
-        .on_hover_text(if unsaved { format!("{hover}
-
-Unsaved: knob assignments") } else { hover.to_string() })
-        .clicked()
+    if openrig_core::widgets::choice_chip(
+        ui,
+        tonex.show_knob_drawer,
+        label,
+        ui.visuals().selection.bg_fill,
+    )
+    .on_hover_text(if unsaved {
+        format!("{hover}\n\nUnsaved: knob assignments")
+    } else {
+        hover.to_string()
+    })
+    .clicked()
     {
         tonex.show_knob_drawer = !tonex.show_knob_drawer;
         if tonex.show_knob_drawer {
@@ -311,11 +317,11 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Pedal knobs (this preset):").size(12.0).color(theme::MUTED));
         let mut mode = tonex.knob_mode;
-        ui.selectable_value(&mut mode, KnobMode::Factory, "Factory")
+        openrig_core::widgets::choice(ui, &mut mode, KnobMode::Factory, "Factory")
             .on_hover_text("Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Compressor / Reverb mix, as printed on the pedal (firmware v1.3.43+; before: Delay mix on ALT Mid)");
-        ui.selectable_value(&mut mode, KnobMode::Global, "Global")
+        openrig_core::widgets::choice(ui, &mut mode, KnobMode::Global, "Global")
             .on_hover_text(format!("The same knobs for every preset set to Global ({} in this setlist)", p.global_users));
-        ui.selectable_value(&mut mode, KnobMode::Custom, "Custom")
+        openrig_core::widgets::choice(ui, &mut mode, KnobMode::Custom, "Custom")
             .on_hover_text("Knobs of this preset only");
         if mode != tonex.knob_mode {
             out.push(Intent::Tonex(TonexIntent::SetKnobMode(mode)));

@@ -50,7 +50,12 @@ pub fn close_menu_on_back(ctx: &egui::Context) -> bool {
 
 /// `pos` is on a menu, a sub-menu or a popup (egui's foreground layers), as drawn last frame.
 fn on_menu(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    ctx.layer_id_at(pos).is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug))
+    ctx.layer_id_at(pos).is_some_and(|l| {
+        matches!(
+            l.order,
+            egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug
+        )
+    })
 }
 
 /// Drops the press that closes a context menu from outside, and the rest of that gesture.
@@ -64,8 +69,14 @@ impl OutsideTapGuard {
     pub fn filter(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if !self.swallowing && context_menu_open(ctx) {
             let outside = raw.events.iter().any(|e| match e {
-                egui::Event::PointerButton { pos, pressed: true, .. } => !on_menu(ctx, *pos),
-                egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => !on_menu(ctx, *pos),
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } => !on_menu(ctx, *pos),
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Start,
+                    pos,
+                    ..
+                } => !on_menu(ctx, *pos),
                 _ => false,
             });
             if outside {
@@ -104,8 +115,17 @@ mod tests {
     use egui::{pos2, vec2, Rect};
 
     /// One frame: a button filling the screen with a context menu; returns whether it was clicked.
-    fn frame(ctx: &egui::Context, guard: &mut OutsideTapGuard, events: Vec<egui::Event>, open_menu_at: Option<egui::Pos2>) -> bool {
-        let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    fn frame(
+        ctx: &egui::Context,
+        guard: &mut OutsideTapGuard,
+        events: Vec<egui::Event>,
+        open_menu_at: Option<egui::Pos2>,
+    ) -> bool {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
         guard.filter(ctx, &mut raw);
         let mut clicked = false;
         let _ = ctx.run(raw, |ctx| {
@@ -125,7 +145,12 @@ mod tests {
     }
 
     fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
-        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
     }
 
     #[test]
@@ -137,12 +162,20 @@ mod tests {
         assert!(context_menu_open(&ctx));
         // Far from the menu: closes it, and the button under the tap is not clicked.
         let at = pos2(600.0, 500.0);
-        let clicked = frame(&ctx, &mut g, vec![egui::Event::PointerMoved(at), press(at, true)], None)
-            | frame(&ctx, &mut g, vec![press(at, false)], None);
-        assert!(!clicked, "the tap that closed the menu reached the block underneath");
+        let clicked = frame(
+            &ctx,
+            &mut g,
+            vec![egui::Event::PointerMoved(at), press(at, true)],
+            None,
+        ) | frame(&ctx, &mut g, vec![press(at, false)], None);
+        assert!(
+            !clicked,
+            "the tap that closed the menu reached the block underneath"
+        );
         assert!(!context_menu_open(&ctx));
         // The next tap is a normal one again.
-        let clicked = frame(&ctx, &mut g, vec![press(at, true)], None) | frame(&ctx, &mut g, vec![press(at, false)], None);
+        let clicked = frame(&ctx, &mut g, vec![press(at, true)], None)
+            | frame(&ctx, &mut g, vec![press(at, false)], None);
         assert!(clicked);
     }
 
@@ -153,7 +186,10 @@ mod tests {
         frame(&ctx, &mut g, vec![], Some(pos2(100.0, 100.0)));
         frame(&ctx, &mut g, vec![], None);
         // Just inside the menu's first entry: not dropped.
-        let mut raw = egui::RawInput { events: vec![press(pos2(110.0, 110.0), true)], ..Default::default() };
+        let mut raw = egui::RawInput {
+            events: vec![press(pos2(110.0, 110.0), true)],
+            ..Default::default()
+        };
         g.filter(&ctx, &mut raw);
         assert_eq!(raw.events.len(), 1);
         assert!(!g.swallowing);
@@ -163,7 +199,10 @@ mod tests {
     fn back_closes_an_open_menu_first() {
         let ctx = egui::Context::default();
         let mut g = OutsideTapGuard::default();
-        assert!(!close_menu_on_back(&ctx), "nothing open: Back goes to the app");
+        assert!(
+            !close_menu_on_back(&ctx),
+            "nothing open: Back goes to the app"
+        );
         frame(&ctx, &mut g, vec![], Some(pos2(100.0, 100.0)));
         assert!(close_menu_on_back(&ctx));
         assert!(!context_menu_open(&ctx));

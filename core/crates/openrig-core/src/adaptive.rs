@@ -3,7 +3,9 @@
 //! windows that become sheets on small screens, and a "more" button that opens a control's
 //! right-click menu with a tap. Desktop layouts never call them (or get their input unchanged).
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke,
+};
 
 use crate::icons::{self, Icon};
 use crate::layout::{Layout, Nav};
@@ -30,8 +32,16 @@ pub struct NavItem<'a> {
 /// The navigation of a compact window: a bar along the bottom (upright) or a rail down the left
 /// (sideways), as [`Layout::nav`] says; nothing otherwise. Call it before the central panel (and
 /// after the top bar, so the rail sits under it). Returns the item tapped this frame.
-pub fn nav(ctx: &egui::Context, layout: Layout, id: &str, items: &[NavItem<'_>], selected: usize) -> Option<usize> {
-    let frame = egui::Frame::default().fill(theme::PANEL).stroke(Stroke::new(1.0_f32, theme::LINE));
+pub fn nav(
+    ctx: &egui::Context,
+    layout: Layout,
+    id: &str,
+    items: &[NavItem<'_>],
+    selected: usize,
+) -> Option<usize> {
+    let frame = egui::Frame::default()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0_f32, theme::LINE));
     let mut picked = None;
     match layout.nav() {
         Nav::None => {}
@@ -44,7 +54,10 @@ pub fn nav(ctx: &egui::Context, layout: Layout, id: &str, items: &[NavItem<'_>],
                     let r = ui.max_rect();
                     let w = r.width() / items.len().max(1) as f32;
                     for (i, item) in items.iter().enumerate() {
-                        let cell = Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w, r.height()));
+                        let cell = Rect::from_min_size(
+                            pos2(r.left() + w * i as f32, r.top()),
+                            vec2(w, r.height()),
+                        );
                         if nav_item(ui, cell, item, i == selected, (id, i)) {
                             picked = Some(i);
                         }
@@ -61,7 +74,10 @@ pub fn nav(ctx: &egui::Context, layout: Layout, id: &str, items: &[NavItem<'_>],
                     let h = (r.height() / items.len().max(1) as f32).min(72.0);
                     let top = r.top() + ((r.height() - h * items.len() as f32) * 0.5).max(0.0);
                     for (i, item) in items.iter().enumerate() {
-                        let cell = Rect::from_min_size(pos2(r.left(), top + h * i as f32), vec2(r.width(), h));
+                        let cell = Rect::from_min_size(
+                            pos2(r.left(), top + h * i as f32),
+                            vec2(r.width(), h),
+                        );
                         if nav_item(ui, cell, item, i == selected, (id, i)) {
                             picked = Some(i);
                         }
@@ -73,22 +89,44 @@ pub fn nav(ctx: &egui::Context, layout: Layout, id: &str, items: &[NavItem<'_>],
 }
 
 /// One navigation destination: a pill behind the icon when selected (Material 3), the label under it.
-fn nav_item(ui: &mut egui::Ui, cell: Rect, item: &NavItem<'_>, selected: bool, id: impl std::hash::Hash) -> bool {
+fn nav_item(
+    ui: &mut egui::Ui,
+    cell: Rect,
+    item: &NavItem<'_>,
+    selected: bool,
+    id: impl std::hash::Hash,
+) -> bool {
     let resp = ui.interact(cell, ui.id().with(id), Sense::click());
     let p = ui.painter();
     let fg = if selected { theme::TEXT } else { theme::MUTED };
     let icon_c = pos2(cell.center().x, cell.center().y - 9.0);
     let pill = Rect::from_center_size(icon_c, vec2(56.0, 30.0));
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.12);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("sel"), selected, 0.12);
     if t > 0.0 {
         let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.55 * t);
-        p.rect_filled(pill.shrink2(vec2(28.0 * (1.0 - t), 0.0)), CornerRadius::same(15), fill);
+        p.rect_filled(
+            pill.shrink2(vec2(28.0 * (1.0 - t), 0.0)),
+            CornerRadius::same(15),
+            fill,
+        );
     } else if resp.is_pointer_button_down_on() {
         p.rect_filled(pill, CornerRadius::same(15), theme::CARD_HOVER);
     }
-    icons::paint_sized(p, Rect::from_center_size(icon_c, vec2(NAV_ICON, NAV_ICON)), item.icon, fg, NAV_ICON);
+    icons::paint_sized(
+        p,
+        Rect::from_center_size(icon_c, vec2(NAV_ICON, NAV_ICON)),
+        item.icon,
+        fg,
+        NAV_ICON,
+    );
     if let Some(dot) = item.dot {
-        p.circle_filled(pos2(icon_c.x + NAV_ICON * 0.55, icon_c.y - NAV_ICON * 0.45), 4.0, dot);
+        p.circle_filled(
+            pos2(icon_c.x + NAV_ICON * 0.55, icon_c.y - NAV_ICON * 0.45),
+            4.0,
+            dot,
+        );
     }
     p.text(
         pos2(cell.center().x, pill.bottom() + 11.0),
@@ -108,7 +146,11 @@ fn scrim(ctx: &egui::Context, id: egui::Id, t: f32) -> bool {
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha((120.0 * t) as u8));
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_black_alpha((120.0 * t) as u8),
+            );
             resp.clicked()
         })
         .inner
@@ -117,7 +159,13 @@ fn scrim(ctx: &egui::Context, id: egui::Id, t: f32) -> bool {
 /// A drawer `width` points wide that slides over the left of the window while `open`, over a
 /// dimmed layer (a tap there closes it). For a list that lives beside the content on wide windows
 /// and is only called up on narrower ones. Back should close it too (the app's `on_back`).
-pub fn drawer(ctx: &egui::Context, id: &str, open: &mut bool, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+pub fn drawer(
+    ctx: &egui::Context,
+    id: &str,
+    open: &mut bool,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let id = egui::Id::new(("openrig_drawer", id));
     let t = ctx.animate_bool_with_time(id, *open, SLIDE);
     if t <= 0.0 {
@@ -146,12 +194,20 @@ pub fn drawer(ctx: &egui::Context, id: &str, open: &mut bool, width: f32, add_co
         });
     // Clicking the scrim to close promotes scrim's Area inside Order::Foreground; always keep
     // the drawer panel strictly above the scrim so reopening never renders scrim on top.
-    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id.with("panel")));
+    ctx.move_to_top(egui::LayerId::new(
+        egui::Order::Foreground,
+        id.with("panel"),
+    ));
 }
 
 /// A sheet that slides up from the bottom while `open` (at most 640 points wide, centred), over a
 /// dimmed layer (a tap there closes it), its content scrolling when taller than the window.
-pub fn bottom_sheet(ctx: &egui::Context, id: &str, open: &mut bool, add_contents: impl FnOnce(&mut egui::Ui)) {
+pub fn bottom_sheet(
+    ctx: &egui::Context,
+    id: &str,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let id = egui::Id::new(("openrig_sheet", id));
     let t = ctx.animate_bool_with_time(id, *open, SLIDE);
     if t <= 0.0 {
@@ -170,26 +226,51 @@ pub fn bottom_sheet(ctx: &egui::Context, id: &str, open: &mut bool, add_contents
             egui::Frame::default()
                 .fill(theme::PANEL)
                 .stroke(Stroke::new(1.0_f32, theme::LINE))
-                .corner_radius(CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 })
-                .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 16 })
+                .corner_radius(CornerRadius {
+                    nw: 16,
+                    ne: 16,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(egui::Margin {
+                    left: 16,
+                    right: 16,
+                    top: 8,
+                    bottom: 16,
+                })
                 .show(ui, |ui| {
                     ui.set_width(width - 32.0);
                     // The grab handle Material sheets show.
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
-                    ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(36.0, 4.0)), CornerRadius::same(2), theme::LINE);
-                    egui::ScrollArea::vertical().max_height(max_h - 44.0).auto_shrink([false, true]).show(ui, add_contents);
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(r.center(), vec2(36.0, 4.0)),
+                        CornerRadius::same(2),
+                        theme::LINE,
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(max_h - 44.0)
+                        .auto_shrink([false, true])
+                        .show(ui, add_contents);
                 });
         });
     // Clicking the scrim to close promotes scrim's Area inside Order::Foreground; always keep
     // the bottom sheet strictly above the scrim so reopening never renders scrim on top.
-    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id.with("panel")));
+    ctx.move_to_top(egui::LayerId::new(
+        egui::Order::Foreground,
+        id.with("panel"),
+    ));
 }
 
 /// A dialog window as the layout wants it: on a compact window, a full-width sheet along the
 /// bottom (it scrolls when taller than the screen, and can't be moved off it); on a medium one,
 /// no wider than the window; unchanged otherwise (desktop, tablets sideways). Apply it last, after
 /// the window's own sizes.
-pub fn sheet_window<'a>(layout: Layout, ctx: &egui::Context, window: egui::Window<'a>) -> egui::Window<'a> {
+pub fn sheet_window<'a>(
+    layout: Layout,
+    ctx: &egui::Context,
+    window: egui::Window<'a>,
+) -> egui::Window<'a> {
     let screen = ctx.screen_rect();
     if layout.compact() {
         // The window frame adds its margins and stroke around this: leave room for them, or the
@@ -207,7 +288,10 @@ pub fn sheet_window<'a>(layout: Layout, ctx: &egui::Context, window: egui::Windo
             .max_height(screen.height() - 56.0)
             .vscroll(true)
     } else if layout.medium() {
-        window.max_width(screen.width() - 40.0).max_height(screen.height() - 40.0).vscroll(true)
+        window
+            .max_width(screen.width() - 40.0)
+            .max_height(screen.height() - 40.0)
+            .vscroll(true)
     } else {
         window
     }
@@ -241,7 +325,11 @@ pub fn modal_panel(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
             if resp.clicked() {
                 close = true;
             }
@@ -255,35 +343,45 @@ pub fn modal_panel(
         .resizable(false)
         .min_width(width)
         .default_width(width);
-    win = if touch { win.title_bar(false) } else { win.open(&mut win_open) };
+    win = if touch {
+        win.title_bar(false)
+    } else {
+        win.open(&mut win_open)
+    };
     // Its own scroll area below (as tall as the content); the sheet's would cap it short.
-    sheet_window(layout, ctx, win).vscroll(false).auto_sized().show(ctx, |ui| {
-        ui.set_min_width(width.min(ui.available_width()));
-        if !layout.compact() {
-            // Auto-sized: `width` wide, or it would grow to the screen (a phone's sheet is full width).
-            ui.set_max_width(width);
-        }
-        if touch {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).strong().size(16.0).color(theme::TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Close").min_size(vec2(88.0, 40.0))).clicked() {
-                        close = true;
-                    }
+    sheet_window(layout, ctx, win)
+        .vscroll(false)
+        .auto_sized()
+        .show(ctx, |ui| {
+            ui.set_min_width(width.min(ui.available_width()));
+            if !layout.compact() {
+                // Auto-sized: `width` wide, or it would grow to the screen (a phone's sheet is full width).
+                ui.set_max_width(width);
+            }
+            if touch {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong().size(16.0).color(theme::TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("Close").min_size(vec2(88.0, 40.0)))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
                 });
-            });
-            ui.add_space(4.0);
-        }
-        if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).size(12.0).color(theme::MUTED));
-            ui.add_space(6.0);
-        }
-        // As tall as its content, scrolling past most of the screen.
-        egui::ScrollArea::vertical()
-            .max_height(screen.height() * 0.8)
-            .auto_shrink([false, true])
-            .show(ui, add_contents);
-    });
+                ui.add_space(4.0);
+            }
+            if !subtitle.is_empty() {
+                ui.label(RichText::new(subtitle).size(12.0).color(theme::MUTED));
+                ui.add_space(6.0);
+            }
+            // As tall as its content, scrolling past most of the screen.
+            egui::ScrollArea::vertical()
+                .max_height(screen.height() * 0.8)
+                .auto_shrink([false, true])
+                .show(ui, add_contents);
+        });
     *open = win_open && !close;
 }
 
@@ -360,7 +458,8 @@ pub fn more_button_over(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash)
 fn more_button_at(ui: &mut egui::Ui, rect: Rect, resp: egui::Response) -> egui::Response {
     if ui.is_rect_visible(rect) {
         if resp.is_pointer_button_down_on() || resp.hovered() {
-            ui.painter().rect_filled(rect.shrink(3.0), CornerRadius::same(8), theme::CARD_HOVER);
+            ui.painter()
+                .rect_filled(rect.shrink(3.0), CornerRadius::same(8), theme::CARD_HOVER);
         }
         icons::paint_sized(ui.painter(), rect, Icon::More, theme::MUTED, 18.0);
     }
@@ -380,15 +479,29 @@ pub fn open_context_menu(resp: &egui::Response, at: egui::Pos2) {
 
 /// A full-width row button for sheets and menus: icon-less text on the left, `layout.target()`
 /// tall (finger-sized on touch).
-pub fn sheet_button(ui: &mut egui::Ui, layout: Layout, text: impl Into<egui::WidgetText>) -> egui::Response {
+pub fn sheet_button(
+    ui: &mut egui::Ui,
+    layout: Layout,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
     let h = layout.target().max(ui.spacing().interact_size.y);
-    ui.add_sized(vec2(ui.available_width(), h), egui::Button::new(text).frame(true).wrap_mode(egui::TextWrapMode::Truncate))
+    ui.add_sized(
+        vec2(ui.available_width(), h),
+        egui::Button::new(text)
+            .frame(true)
+            .wrap_mode(egui::TextWrapMode::Truncate),
+    )
 }
 
 /// A small muted heading over a group in a sheet.
 pub fn sheet_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text.to_uppercase()).size(11.0).strong().color(theme::MUTED));
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(11.0)
+            .strong()
+            .color(theme::MUTED),
+    );
 }
 
 #[cfg(test)]
@@ -398,34 +511,67 @@ mod tests {
     fn run(size: egui::Vec2, mut f: impl FnMut(&egui::Context)) {
         let ctx = egui::Context::default();
         for _ in 0..4 {
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
             let _ = ctx.run(raw, |ctx| f(ctx));
         }
     }
 
     fn items() -> [NavItem<'static>; 3] {
         [
-            NavItem { icon: Icon::List, label: "One", dot: None },
-            NavItem { icon: Icon::Flow, label: "Two", dot: None },
-            NavItem { icon: Icon::Sliders, label: "Three", dot: None },
+            NavItem {
+                icon: Icon::List,
+                label: "One",
+                dot: None,
+            },
+            NavItem {
+                icon: Icon::Flow,
+                label: "Two",
+                dot: None,
+            },
+            NavItem {
+                icon: Icon::Sliders,
+                label: "Three",
+                dot: None,
+            },
         ]
     }
 
     #[test]
     fn the_nav_is_a_bar_upright_a_rail_sideways_and_nothing_on_wide_windows() {
         for (size, want) in [
-            (vec2(412.0, 915.0), Some(egui::Rect::from_min_max(pos2(0.0, 915.0 - NAV_BAR_H), pos2(412.0, 915.0)))),
-            (vec2(915.0, 412.0), Some(egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(NAV_RAIL_W, 412.0)))),
+            (
+                vec2(412.0, 915.0),
+                Some(egui::Rect::from_min_max(
+                    pos2(0.0, 915.0 - NAV_BAR_H),
+                    pos2(412.0, 915.0),
+                )),
+            ),
+            (
+                vec2(915.0, 412.0),
+                Some(egui::Rect::from_min_max(
+                    pos2(0.0, 0.0),
+                    pos2(NAV_RAIL_W, 412.0),
+                )),
+            ),
             (vec2(1280.0, 800.0), None),
         ] {
             let layout = Layout::classify(size, true);
             let mut central = Rect::NOTHING;
             run(size, |ctx| {
                 let _ = nav(ctx, layout, "t", &items(), 0);
-                central = egui::CentralPanel::default().show(ctx, |_| {}).response.rect;
+                central = egui::CentralPanel::default()
+                    .show(ctx, |_| {})
+                    .response
+                    .rect;
             });
             match want {
-                Some(bar) => assert!(!central.intersects(bar.shrink(1.0)), "{size:?}: content {central:?} under the nav {bar:?}"),
+                Some(bar) => assert!(
+                    !central.intersects(bar.shrink(1.0)),
+                    "{size:?}: content {central:?} under the nav {bar:?}"
+                ),
                 None => assert_eq!(central.size(), size, "{size:?}: no nav"),
             }
         }
@@ -438,16 +584,35 @@ mod tests {
             let mut rect = Rect::NOTHING;
             run(size, |ctx| {
                 let w = egui::Window::new("dialog").default_width(700.0);
-                let w = if adapt { sheet_window(layout, ctx, w) } else { w };
-                rect = w.show(ctx, |ui| ui.label("hello")).map(|r| r.response.rect).unwrap_or(Rect::NOTHING);
+                let w = if adapt {
+                    sheet_window(layout, ctx, w)
+                } else {
+                    w
+                };
+                rect = w
+                    .show(ctx, |ui| ui.label("hello"))
+                    .map(|r| r.response.rect)
+                    .unwrap_or(Rect::NOTHING);
             });
             rect
         };
         let phone = show(vec2(412.0, 915.0), true);
-        assert!(Rect::from_min_size(egui::Pos2::ZERO, vec2(412.0, 915.0)).expand(0.5).contains_rect(phone), "phone sheet {phone:?} inside the screen");
-        assert!(phone.width() > 400.0 && (phone.bottom() - 915.0).abs() < 4.0, "full width, along the bottom: {phone:?}");
+        assert!(
+            Rect::from_min_size(egui::Pos2::ZERO, vec2(412.0, 915.0))
+                .expand(0.5)
+                .contains_rect(phone),
+            "phone sheet {phone:?} inside the screen"
+        );
+        assert!(
+            phone.width() > 400.0 && (phone.bottom() - 915.0).abs() < 4.0,
+            "full width, along the bottom: {phone:?}"
+        );
         let tablet = vec2(1280.0, 800.0);
-        assert_eq!(show(tablet, true), show(tablet, false), "tablet sideways: unchanged");
+        assert_eq!(
+            show(tablet, true),
+            show(tablet, false),
+            "tablet sideways: unchanged"
+        );
     }
 
     #[test]

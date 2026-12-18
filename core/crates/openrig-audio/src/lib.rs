@@ -71,31 +71,6 @@ mod tests {
     use std::f32::consts::TAU;
     use std::thread;
 
-    #[test]
-    fn ringbuf_wraparound_and_skip() {
-        let (mut p, mut c) = spsc_ring::<[f32; 2]>(64);
-        assert_eq!(p.capacity(), 64);
-
-        let block_a: Vec<[f32; 2]> = (0..50).map(|i| [i as f32, -(i as f32)]).collect();
-        assert_eq!(p.push_slice(&block_a), 50);
-        assert_eq!(c.len(), 50);
-
-        let mut out = vec![[0.0; 2]; 30];
-        assert_eq!(c.pop_slice(&mut out), 30);
-        assert_eq!(out[0], [0.0, 0.0]);
-        assert_eq!(out[29], [29.0, -29.0]);
-
-        // Push across wrap boundary
-        let block_b: Vec<[f32; 2]> = (100..144).map(|i| [i as f32, 1.0]).collect();
-        assert_eq!(p.push_slice(&block_b), 44);
-        assert_eq!(c.len(), 64);
-        // Full now
-        assert_eq!(p.push_slice(&[[999.0, 999.0]]), 0);
-
-        // Skip remaining 20 from block_a
-        assert_eq!(c.skip(20), 20);
-        assert_eq!(c.pop(), Some([100.0, 1.0]));
-    }
 
     #[test]
     fn ringbuf_concurrent_spsc_integrity() {

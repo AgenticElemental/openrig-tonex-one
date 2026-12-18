@@ -3060,6 +3060,7 @@ impl Session for TonexSession {
                             .eq
                             .as_ref()
                             .map(fx_eq_ext_to_tonex)
+                            .or(self.live_fx.eq_ext_blocks[blk])
                             .or(self.live_fx.eq_ext)
                             .unwrap_or_else(|| {
                                 fx_eq_ext_to_tonex(&openrig_fx::block::EqExtCfg::default())
@@ -3069,13 +3070,15 @@ impl Session for TonexSession {
                             .map(|c| [c.lo_cc & 0x7F, c.hi_cc & 0x7F])
                             .or(self.live_fx.eq_cuts)
                             .unwrap_or([0, 127]);
-                        if self.live_fx.eq_ext != Some(eq_bytes)
-                            || self.live_fx.eq_cuts != Some(cuts)
-                        {
-                            self.live_fx.eq_ext = Some(eq_bytes);
+                        let cur_eq = self.live_fx.eq_ext_blocks[blk].or(self.live_fx.eq_ext);
+                        if cur_eq != Some(eq_bytes) || self.live_fx.eq_cuts != Some(cuts) {
+                            self.live_fx.eq_ext_blocks[blk] = Some(eq_bytes);
+                            if blk == pod_midi::tonex::FX_EQ {
+                                self.live_fx.eq_ext = Some(eq_bytes);
+                            }
                             self.live_fx.eq_cuts = Some(cuts);
                             if let Some(midi) = &mut self.midi {
-                                let _ = midi.set_eq_ext(0x7F, &eq_bytes, cuts);
+                                let _ = midi.set_eq_ext_block(0x7F, Some(blk), &eq_bytes, cuts);
                             }
                         }
                     }

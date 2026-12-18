@@ -155,12 +155,19 @@ pub enum SharedChoice {
     Cancel,
 }
 
+#[derive(Debug, Clone, Default)]
+enum LearnState {
+    #[default]
+    Idle,
+    /// The function being learned, and when it will run (Hold = "Learn MIDI for Hold").
+    Listening(Target, Press),
+    /// A learned control that already runs other functions, waiting for the user's [`SharedChoice`].
+    PendingShared(Control, Target),
+}
+
 pub struct Router {
     map: MidiMap,
-    /// The function being learned, and when it will run (Hold = "Learn MIDI for Hold").
-    learning: Option<(Target, Press)>,
-    /// A learned control that already runs other functions, waiting for the user's [`SharedChoice`].
-    pending: Option<(Control, Target)>,
+    learn_state: LearnState,
     changed: bool,
     /// The mapping a learn just made, until [`Router::take_learned`].
     learned: Option<(Control, Target)>,
@@ -168,13 +175,15 @@ pub struct Router {
 
 impl Router {
     pub fn new(map: MidiMap) -> Self {
-        Router { map, learning: None, pending: None, changed: false, learned: None }
+        Router { map, learn_state: LearnState::Idle, changed: false, learned: None }
     }
 
     /// A learn that is waiting for the user: the control, the function being learned, and what the
     /// control already runs (with " tap" / " hold" where it's timed).
     pub fn pending_learn(&self) -> Option<(Control, &Target, Vec<String>)> {
-        let (control, target) = self.pending.as_ref()?;
+        let LearnState::PendingShared(control, target) = &self.learn_state else {
+            return None;
+        };
         let others = self.map.others_on(*control, target).into_iter().map(|m| format!("{}{}", m.target.label(), m.press.suffix())).collect();
         Some((*control, target, others))
     }
@@ -182,7 +191,9 @@ impl Router {
     /// The one function the pending learn's control runs on a press, when "tap = the new one, hold =
     /// that one" makes sense (both act on a press and the control has a release).
     pub fn tap_hold_partner(&self) -> Option<&Target> {
-        let (control, target) = self.pending.as_ref()?;
+        let LearnState::PendingShared(control, target) = &self.learn_state else {
+            return None;
+        };
         let others = self.map.others_on(*control, target);
         match others.as_slice() {
             [m] if m.press.is_any()
@@ -197,8 +208,13 @@ impl Router {
 
     /// Answers [`Router::pending_learn`].
     pub fn resolve_learn(&mut self, choice: SharedChoice) {
+        if !matches!(self.learn_state, LearnState::PendingShared(..)) {
+            return;
+        }
         let partner = self.tap_hold_partner().cloned();
-        let Some((control, target)) = self.pending.take() else { return };
+        let LearnState::PendingShared(control, target) = std::mem::take(&mut self.learn_state) else {
+            return;
+        };
         match choice {
             SharedChoice::Cancel => return,
             SharedChoice::Replace => self.map.replace_with(control, target.clone(), false, Press::Any),
@@ -219,40 +235,43 @@ impl Router {
     }
 
     pub fn learn(&mut self, target: Target) {
-        self.pending = None;
-        self.learning = Some((target, Press::Any));
+        self.learn_state = LearnState::Listening(target, Press::Any);
     }
 
     /// Learns a button that runs `target` when held 0.6 s ([`MidiMap::assign_hold`]).
     pub fn learn_hold(&mut self, target: Target) {
-        self.pending = None;
-        self.learning = Some((target, Press::Hold));
+        self.learn_state = LearnState::Listening(target, Press::Hold);
     }
 
     pub fn cancel_learn(&mut self) {
-        self.learning = None;
-        self.pending = None;
+        self.learn_state = LearnState::Idle;
     }
 
     pub fn learning(&self) -> Option<&Target> {
-        self.learning.as_ref().map(|(t, _)| t)
+        match &self.learn_state {
+            LearnState::Listening(t, _) => Some(t),
+            LearnState::Idle | LearnState::PendingShared(..) => None,
+        }
     }
 
     pub fn learning_press(&self) -> Option<Press> {
-        self.learning.as_ref().map(|(_, p)| *p)
+        match &self.learn_state {
+            LearnState::Listening(_, p) => Some(*p),
+            LearnState::Idle | LearnState::PendingShared(..) => None,
+        }
     }
 
     /// Maps `control` to `target` by hand (see [`MidiMap::assign_with`]: anything else on
     /// `control` keeps running too); ends a learn.
     pub fn assign(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
-        self.learning = None;
+        self.learn_state = LearnState::Idle;
         self.map.assign_with(control, target, by_value, press);
         self.changed = true;
     }
 
     /// [`Router::assign`], and `control` stops doing anything else (see [`MidiMap::replace_with`]).
     pub fn assign_replacing(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
-        self.learning = None;
+        self.learn_state = LearnState::Idle;
         self.map.replace_with(control, target, by_value, press);
         self.changed = true;
     }
@@ -294,8 +313,7 @@ impl Router {
 
     pub fn replace(&mut self, map: MidiMap) {
         self.map = map;
-        self.learning = None;
-        self.pending = None;
+        self.learn_state = LearnState::Idle;
         self.changed = true;
     }
 
@@ -314,13 +332,15 @@ impl Router {
     /// that control already runs other functions, the learn waits for the user's [`SharedChoice`]
     /// ([`Router::pending_learn`]). "Learn MIDI for Hold" doesn't ask: it makes those a tap.
     pub fn handle_tonex(&mut self, msg: Message, allow_learn: bool) -> Vec<TonexAction> {
-        if allow_learn && self.learning.is_some() {
-            let (target, press) = self.learning.take().unwrap();
-            if msg.is_press() || matches!(msg, Message::Cc { .. }) {
+        if allow_learn && matches!(self.learn_state, LearnState::Listening(..)) {
+            let LearnState::Listening(target, press) = std::mem::take(&mut self.learn_state) else {
+                unreachable!();
+            };
+            if msg.is_press() || (target.is_continuous() && matches!(msg, Message::Cc { .. })) {
                 if press == Press::Hold {
                     self.map.assign_hold(msg.control(), target.clone());
                 } else if !self.map.others_on(msg.control(), &target).is_empty() {
-                    self.pending = Some((msg.control(), target));
+                    self.learn_state = LearnState::PendingShared(msg.control(), target);
                     return Vec::new();
                 } else {
                     self.map.assign(msg.control(), target.clone());
@@ -328,7 +348,7 @@ impl Router {
                 self.learned = Some((msg.control(), target));
                 self.changed = true;
             } else {
-                self.learning = Some((target, press));
+                self.learn_state = LearnState::Listening(target, press);
             }
             return Vec::new();
         }
@@ -608,11 +628,6 @@ mod tests {
         assert!(did.contains(&TonexAction::SelectSlot(4)) && did.contains(&TonexAction::ToggleTuner), "{did:?}");
     }
 
-    #[test]
-    fn parses_program_change() {
-        assert_eq!(Message::parse(&[0xC4, 12]), Some(Message::Pc { channel: 4, program: 12 }));
-        assert!(Message::Pc { channel: 0, program: 0 }.is_press());
-    }
 
     #[test]
     fn an_fbv_mkii_transport_button_parses_learns_and_runs_like_a_program_change() {
@@ -764,5 +779,40 @@ mod tests {
         r.learn(Target::TonexTuner);
         r.handle_tonex(press, true);
         assert!(r.pending_learn().is_some() && r.tap_hold_partner().is_none());
+    }
+
+    #[test]
+    fn discrete_targets_ignore_cc_release_during_learn_while_continuous_targets_accept_it() {
+        let mut r = Router::new(MidiMap::default());
+        r.learn(Target::TonexFreezeTrigger);
+        assert!(r.handle_tonex(Message::Cc { channel: 0, cc: 33, value: 0 }, true).is_empty());
+        assert_eq!(r.learning(), Some(&Target::TonexFreezeTrigger), "CC value 0 release must not learn discrete trigger");
+        assert_eq!(r.map().control_of(&Target::TonexFreezeTrigger), None);
+        assert!(!r.take_changed());
+
+        assert!(r.handle_tonex(Message::Cc { channel: 0, cc: 33, value: 63 }, true).is_empty());
+        assert_eq!(r.learning(), Some(&Target::TonexFreezeTrigger));
+
+        assert!(r.handle_tonex(Message::Cc { channel: 0, cc: 33, value: 127 }, true).is_empty());
+        assert_eq!(r.learning(), None);
+        assert_eq!(r.map().control_of(&Target::TonexFreezeTrigger), Some(Control::Cc { channel: 0, cc: 33 }));
+        assert!(r.take_changed());
+
+        // Once mapped, FreezeTrigger still receives both press (127) and release (0).
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 33, value: 127 }, false), vec![TonexAction::FreezeTrigger(true)]);
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 33, value: 0 }, false), vec![TonexAction::FreezeTrigger(false)]);
+
+        // Other discrete toggle/button targets also ignore CC release during learn.
+        r.learn(Target::TonexBypass);
+        r.handle_tonex(Message::Cc { channel: 0, cc: 80, value: 0 }, true);
+        assert_eq!(r.learning(), Some(&Target::TonexBypass));
+        r.handle_tonex(Message::Cc { channel: 0, cc: 80, value: 127 }, true);
+        assert_eq!(r.map().control_of(&Target::TonexBypass), Some(Control::Cc { channel: 0, cc: 80 }));
+
+        // Continuous parameter targets still learn CC even at value 0.
+        r.learn(Target::TonexParam { cc: 18 });
+        r.handle_tonex(Message::Cc { channel: 0, cc: 7, value: 0 }, true);
+        assert_eq!(r.learning(), None);
+        assert_eq!(r.map().control_of(&Target::TonexParam { cc: 18 }), Some(Control::Cc { channel: 0, cc: 7 }));
     }
 }

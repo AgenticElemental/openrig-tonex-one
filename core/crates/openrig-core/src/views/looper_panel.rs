@@ -7,7 +7,10 @@
 //! menus (key / MIDI mapping) without this card knowing about them.
 
 use crate::theme;
-use eframe::egui::{self, vec2, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Sense, Stroke, Ui};
+use eframe::egui::{
+    self, vec2, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText,
+    Sense, Stroke, Ui,
+};
 
 /// The fourth selection: every loop at once (in [`LooperSnapshot::selected`] and in commands).
 pub const ALL_LOOPS: u8 = 3;
@@ -196,15 +199,28 @@ const VALUE_W: f32 = 48.0;
 /// A tone band value in dB, for bands that reach +/- `range` dB.
 fn tone_db(v: u8, range: f32) -> f32 {
     let d = (v & 0x7F) as f32 - TONE_FLAT as f32;
-    if d <= 0.0 { d * range / 64.0 } else { d * range / 63.0 }
+    if d <= 0.0 {
+        d * range / 64.0
+    } else {
+        d * range / 63.0
+    }
 }
 
 fn tone_text(v: u8, range: f32) -> String {
     let db = tone_db(v, range);
-    if db.abs() < 0.05 { "0 dB".into() } else { format!("{db:+.1} dB") }
+    if db.abs() < 0.05 {
+        "0 dB".into()
+    } else {
+        format!("{db:+.1} dB")
+    }
 }
 
-pub fn show_looper_card(ui: &mut Ui, snap: &LooperSnapshot, help: &LooperHelp, cmd: &mut impl FnMut(LooperCommand)) {
+pub fn show_looper_card(
+    ui: &mut Ui,
+    snap: &LooperSnapshot,
+    help: &LooperHelp,
+    cmd: &mut impl FnMut(LooperCommand),
+) {
     show_looper_card_with(ui, snap, help, cmd, &mut |_, _| {});
 }
 
@@ -220,7 +236,9 @@ pub fn show_looper_card_with(
     ui.group(|ui| {
         header(ui, snap, help, cmd, decorate);
         ui.add_space(6.0);
-        let w = ((ui.available_width() - 2.0 * GAP) / 3.0).floor().max(150.0);
+        let w = ((ui.available_width() - 2.0 * GAP) / 3.0)
+            .floor()
+            .max(150.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for i in 0..3u8 {
@@ -245,9 +263,18 @@ fn header(
         crate::rig::inline_label(ui, RichText::new("Looper").strong());
         ui.add_space(6.0);
         let mut sel = snap.selected;
-        for (v, text) in [(0u8, "Loop 1"), (1, "Loop 2"), (2, "Loop 3"), (ALL_LOOPS, "All")] {
+        for (v, text) in [
+            (0u8, "Loop 1"),
+            (1, "Loop 2"),
+            (2, "Loop 3"),
+            (ALL_LOOPS, "All"),
+        ] {
             let r = crate::widgets::choice(ui, &mut sel, v, text);
-            let r = if v == ALL_LOOPS { r.on_hover_text(help.all_tap) } else { r };
+            let r = if v == ALL_LOOPS {
+                r.on_hover_text(help.all_tap)
+            } else {
+                r
+            };
             if r.clicked() {
                 cmd(LooperCommand::Select(v));
             }
@@ -258,9 +285,18 @@ fn header(
         } else {
             format!("memory {}%", snap.mem_pct)
         };
-        crate::rig::inline_label(ui, RichText::new(mem).small().color(if snap.restart { theme::CYAN } else { theme::MUTED }));
+        crate::rig::inline_label(
+            ui,
+            RichText::new(mem).small().color(if snap.restart {
+                theme::CYAN
+            } else {
+                theme::MUTED
+            }),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let clear = ui.button("Clear all").on_hover_text(hover(help.all_clear, help));
+            let clear = ui
+                .button("Clear all")
+                .on_hover_text(hover(help.all_clear, help));
             if clear.clicked() {
                 cmd(LooperCommand::Clear(ALL_LOOPS));
             }
@@ -411,17 +447,37 @@ fn loop_card(
 }
 
 /// Label, slider, value. `tone_range`: a tone band (+/- dB, flat in the middle) instead of a level.
-fn level_row(ui: &mut Ui, label: &str, value: &mut u8, slider_w: f32, tip: &str, tone_range: Option<f32>) -> Response {
+fn level_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut u8,
+    slider_w: f32,
+    tip: &str,
+    tone_range: Option<f32>,
+) -> Response {
     crate::adaptive::row(ui, |ui| {
-        ui.add_sized([LABEL_W, ROW_H], egui::Label::new(RichText::new(label).small().color(theme::MUTED)));
+        ui.add_sized(
+            [LABEL_W, ROW_H],
+            egui::Label::new(RichText::new(label).small().color(theme::MUTED)),
+        );
         ui.spacing_mut().slider_width = slider_w;
-        let mut r = ui.add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false)).on_hover_text(tip);
-        crate::rig::reset_on_double_click(ui, &mut r, value, if tone_range.is_some() { TONE_FLAT } else { 127 });
+        let mut r = ui
+            .add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false))
+            .on_hover_text(tip);
+        crate::rig::reset_on_double_click(
+            ui,
+            &mut r,
+            value,
+            if tone_range.is_some() { TONE_FLAT } else { 127 },
+        );
         let text = match tone_range {
             Some(range) => tone_text(*value, range),
             None => format!("{}%", (*value as u32 * 100 + 63) / 127),
         };
-        ui.add_sized([VALUE_W, ROW_H], egui::Label::new(RichText::new(text).small().color(theme::MUTED)));
+        ui.add_sized(
+            [VALUE_W, ROW_H],
+            egui::Label::new(RichText::new(text).small().color(theme::MUTED)),
+        );
         r
     })
     .inner
@@ -433,7 +489,16 @@ mod tests {
     use eframe::egui;
 
     fn snap(selected: u8, states: [u8; 3], restart: bool) -> LooperSnapshot {
-        let l = |state| LooperLoop { state, level: 110, in_level: 127, tenths: 51, peak: 0.5, tone: [TONE_FLAT; 3], reverse: false, half_speed: false };
+        let l = |state| LooperLoop {
+            state,
+            level: 110,
+            in_level: 127,
+            tenths: 51,
+            peak: 0.5,
+            tone: [TONE_FLAT; 3],
+            reverse: false,
+            half_speed: false,
+        };
         LooperSnapshot {
             selected,
             mem_pct: 18,
@@ -463,17 +528,32 @@ mod tests {
         let mut seen = Vec::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_looper_card_with(ui, &snap(ALL_LOOPS, [1, 2, 3], false), &HELP, &mut |_| {}, &mut |w, _| seen.push(w));
+                show_looper_card_with(
+                    ui,
+                    &snap(ALL_LOOPS, [1, 2, 3], false),
+                    &HELP,
+                    &mut |_| {},
+                    &mut |w, _| seen.push(w),
+                );
             });
         });
         for i in 0..3 {
-            for w in [LooperWidget::Tap(i), LooperWidget::Stop(i), LooperWidget::Clear(i), LooperWidget::Level(i)] {
+            for w in [
+                LooperWidget::Tap(i),
+                LooperWidget::Stop(i),
+                LooperWidget::Clear(i),
+                LooperWidget::Level(i),
+            ] {
                 assert!(seen.contains(&w), "{w:?}");
             }
             for b in 0..3 {
                 assert!(seen.contains(&LooperWidget::Tone(i, b)), "tone {i} {b}");
             }
-            assert!(seen.contains(&LooperWidget::Reverse(i)) && seen.contains(&LooperWidget::HalfSpeed(i)), "modes {i}");
+            assert!(
+                seen.contains(&LooperWidget::Reverse(i))
+                    && seen.contains(&LooperWidget::HalfSpeed(i)),
+                "modes {i}"
+            );
         }
         assert!(seen.contains(&LooperWidget::Tap(ALL_LOOPS)));
         assert!(seen.contains(&LooperWidget::Clear(ALL_LOOPS)));
@@ -512,18 +592,33 @@ mod tests {
         let mut rects = Vec::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_looper_card_with(ui, &s, &HELP, &mut |_| {}, &mut |w, r| rects.push((w, r.rect)));
+                show_looper_card_with(ui, &s, &HELP, &mut |_| {}, &mut |w, r| {
+                    rects.push((w, r.rect))
+                });
             });
         });
-        let rev1 = rects.iter().find(|(w, _)| *w == LooperWidget::Reverse(1)).unwrap().1;
-        let half0 = rects.iter().find(|(w, _)| *w == LooperWidget::HalfSpeed(0)).unwrap().1;
+        let rev1 = rects
+            .iter()
+            .find(|(w, _)| *w == LooperWidget::Reverse(1))
+            .unwrap()
+            .1;
+        let half0 = rects
+            .iter()
+            .find(|(w, _)| *w == LooperWidget::HalfSpeed(0))
+            .unwrap()
+            .1;
         let mut sent = Vec::new();
         for at in [rev1.center(), half0.center()] {
             for pressed in [true, false] {
                 let input = egui::RawInput {
                     events: vec![
                         egui::Event::PointerMoved(at),
-                        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
                     ],
                     ..Default::default()
                 };
@@ -534,7 +629,13 @@ mod tests {
                 });
             }
         }
-        assert_eq!(sent, vec![LooperCommand::Reverse(1, false), LooperCommand::HalfSpeed(0, true)]);
+        assert_eq!(
+            sent,
+            vec![
+                LooperCommand::Reverse(1, false),
+                LooperCommand::HalfSpeed(0, true)
+            ]
+        );
 
         const NOTE: &str = "Reverse / Half speed need newer firmware.";
         s.modes = LoopModes::Unavailable(NOTE);
@@ -544,7 +645,9 @@ mod tests {
                 show_looper_card_with(ui, &s, &HELP, &mut |_| {}, &mut |w, _| seen.push(w));
             });
         });
-        assert!(!seen.iter().any(|w| matches!(w, LooperWidget::Reverse(_) | LooperWidget::HalfSpeed(_))));
+        assert!(!seen
+            .iter()
+            .any(|w| matches!(w, LooperWidget::Reverse(_) | LooperWidget::HalfSpeed(_))));
         assert!(format!("{:?}", out.shapes).contains("Reverse / Half speed need newer firmware"));
     }
 

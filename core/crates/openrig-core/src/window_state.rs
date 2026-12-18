@@ -58,7 +58,11 @@ impl WindowState {
         // pixels. Multiply by zoom_factor so saving/restoring at 90% or 125% zoom never
         // compounds window growth or shrinkage across restarts.
         let zoom = ctx.zoom_factor();
-        let scale = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        let scale = if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        };
         ctx.input(|i| {
             let vp = i.viewport();
             // Minimized or full screen (e.g. a stage view): keep the normal window's size and place.
@@ -90,7 +94,8 @@ impl WindowState {
                     height: h,
                     maximized: true,
                 })
-            } else if (400.0..=16_000.0).contains(&inner_w) && (300.0..=16_000.0).contains(&inner_h) {
+            } else if (400.0..=16_000.0).contains(&inner_w) && (300.0..=16_000.0).contains(&inner_h)
+            {
                 Some(WindowState {
                     x: outer_x.round(),
                     y: outer_y.round(),
@@ -128,7 +133,13 @@ mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2, Rect, ViewportId, ViewportInfo};
 
-    const PREV: WindowState = WindowState { x: 10.0, y: 20.0, width: 1200.0, height: 800.0, maximized: false };
+    const PREV: WindowState = WindowState {
+        x: 10.0,
+        y: 20.0,
+        width: 1200.0,
+        height: 800.0,
+        maximized: false,
+    };
 
     /// What `capture` saves for a 1920x1080 window at (100, 80) in the given state.
     fn capture_as(fullscreen: bool, minimized: bool) -> Option<WindowState> {
@@ -155,7 +166,10 @@ mod tests {
     #[test]
     fn a_normal_window_is_captured() {
         let ws = capture_as(false, false).unwrap();
-        assert_eq!((ws.x, ws.y, ws.width, ws.height), (100.0, 80.0, 1920.0, 1080.0));
+        assert_eq!(
+            (ws.x, ws.y, ws.width, ws.height),
+            (100.0, 80.0, 1920.0, 1080.0)
+        );
     }
 
     #[test]
@@ -195,7 +209,10 @@ mod tests {
             ctx.begin_pass(raw);
             let ws = WindowState::capture(&ctx, None, [1280.0, 800.0]).unwrap();
             let _ = ctx.end_pass();
-            assert_eq!((ws.x, ws.y, ws.width, ws.height), (100.0, 80.0, 1280.0, 800.0));
+            assert_eq!(
+                (ws.x, ws.y, ws.width, ws.height),
+                (100.0, 80.0, 1280.0, 800.0)
+            );
         }
     }
 }

@@ -148,6 +148,10 @@ int main(void) {
     CHECK(flash_bk_check_pass(&k_io, FLASH_SIZE, NULL), "garble: check pass");
     g_garble = 1;
     CHECK(flash_bk_load_sector(&k_io, FLASH_SIZE, 2u) == FLASH_BK_UNSTABLE, "garble: unreadable");
+    g_garble = 0;
+    flash_bk_invalidate();
+    CHECK(flash_bk_load_sector(&k_io, FLASH_SIZE, 2u) == FLASH_BK_OK, "invalidate: reload succeeds in clean mode");
+    CHECK(memcmp(flash_bk_sector(), g_flash + 2u * 4096u, 4096u) == 0, "invalidate: exact sector after reload");
 
     /* The erased sector is all 0xFF (sent as one byte by the firmware). */
     reset_model();

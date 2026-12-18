@@ -41,9 +41,7 @@ use openrig_midi::bluetooth::{
     Bluetooth, BluetoothConfig, BluetoothEvent, LinkState as BtLinkState,
 };
 
-use crate::controller_display::{
-    display_window, DisplayFeed, DisplaySettings, DisplayVars,
-};
+use crate::controller_display::{display_window, DisplayFeed, DisplaySettings, DisplayVars};
 use crate::meta::AppMeta;
 use crate::rig::{self, FlowSplit, NodeId};
 use crate::shell::{CoreShell, RigModule};
@@ -55,7 +53,8 @@ use controls::{UnifiedControls, UnifiedTarget};
 use flow::{build_flow_view, map_rig_event, UnifiedFlowHost};
 use inspector::{
     show_looper_strip, show_maintenance_modal, show_selected_inspector, show_shared_library_modal,
-    show_tuner_strip, InspectorAction, MaintenanceAction, MaintenanceModalState, SharedLibraryAction,
+    show_tuner_strip, InspectorAction, MaintenanceAction, MaintenanceModalState,
+    SharedLibraryAction,
 };
 use library::SharedLibrary;
 use picker::{
@@ -255,10 +254,7 @@ impl RigApp {
             None
         } else {
             Some((
-                format!(
-                    "Imported existing settings for: {}",
-                    imported.join(", ")
-                ),
+                format!("Imported existing settings for: {}", imported.join(", ")),
                 Instant::now(),
             ))
         };
@@ -326,8 +322,9 @@ impl RigApp {
                                         claim::focus_device_window(&candidate.label);
                                         let _ = resp_tx.send(WorkerResp::ConnectFailed {
                                             candidate,
-                                            error: "Device is already open in another OpenRig window"
-                                                .into(),
+                                            error:
+                                                "Device is already open in another OpenRig window"
+                                                    .into(),
                                         });
                                         (wake_worker)();
                                         continue;
@@ -339,10 +336,9 @@ impl RigApp {
 
                             let res = match reg.get(&candidate.driver_id) {
                                 Some(drv) => drv.connect(&candidate, Arc::clone(&wake_worker)),
-                                None => Err(anyhow::anyhow!(
-                                    "unknown driver '{}'",
-                                    candidate.driver_id
-                                )),
+                                None => {
+                                    Err(anyhow::anyhow!("unknown driver '{}'", candidate.driver_id))
+                                }
                             };
                             match res {
                                 Ok(session) => {
@@ -374,15 +370,10 @@ impl RigApp {
                                 current_claim_key.as_deref(),
                                 use_locks,
                             );
-                            let targets = reg.switch_targets(
-                                &ports,
-                                &claimed,
-                                current_claim_key.as_deref(),
-                            );
-                            let hotplug = DriverRegistry::diff_hotplug(
-                                &previous_candidates,
-                                &candidates,
-                            );
+                            let targets =
+                                reg.switch_targets(&ports, &claimed, current_claim_key.as_deref());
+                            let hotplug =
+                                DriverRegistry::diff_hotplug(&previous_candidates, &candidates);
                             let _ = resp_tx.send(WorkerResp::Scanned {
                                 candidates,
                                 targets,
@@ -403,22 +394,18 @@ impl RigApp {
         });
 
         let bt_store = data_dir.join("bluetooth-controllers.json");
-        let bluetooth = if !cfg.demo_mode
-            && bt_store
-                .metadata()
-                .map(|m| m.len() > 2)
-                .unwrap_or(false)
-        {
-            Some(Bluetooth::start(
-                BluetoothConfig {
-                    store: Some(bt_store),
-                    ..Default::default()
-                },
-                Arc::clone(&wake),
-            ))
-        } else {
-            None
-        };
+        let bluetooth =
+            if !cfg.demo_mode && bt_store.metadata().map(|m| m.len() > 2).unwrap_or(false) {
+                Some(Bluetooth::start(
+                    BluetoothConfig {
+                        store: Some(bt_store),
+                        ..Default::default()
+                    },
+                    Arc::clone(&wake),
+                ))
+            } else {
+                None
+            };
 
         let exclude_ports: Vec<String> = cfg
             .registry
@@ -428,12 +415,8 @@ impl RigApp {
             .filter(|info| !info.is_fallback)
             .map(|info| info.display_name.to_string())
             .collect();
-        let controls = UnifiedControls::start(
-            &data_dir,
-            cfg.demo_mode,
-            &exclude_ports,
-            Arc::clone(&wake),
-        );
+        let controls =
+            UnifiedControls::start(&data_dir, cfg.demo_mode, &exclude_ports, Arc::clone(&wake));
 
         let shot_modal = if cfg.demo_mode {
             std::env::var("OPENRIG_SHOT_MODAL").ok()
@@ -702,10 +685,7 @@ impl RigApp {
                         .map(|b| NodeId::Block(b.id as usize));
                     self.selected_node = first_block.or(Some(NodeId::Input));
 
-                    let maint_jobs = session
-                        .maintenance()
-                        .map(|m| m.jobs())
-                        .unwrap_or_default();
+                    let maint_jobs = session.maintenance().map(|m| m.jobs()).unwrap_or_default();
                     let caps = session.capabilities();
                     let vis = VisibleControls::from_caps(caps, !maint_jobs.is_empty());
                     let looper_caps = caps.live.looper;
@@ -716,7 +696,8 @@ impl RigApp {
                     } = preset_slots_cap
                     {
                         let per_bank = (count / b.max(1)).max(1);
-                        self.sidebar.selected_bank = session.state().presets.active_index / per_bank;
+                        self.sidebar.selected_bank =
+                            session.state().presets.active_index / per_bank;
                     }
 
                     let cur_key = candidate.claim_key();
@@ -796,10 +777,7 @@ impl RigApp {
                     DeviceEvent::Meters(m) => self.meters = m,
                     DeviceEvent::Tuner(t) => self.tuner_reading = t,
                     DeviceEvent::CapabilitiesChanged => {
-                        *maint_jobs = session
-                            .maintenance()
-                            .map(|m| m.jobs())
-                            .unwrap_or_default();
+                        *maint_jobs = session.maintenance().map(|m| m.jobs()).unwrap_or_default();
                         let caps = session.capabilities();
                         *vis = VisibleControls::from_caps(caps, !maint_jobs.is_empty());
                         *looper_caps = caps.live.looper;
@@ -952,7 +930,9 @@ impl RigApp {
         if since_scan >= Duration::from_secs(3) {
             self.trigger_scan();
         } else if matches!(self.mode, ActiveMode::Session { .. }) && !self.demo_mode {
-            ctx.request_repaint_after(Duration::from_millis(500).min(Duration::from_secs(3) - since_scan));
+            ctx.request_repaint_after(
+                Duration::from_millis(500).min(Duration::from_secs(3) - since_scan),
+            );
         } else {
             ctx.request_repaint_after(Duration::from_secs(3) - since_scan);
         }
@@ -1464,7 +1444,10 @@ impl RigApp {
             .frame(
                 egui::Frame::default()
                     .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(if compact_phone { 10 } else { 16 }, 6)),
+                    .inner_margin(egui::Margin::symmetric(
+                        if compact_phone { 10 } else { 16 },
+                        6,
+                    )),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1578,9 +1561,7 @@ impl RigApp {
                         fallback,
                         selected_key,
                     } => {
-                        if let Some(act) =
-                            show_device_picker(ui, devices, fallback, selected_key)
-                        {
+                        if let Some(act) = show_device_picker(ui, devices, fallback, selected_key) {
                             match act {
                                 PickerAction::Open(c) => pending_switch = Some(c),
                                 PickerAction::ShowWindow(label) => {
@@ -1694,7 +1675,8 @@ impl RigApp {
                                 if wanted_spec_blk.is_none() {
                                     self.spectrum_frame = None;
                                 }
-                                pending_cmds.push(DeviceCommand::SubscribeSpectrum(wanted_spec_blk));
+                                pending_cmds
+                                    .push(DeviceCommand::SubscribeSpectrum(wanted_spec_blk));
                             }
                             let spectrum_feed = if vis.live_eq_spectrum {
                                 Some(self.spectrum_frame.as_ref().map(|frame| {
@@ -1716,7 +1698,10 @@ impl RigApp {
                                 state: st,
                                 caps,
                                 controls: &self.controls,
-                                clipboard_label: self.copied_block.as_ref().map(|(l, _)| l.as_str()),
+                                clipboard_label: self
+                                    .copied_block
+                                    .as_ref()
+                                    .map(|(l, _)| l.as_str()),
                                 rig_events: Vec::new(),
                                 chain_events: Vec::new(),
                                 mapping_picks: Vec::new(),
@@ -1777,10 +1762,7 @@ impl RigApp {
                                     let split = FlowSplit::begin(ui, "openrig_unified_split");
                                     split.top(ui, |ui, density| {
                                         rig::show_signal_flow_with(
-                                            ui,
-                                            &flow_view,
-                                            &mut host,
-                                            density,
+                                            ui, &flow_view, &mut host, density,
                                         )
                                     });
                                     split.bottom(ui, |ui| render_inspector(ui));
@@ -1803,20 +1785,14 @@ impl RigApp {
                                 (false, false) => {}
                             }
 
-                            let (rig_events, chain_events, host_picks) = (
-                                host.rig_events,
-                                host.chain_events,
-                                host.mapping_picks,
-                            );
+                            let (rig_events, chain_events, host_picks) =
+                                (host.rig_events, host.chain_events, host.mapping_picks);
                             pending_mapping_picks.extend(host_picks);
                             for ev in rig_events {
                                 match ev {
                                     rig::RigEvent::Copy(id) => {
-                                        if let Some(b) = st
-                                            .chain
-                                            .blocks
-                                            .iter()
-                                            .find(|b| b.id as usize == id)
+                                        if let Some(b) =
+                                            st.chain.blocks.iter().find(|b| b.id as usize == id)
                                         {
                                             if let Some(val) = &b.fx_block {
                                                 self.copied_block =
@@ -1939,7 +1915,10 @@ impl RigApp {
                 #[cfg(feature = "fx")]
                 InspectorAction::SaveFavorite { name, block } => {
                     self.favorites.retain(|f| f.name != name);
-                    self.favorites.push(openrig_fx::bundle::Favorite { name: name.clone(), block });
+                    self.favorites.push(openrig_fx::bundle::Favorite {
+                        name: name.clone(),
+                        block,
+                    });
                     if !self.demo_mode {
                         if let Ok(json) = serde_json::to_string_pretty(&self.favorites) {
                             let _ = crate::store::write_atomic(
@@ -2231,9 +2210,9 @@ impl RigApp {
                     self.display_feed.resend();
                 }
                 if has_active_output {
-                    let sends = self
-                        .display_feed
-                        .update(&self.display_settings, &vars, &light_msgs);
+                    let sends =
+                        self.display_feed
+                            .update(&self.display_settings, &vars, &light_msgs);
                     for s in sends {
                         out.send(&s.port, s.bytes);
                     }
@@ -2341,8 +2320,12 @@ impl RigApp {
                         close_sheet = true;
                     }
                     if has_maint
-                        && crate::adaptive::sheet_button(ui, screen_layout, "Firmware & Maintenance")
-                            .clicked()
+                        && crate::adaptive::sheet_button(
+                            ui,
+                            screen_layout,
+                            "Firmware & Maintenance",
+                        )
+                        .clicked()
                     {
                         open_maint_sheet = true;
                         close_sheet = true;
@@ -2461,8 +2444,12 @@ impl RigApp {
         }
 
         // Handle Shared Library actions against the active session.
-        if let (Some(act), ActiveMode::Session { candidate, session, .. }) =
-            (pending_lib_action, &mut self.mode)
+        if let (
+            Some(act),
+            ActiveMode::Session {
+                candidate, session, ..
+            },
+        ) = (pending_lib_action, &mut self.mode)
         {
             match act {
                 SharedLibraryAction::SaveCurrent => {
@@ -2484,7 +2471,8 @@ impl RigApp {
                         if let Some(tr) = session.import_snapshot(&entry.snapshot) {
                             self.pending_translation = Some((entry.snapshot.name.clone(), tr));
                         } else {
-                            shell.error = Some("Active device does not support snapshot import".into());
+                            shell.error =
+                                Some("Active device does not support snapshot import".into());
                         }
                     }
                 }
@@ -2743,7 +2731,8 @@ pub fn default_unified_meta() -> AppMeta {
         default_window_size: [1360.0, 860.0],
         credits: Vec::new(),
         welcome_credits: Vec::new(),
-        credits_footer: "Unified OpenRig over openrig-device (MIT open-source, by askit.fun).".into(),
+        credits_footer: "Unified OpenRig over openrig-device (MIT open-source, by askit.fun)."
+            .into(),
     }
 }
 
@@ -2768,10 +2757,14 @@ mod tests {
     fn registry_with_two_pedals_and_standalone() -> Arc<DriverRegistry> {
         let mut reg = DriverRegistry::new();
         reg.register(Arc::new(MockDriver::standalone())).unwrap();
-        reg.register(Arc::new(MockDriver::usb_pedal("pedal-a", "Pedal A", 0x1111, 0x0001)))
-            .unwrap();
-        reg.register(Arc::new(MockDriver::usb_pedal("pedal-b", "Pedal B", 0x2222, 0x0002)))
-            .unwrap();
+        reg.register(Arc::new(MockDriver::usb_pedal(
+            "pedal-a", "Pedal A", 0x1111, 0x0001,
+        )))
+        .unwrap();
+        reg.register(Arc::new(MockDriver::usb_pedal(
+            "pedal-b", "Pedal B", 0x2222, 0x0002,
+        )))
+        .unwrap();
         Arc::new(reg)
     }
 
@@ -2906,7 +2899,9 @@ mod tests {
         app.trigger_scan();
         run_headless_frames(&mut app, &mut shell, 4);
 
-        let hp = app.hotplug_candidate().expect("hotplug banner should appear");
+        let hp = app
+            .hotplug_candidate()
+            .expect("hotplug banner should appear");
         assert_eq!(hp.driver_id, "pedal-a");
     }
 }

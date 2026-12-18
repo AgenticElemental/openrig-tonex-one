@@ -26,3 +26,6 @@ libc = "0.2"
 # Android has no hidraw for apps: the loader is reached through the USB host API.
 [target.'cfg(target_os = "android")'.dependencies]
 openrig-usb.workspace = true
+
+[lints]
+workspace = true

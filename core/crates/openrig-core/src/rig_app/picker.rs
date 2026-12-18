@@ -181,10 +181,17 @@ pub fn show_device_switcher(
     let mut action = None;
     let btn_label = format!("{active_label} v");
     ui.menu_button(
-        RichText::new(btn_label).size(12.5).strong().color(theme::CYAN),
+        RichText::new(btn_label)
+            .size(12.5)
+            .strong()
+            .color(theme::CYAN),
         |ui| {
             ui.set_min_width(220.0);
-            ui.label(RichText::new("Switch Device").size(11.0).color(theme::MUTED));
+            ui.label(
+                RichText::new("Switch Device")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
             ui.separator();
             for t in targets {
                 let in_use = t.claim == ClaimStatus::InUseByOtherWindow;
@@ -230,7 +237,10 @@ pub enum HotplugBannerAction {
     Ignore,
 }
 
-pub fn show_hotplug_banner(ui: &mut egui::Ui, candidate: &Candidate) -> Option<HotplugBannerAction> {
+pub fn show_hotplug_banner(
+    ui: &mut egui::Ui,
+    candidate: &Candidate,
+) -> Option<HotplugBannerAction> {
     let mut act = None;
     egui::Frame::default()
         .fill(Color32::from_rgb(22, 42, 52))

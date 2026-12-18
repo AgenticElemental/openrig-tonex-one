@@ -43,34 +43,40 @@ fn cf_str(s: &str) -> CFStringRef {
 /// A number property of `entry` or the nearest parent having it (the USB device above the port).
 unsafe fn parent_u32(entry: IoObject, key: &str) -> Option<u32> {
     let k = cf_str(key);
-    let v = IORegistryEntrySearchCFProperty(
-        entry,
-        c"IOService".as_ptr(),
-        k,
-        std::ptr::null(),
-        K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
-    );
-    CFRelease(k);
-    if v.is_null() {
-        return None;
+    // SAFETY: `k` is a valid CFString created above and released right after search; `v` is released before returning.
+    unsafe {
+        let v = IORegistryEntrySearchCFProperty(
+            entry,
+            c"IOService".as_ptr(),
+            k,
+            std::ptr::null(),
+            K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
+        );
+        CFRelease(k);
+        if v.is_null() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        let ok = CFNumberGetValue(v, K_CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) != 0;
+        CFRelease(v);
+        ok.then_some(out as u32)
     }
-    let mut out: i32 = 0;
-    let ok = CFNumberGetValue(v, K_CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) != 0;
-    CFRelease(v);
-    ok.then_some(out as u32)
 }
 
 unsafe fn string_prop(entry: IoObject, key: &str) -> Option<String> {
     let k = cf_str(key);
-    let v = IORegistryEntryCreateCFProperty(entry, k, std::ptr::null(), 0);
-    CFRelease(k);
-    if v.is_null() {
-        return None;
+    // SAFETY: `k` is a valid CFString created above and released right after lookup; `v` is a CFString when `CFStringGetCString` succeeds.
+    unsafe {
+        let v = IORegistryEntryCreateCFProperty(entry, k, std::ptr::null(), 0);
+        CFRelease(k);
+        if v.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 512];
+        let ok = CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0;
+        CFRelease(v);
+        ok.then(|| CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
     }
-    let mut buf = [0 as c_char; 512];
-    let ok = CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0;
-    CFRelease(v);
-    ok.then(|| CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
 }
 
 /// `/dev/cu.*` of every serial port whose USB device is `vid:pid`.

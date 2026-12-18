@@ -122,7 +122,10 @@ mod tests {
     #[test]
     fn selective_caps_enable_only_declared_controls() {
         let mut caps = Capabilities::default();
-        caps.presets.slots = PresetSlots::Fixed { count: 16, banks: None };
+        caps.presets.slots = PresetSlots::Fixed {
+            count: 16,
+            banks: None,
+        };
         caps.presets.save = true;
         caps.chain.topology = ChainTopology::Reorderable;
         caps.live.tuner = true;

@@ -222,7 +222,6 @@ COLD_TEXT int  dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t n
 /* Load raw 1871 float32 weights into a slot's NAM1 (unit=0) or NAM2 (unit=1).
  * _ex returns: 0 = error, 1 = loaded new weights, 2 = unchanged (identical weights already in RAM).
  * When silent != 0, does not force FX_NAM1/2 enabled (caller applies exact FX state via cmd 0x35). */
-COLD_TEXT int  dsp_load_raw_weights_to_slot(int slot, const float *weights, int count, const char *name);
 COLD_TEXT int  dsp_load_raw_weights_unit(int slot, int nam_unit, const float *weights, int count, const char *name);
 COLD_TEXT int  dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, int count, const char *name, int silent);
 
@@ -230,7 +229,6 @@ COLD_TEXT int  dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float 
 COLD_TEXT void dsp_clear_nam2(int slot);
 
 /* Load a 1024-sample int16 + scale custom Cab IR into a slot's CAB unit (0=CAB1, 1=CAB2) */
-COLD_TEXT int  dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name);
 COLD_TEXT int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name, int silent);
 /* Load a 2048-sample int16 + scale long IR into a slot's CAB 1; its second half takes the slot's
  * CAB 2 IR entry and CAB 2 passes audio through (switched off unless `silent`). */
@@ -239,6 +237,9 @@ COLD_TEXT void dsp_clear_ir_unit(int slot, int cab_unit);
 
 /* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
 COLD_TEXT int  dsp_select_slot(int slot);
+
+/* Reload only NAM unit (0 or 1) from active slot's capture pool without touching live FX/EQ/knob/cab state. */
+COLD_TEXT int  dsp_reload_live_nam_unit(int nam_unit);
 
 /* Save current live params + FX chain + order + split into a slot */
 COLD_TEXT void dsp_save_params_to_slot(int slot);
@@ -336,6 +337,11 @@ int  dsp_eq_knob(uint8_t knob, float pos, int fresh);
 
 /* Live or per-slot 10-Band Graphic / 3- & 10-Band Parametric EQ config (slot_or_live: 0..15 or 0x7F = live) */
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);
+COLD_TEXT void dsp_set_eq_ext_block(int slot_or_live, int blk, const eq_ext_cfg_t *cfg);
+COLD_TEXT void dsp_get_eq_ext(int slot_or_live, int blk, eq_ext_cfg_t *out);
+COLD_TEXT int  dsp_block_is_multiband_eq(const dsp_state_t *st, uint8_t blk);
+COLD_TEXT void dsp_apply_eq_ext(void);
+COLD_TEXT void dsp_eq_ext_save(int slot);
 
 /* Configure Extended Cycle mode (step count 2..16, 4-LED indicator mode, 4 bank colors, ordered slots) */
 COLD_TEXT void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);

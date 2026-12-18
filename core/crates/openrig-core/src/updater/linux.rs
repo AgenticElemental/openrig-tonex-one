@@ -49,7 +49,11 @@ struct Manual {
 
 impl Manual {
     fn new(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), details: Vec::new(), anyway: None }
+        Self {
+            reason: reason.into(),
+            details: Vec::new(),
+            anyway: None,
+        }
     }
 }
 
@@ -104,7 +108,9 @@ impl Runner {
         };
 
         // The running binary, captured now: once cargo replaces it, /proc/self/exe says "(deleted)".
-        let current_exe = std::env::current_exe().map(|p| strip_deleted(&p)).unwrap_or_default();
+        let current_exe = std::env::current_exe()
+            .map(|p| strip_deleted(&p))
+            .unwrap_or_default();
         let _ = std::fs::remove_file(failure_log());
         self.cancelled.store(false, Ordering::SeqCst);
         if let Ok(mut p) = self.prepared.lock() {
@@ -146,7 +152,11 @@ impl Runner {
             let total = checkout.lock_packages.max(1);
             set(building(0, total, "Starting the build…".into()));
             let result = build(&checkout, &pgid, |done, name| {
-                set(building(done.min(total), total, format!("Compiling {name}")));
+                set(building(
+                    done.min(total),
+                    total,
+                    format!("Compiling {name}"),
+                ));
             });
             if cancelled.load(Ordering::SeqCst) {
                 set(UpdateStatus::Available(info.clone()));
@@ -158,7 +168,10 @@ impl Runner {
                     if let Ok(mut p) = prepared.lock() {
                         *p = Some(Prepared { built, current_exe });
                     }
-                    set(UpdateStatus::Built { info: info.clone(), note });
+                    set(UpdateStatus::Built {
+                        info: info.clone(),
+                        note,
+                    });
                 }
                 Err(e) => set(UpdateStatus::Error(e)),
             }
@@ -186,7 +199,10 @@ impl Runner {
             .and_then(|p| p.clone())
             .ok_or("The new build is gone; run the update again.")?;
         if !is_executable(&prepared.built) {
-            return Err(format!("The new build is missing: {}", prepared.built.display()));
+            return Err(format!(
+                "The new build is missing: {}",
+                prepared.built.display()
+            ));
         }
         use std::os::unix::process::CommandExt;
         Command::new("/bin/sh")
@@ -213,9 +229,19 @@ fn manual(m: Manual, commands: &str, info: &ReleaseInfo) -> UpdateStatus {
             LocalEdits::SetAside => (SET_ASIDE_LABEL, SET_ASIDE_HINT),
             LocalEdits::Keep | LocalEdits::Stop => (KEEP_LABEL, KEEP_HINT),
         };
-        UpdateAnyway { info: info.clone(), edits, label: label.into(), hint: hint.into() }
+        UpdateAnyway {
+            info: info.clone(),
+            edits,
+            label: label.into(),
+            hint: hint.into(),
+        }
     });
-    UpdateStatus::ManualSteps { reason: m.reason, details: m.details, commands: commands.to_string(), anyway }
+    UpdateStatus::ManualSteps {
+        reason: m.reason,
+        details: m.details,
+        commands: commands.to_string(),
+        anyway,
+    }
 }
 
 /// Waits (up to 60 s) for the app to exit, never swapping under a running app; copies the new
@@ -277,7 +303,13 @@ fn inspect(source: &SourceBuild, edits: LocalEdits) -> Result<Checkout, Manual> 
     })?;
     let manifest = manifest_dir.join("Cargo.toml");
     let meta = Command::new(&cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps", "--manifest-path"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
         .arg(&manifest)
         .env("PATH", path_with(&cargo))
         .stdin(Stdio::null())
@@ -285,10 +317,17 @@ fn inspect(source: &SourceBuild, edits: LocalEdits) -> Result<Checkout, Manual> 
         .map_err(|e| Manual::new(format!("Couldn't run cargo: {e}")))?;
     if !meta.status.success() {
         let err = String::from_utf8_lossy(&meta.stderr).trim().to_string();
-        return Err(Manual::new(format!("cargo couldn't read the project: {err}")));
+        return Err(Manual::new(format!(
+            "cargo couldn't read the project: {err}"
+        )));
     }
     let (target_dir, workspace_root, bin) = parse_metadata(&meta.stdout, source.package)
-        .ok_or_else(|| Manual::new(format!("Package {} has no binary in this checkout.", source.package)))?;
+        .ok_or_else(|| {
+            Manual::new(format!(
+                "Package {} has no binary in this checkout.",
+                source.package
+            ))
+        })?;
     let lock_packages = std::fs::read_to_string(workspace_root.join("Cargo.lock"))
         .map(|t| t.matches("[[package]]").count() as u32)
         .unwrap_or(0);
@@ -305,12 +344,29 @@ fn inspect(source: &SourceBuild, edits: LocalEdits) -> Result<Checkout, Manual> 
 
 /// Fetches tags and fast-forwards to `tag`; refuses anything that would lose a commit or an
 /// edit. Returns a note about local edits for the "built" screen.
-fn move_to_tag(root: &Path, tag: &str, edits: LocalEdits, changed: &[String]) -> Result<Option<String>, Manual> {
+fn move_to_tag(
+    root: &Path,
+    tag: &str,
+    edits: LocalEdits,
+    changed: &[String],
+) -> Result<Option<String>, Manual> {
     let dirty = !changed.is_empty();
     git(root, &["fetch", "--quiet", "--tags", "origin"])
         .map_err(|e| Manual::new(format!("Couldn't fetch {tag} from GitHub: {e}")))?;
-    let target = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{tag}^{{commit}}")])
-        .map_err(|_| Manual::new(format!("This checkout's origin has no tag {tag}. Is it a clone of the public repo?")))?;
+    let target = git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/tags/{tag}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| {
+        Manual::new(format!(
+            "This checkout's origin has no tag {tag}. Is it a clone of the public repo?"
+        ))
+    })?;
     let head = git(root, &["rev-parse", "HEAD"]).map_err(|e| Manual::new(format!("git: {e}")))?;
     if head.trim() == target.trim() {
         // Already there (e.g. pulled by hand); just build, edits and all.
@@ -366,16 +422,21 @@ fn build(
 ) -> Result<PathBuf, String> {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(&checkout.cargo);
-    cmd.args(["build", "--release", "--message-format=json-render-diagnostics", "--manifest-path"])
-        .arg(&checkout.manifest)
-        .args(["-p", &checkout.package])
-        .current_dir(&checkout.root)
-        .env("PATH", path_with(&checkout.cargo))
-        .env("CARGO_TERM_COLOR", "never")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    cmd.args([
+        "build",
+        "--release",
+        "--message-format=json-render-diagnostics",
+        "--manifest-path",
+    ])
+    .arg(&checkout.manifest)
+    .args(["-p", &checkout.package])
+    .current_dir(&checkout.root)
+    .env("PATH", path_with(&checkout.cargo))
+    .env("CARGO_TERM_COLOR", "never")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .process_group(0);
     // SAFETY: `nice` is async-signal-safe; lowering our own priority keeps the UI responsive.
     unsafe {
         cmd.pre_exec(|| {
@@ -383,7 +444,9 @@ fn build(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start cargo: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn't start cargo: {e}"))?;
     if let Ok(mut g) = pgid.lock() {
         *g = Some(child.id() as i32);
     }
@@ -430,7 +493,10 @@ fn build(
     }
     let built = built.unwrap_or_else(|| checkout.built.clone());
     if !is_executable(&built) {
-        return Err(format!("The build finished but the binary isn't there: {}", built.display()));
+        return Err(format!(
+            "The build finished but the binary isn't there: {}",
+            built.display()
+        ));
     }
     Ok(built)
 }
@@ -438,21 +504,32 @@ fn build(
 #[derive(Debug, PartialEq)]
 enum CargoLine {
     /// A crate finished compiling; `executable` is set for our package's binary.
-    Artifact { name: String, executable: Option<PathBuf> },
-    Finished { success: bool },
+    Artifact {
+        name: String,
+        executable: Option<PathBuf>,
+    },
+    Finished {
+        success: bool,
+    },
     Other,
 }
 
 fn parse_cargo_line(line: &str, package: &str) -> CargoLine {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return CargoLine::Other };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return CargoLine::Other;
+    };
     match v["reason"].as_str() {
         Some("compiler-artifact") => {
             let name = v["target"]["name"].as_str().unwrap_or("").to_string();
-            let ours = v["package_id"].as_str().is_some_and(|id| package_id_is(id, package));
+            let ours = v["package_id"]
+                .as_str()
+                .is_some_and(|id| package_id_is(id, package));
             let executable = v["executable"].as_str().filter(|_| ours).map(PathBuf::from);
             CargoLine::Artifact { name, executable }
         }
-        Some("build-finished") => CargoLine::Finished { success: v["success"].as_bool().unwrap_or(false) },
+        Some("build-finished") => CargoLine::Finished {
+            success: v["success"].as_bool().unwrap_or(false),
+        },
         _ => CargoLine::Other,
     }
 }
@@ -477,11 +554,20 @@ fn parse_metadata(json: &[u8], package: &str) -> Option<(PathBuf, PathBuf, Strin
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let target_dir = PathBuf::from(v["target_directory"].as_str()?);
     let workspace_root = PathBuf::from(v["workspace_root"].as_str()?);
-    let pkg = v["packages"].as_array()?.iter().find(|p| p["name"].as_str() == Some(package))?;
+    let pkg = v["packages"]
+        .as_array()?
+        .iter()
+        .find(|p| p["name"].as_str() == Some(package))?;
     let bin = pkg["targets"].as_array()?.iter().find(|t| {
-        t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k.as_str() == Some("bin")))
+        t["kind"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|k| k.as_str() == Some("bin")))
     })?;
-    Some((target_dir, workspace_root, bin["name"].as_str()?.to_string()))
+    Some((
+        target_dir,
+        workspace_root,
+        bin["name"].as_str()?.to_string(),
+    ))
 }
 
 /// Paths from `git status --porcelain` (at most 8, then "… and N more").
@@ -495,7 +581,11 @@ fn changed_files(porcelain: &str) -> Vec<String> {
         return files;
     }
     let more = files.len() - 7;
-    files.into_iter().take(7).chain(std::iter::once(format!("… and {more} more"))).collect()
+    files
+        .into_iter()
+        .take(7)
+        .chain(std::iter::once(format!("… and {more} more")))
+        .collect()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -511,7 +601,11 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { format!("git exited with {}", out.status) } else { err })
+        Err(if err.is_empty() {
+            format!("git exited with {}", out.status)
+        } else {
+            err
+        })
     }
 }
 
@@ -520,9 +614,15 @@ fn find_cargo() -> Option<PathBuf> {
     let from_env = std::env::var_os("CARGO").map(PathBuf::from);
     let cargo_home = std::env::var_os("CARGO_HOME").map(|h| PathBuf::from(h).join("bin/cargo"));
     let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin/cargo"));
-    let on_path = std::env::var_os("PATH")
-        .and_then(|p| std::env::split_paths(&p).map(|d| d.join("cargo")).find(|c| is_executable(c)));
-    [from_env, cargo_home, home, on_path].into_iter().flatten().find(|c| is_executable(c))
+    let on_path = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("cargo"))
+            .find(|c| is_executable(c))
+    });
+    [from_env, cargo_home, home, on_path]
+        .into_iter()
+        .flatten()
+        .find(|c| is_executable(c))
 }
 
 /// PATH with cargo's folder first, so rustup's proxies and rustc are found too.
@@ -558,7 +658,11 @@ fn manual_commands(c: &Checkout, tag: &str, current_exe: &Path) -> String {
         c.package
     );
     if !current_exe.as_os_str().is_empty() && current_exe != c.built {
-        cmd.push_str(&format!(" && install -m755 {} {}", sh_quote(&c.built), sh_quote(current_exe)));
+        cmd.push_str(&format!(
+            " && install -m755 {} {}",
+            sh_quote(&c.built),
+            sh_quote(current_exe)
+        ));
     }
     cmd
 }
@@ -578,7 +682,10 @@ mod tests {
 
     #[test]
     fn porcelain_lists_paths_and_caps_at_eight() {
-        assert_eq!(changed_files(" M README.md\nM  core/x.rs\n"), vec!["README.md", "core/x.rs"]);
+        assert_eq!(
+            changed_files(" M README.md\nM  core/x.rs\n"),
+            vec!["README.md", "core/x.rs"]
+        );
         let many: String = (0..12).map(|i| format!(" M f{i}.rs\n")).collect();
         let out = changed_files(&many);
         assert_eq!(out.len(), 8);
@@ -587,11 +694,23 @@ mod tests {
 
     #[test]
     fn package_ids_in_both_cargo_formats() {
-        assert!(package_id_is("tonex-one-software 1.4.5 (path+file:///home/u/r/tonex-one/software/app)", "tonex-one-software"));
-        assert!(package_id_is("path+file:///home/u/r/tonex-one/software/app#tonex-one-software@1.4.5", "tonex-one-software"));
+        assert!(package_id_is(
+            "tonex-one-software 1.4.5 (path+file:///home/u/r/tonex-one/software/app)",
+            "tonex-one-software"
+        ));
+        assert!(package_id_is(
+            "path+file:///home/u/r/tonex-one/software/app#tonex-one-software@1.4.5",
+            "tonex-one-software"
+        ));
         assert!(package_id_is("path+file:///home/u/r/hello#0.2.0", "hello"));
-        assert!(!package_id_is("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0", "tonex-one-software"));
-        assert!(!package_id_is("serde 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)", "tonex-one-software"));
+        assert!(!package_id_is(
+            "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
+            "tonex-one-software"
+        ));
+        assert!(!package_id_is(
+            "serde 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            "tonex-one-software"
+        ));
     }
 
     #[test]
@@ -605,23 +724,45 @@ mod tests {
             }
         );
         let dep = r#"{"reason":"compiler-artifact","package_id":"registry+https://x#serde@1.0.0","target":{"kind":["lib"],"name":"serde"},"executable":null}"#;
-        assert_eq!(parse_cargo_line(dep, "tonex-one-software"), CargoLine::Artifact { name: "serde".into(), executable: None });
-        assert_eq!(parse_cargo_line(r#"{"reason":"build-finished","success":true}"#, "x"), CargoLine::Finished { success: true });
-        assert_eq!(parse_cargo_line("   Compiling serde v1.0.0", "x"), CargoLine::Other);
+        assert_eq!(
+            parse_cargo_line(dep, "tonex-one-software"),
+            CargoLine::Artifact {
+                name: "serde".into(),
+                executable: None
+            }
+        );
+        assert_eq!(
+            parse_cargo_line(r#"{"reason":"build-finished","success":true}"#, "x"),
+            CargoLine::Finished { success: true }
+        );
+        assert_eq!(
+            parse_cargo_line("   Compiling serde v1.0.0", "x"),
+            CargoLine::Other
+        );
     }
 
     #[test]
     fn metadata_finds_the_bin() {
         let json = br#"{"packages":[{"name":"tonex-one-software","targets":[{"kind":["lib"],"name":"tonex_lib"},{"kind":["bin"],"name":"tonex-one-software"}]}],"target_directory":"/r/target","workspace_root":"/r"}"#;
         let (t, w, b) = parse_metadata(json, "tonex-one-software").unwrap();
-        assert_eq!((t, w, b.as_str()), (PathBuf::from("/r/target"), PathBuf::from("/r"), "tonex-one-software"));
+        assert_eq!(
+            (t, w, b.as_str()),
+            (
+                PathBuf::from("/r/target"),
+                PathBuf::from("/r"),
+                "tonex-one-software"
+            )
+        );
         assert!(parse_metadata(json, "missing").is_none());
     }
 
     #[test]
     fn quoting_and_deleted_suffix() {
         assert_eq!(sh_quote(Path::new("/a b/it's")), r"'/a b/it'\''s'");
-        assert_eq!(strip_deleted(Path::new("/r/app (deleted)")), PathBuf::from("/r/app"));
+        assert_eq!(
+            strip_deleted(Path::new("/r/app (deleted)")),
+            PathBuf::from("/r/app")
+        );
         assert_eq!(strip_deleted(Path::new("/r/app")), PathBuf::from("/r/app"));
     }
 
@@ -633,10 +774,23 @@ mod tests {
     fn linux_source_update_end_to_end() {
         let base = std::env::temp_dir().join(format!("openrig-update-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let (work, origin, clone) = (base.join("work"), base.join("origin.git"), base.join("clone"));
+        let (work, origin, clone) = (
+            base.join("work"),
+            base.join("origin.git"),
+            base.join("clone"),
+        );
         let sh = |dir: &Path, script: &str| {
-            let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
-            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         std::fs::create_dir_all(work.join("app/src")).unwrap();
@@ -656,16 +810,44 @@ mod tests {
         write_version("0.1.0");
         sh(&work, &format!("git init -q && echo target > .gitignore && echo Cargo.lock >> .gitignore && git add -A && {g} commit -qm v1 && git tag v0.1.0"));
         write_version("0.2.0");
-        sh(&work, &format!("git add -A && {g} commit -qm v2 && git tag v0.2.0"));
-        sh(&base, &format!("git clone -q --bare {} {}", work.display(), origin.display()));
-        sh(&base, &format!("git clone -q {} {} && cd clone && git reset -q --hard v0.1.0", origin.display(), clone.display()));
+        sh(
+            &work,
+            &format!("git add -A && {g} commit -qm v2 && git tag v0.2.0"),
+        );
+        sh(
+            &base,
+            &format!(
+                "git clone -q --bare {} {}",
+                work.display(),
+                origin.display()
+            ),
+        );
+        sh(
+            &base,
+            &format!(
+                "git clone -q {} {} && cd clone && git reset -q --hard v0.1.0",
+                origin.display(),
+                clone.display()
+            ),
+        );
 
-        let manifest_dir: &'static str = Box::leak(clone.join("app").to_string_lossy().into_owned().into_boxed_str());
-        let source = SourceBuild { manifest_dir, package: "hello" };
+        let manifest_dir: &'static str = Box::leak(
+            clone
+                .join("app")
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        );
+        let source = SourceBuild {
+            manifest_dir,
+            package: "hello",
+        };
 
         // Local edits stop it before anything changes.
         std::fs::write(clone.join("app/src/main.rs"), "fn main() {}\n").unwrap();
-        let m = inspect(&source, LocalEdits::Stop).err().expect("local edits must stop the update");
+        let m = inspect(&source, LocalEdits::Stop)
+            .err()
+            .expect("local edits must stop the update");
         assert!(m.reason.contains("local changes"), "{}", m.reason);
         assert_eq!(m.details, vec!["app/src/main.rs"]);
         assert_eq!(m.anyway, Some(LocalEdits::Keep), "offers to update anyway");
@@ -673,29 +855,59 @@ mod tests {
         // "Update anyway" keeps the edits, but v0.2.0 changes that very file: git refuses, nothing
         // changes, and setting the edits aside is offered.
         let dirty = inspect(&source, LocalEdits::Keep).unwrap_or_else(|m| panic!("{}", m.reason));
-        let m = move_to_tag(&dirty.root, "v0.2.0", LocalEdits::Keep, &dirty.changed).err().expect("conflicting edit must stop");
+        let m = move_to_tag(&dirty.root, "v0.2.0", LocalEdits::Keep, &dirty.changed)
+            .err()
+            .expect("conflicting edit must stop");
         assert_eq!(m.anyway, Some(LocalEdits::SetAside), "{}", m.reason);
-        assert_eq!(sh(&clone, "git describe --tags").trim(), "v0.1.0", "nothing moved");
-        assert_eq!(std::fs::read_to_string(clone.join("app/src/main.rs")).unwrap(), "fn main() {}\n", "edit untouched");
+        assert_eq!(
+            sh(&clone, "git describe --tags").trim(),
+            "v0.1.0",
+            "nothing moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(clone.join("app/src/main.rs")).unwrap(),
+            "fn main() {}\n",
+            "edit untouched"
+        );
 
         // "Set my edits aside" stashes them, updates, and says how to get them back.
-        let note = move_to_tag(&dirty.root, "v0.2.0", LocalEdits::SetAside, &dirty.changed).unwrap_or_else(|m| panic!("{}", m.reason));
+        let note = move_to_tag(&dirty.root, "v0.2.0", LocalEdits::SetAside, &dirty.changed)
+            .unwrap_or_else(|m| panic!("{}", m.reason));
         assert!(note.unwrap().contains("git stash pop"));
         assert_eq!(sh(&clone, "git describe --tags").trim(), "v0.2.0");
-        assert!(sh(&clone, "git stash list").contains("OpenRig update to v0.2.0"), "edits kept in the stash");
-        sh(&clone, &format!("git reset -q --hard v0.1.0 && {g} stash drop -q"));
+        assert!(
+            sh(&clone, "git stash list").contains("OpenRig update to v0.2.0"),
+            "edits kept in the stash"
+        );
+        sh(
+            &clone,
+            &format!("git reset -q --hard v0.1.0 && {g} stash drop -q"),
+        );
 
         // An edit the release doesn't touch is kept, and the build includes it.
         std::fs::write(clone.join(".gitignore"), "target\nCargo.lock\n# mine\n").unwrap();
         let kept = inspect(&source, LocalEdits::Keep).unwrap_or_else(|m| panic!("{}", m.reason));
-        let note = move_to_tag(&kept.root, "v0.2.0", LocalEdits::Keep, &kept.changed).unwrap_or_else(|m| panic!("{}", m.reason));
+        let note = move_to_tag(&kept.root, "v0.2.0", LocalEdits::Keep, &kept.changed)
+            .unwrap_or_else(|m| panic!("{}", m.reason));
         assert_eq!(note.as_deref(), Some("Built with your local edits kept."));
-        assert!(std::fs::read_to_string(clone.join(".gitignore")).unwrap().contains("# mine"));
+        assert!(std::fs::read_to_string(clone.join(".gitignore"))
+            .unwrap()
+            .contains("# mine"));
         sh(&clone, "git checkout -q -- . && git reset -q --hard v0.1.0");
 
         // Clean: fast-forward to v0.2.0 and build it.
-        let checkout = inspect(&source, LocalEdits::Stop).unwrap_or_else(|m| panic!("{}", m.reason));
-        assert_eq!(move_to_tag(&checkout.root, "v0.2.0", LocalEdits::Stop, &checkout.changed).ok(), Some(None));
+        let checkout =
+            inspect(&source, LocalEdits::Stop).unwrap_or_else(|m| panic!("{}", m.reason));
+        assert_eq!(
+            move_to_tag(
+                &checkout.root,
+                "v0.2.0",
+                LocalEdits::Stop,
+                &checkout.changed
+            )
+            .ok(),
+            Some(None)
+        );
         assert_eq!(sh(&clone, "git describe --tags").trim(), "v0.2.0");
         let mut steps = 0;
         let built = build(&checkout, &Arc::new(Mutex::new(None)), |n, _| steps = n).unwrap();
@@ -723,14 +935,31 @@ mod tests {
             .unwrap();
         let _ = app.wait();
         assert!(status.success());
-        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "0.2.0", "relaunched the new build");
-        assert_eq!(sh(&base, &format!("{}", sh_quote(&installed))).trim(), "0.2.0", "installed copy replaced");
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap(),
+            "0.2.0",
+            "relaunched the new build"
+        );
+        assert_eq!(
+            sh(&base, &format!("{}", sh_quote(&installed))).trim(),
+            "0.2.0",
+            "installed copy replaced"
+        );
         assert!(!log.exists(), "no failure note");
 
         // A checkout with commits of its own is refused, not merged.
-        sh(&clone, &format!("git checkout -q -b mine v0.1.0 && {g} commit -q --allow-empty -m mine"));
-        let m = move_to_tag(&checkout.root, "v0.2.0", LocalEdits::Stop, &[]).err().expect("diverged checkout must be refused");
-        assert!(m.reason.contains("can't simply move forward"), "{}", m.reason);
+        sh(
+            &clone,
+            &format!("git checkout -q -b mine v0.1.0 && {g} commit -q --allow-empty -m mine"),
+        );
+        let m = move_to_tag(&checkout.root, "v0.2.0", LocalEdits::Stop, &[])
+            .err()
+            .expect("diverged checkout must be refused");
+        assert!(
+            m.reason.contains("can't simply move forward"),
+            "{}",
+            m.reason
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -91,7 +91,11 @@ impl<K: Clone + PartialEq> PressTimer<K> {
     /// resending its press) changes nothing.
     pub fn press(&mut self, key: K, now: Instant) {
         if !self.down.iter().any(|d| d.key == key) {
-            self.down.push(Down { key, since: now, held: false });
+            self.down.push(Down {
+                key,
+                since: now,
+                held: false,
+            });
         }
     }
 
@@ -116,7 +120,11 @@ impl<K: Clone + PartialEq> PressTimer<K> {
 
     /// When the next hold is due (to wake the UI then), if a button is being timed.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.down.iter().filter(|d| !d.held).map(|d| d.since + HOLD).min()
+        self.down
+            .iter()
+            .filter(|d| !d.held)
+            .map(|d| d.since + HOLD)
+            .min()
     }
 
     pub fn is_down(&self, key: &K) -> bool {
@@ -139,15 +147,26 @@ mod tests {
         let mut t = PressTimer::default();
         t.press("stomp", t0);
         assert!(t.tick(t0 + HOLD - Duration::from_millis(1)).is_empty());
-        assert_eq!(t.release(&"stomp", t0 + Duration::from_millis(200)), Some(Timed::Tap("stomp")));
+        assert_eq!(
+            t.release(&"stomp", t0 + Duration::from_millis(200)),
+            Some(Timed::Tap("stomp"))
+        );
         assert!(t.next_deadline().is_none(), "nothing left to time");
 
         t.press("stomp", t0);
         assert_eq!(t.next_deadline(), Some(t0 + HOLD));
-        assert_eq!(t.tick(t0 + HOLD), vec![Timed::Hold("stomp")], "the hold fires while still held");
+        assert_eq!(
+            t.tick(t0 + HOLD),
+            vec![Timed::Hold("stomp")],
+            "the hold fires while still held"
+        );
         assert!(t.tick(t0 + HOLD * 3).is_empty(), "once");
         t.press("stomp", t0 + HOLD * 2);
-        assert_eq!(t.release(&"stomp", t0 + HOLD * 4), None, "letting go after a hold doesn't tap");
+        assert_eq!(
+            t.release(&"stomp", t0 + HOLD * 4),
+            None,
+            "letting go after a hold doesn't tap"
+        );
     }
 
     #[test]
@@ -155,7 +174,11 @@ mod tests {
         let t0 = Instant::now();
         let mut t = PressTimer::default();
         t.press(1u8, t0);
-        assert_eq!(t.release(&1, t0 + HOLD), None, "a slow press is never a tap");
+        assert_eq!(
+            t.release(&1, t0 + HOLD),
+            None,
+            "a slow press is never a tap"
+        );
         assert_eq!(t.release(&2, t0), None, "an untimed button");
     }
 
@@ -166,7 +189,10 @@ mod tests {
         t.press('a', t0);
         t.press('b', t0 + Duration::from_millis(300));
         assert_eq!(t.tick(t0 + HOLD), vec![Timed::Hold('a')]);
-        assert_eq!(t.next_deadline(), Some(t0 + Duration::from_millis(300) + HOLD));
+        assert_eq!(
+            t.next_deadline(),
+            Some(t0 + Duration::from_millis(300) + HOLD)
+        );
         assert_eq!(t.release(&'b', t0 + HOLD), Some(Timed::Tap('b')));
     }
 

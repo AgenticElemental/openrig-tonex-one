@@ -250,8 +250,10 @@ impl Target {
         self.is_tonex() && self.is_key_mappable() && !matches!(self, Target::TonexFreezeTrigger)
     }
 
-    pub fn is_key_mappable(&self) -> bool {
-        !matches!(
+    /// Continuous parameter targets (knobs, faders, expression pedals) that follow CC values
+    /// 0..=127 rather than firing on button presses.
+    pub fn is_continuous(&self) -> bool {
+        matches!(
             self,
             Target::Param { .. }
                 | Target::TonexParam { .. }
@@ -260,6 +262,10 @@ impl Target {
                 | Target::TonexLoopLevel { .. }
                 | Target::TonexLoopTone { .. }
         )
+    }
+
+    pub fn is_key_mappable(&self) -> bool {
+        !self.is_continuous()
     }
 
     pub fn label(&self) -> String {

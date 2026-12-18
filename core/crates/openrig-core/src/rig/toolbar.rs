@@ -35,22 +35,43 @@ pub fn row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) 
 /// the rest: a plain `ui.horizontal` there is a button-and-a-bit lower.
 pub fn group<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let size = egui::vec2(ui.available_size_before_wrap().x, button_height(ui));
-    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), add_contents).inner
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    )
+    .inner
 }
 
 /// A toolbar button: bold text in `color`.
 pub fn pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(label).strong().size(11.5).color(color)))
+    ui.add(egui::Button::new(
+        RichText::new(label).strong().size(11.5).color(color),
+    ))
 }
 
 /// An on/off toolbar button: `on_color` when on, muted when off.
-pub fn toggle_pill(ui: &mut egui::Ui, on: bool, on_label: &str, off_label: &str, on_color: Color32) -> egui::Response {
-    pill(ui, if on { on_label } else { off_label }, if on { on_color } else { theme::MUTED })
+pub fn toggle_pill(
+    ui: &mut egui::Ui,
+    on: bool,
+    on_label: &str,
+    off_label: &str,
+    on_color: Color32,
+) -> egui::Response {
+    pill(
+        ui,
+        if on { on_label } else { off_label },
+        if on { on_color } else { theme::MUTED },
+    )
 }
 
 /// Lays out `add_contents` from the right edge of the current row.
 pub fn right_side<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents).inner
+    ui.with_layout(
+        egui::Layout::right_to_left(egui::Align::Center),
+        add_contents,
+    )
+    .inner
 }
 
 /// Colour for a DSP / CPU load percentage.
@@ -66,7 +87,14 @@ pub fn load_color(pct: u8) -> Color32 {
 
 /// "DSP 54%" in the load colour.
 pub fn dsp_badge(ui: &mut egui::Ui, pct: u8, hover: &str) -> egui::Response {
-    ui.label(RichText::new(format!("DSP {pct}%")).monospace().strong().size(12.0).color(load_color(pct))).on_hover_text(hover)
+    ui.label(
+        RichText::new(format!("DSP {pct}%"))
+            .monospace()
+            .strong()
+            .size(12.0)
+            .color(load_color(pct)),
+    )
+    .on_hover_text(hover)
 }
 
 /// The red warning strip shown under the toolbar when the DSP is nearly out of headroom.
@@ -119,10 +147,25 @@ pub fn tuner_bar(ui: &mut egui::Ui, t: &TunerReadout) -> TunerBarResponse {
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             crate::adaptive::row(ui, |ui| {
-                let hdr = RichText::new(if t.muted { "TUNER (MUTED)" } else { "TUNER (LIVE)" }).strong().size(11.5).color(CYAN);
+                let hdr = RichText::new(if t.muted {
+                    "TUNER (MUTED)"
+                } else {
+                    "TUNER (LIVE)"
+                })
+                .strong()
+                .size(11.5)
+                .color(CYAN);
                 if t.can_mute {
-                    let hover = if t.muted { "The output is muted while you tune · click: hear the guitar while tuning" } else { "You hear the guitar while tuning · click: mute the output while tuning" };
-                    if ui.add(egui::Button::new(hdr).frame(false)).on_hover_text(hover).clicked() {
+                    let hover = if t.muted {
+                        "Output is muted while tuning - click to hear guitar while tuning"
+                    } else {
+                        "Output stays live while tuning - click to mute output while tuning"
+                    };
+                    if ui
+                        .add(egui::Button::new(hdr).frame(false))
+                        .on_hover_text(hover)
+                        .clicked()
+                    {
                         r.toggle_mute = true;
                     }
                 } else {
@@ -130,22 +173,51 @@ pub fn tuner_bar(ui: &mut egui::Ui, t: &TunerReadout) -> TunerBarResponse {
                 }
                 ui.add_space(8.0);
                 let in_tune = t.locked && t.cents.abs() <= 4;
-                let note_col = if in_tune { theme::OK } else if t.locked { theme::TEXT } else { theme::MUTED };
+                let note_col = if in_tune {
+                    theme::OK
+                } else if t.locked {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                };
                 let note = if t.locked { t.note.as_str() } else { "--" };
-                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(note).strong().monospace().size(18.0).color(note_col)));
+                ui.add_sized(
+                    [52.0, 20.0],
+                    egui::Label::new(
+                        RichText::new(note)
+                            .strong()
+                            .monospace()
+                            .size(18.0)
+                            .color(note_col),
+                    ),
+                );
 
                 let (rect, _) = ui.allocate_exact_size(vec2(220.0, 16.0), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(16, 18, 24));
                 let cx = rect.center().x;
-                p.line_segment([pos2(cx, rect.top() + 1.0), pos2(cx, rect.bottom() - 1.0)], Stroke::new(1.5_f32, theme::OK));
+                p.line_segment(
+                    [pos2(cx, rect.top() + 1.0), pos2(cx, rect.bottom() - 1.0)],
+                    Stroke::new(1.5_f32, theme::OK),
+                );
                 if t.locked {
                     let frac = (t.cents as f32 / 50.0).clamp(-1.0, 1.0);
                     let nx = cx + frac * (rect.width() * 0.46);
-                    let ncol = if in_tune { theme::OK } else if t.cents.abs() <= 15 { theme::WARN } else { theme::ERR };
+                    let ncol = if in_tune {
+                        theme::OK
+                    } else if t.cents.abs() <= 15 {
+                        theme::WARN
+                    } else {
+                        theme::ERR
+                    };
                     p.circle_filled(pos2(nx, rect.center().y), 5.5, ncol);
                 }
-                p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, Color32::from_rgb(55, 62, 72)), egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, Color32::from_rgb(55, 62, 72)),
+                    egui::StrokeKind::Inside,
+                );
 
                 let mut txt = if !t.locked {
                     "Pluck a string…".to_string()
@@ -159,14 +231,105 @@ pub fn tuner_bar(ui: &mut egui::Ui, t: &TunerReadout) -> TunerBarResponse {
                 if let (true, Some(hz)) = (t.locked, t.freq_hz) {
                     txt.push_str(&format!(" · {hz:.1} Hz"));
                 }
-                ui.label(RichText::new(txt).monospace().size(11.5).color(if in_tune { theme::OK } else { theme::MUTED }));
+                ui.label(RichText::new(txt).monospace().size(11.5).color(if in_tune {
+                    theme::OK
+                } else {
+                    theme::MUTED
+                }));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Exit Tuner").clicked() {
                         r.exit = true;
                     }
+                    if t.can_mute {
+                        let mute_col = if t.muted { theme::OK } else { theme::ERR };
+                        let mute_lbl = if t.muted { "Mute: ON" } else { "Mute: OFF" };
+                        let hover = "Toggle tuner mute: ON mutes output while tuning, OFF keeps output live while tuning";
+                        let mute_btn = egui::Button::new(
+                            RichText::new(mute_lbl)
+                                .size(11.5)
+                                .strong()
+                                .color(mute_col),
+                        )
+                        .fill(mute_col.gamma_multiply(0.18))
+                        .stroke(Stroke::new(1.0_f32, mute_col.gamma_multiply(0.75)));
+                        if ui.add(mute_btn).on_hover_text(hover).clicked() {
+                            r.toggle_mute = true;
+                        }
+                    }
                 });
             });
         });
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuner_bar_shows_mute_button_and_emits_toggle_when_clicked() {
+        let ctx = egui::Context::default();
+        let mut readout = TunerReadout {
+            locked: true,
+            note: "A2".to_owned(),
+            cents: 0,
+            freq_hz: Some(110.0),
+            muted: true,
+            can_mute: true,
+        };
+        let frame_on = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = tuner_bar(ui, &readout);
+            });
+        });
+        let btn_pos = frame_on
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Mute: ON" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("tuner_bar should render Mute: ON when muted and can_mute");
+
+        let mut toggled = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(btn_pos),
+                    egui::Event::PointerButton {
+                        pos: btn_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: btn_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    toggled = tuner_bar(ui, &readout).toggle_mute;
+                });
+            },
+        );
+        assert!(toggled, "clicking Mute: ON must set toggle_mute");
+
+        readout.muted = false;
+        let frame_off = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = tuner_bar(ui, &readout);
+            });
+        });
+        assert!(frame_off.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text() == "Mute: OFF")
+        }));
+    }
 }

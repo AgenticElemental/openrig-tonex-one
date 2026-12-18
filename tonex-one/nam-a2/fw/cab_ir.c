@@ -640,15 +640,6 @@ static void mark_custom(cab_engine_t *e) {
     e->loaded_model  = CAB_MODEL_CUSTOM;
 }
 
-void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]) {
-    if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
-    if (unit == 0) set_layout(0u);
-    else if (g_long_mode) return; /* unit 1 has no partitions while unit 0 runs a long IR */
-    cab_engine_t *e = &g_cab[unit];
-    load_ir_partitions(e, ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
-    mark_custom(e);
-}
-
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     if (unit == 0) set_layout(0u);

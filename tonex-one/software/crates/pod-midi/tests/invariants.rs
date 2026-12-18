@@ -6,9 +6,11 @@ use pod_midi::tonex::{
     nam_level_cc_for_db, pack_7bit_into, parse_incoming, parse_namb, unpack_7bit,
     TonexDynEqBand, TonexDynEqCfg, TonexEqBlockCut, TonexEqCutExt, TonexFxBlock, TonexKnobMap,
     TonexKnobTarget, TonexMtapCfg, TonexMtapTap, TonexMtapUnit, TonexNamCalCfg, TonexNamCalUnit,
-    TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DYNEQ_BANDS, FX_COMP, FX_DRIVE,
-    FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_NUM_BLOCKS, MOD2_ROTARY_MODEL, MTAP_TAPS,
+    TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DYNEQ_BANDS, FX_COMP, FX_DELAY,
+    FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_NUM_BLOCKS,
+    MOD2_ROTARY_MODEL, MTAP_LEVEL_MAX, MTAP_ORIGINAL, MTAP_TAPS,
 };
+use pod_midi::tonex_comp::{comp_model, COMP_MODELS};
 use pod_midi::tonex_cpu;
 use pod_midi::tonex_models::{type_default_params, CATALOG_IDS, CAT_AMP, CAT_CAB};
 use pod_midi::tonex_tempo::TapCounter;
@@ -58,7 +60,7 @@ fn assignable_fx_encoding_bijection_exhaustive() {
         if !fx_is_assignable(blk) {
             continue;
         }
-        for eff in 0..FX_NUM_BLOCKS {
+        for eff in 0..=FX_DYNEQ {
             if !fx_slot_can_run(eff) {
                 continue;
             }
@@ -174,23 +176,72 @@ fn eq_cut_ext_and_mtap_stay_canonical_across_set_and_clear_sequences() {
 }
 
 #[test]
-fn parse_incoming_never_panics_on_5000_arbitrary_packets() {
-    let mut rng = Rng(0xF022_CAFE_BEEF_9999);
-    for i in 0..5000 {
-        let len = rng.range(0, 96);
-        let mut buf = Vec::with_capacity(len);
-        if i % 2 == 0 && len >= 6 {
-            buf.extend_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, rng.u8() & 0x7F]);
-            for _ in 5..len - 1 {
-                buf.push(rng.u8() & 0x7F);
-            }
-            buf.push(0xF7);
-        } else {
-            for _ in 0..len {
-                buf.push(rng.u8());
-            }
+fn parse_incoming_never_panics_on_mixed_sizes_truncated_and_mutated_frames() {
+    const SEED: u64 = 0xF022_CAFE_BEEF_9999;
+    let mut rng = Rng(SEED);
+
+    // Representative valid OpenRig SysEx frames for truncation and single-byte mutation testing.
+    let valid_seeds: &[&[u8]] = &[
+        &[0xF0, 0x7D, 0x4E, 0x32, 0x65, 0x01, 0x00, 0x00, 0x01, 0x03, 0x2F, 0x10, 0x03, 0x0E, 0x1F, 0x00, 0x01, 0xF7],
+        &[0xF0, 0x7D, 0x4E, 0x32, 0x5D, 14, 100, 0xF7],
+        &[0xF0, 0x7D, 0x4E, 0x32, 0x5E, 9, 0xF7],
+        &[0xF0, 0x7D, 0x4E, 0x32, 0x70, 0x04, 0x01, 3, 0x03, 32, 0, 10, 20, 30, 40, 0xF7],
+        &[0xF0, 0x7D, 0x4E, 0x32, 0x41, 2, 4, 16, 2, 30, 0x0F, 0x00, 0x00, 64, 50, 60, 70, 80, 0, 1, 3, 0xF7],
+    ];
+
+    let check_packet = |case_idx: usize, buf: &[u8]| {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = parse_incoming(buf);
+        })) {
+            panic!(
+                "parse_incoming panicked (seed=0x{SEED:016X}, case={case_idx}, len={}, bytes={buf:02X?}): {payload:?}",
+                buf.len()
+            );
         }
-        let _ = parse_incoming(&buf);
+    };
+
+    for i in 0..6000 {
+        let len = match i % 5 {
+            0 | 1 => rng.range(0, 96),
+            2 | 3 => rng.range(97, 512),
+            _ => rng.range(513, 1024), // covers ~604 B flash chunks and larger SysEx frames
+        };
+        let mut buf = match i % 4 {
+            0 => {
+                // Synthetic SysEx frame with valid OpenRig header and 7-bit payload.
+                let mut v = Vec::with_capacity(len.max(6));
+                v.extend_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, rng.u8() & 0x7F]);
+                for _ in 5..len.saturating_sub(1) {
+                    v.push(rng.u8() & 0x7F);
+                }
+                v.push(0xF7);
+                v
+            }
+            1 => {
+                // Truncated valid SysEx frame.
+                let base = valid_seeds[i % valid_seeds.len()];
+                let cut = rng.range(0, base.len().saturating_sub(1));
+                base[..cut].to_vec()
+            }
+            2 => {
+                // Single-byte-mutated valid SysEx frame (or extended up to 604+ B).
+                let base = valid_seeds[i % valid_seeds.len()];
+                let mut v = base.to_vec();
+                if i % 8 == 2 {
+                    v.pop();
+                    v.resize(len.max(v.len()), rng.u8() & 0x7F);
+                    v.push(0xF7);
+                }
+                let pos = rng.range(0, v.len() - 1);
+                v[pos] = rng.u8();
+                v
+            }
+            _ => (0..len).map(|_| rng.u8()).collect(),
+        };
+        if buf.len() > 1024 {
+            buf.truncate(1024);
+        }
+        check_packet(i, &buf);
     }
 }
 
@@ -290,5 +341,39 @@ fn type_default_params_covers_entire_catalog_with_7bit_values() {
         let p = type_default_params(blk, key)
             .unwrap_or_else(|| panic!("missing type_default_params for cat={cat} model={model}"));
         assert!(p.iter().all(|&v| v < 0x80), "non-7-bit default for cat={cat} model={model}: {p:?}");
+    }
+    assert_eq!(COMP_MODELS.len(), 8);
+    for (i, m) in COMP_MODELS.iter().enumerate() {
+        assert!(!m.name.is_empty() && !m.blurb.is_empty(), "comp model {i}");
+        assert!(m.defaults.iter().all(|&v| v <= 127), "comp model {i}");
+    }
+    assert_eq!(comp_model(9).name, "Opto");
+}
+
+#[test]
+fn mtap_original_taps_and_sync_free_conversion_roundtrip() {
+    let o = TonexMtapUnit::original(FX_DELAY as u8);
+    for (i, &(rat, l, r)) in MTAP_ORIGINAL.iter().enumerate() {
+        assert!((o.tap_share(i, 500.0) - rat).abs() < 1e-3);
+        let g = o.taps[i].lvl as f32 / 127.0 * MTAP_LEVEL_MAX;
+        let p = o.taps[i].pan as f32 / 127.0;
+        assert!((g * (1.0 - p) - l).abs() < 0.01 && (g * p - r).abs() < 0.01, "tap {i}");
+    }
+    for time_ms in [150.0f32, 400.0, 900.0] {
+        let mut u = o;
+        u.set_free(true, time_ms);
+        assert!(u.is_free());
+        for i in 0..MTAP_TAPS {
+            assert!((u.tap_ms(i, time_ms) - o.tap_ms(i, time_ms)).abs() < 0.2, "tap {i}");
+            assert!((u.tap_ms(i, 1234.0) - o.tap_ms(i, time_ms)).abs() < 0.2, "Free ignores Time");
+        }
+        u.set_free(false, time_ms);
+        assert!(!u.is_free());
+        for i in 0..MTAP_TAPS {
+            assert!((u.tap_ms(i, time_ms) - o.tap_ms(i, time_ms)).abs() < 0.25, "tap {i} ms roundtrip at {time_ms}");
+            if (time_ms - 400.0).abs() < 0.1 {
+                assert!((u.taps[i].time as i32 - o.taps[i].time as i32).abs() <= 2, "tap {i} at {time_ms}");
+            }
+        }
     }
 }

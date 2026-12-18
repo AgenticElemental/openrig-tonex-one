@@ -338,15 +338,16 @@ impl ToolbarState {
                                 _ => "Footswitch: Pedalboard".into(),
                             };
                             let arrow = if self.footswitch_open { "▴" } else { "▾" };
-                            if ui
-                                .selectable_label(
-                                    self.footswitch_open,
-                                    format!("{mode_summary} {arrow}"),
-                                )
-                                .on_hover_text(
-                                    "Configure physical Footswitch mode, Extended Cycle steps, and Tuner hold options",
-                                )
-                                .clicked()
+                            if crate::widgets::choice_chip(
+                                ui,
+                                self.footswitch_open,
+                                format!("{mode_summary} {arrow}"),
+                                ui.visuals().selection.bg_fill,
+                            )
+                            .on_hover_text(
+                                "Configure physical Footswitch mode, Extended Cycle steps, and Tuner hold options",
+                            )
+                            .clicked()
                             {
                                 self.footswitch_open = !self.footswitch_open;
                                 if self.footswitch_open {
@@ -370,12 +371,16 @@ impl ToolbarState {
                         } else {
                             RichText::new(format!("Pedal knobs: {mode_lbl} {arrow}"))
                         };
-                        if ui
-                            .selectable_label(self.knobs_open, text)
-                            .on_hover_text(
-                                "What the pedal's physical Main / Bass / Mid / Treble knobs control in this preset (Main and ALT layers)",
-                            )
-                            .clicked()
+                        if crate::widgets::choice_chip(
+                            ui,
+                            self.knobs_open,
+                            text,
+                            ui.visuals().selection.bg_fill,
+                        )
+                        .on_hover_text(
+                            "What the pedal's physical Main / Bass / Mid / Treble knobs control in this preset (Main and ALT layers)",
+                        )
+                        .clicked()
                         {
                             self.knobs_open = !self.knobs_open;
                             if self.knobs_open {
@@ -393,11 +398,15 @@ impl ToolbarState {
                         } else {
                             col
                         };
-                        let r = ui
-                            .selectable_label(self.looper_open, RichText::new(lbl).color(lbl_col))
-                            .on_hover_text(
-                                "Show or hide the 3-track looper · right-click: Map Key / MIDI",
-                            );
+                        let r = crate::widgets::choice_chip(
+                            ui,
+                            self.looper_open,
+                            RichText::new(lbl).color(lbl_col),
+                            ui.visuals().selection.bg_fill,
+                        )
+                        .on_hover_text(
+                            "Show or hide the 3-track looper · right-click: Map Key / MIDI",
+                        );
                         if r.clicked() {
                             self.looper_open = !self.looper_open;
                             if self.looper_open {
@@ -535,7 +544,9 @@ fn show_footswitch_drawer(
         if ui
             .checkbox(
                 &mut mute,
-                RichText::new("Mute in Tuner").size(11.5).color(theme::MUTED),
+                RichText::new("Mute in Tuner")
+                    .size(11.5)
+                    .color(theme::MUTED),
             )
             .changed()
         {
@@ -644,7 +655,11 @@ fn show_footswitch_drawer(
                     }
                     let target_slot = slots[step];
                     let active_step = target_slot == st.presets.active_index;
-                    let stroke_col = if active_step { theme::CYAN } else { theme::LINE };
+                    let stroke_col = if active_step {
+                        theme::CYAN
+                    } else {
+                        theme::LINE
+                    };
                     egui::Frame::NONE
                         .fill(theme::CARD)
                         .stroke(egui::Stroke::new(1.0_f32, stroke_col))
@@ -656,15 +671,17 @@ fn show_footswitch_drawer(
                                     RichText::new(format!("Step {}", step + 1))
                                         .size(10.5)
                                         .strong()
-                                        .color(if active_step { theme::CYAN } else { theme::MUTED }),
+                                        .color(if active_step {
+                                            theme::CYAN
+                                        } else {
+                                            theme::MUTED
+                                        }),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let (led_rect, _) = ui.allocate_exact_size(
-                                            vec2(48.0, 12.0),
-                                            Sense::hover(),
-                                        );
+                                        let (led_rect, _) = ui
+                                            .allocate_exact_size(vec2(48.0, 12.0), Sense::hover());
                                         let p = ui.painter();
                                         let (mask, base_col) = cycle_step_leds(
                                             step,
@@ -729,10 +746,7 @@ fn show_footswitch_drawer(
             crate::widgets::choice_label(ui, "Pedalboard focus:");
             for b in &st.chain.blocks {
                 let selected = fs.pedalboard_focus == Some(b.id);
-                if ui
-                    .selectable_label(selected, &b.category_label)
-                    .clicked()
-                {
+                if ui.selectable_label(selected, &b.category_label).clicked() {
                     pending_cmds.push(DeviceCommand::SetPedalboardFocus(b.id));
                 }
             }
@@ -792,7 +806,10 @@ fn show_knobs_drawer(
         if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == opt.group.as_str()) {
             list.push((opt.block, opt.param, opt.label.as_str()));
         } else {
-            groups.push((opt.group.as_str(), vec![(opt.block, opt.param, opt.label.as_str())]));
+            groups.push((
+                opt.group.as_str(),
+                vec![(opt.block, opt.param, opt.label.as_str())],
+            ));
         }
     }
 
@@ -826,10 +843,7 @@ fn show_knobs_drawer(
                                 ui.set_min_width(220.0);
                                 if slot.assigned.is_some()
                                     && ui
-                                        .button(format!(
-                                            "Reset to Built-in ({})",
-                                            slot.builtin_job
-                                        ))
+                                        .button(format!("Reset to Built-in ({})", slot.builtin_job))
                                         .clicked()
                                 {
                                     pending_cmds.push(DeviceCommand::SetHardwareKnob {
@@ -842,27 +856,31 @@ fn show_knobs_drawer(
                                 ui.separator();
                                 let max_h =
                                     (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 420.0);
-                                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                                    for (g_name, items) in &groups {
-                                        ui.menu_button(*g_name, |ui| {
-                                            for &(blk, param, lbl) in items {
-                                                let selected = slot.assigned.as_ref().is_some_and(
-                                                    |t| t.block == blk && t.param == param,
-                                                );
-                                                if ui.selectable_label(selected, lbl).clicked() {
-                                                    pending_cmds.push(
-                                                        DeviceCommand::SetHardwareKnob {
-                                                            layer,
-                                                            knob: k,
-                                                            target: Some((blk, param)),
-                                                        },
-                                                    );
-                                                    ui.close_menu();
+                                egui::ScrollArea::vertical()
+                                    .max_height(max_h)
+                                    .show(ui, |ui| {
+                                        for (g_name, items) in &groups {
+                                            ui.menu_button(*g_name, |ui| {
+                                                for &(blk, param, lbl) in items {
+                                                    let selected =
+                                                        slot.assigned.as_ref().is_some_and(|t| {
+                                                            t.block == blk && t.param == param
+                                                        });
+                                                    if ui.selectable_label(selected, lbl).clicked()
+                                                    {
+                                                        pending_cmds.push(
+                                                            DeviceCommand::SetHardwareKnob {
+                                                                layer,
+                                                                knob: k,
+                                                                target: Some((blk, param)),
+                                                            },
+                                                        );
+                                                        ui.close_menu();
+                                                    }
                                                 }
-                                            }
-                                        });
-                                    }
-                                });
+                                            });
+                                        }
+                                    });
                             })
                             .response;
                         if let Some(msg) = &slot.disabled_hint {

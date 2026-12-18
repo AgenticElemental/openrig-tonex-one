@@ -113,7 +113,11 @@ pub enum NativeEdit {
 /// A whole edit in the native prompt, with no egui field: for an editor whose only content is
 /// its text (a notes dialog). Call it every frame while the editor is open; `prompt` is built
 /// only when the prompt is shown (once per edit).
-pub fn native_edit(ctx: &egui::Context, id: egui::Id, prompt: impl FnOnce() -> TextPrompt) -> NativeEdit {
+pub fn native_edit(
+    ctx: &egui::Context,
+    id: egui::Id,
+    prompt: impl FnOnce() -> TextPrompt,
+) -> NativeEdit {
     let asked = id.with("openrig.text_field.asked");
     if let Some(answer) = take_answer(ctx, id) {
         ctx.data_mut(|d| d.remove_temp::<bool>(asked));
@@ -133,7 +137,11 @@ pub fn native_edit(ctx: &egui::Context, id: egui::Id, prompt: impl FnOnce() -> T
 /// The text an answer leaves in a field: one line for a single-line field, at most `limit`
 /// characters (0: no limit), as the `TextEdit` itself would allow.
 fn fit(text: String, multiline: bool, limit: usize) -> String {
-    let text = if multiline { text } else { text.replace(['\r', '\n'], " ") };
+    let text = if multiline {
+        text
+    } else {
+        text.replace(['\r', '\n'], " ")
+    };
     if limit > 0 && text.chars().count() > limit {
         text.chars().take(limit).collect()
     } else {
@@ -175,7 +183,15 @@ pub struct TextField<'t> {
 
 impl<'t> TextField<'t> {
     fn new(text: &'t mut String, multiline: bool) -> Self {
-        TextField { text, multiline, title: String::new(), hint: String::new(), char_limit: 0, kind: PromptKind::Text, configure: None }
+        TextField {
+            text,
+            multiline,
+            title: String::new(),
+            hint: String::new(),
+            char_limit: 0,
+            kind: PromptKind::Text,
+            configure: None,
+        }
     }
 
     pub fn singleline(text: &'t mut String) -> Self {
@@ -211,7 +227,10 @@ impl<'t> TextField<'t> {
     }
 
     /// Anything else on the `TextEdit` (width, font, id, rows…).
-    pub fn with(mut self, configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a> + 't) -> Self {
+    pub fn with(
+        mut self,
+        configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a> + 't,
+    ) -> Self {
         self.configure = Some(Box::new(configure));
         self
     }
@@ -232,8 +251,20 @@ impl<'t> TextField<'t> {
     }
 
     fn place(self, ui: &mut egui::Ui, place: Place) -> TextFieldOutput {
-        let TextField { text, multiline, title, hint, char_limit, kind, configure } = self;
-        let mut edit = if multiline { egui::TextEdit::multiline(&mut *text) } else { egui::TextEdit::singleline(&mut *text) };
+        let TextField {
+            text,
+            multiline,
+            title,
+            hint,
+            char_limit,
+            kind,
+            configure,
+        } = self;
+        let mut edit = if multiline {
+            egui::TextEdit::multiline(&mut *text)
+        } else {
+            egui::TextEdit::singleline(&mut *text)
+        };
         if !hint.is_empty() {
             edit = edit.hint_text(hint.as_str());
         }
@@ -250,13 +281,25 @@ impl<'t> TextField<'t> {
         };
         if !native() {
             let lost = response.lost_focus();
-            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            return TextFieldOutput { submitted: lost && enter && !multiline, cancelled: lost && esc, prompting: false, response };
+            let (enter, esc) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            return TextFieldOutput {
+                submitted: lost && enter && !multiline,
+                cancelled: lost && esc,
+                prompting: false,
+                response,
+            };
         }
         let ctx = ui.ctx().clone();
         let id = response.id;
         let pass = ctx.cumulative_pass_nr();
-        let mut state = ctx.data_mut(|d| d.get_temp::<FieldState>(state_key(id))).unwrap_or_default();
+        let mut state = ctx
+            .data_mut(|d| d.get_temp::<FieldState>(state_key(id)))
+            .unwrap_or_default();
         if state.last_pass + 1 < pass {
             // Not on screen last frame: a fresh field (an inline editor that just opened).
             state = FieldState::default();
@@ -284,11 +327,19 @@ impl<'t> TextField<'t> {
             if state.pending || state.quiet {
                 response.surrender_focus();
             } else {
-                let p = TextPrompt::new("", if title.is_empty() { hint.as_str() } else { title.as_str() }, text.as_str())
-                    .hint(hint.as_str())
-                    .multiline(multiline)
-                    .max_len(char_limit.min(u32::MAX as usize) as u32)
-                    .kind(kind);
+                let p = TextPrompt::new(
+                    "",
+                    if title.is_empty() {
+                        hint.as_str()
+                    } else {
+                        title.as_str()
+                    },
+                    text.as_str(),
+                )
+                .hint(hint.as_str())
+                .multiline(multiline)
+                .max_len(char_limit.min(u32::MAX as usize) as u32)
+                .kind(kind);
                 if ask(id, p) {
                     state.pending = true;
                     response.surrender_focus();
@@ -298,7 +349,12 @@ impl<'t> TextField<'t> {
         }
         state.last_pass = pass;
         ctx.data_mut(|d| d.insert_temp(state_key(id), state));
-        TextFieldOutput { response, submitted, cancelled, prompting: state.pending }
+        TextFieldOutput {
+            response,
+            submitted,
+            cancelled,
+            prompting: state.pending,
+        }
     }
 }
 
@@ -306,12 +362,20 @@ impl<'t> TextField<'t> {
 fn number_text(v: f64) -> String {
     let s = format!("{v:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".into() } else { s.to_string() }
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
 }
 
 /// A typed number: `,` as the decimal mark too, spaces ignored.
 fn parse_number(s: &str) -> Option<f64> {
-    let s: String = s.chars().filter(|c| !c.is_whitespace()).map(|c| if c == ',' { '.' } else { c }).collect();
+    let s: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == ',' { '.' } else { c })
+        .collect();
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
@@ -347,7 +411,8 @@ pub fn drag_value<N: egui::emath::Numeric>(
     if response.has_focus() || response.clicked() {
         response.surrender_focus();
         if !pending {
-            let p = TextPrompt::new("", title, number_text(value.to_f64())).kind(PromptKind::Number);
+            let p =
+                TextPrompt::new("", title, number_text(value.to_f64())).kind(PromptKind::Number);
             pending = ask(id, p);
         }
     }
@@ -385,7 +450,10 @@ mod tests {
         let app = prompt::take_answers();
         assert!(app.iter().all(|a| a.tag == "rename"), "{app:?}");
         let ctx = egui::Context::default();
-        assert_eq!(take_answer(&ctx, egui::Id::new("x")), Some(Some("field".into())));
+        assert_eq!(
+            take_answer(&ctx, egui::Id::new("x")),
+            Some(Some("field".into()))
+        );
         assert_eq!(take_answer(&ctx, egui::Id::new("x")), None);
     }
 
@@ -397,19 +465,34 @@ mod tests {
         let id = egui::Id::new("field");
         let run = |events: Vec<egui::Event>, text: &mut String| {
             let mut out = None;
-            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let o = TextField::singleline(text).char_limit(4).with(move |te| te.id(id)).show(ui);
-                    out = Some((o.submitted, o.cancelled, o.prompting));
-                });
-            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let o = TextField::singleline(text)
+                            .char_limit(4)
+                            .with(move |te| te.id(id))
+                            .show(ui);
+                        out = Some((o.submitted, o.cancelled, o.prompting));
+                    });
+                },
+            );
             out.unwrap()
         };
         ctx.memory_mut(|m| m.request_focus(id));
         run(vec![], &mut text);
         run(vec![egui::Event::Text("cdef".into())], &mut text);
         assert_eq!(text, "abcd", "char_limit applies");
-        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
         let (submitted, cancelled, prompting) = run(vec![key(egui::Key::Enter)], &mut text);
         assert!(submitted && !cancelled && !prompting);
     }

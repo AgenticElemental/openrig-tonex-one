@@ -117,17 +117,37 @@ static void test_reset_job_clears_only_what_was_used(void) {
     uint32_t n;
     while (fx_reset_region(job.region, &p, &n)) {
         if (job.off == 0u) bytes += n;
-        uint32_t c = n - job.off;
-        if (c > 12288u) c = 12288u;
-        memset(p + job.off, 0, c);
-        job.off += c;
-        if (job.off >= n) { job.region++; job.off = 0u; }
+        CHECK(fx_reset_clear_region_step(&job, 12288u) == 1);
         steps++;
     }
     CHECK(bytes == 2u * (12000u + 3000u) * sizeof(int16_t));
     CHECK(loud(0, 0u, DELAY_SDRAM_SAMPLES) == 0u);
     CHECK(loud(1, 0u, DELAY_SDRAM_SAMPLES) == 0u);
     CHECK(steps < 10u); /* full lines would take 32 steps */
+}
+
+static void test_reset_job_skips_null_and_missing_sdram(void) {
+    printf("reset job safely skips NULL plate buffers and missing SDRAM\n");
+    setup();
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        free(g_dly_sdram_l[k]); free(g_dly_sdram_r[k]);
+        g_dly_sdram_l[k] = g_dly_sdram_r[k] = NULL;
+        g_plate_sdram[k] = NULL;
+    }
+    g_dly_sdram_ok = 0u;
+    fx_reset_job_t job = { 3u, 0u };
+    uint32_t steps = 0u;
+    while (fx_reset_clear_region_step(&job, 12288u)) steps++;
+    CHECK(steps == 2u * FX_TIME_INSTANCES + FX_TIME_INSTANCES);
+    CHECK(job.region == 3u + 2u * FX_TIME_INSTANCES + FX_TIME_INSTANCES && job.off == 0u);
+
+    /* Non-NULL delay line with 0 dirty bytes and NULL plate buffers also skips cleanly. */
+    setup();
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) g_plate_sdram[k] = NULL;
+    job = (fx_reset_job_t){ 3u, 0u };
+    steps = 0u;
+    while (fx_reset_clear_region_step(&job, 12288u)) steps++;
+    CHECK(steps == 2u * FX_TIME_INSTANCES + FX_TIME_INSTANCES);
 }
 
 static void test_power_up_noise_is_cleared(void) {
@@ -151,6 +171,7 @@ int main(void) {
     test_grow_before_tidy_clears_old_echoes();
     test_shrink_tidies_the_rest();
     test_reset_job_clears_only_what_was_used();
+    test_reset_job_skips_null_and_missing_sdram();
     printf(g_failed ? "test_delay_memory: FAILED\n" : "test_delay_memory: all passed\n");
     return g_failed;
 }

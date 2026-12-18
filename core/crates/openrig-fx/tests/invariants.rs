@@ -75,6 +75,9 @@ fn fast_math_helpers_are_total_panic_free_and_respect_contracts() {
             let rel = ((e as f64 - exact) / exact).abs();
             assert!(rel < 1e-3, "fast_exp2({p}) rel error {rel}");
         }
+        if p.abs() <= 15.0 {
+            assert!((fast_log2(e) - p).abs() < 2e-3, "fast_log2(fast_exp2({p})) drift");
+        }
     }
 }
 

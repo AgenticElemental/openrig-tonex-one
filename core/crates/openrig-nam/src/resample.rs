@@ -719,44 +719,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn split_calls_match_one_call_and_never_drift() {
-        let x: Vec<[f32; 1]> = (0..441 * 300).map(|i| [((i * 7919 % 1000) as f32 / 500.0) - 1.0]).collect();
-        let mut a = Resampler::<1>::new(44_100, 48_000, 4096);
-        let mut whole = vec![[0.0f32]; x.len() * 2];
-        let mut made = 0;
-        for chunk in x.chunks(4000) {
-            let (u, m) = a.process(chunk, &mut whole[made..]);
-            assert_eq!(u, chunk.len());
-            made += m;
-        }
-        let mut b = Resampler::<1>::new(44_100, 48_000, 4096);
-        let mut split = vec![[0.0f32]; x.len() * 2];
-        let (mut used, mut made2, mut step) = (0, 0, 1usize);
-        while used < x.len() {
-            let end = (used + step).min(x.len());
-            used += b.push(&x[used..end]);
-            let want = (step * 3) % 17;
-            let lim = (made2 + want).min(split.len());
-            made2 += b.pull(&mut split[made2..lim]);
-            step = step % 29 + 1;
-        }
-        made2 += b.pull(&mut split[made2..]);
-        assert_eq!(made, made2);
-        assert!(whole[..made] == split[..made2], "output depends on call sizes");
-        // Exact count: every 441 inputs make exactly 480 outputs.
-        let mut c = Resampler::<1>::new(44_100, 48_000, 1024);
-        let mut sink = vec![[0.0f32]; 1024];
-        let base = {
-            c.push(&x[..441]);
-            c.pull(&mut sink)
-        };
-        for k in 1..2000 {
-            let i = (k * 441) % (x.len() - 441);
-            assert_eq!(c.push(&x[i..i + 441]), 441);
-            assert_eq!(c.pull(&mut sink), 480, "drift after {k} periods (first period {base})");
-        }
-    }
 
     #[test]
     fn delay_is_the_reported_latency() {

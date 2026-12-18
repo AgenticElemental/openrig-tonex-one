@@ -207,11 +207,6 @@ void amp_sim_init(void) {
     memset(g_amp, 0, sizeof(g_amp));
 }
 
-void amp_sim_reset(int unit) {
-    if (unit < 0 || unit >= AMP_NUM_UNITS) return;
-    memset(&g_amp[unit], 0, sizeof(amp_state_t));
-}
-
 void amp_sim_reset_all(void) {
     memset(g_amp, 0, sizeof(g_amp));
 }

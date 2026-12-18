@@ -25,8 +25,8 @@ SECTIONS {
   .text.boot 0x20220040 : {
     KEEP(*(.text.startup))
     *(.text.boot*)
-    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o) .text*)
-    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o) .rodata*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .text*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .rodata*)
     . = ALIGN(4);
   } > OCRAM
 
@@ -84,6 +84,8 @@ SECTIONS {
     KEEP(*(.coldrodata*))
     *qspi_ro.o(.text* .rodata*)
     *namb_reader.o(.text* .rodata*)
+    *nam_loader.o(.text* .rodata*)
+    *ptype.o(.text* .rodata*)
     . = ALIGN(4);
     __cold_end = .;
   } > SDRAM AT > COLDLMA

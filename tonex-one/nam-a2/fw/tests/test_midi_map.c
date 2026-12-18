@@ -408,12 +408,85 @@ static void a_type_button_names_its_block(void) {
           "a type button takes presses");
 }
 
+/* #42: MM_ACT_FREEZE_TRIGGER with PC / MMC (press-only) vs CC / Note (press + release). */
+static uint8_t g_frz_pressed, g_frz_edge, g_frz_frozen;
+static int g_frz_flashes;
+static void test_freeze_set_trigger(int pressed) {
+    uint8_t p = pressed ? 1u : 0u;
+    if (p && !g_frz_pressed) g_frz_edge = 1u;
+    g_frz_pressed = p;
+}
+static void test_freeze_latch_step(void) {
+    if (g_frz_edge) { g_frz_edge = 0u; g_frz_frozen ^= 1u; }
+}
+static void test_freeze_run(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {
+    (void)val; (void)origin; (void)ctx;
+    if (e->action == MM_ACT_FREEZE_TRIGGER) {
+        if (midi_map_apply_freeze_trigger(e->msg_type, pressed, test_freeze_set_trigger)) g_frz_flashes++;
+    }
+}
+
+static void freeze_trigger_handles_pc_mmc_and_cc_note(void) {
+    const midi_map_entry_t map[] = {
+        { MM_TYPE_PC,   MM_CHANNEL_ANY, 10u, MM_ACT_FREEZE_TRIGGER, 0u, 0u },
+        { MM_TYPE_MMC,  MM_CHANNEL_ANY, 0x02u, MM_ACT_FREEZE_TRIGGER, 0u, 0u },
+        { MM_TYPE_CC,   0u,             33u, MM_ACT_FREEZE_TRIGGER, 0u, 0u },
+        { MM_TYPE_NOTE, 0u,             60u, MM_ACT_FREEZE_TRIGGER, 0u, 0u },
+    };
+    midi_press_t pr[MIDI_PRESS_MAX];
+    memset(pr, 0, sizeof(pr));
+    g_frz_pressed = g_frz_edge = g_frz_frozen = 0u;
+    g_frz_flashes = 0;
+
+    int taken;
+    midi_map_msg_t pc = decode(0x0Cu, 0xC0u, 10u, 0u, &taken);
+    CHECK(taken && !midi_map_has_release(pc.type), "PC has no release");
+    midi_map_dispatch(map, 4u, pr, &pc, 10u, 0u, test_freeze_run, NULL);
+    CHECK(!g_frz_pressed && g_frz_edge && g_frz_flashes == 1, "PC 1st press pulses edge without sticking held");
+    test_freeze_latch_step();
+    CHECK(g_frz_frozen == 1u, "PC 1st press latches freeze ON");
+
+    midi_map_dispatch(map, 4u, pr, &pc, 20u, 0u, test_freeze_run, NULL);
+    CHECK(!g_frz_pressed && g_frz_edge && g_frz_flashes == 2, "PC 2nd press fires a new edge");
+    test_freeze_latch_step();
+    CHECK(g_frz_frozen == 0u, "PC 2nd press latches freeze OFF");
+
+    midi_map_msg_t mmc;
+    midi_map_mmc_msg(0x02u, &mmc);
+    CHECK(!midi_map_has_release(mmc.type), "MMC has no release");
+    midi_map_dispatch(map, 4u, pr, &mmc, 30u, 1u, test_freeze_run, NULL);
+    CHECK(!g_frz_pressed && g_frz_edge, "MMC 1st press pulses edge without sticking held");
+    test_freeze_latch_step();
+    CHECK(g_frz_frozen == 1u, "MMC 1st press latches freeze ON");
+    midi_map_dispatch(map, 4u, pr, &mmc, 40u, 1u, test_freeze_run, NULL);
+    CHECK(!g_frz_pressed && g_frz_edge, "MMC 2nd press fires a new edge");
+    test_freeze_latch_step();
+    CHECK(g_frz_frozen == 0u, "MMC 2nd press latches freeze OFF");
+
+    midi_map_msg_t cc_down = cc(0u, 33u, 127u), cc_up = cc(0u, 33u, 0u);
+    CHECK(midi_map_has_release(cc_down.type), "CC has press + release");
+    midi_map_dispatch(map, 4u, pr, &cc_down, 50u, 0u, test_freeze_run, NULL);
+    CHECK(g_frz_pressed == 1u && g_frz_edge == 1u, "CC press holds trigger for Momentary / Feedbacker Hold");
+    test_freeze_latch_step();
+    midi_map_dispatch(map, 4u, pr, &cc_up, 60u, 0u, test_freeze_run, NULL);
+    CHECK(g_frz_pressed == 0u && g_frz_edge == 0u, "CC release clears held trigger without a new edge");
+
+    midi_map_msg_t note_down = decode(0x09u, 0x90u, 60u, 100u, &taken);
+    midi_map_msg_t note_up   = decode(0x08u, 0x80u, 60u, 0u, &taken);
+    midi_map_dispatch(map, 4u, pr, &note_down, 70u, 0u, test_freeze_run, NULL);
+    CHECK(g_frz_pressed == 1u && g_frz_edge == 1u, "Note On holds trigger");
+    test_freeze_latch_step();
+    midi_map_dispatch(map, 4u, pr, &note_up, 80u, 0u, test_freeze_run, NULL);
+    CHECK(g_frz_pressed == 0u && g_frz_edge == 0u, "Note Off releases trigger");
+}
+
 int main(void) {
     mmc_transport_buttons_reach_the_map();
     only_openrigs_sdp_reboot_reboots();
     tap_and_hold_on_one_button();
     tap_tempo_is_a_button_on_the_press();
     a_type_button_names_its_block();
+    freeze_trigger_handles_pc_mmc_and_cc_note();
     press_mappings_still_run_at_once();
     several_buttons_are_timed_apart();
     alt_learn_keeps_tap_or_hold();

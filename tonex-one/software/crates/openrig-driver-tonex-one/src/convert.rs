@@ -464,7 +464,10 @@ fn tonex_block_to_chain_block(
     cb.lane = tonex_lane_to_fx(fx.lanes[blk]);
     cb.tone = fx.fx_tone.as_ref().map(tonex_tone_to_fx);
     if cat == pod_midi::tonex::FXCAT_EQ || blk == FX_EQ {
-        cb.eq = fx.eq_ext.as_ref().map(tonex_eq_ext_to_fx);
+        cb.eq = fx.eq_ext_blocks[blk]
+            .as_ref()
+            .or(fx.eq_ext.as_ref())
+            .map(tonex_eq_ext_to_fx);
         cb.eq_cut = fx.eq_cuts.map(|c| EqCut {
             lo_cc: c[0],
             hi_cc: c[1],
@@ -1080,6 +1083,7 @@ pub fn default_fx_state(slot: u8) -> TonexFxState {
         split: TonexSplitCfg::default(),
         cab_mics: pod_midi::tonex::default_cab_mics(),
         eq_ext: None,
+        eq_ext_blocks: [None; pod_midi::tonex::FX_NUM_BLOCKS],
         knobs: None,
         eq_cuts: None,
         fx_tone: None,

@@ -48,7 +48,10 @@ pub fn root(data_dir: &Path) -> PathBuf {
 pub fn on_version_change(s: Snapshot<'_>, has_user_data: bool) -> Result<Option<PathBuf>, String> {
     let root = root(s.data_dir);
     let ver_file = root.join(LAST_VERSION_FILE);
-    let prev = std::fs::read_to_string(&ver_file).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let prev = std::fs::read_to_string(&ver_file)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let current = s.app_version.to_string();
     let mut created = None;
     if has_user_data && prev.as_deref() != Some(current.as_str()) {
@@ -101,9 +104,13 @@ pub fn create(mut s: Snapshot<'_>, reason: &str) -> Result<Option<PathBuf>, Stri
     }
     for d in s.dirs {
         for src in files_in(&s.data_dir.join(d)) {
-            let Some(name) = src.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             let dst_dir = dir.join(d);
-            if std::fs::create_dir_all(&dst_dir).is_ok() && std::fs::copy(&src, dst_dir.join(name)).is_ok() {
+            if std::fs::create_dir_all(&dst_dir).is_ok()
+                && std::fs::copy(&src, dst_dir.join(name)).is_ok()
+            {
                 copied.push(format!("{d}/{name}"));
             }
         }
@@ -119,7 +126,10 @@ pub fn create(mut s: Snapshot<'_>, reason: &str) -> Result<Option<PathBuf>, Stri
         }
     }
     if bundle_err.is_some() {
-        let marked = dir.with_file_name(format!("{}{INCOMPLETE_SUFFIX}", dir.file_name().and_then(|n| n.to_str()).unwrap_or("backup")));
+        let marked = dir.with_file_name(format!(
+            "{}{INCOMPLETE_SUFFIX}",
+            dir.file_name().and_then(|n| n.to_str()).unwrap_or("backup")
+        ));
         if std::fs::rename(&dir, &marked).is_ok() {
             dir = marked;
         }
@@ -134,7 +144,10 @@ pub fn create(mut s: Snapshot<'_>, reason: &str) -> Result<Option<PathBuf>, Stri
     if let Some(e) = bundle_err {
         // Nothing recorded: the next trigger (or next start, for a version change) tries again.
         prune(&root, KEEP, KEEP_INCOMPLETE);
-        return Err(format!("the full backup failed ({e}); the settings files are kept in {}", dir.display()));
+        return Err(format!(
+            "the full backup failed ({e}); the settings files are kept in {}",
+            dir.display()
+        ));
     }
     let _ = crate::store::write_atomic(&fp_file, fp.as_bytes());
     prune(&root, KEEP, KEEP_INCOMPLETE);
@@ -152,24 +165,39 @@ pub fn open_folder(data_dir: &Path) -> Result<PathBuf, String> {
 
 /// Whether a snapshot folder holds an incomplete backup (the app's full backup failed).
 pub fn is_incomplete(dir: &Path) -> bool {
-    dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(INCOMPLETE_SUFFIX))
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(INCOMPLETE_SUFFIX))
 }
 
 /// Snapshot folders (complete and incomplete), oldest first.
 pub fn snapshot_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.')))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
         .collect();
     dirs.sort();
     dirs
 }
 
 fn files_in(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
     v.sort();
     v
 }
@@ -177,7 +205,9 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 /// Keeps the newest `keep` complete and `keep_incomplete` incomplete snapshots, each counted on
 /// its own, so failed attempts can never push a good backup out.
 fn prune(root: &Path, keep: usize, keep_incomplete: usize) {
-    let (incomplete, complete): (Vec<PathBuf>, Vec<PathBuf>) = snapshot_dirs(root).into_iter().partition(|d| is_incomplete(d));
+    let (incomplete, complete): (Vec<PathBuf>, Vec<PathBuf>) = snapshot_dirs(root)
+        .into_iter()
+        .partition(|d| is_incomplete(d));
     for (dirs, keep) in [(complete, keep), (incomplete, keep_incomplete)] {
         if dirs.len() > keep {
             for old in &dirs[..dirs.len() - keep] {
@@ -207,7 +237,13 @@ fn fingerprint(s: &Snapshot<'_>) -> u64 {
     }
     for d in s.dirs {
         for p in files_in(&s.data_dir.join(d)) {
-            h = fnv(h, p.file_name().and_then(|n| n.to_str()).unwrap_or("").as_bytes());
+            h = fnv(
+                h,
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .as_bytes(),
+            );
             if let Ok(b) = std::fs::read(&p) {
                 h = fnv(h, &b);
             }
@@ -218,13 +254,29 @@ fn fingerprint(s: &Snapshot<'_>) -> u64 {
 }
 
 fn tag(s: &str) -> String {
-    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    if out.is_empty() { "backup".into() } else { out }
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "backup".into()
+    } else {
+        out
+    }
 }
 
 /// UTC `YYYYMMDD-HHMMSS` (civil-from-days, no date crate).
 pub(crate) fn utc_timestamp_compact() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;
@@ -237,7 +289,12 @@ pub(crate) fn utc_timestamp_compact() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 #[cfg(test)]
@@ -256,12 +313,23 @@ mod tests {
         let d = tmp();
         std::fs::write(d.join("presets.json"), b"{}").unwrap();
         std::fs::write(d.join("midi").join("fcb.json"), b"[]").unwrap();
-        let snap = |state: &'static [u8]| Snapshot { data_dir: &d, app_version: "1.1.0", files: &["presets.json", "nope.json"], dirs: &["midi"], state, write_bundle: None };
+        let snap = |state: &'static [u8]| Snapshot {
+            data_dir: &d,
+            app_version: "1.1.0",
+            files: &["presets.json", "nope.json"],
+            dirs: &["midi"],
+            state,
+            write_bundle: None,
+        };
         // First run with data: snapshot.
-        let first = on_version_change(snap(b"a"), true).unwrap().expect("snapshot");
+        let first = on_version_change(snap(b"a"), true)
+            .unwrap()
+            .expect("snapshot");
         assert!(first.join("presets.json").is_file());
         assert!(first.join("midi").join("fcb.json").is_file());
-        assert!(std::fs::read_to_string(first.join("manifest.txt")).unwrap().contains("app-upgrade-before-1.1.0"));
+        assert!(std::fs::read_to_string(first.join("manifest.txt"))
+            .unwrap()
+            .contains("app-upgrade-before-1.1.0"));
         // Same version again: nothing.
         assert!(on_version_change(snap(b"a"), true).unwrap().is_none());
         // Explicit snapshot with no change: deduplicated.
@@ -273,7 +341,14 @@ mod tests {
             std::fs::write(dir.join("Full.orbackup"), b"x").map_err(|e| e.to_string())?;
             Ok("Full.orbackup".to_string())
         };
-        let s = Snapshot { data_dir: &d, app_version: "1.1.0", files: &["presets.json"], dirs: &[], state: b"b", write_bundle: Some(&mut w) };
+        let s = Snapshot {
+            data_dir: &d,
+            app_version: "1.1.0",
+            files: &["presets.json"],
+            dirs: &[],
+            state: b"b",
+            write_bundle: Some(&mut w),
+        };
         let second = create(s, "before-update").unwrap().expect("changed");
         assert!(called && second.join("Full.orbackup").is_file());
         assert_eq!(snapshot_dirs(&root(&d)).len(), 2);
@@ -294,34 +369,80 @@ mod tests {
         };
 
         // A good snapshot first.
-        let s = Snapshot { data_dir: &d, app_version: "2.0.0", files: &["presets.json"], dirs: &[], state: b"a", write_bundle: Some(&mut ok) };
+        let s = Snapshot {
+            data_dir: &d,
+            app_version: "2.0.0",
+            files: &["presets.json"],
+            dirs: &[],
+            state: b"a",
+            write_bundle: Some(&mut ok),
+        };
         create(s, "first").unwrap().expect("good");
 
         // Version change with a failing bundle: error, settings kept, version not recorded.
-        let s = Snapshot { data_dir: &d, app_version: "2.0.1", files: &["presets.json"], dirs: &[], state: b"b", write_bundle: Some(&mut fail) };
+        let s = Snapshot {
+            data_dir: &d,
+            app_version: "2.0.1",
+            files: &["presets.json"],
+            dirs: &[],
+            state: b"b",
+            write_bundle: Some(&mut fail),
+        };
         let err = on_version_change(s, true).unwrap_err();
         assert!(err.contains("disk full"));
         let dirs = snapshot_dirs(&root(&d));
         let bad: Vec<_> = dirs.iter().filter(|p| is_incomplete(p)).collect();
         assert_eq!(bad.len(), 1);
         assert!(bad[0].join("presets.json").is_file());
-        assert!(std::fs::read_to_string(bad[0].join("manifest.txt")).unwrap().contains("full backup failed"));
-        assert!(std::fs::read_to_string(root(&d).join(LAST_VERSION_FILE)).map_or(true, |v| v.trim() != "2.0.1"));
+        assert!(std::fs::read_to_string(bad[0].join("manifest.txt"))
+            .unwrap()
+            .contains("full backup failed"));
+        assert!(std::fs::read_to_string(root(&d).join(LAST_VERSION_FILE))
+            .map_or(true, |v| v.trim() != "2.0.1"));
 
         // Next start retries the same version and, now working, records it.
-        let s = Snapshot { data_dir: &d, app_version: "2.0.1", files: &["presets.json"], dirs: &[], state: b"b", write_bundle: Some(&mut ok) };
-        assert!(on_version_change(s, true).unwrap().is_some(), "retried, not deduplicated");
-        assert_eq!(std::fs::read_to_string(root(&d).join(LAST_VERSION_FILE)).unwrap().trim(), "2.0.1");
+        let s = Snapshot {
+            data_dir: &d,
+            app_version: "2.0.1",
+            files: &["presets.json"],
+            dirs: &[],
+            state: b"b",
+            write_bundle: Some(&mut ok),
+        };
+        assert!(
+            on_version_change(s, true).unwrap().is_some(),
+            "retried, not deduplicated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root(&d).join(LAST_VERSION_FILE))
+                .unwrap()
+                .trim(),
+            "2.0.1"
+        );
 
         // Many failures never push out complete snapshots, and keep only a few incomplete ones.
         for i in 0..(KEEP + 5) {
             let st = format!("f{i}");
-            let s = Snapshot { data_dir: &d, app_version: "2.0.1", files: &["presets.json"], dirs: &[], state: st.as_bytes(), write_bundle: Some(&mut fail) };
+            let s = Snapshot {
+                data_dir: &d,
+                app_version: "2.0.1",
+                files: &["presets.json"],
+                dirs: &[],
+                state: st.as_bytes(),
+                write_bundle: Some(&mut fail),
+            };
             assert!(create(s, &format!("fail-{i}")).is_err());
         }
         let dirs = snapshot_dirs(&root(&d));
-        assert_eq!(dirs.iter().filter(|p| !is_incomplete(p)).count(), 2, "both good snapshots kept");
-        assert_eq!(dirs.iter().filter(|p| is_incomplete(p)).count(), KEEP_INCOMPLETE);
+        assert_eq!(
+            dirs.iter().filter(|p| !is_incomplete(p)).count(),
+            2,
+            "both good snapshots kept"
+        );
+        assert_eq!(
+            dirs.iter().filter(|p| is_incomplete(p)).count(),
+            KEEP_INCOMPLETE
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

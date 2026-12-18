@@ -58,7 +58,9 @@ static RESUMED: AtomicBool = AtomicBool::new(false);
 
 /// `OpenRigInstaller`, or a JNI error when the APK lacks it (with_env turns it into a message).
 fn installer_class(j: &super::jvm::Jvm) -> Result<&GlobalRef, jni::errors::Error> {
-    j.installer.as_ref().ok_or(jni::errors::Error::JavaException)
+    j.installer
+        .as_ref()
+        .ok_or(jni::errors::Error::JavaException)
 }
 
 /// The application, once core's Java is there with `OpenRigInstaller`.
@@ -157,7 +159,9 @@ pub(crate) fn inspect(path: &Path) -> Result<ApkInfo, String> {
         if let Some(e) = opt_string(env, error)? {
             return Ok(Err(e));
         }
-        let package = env.get_field(&info, "packageName", "Ljava/lang/String;")?.l()?;
+        let package = env
+            .get_field(&info, "packageName", "Ljava/lang/String;")?
+            .l()?;
         let package = opt_string(env, package)?.unwrap_or_default();
         let same_package = env.get_field(&info, "samePackage", "Z")?.z()?;
         let version_code = env.get_field(&info, "versionCode", "J")?.j()?;
@@ -168,7 +172,13 @@ pub(crate) fn inspect(path: &Path) -> Result<ApkInfo, String> {
         };
         let sha = env.get_field(&info, "sha256", "Ljava/lang/String;")?.l()?;
         let sha256 = opt_string(env, sha)?.unwrap_or_default();
-        Ok(Ok(ApkInfo { same_package, package, version_code, signer, sha256 }))
+        Ok(Ok(ApkInfo {
+            same_package,
+            package,
+            version_code,
+            signer,
+            sha256,
+        }))
     })?;
     r
 }
@@ -213,10 +223,20 @@ pub(crate) extern "system" fn native_install_status<'l>(
     status: jint,
     message: JString<'l>,
 ) {
-    let message = if message.is_null() { None } else { env.get_string(&message).ok().map(String::from) };
+    let message = if message.is_null() {
+        None
+    } else {
+        env.get_string(&message).ok().map(String::from)
+    };
     let _ = std::panic::catch_unwind(move || {
-        log::info!("installer: status {status} {}", message.as_deref().unwrap_or(""));
-        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back(InstallEvent { status, message });
+        log::info!(
+            "installer: status {status} {}",
+            message.as_deref().unwrap_or("")
+        );
+        EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(InstallEvent { status, message });
         crate::wake::wake();
     });
 }

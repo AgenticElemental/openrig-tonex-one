@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "midir::MidiInput::connect", reason = "Open USB-MIDI only in audited background worker (AGENTS.md Rule 5)" },
+    { path = "midir::MidiOutput::connect", reason = "Open USB-MIDI only in audited background worker (AGENTS.md Rule 5)" },
+    { path = "std::thread::JoinHandle::join", reason = "Use bounded shutdown (<= 400 ms) on UI/exit paths (AGENTS.md Rule 5)" },
+]

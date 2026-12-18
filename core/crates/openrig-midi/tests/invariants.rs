@@ -140,6 +140,8 @@ fn ble_out_queue_never_coalesces_notes_or_sysex() {
     q.push(4, &[0xF0, 0x7D, 0x02, 0xF7], true);
     q.push(5, &[0xB0, 7, 10], true);
     q.push(6, &[0xB0, 7, 20], true); // CC coalesces
+    q.push(7, &[0xB0, 21, 127], false); // non-coalescing CCs stay ordered
+    q.push(8, &[0xB0, 21, 0], false);
 
     let mut out = Vec::new();
     let mut dec = Decoder::new();
@@ -160,6 +162,8 @@ fn ble_out_queue_never_coalesces_notes_or_sysex() {
             vec![0xF0, 0x7D, 0x01, 0xF7],
             vec![0xF0, 0x7D, 0x02, 0xF7],
             vec![0xB0, 7, 20],
+            vec![0xB0, 21, 127],
+            vec![0xB0, 21, 0],
         ]
     );
 }

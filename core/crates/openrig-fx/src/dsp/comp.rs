@@ -24,7 +24,7 @@
 // Parity: firmware literals digit for digit and its compare-and-assign clamps (no `clamp`).
 #![allow(clippy::approx_constant, clippy::excessive_precision, clippy::manual_clamp)]
 
-use crate::block::{BlockCtx, FxBlock};
+use crate::block::{BlockCtx, FxBlock, ToneCfg};
 use crate::math::{coef_ms, db_to_lin_approx, f_abs, fast_exp2, fast_log2, fast_tanh, lin_to_db_approx, Buf};
 
 const BLOCK: usize = 48;
@@ -149,9 +149,14 @@ impl Comp {
     }
 
     /// One 48-sample block (firmware `fx_process_comp`): compresses `l` / `r` in place and updates
-    /// the meter holds.
-    pub fn process(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, _ctx: &BlockCtx) {
-        comp_process(&mut self.st, b.sub & 7, &b.p, l, r);
+    /// the meter holds (hiss guard enabled).
+    pub fn process(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, ctx: &BlockCtx) {
+        self.process_with_tone(l, r, b, &ToneCfg::default(), ctx);
+    }
+
+    /// One 48-sample block with preset [`ToneCfg`] (`comp_hiss_guard`).
+    pub fn process_with_tone(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, tone: &ToneCfg, _ctx: &BlockCtx) {
+        comp_process_ex(&mut self.st, b.sub & 7, &b.p, tone.sanitized().comp_hiss_guard(), l, r);
         let m = &mut self.meter;
         let c = &self.st;
         if c.m_in_pk > m.in_pk {
@@ -500,8 +505,13 @@ fn colour(c: &Colour, mut w: f32, z1: &mut f32, z2: &mut f32) -> f32 {
     ceiling(w)
 }
 
-/// Firmware `comp_process`: one block of model `model` (0..7) with knobs `p`.
+/// Firmware `comp_process`: one block of model `model` (0..7) with knobs `p` and hiss guard on.
 pub fn comp_process(st: &mut CompState, model: u8, p: &[u8; 4], l: &mut Buf, r: &mut Buf) {
+    comp_process_ex(st, model, p, true, l, r);
+}
+
+/// Firmware `comp_process` with optional low-level hiss guard (`ToneCfg::comp_hiss_guard`).
+pub fn comp_process_ex(st: &mut CompState, model: u8, p: &[u8; 4], hiss_guard: bool, l: &mut Buf, r: &mut Buf) {
     let v = voice(model, p);
 
     let mut mono = true;
@@ -569,7 +579,7 @@ pub fn comp_process(st: &mut CompState, model: u8, p: &[u8; 4], l: &mut Buf, r: 
 
         // hiss guard (both engines)
         let mut gx_t = 0.0f32;
-        if in_db < HISS_FLOOR_DB && boost > 0.0 {
+        if hiss_guard && in_db < HISS_FLOOR_DB && boost > 0.0 {
             gx_t = (HISS_FLOOR_DB - in_db) * HISS_RATIO;
             if gx_t > boost {
                 gx_t = boost;
@@ -732,5 +742,36 @@ mod tests {
                 assert!(l.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
             }
         }
+    }
+
+    #[test]
+    fn hiss_guard_flag_toggles_low_level_pullback() {
+        crate::math::enable_ftz();
+        let dry = [0.0; BLOCK];
+        let ctx = BlockCtx::new(&dry);
+        // -74 dBFS signal with high drive boost (CS-3, Sustain=127, Level=64).
+        let amp = 0.0002;
+        let blk = FxBlock::new(COMP_CS3, [127, 0, 64, 64]);
+        let mut guarded = Comp::new();
+        let mut unguarded = Comp::new();
+        let tone_on = ToneCfg::default();
+        assert!(tone_on.comp_hiss_guard());
+        let mut tone_off = ToneCfg::default();
+        tone_off.set_comp_hiss_guard(false);
+        assert!(!tone_off.comp_hiss_guard());
+
+        let (mut pk_on, mut pk_off) = (0.0f32, 0.0f32);
+        for k in 0..120 {
+            let mut l1 = tone(amp, k);
+            let mut r1 = l1;
+            guarded.process_with_tone(&mut l1, &mut r1, &blk, &tone_on, &ctx);
+            pk_on = l1.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+
+            let mut l2 = tone(amp, k);
+            let mut r2 = l2;
+            unguarded.process_with_tone(&mut l2, &mut r2, &blk, &tone_off, &ctx);
+            pk_off = l2.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(pk_off > pk_on * 4.0, "hiss guard off keeps full boost ({pk_off} vs {pk_on})");
     }
 }

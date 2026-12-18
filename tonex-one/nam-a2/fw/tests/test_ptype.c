@@ -14,6 +14,8 @@ static int g_fail;
 
 /* ---- stand-ins ---- */
 static dsp_state_t g_st;
+static eq_ext_cfg_t g_eq_blk[FX_ASSIGNABLE_SLOTS];
+static int g_eqs_ready = 1;
 static int g_freeze_on, g_freeze_releases, g_tempo_applies;
 static uint8_t g_flash[PT_SECTOR_BYTES];
 static int g_flash_writes;
@@ -27,7 +29,27 @@ void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
 void dsp_set_fx_enable(uint8_t block, uint8_t en) { g_st.fx[block].enabled = en ? 1u : 0u; }
 void dsp_set_eq_cut(int slot_or_live, uint8_t lo, uint8_t hi) { (void)slot_or_live; g_st.eq_cut.lo_cc = lo; g_st.eq_cut.hi_cc = hi; }
 void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *c) { (void)slot_or_live; g_st.fx_tone = *c; }
-void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *c) { (void)slot_or_live; g_st.eq_ext = *c; }
+int  eqs_ready(void) { return g_eqs_ready; }
+void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *c) {
+    (void)slot_or_live;
+    g_st.eq_ext = *c;
+    for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) g_eq_blk[i] = *c;
+}
+void dsp_set_eq_ext_block(int slot_or_live, int blk, const eq_ext_cfg_t *c) {
+    (void)slot_or_live;
+    int sidx = (blk >= 0 && blk < FX_NUM_BLOCKS) ? fx_slot_index((uint8_t)blk) : -1;
+    if (sidx >= 0 && g_eqs_ready) {
+        g_eq_blk[sidx] = *c;
+        if (blk == FX_EQ) g_st.eq_ext = *c;
+    } else {
+        dsp_set_eq_ext(slot_or_live, c);
+    }
+}
+void dsp_get_eq_ext(int slot_or_live, int blk, eq_ext_cfg_t *out) {
+    (void)slot_or_live;
+    int sidx = (blk >= 0 && blk < FX_NUM_BLOCKS) ? fx_slot_index((uint8_t)blk) : -1;
+    *out = (sidx >= 0 && g_eqs_ready) ? g_eq_blk[sidx] : g_st.eq_ext;
+}
 void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *c) { g_st.cab_mic[unit] = *c; }
 int dsp_tempo_apply(void) { g_tempo_applies++; return 0; }
 void cab_ir_default_mic(cab_mic_cfg_t *m, int unit) { memset(m, 0, sizeof(*m)); m->mic1_pos = (uint8_t)(20 + unit); m->room_mix = 9u; }
@@ -63,6 +85,8 @@ static void fresh(void) {
     g_st.fx[FX_CAB2].model = 2u;
     g_st.fx_tone.dly_hi_cc = g_st.fx_tone.rev_hi_cc = 127u;
     g_st.eq_cut.hi_cc = 127u;
+    g_eqs_ready = 1;
+    memset(g_eq_blk, 0, sizeof(g_eq_blk));
     g_freeze_on = g_freeze_releases = 0;
     pt_init();
 }
@@ -165,6 +189,7 @@ static void eq_types_keep_their_own_bands_and_cuts(void) {
               g_st.eq_ext.flags == TT_EQ_START[2][31],
           "it starts from the 3-band layout");
     g_st.eq_ext.bands[1].gain_cc = 100u;
+    dsp_set_eq_ext_block(-1, FX_EQ, &g_st.eq_ext);
     dsp_set_eq_cut(-1, 12u, 100u);
     g_st.fx_tone.flags |= (uint8_t)(3u << FX_TONE_EQ_LO_SLOPE_SH);
     CHECK(pt_switch_type(FX_EQ, 5u, 0u, 0) == PT_OK, "10-band graphic");
@@ -173,6 +198,55 @@ static void eq_types_keep_their_own_bands_and_cuts(void) {
     CHECK(pt_switch_type(FX_EQ, 4u, 0u, 0) == PT_OK, "back to the parametric");
     CHECK(g_st.eq_ext.bands[1].gain_cc == 100u && g_st.eq_cut.lo_cc == 12u && ((g_st.fx_tone.flags >> 2) & 15u) == 3u,
           "its bands, cuts and slope came back");
+}
+
+static void two_eq_blocks_keep_independent_bands_across_type_switches(void) {
+    fresh();
+    CHECK(pt_switch_type(FX_EQ, 5u, 0u, 0) == PT_OK, "block A: 10-band graphic");
+    eq_ext_cfg_t eq_a, eq_b, got_a, got_b;
+    dsp_get_eq_ext(-1, FX_EQ, &eq_a);
+    eq_a.bands[0].gain_cc = 110u;
+    dsp_set_eq_ext_block(-1, FX_EQ, &eq_a);
+
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 4u), 0u, 0) == PT_OK, "block B: 3-band parametric");
+    dsp_get_eq_ext(-1, FX_MOD, &eq_b);
+    eq_b.bands[1].gain_cc = 20u;
+    dsp_set_eq_ext_block(-1, FX_MOD, &eq_b);
+
+    dsp_get_eq_ext(-1, FX_EQ, &got_a);
+    CHECK(got_a.bands[0].gain_cc == 110u, "setting block B leaves block A untouched");
+
+    /* Switch block B away to Drive and back to 3-band parametric */
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_DRIVE, 0u), 0u, 0) == PT_OK, "block B -> Drive");
+    dsp_get_eq_ext(-1, FX_EQ, &got_a);
+    CHECK(got_a.bands[0].gain_cc == 110u, "switching block B away leaves block A untouched");
+
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 4u), 0u, 0) == PT_OK, "block B -> 3-band parametric again");
+    dsp_get_eq_ext(-1, FX_MOD, &got_b);
+    dsp_get_eq_ext(-1, FX_EQ, &got_a);
+    CHECK(got_b.bands[1].gain_cc == 20u, "block B's own parametric bands restored");
+    CHECK(got_a.bands[0].gain_cc == 110u, "block A still untouched on restore");
+
+    /* Switch block B between two multiband EQ types while block A is also multiband EQ */
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 6u), 0u, 0) == PT_OK, "block B -> 10-band parametric");
+    dsp_get_eq_ext(-1, FX_MOD, &got_b);
+    dsp_get_eq_ext(-1, FX_EQ, &got_a);
+    CHECK(got_b.bands[1].gain_cc == 64u, "10-band parametric starts at its own defaults");
+    CHECK(got_a.bands[0].gain_cc == 110u, "block A untouched when block B switches EQ sub-models");
+
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 4u), 0u, 0) == PT_OK, "block B -> back to 3-band parametric");
+    dsp_get_eq_ext(-1, FX_MOD, &got_b);
+    dsp_get_eq_ext(-1, FX_EQ, &got_a);
+    CHECK(got_b.bands[1].gain_cc == 20u && got_a.bands[0].gain_cc == 110u,
+          "block B restores 3-band curve while block A stays at 110");
+
+    /* Legacy fallback without eq_store: shared EQ is preserved when two EQ blocks exist */
+    fresh();
+    g_eqs_ready = 0;
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 4u), 0u, 0) == PT_OK, "legacy: second EQ");
+    g_st.eq_ext.bands[0].gain_cc = 95u;
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_EQ, 5u), 0u, 0) == PT_OK, "legacy: switch second EQ");
+    CHECK(g_st.eq_ext.bands[0].gain_cc == 95u, "legacy: shared EQ kept when another EQ exists");
 }
 
 static void cabs_amps_freeze_and_the_tempo(void) {
@@ -281,6 +355,7 @@ int main(void) {
     a_category_switch_brings_back_the_last_type_of_it();
     settings_two_blocks_share_follow_a_type_only_when_it_is_alone();
     eq_types_keep_their_own_bands_and_cuts();
+    two_eq_blocks_keep_independent_bands_across_type_switches();
     cabs_amps_freeze_and_the_tempo();
     the_memory_goes_with_the_preset_save_load_copy_clear();
     the_wire_round_trips_and_refuses_bad_records();

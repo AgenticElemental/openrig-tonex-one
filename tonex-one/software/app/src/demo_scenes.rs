@@ -113,7 +113,7 @@ pub fn apply(
     tonex.active_setlist = idx;
     tonex.demo_load_slot(0);
     // The showcase setlist is the one on the pedal: no "Push to Pedal" card, "On pedal" in the list.
-    tonex.pedal_setlist = Some(idx);
+    tonex.pedal_setlist = crate::tonex::PedalSetlist::Known(idx);
 
     // `OPENRIG_SHOT_PANE`: the phone pane (`presets`, `chain`, `edit`), the tablet's setlist
     // drawer (`drawer`), the touch "more" sheet (`more`), the Controllers panel (`controllers`)
@@ -152,7 +152,7 @@ pub fn apply(
             for (i, db) in [-2.5_f32, 3.0, 1.5, -1.0, -3.5, 0.5, 2.5, 4.0, 2.0, -1.5].iter().enumerate() {
                 eq.bands[i].gain_cc = db_to_gain_cc(*db);
             }
-            tonex.eq_ext = eq;
+            tonex.eq_ext = eq.into();
             tonex.selected_node = TonexSelection::Block(pod_midi::tonex::FX_EQ);
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }
@@ -167,7 +167,7 @@ pub fn apply(
             eq.bands[4].gain_cc = db_to_gain_cc(-4.5);
             eq.bands[7].gain_cc = db_to_gain_cc(4.0);
             eq.bands[9].gain_cc = db_to_gain_cc(2.5);
-            tonex.eq_ext = eq;
+            tonex.eq_ext = eq.into();
             tonex.selected_node = TonexSelection::Block(pod_midi::tonex::FX_EQ);
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }

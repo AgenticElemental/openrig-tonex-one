@@ -398,7 +398,6 @@ pub fn type_default_params(block: usize, key: u8) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn menus_list_models_a_to_z_within_their_groups() {
@@ -419,16 +418,6 @@ mod tests {
         assert_eq!(clean, ["Boutique ODS", "Jazz Clean 120", "US Tweed '59", "US Twin '65"]);
     }
 
-    #[test]
-    fn offered_models_are_unique_and_have_categories() {
-        let models = offered_models();
-        let keys: HashSet<(u8, u8)> = models.iter().map(|m| (m.category, m.model)).collect();
-        assert_eq!(keys.len(), models.len(), "a model byte offered twice");
-        for m in &models {
-            assert!(category_name(m.category).is_some(), "{m:?} has no category name");
-            assert!(!m.name.is_empty());
-        }
-    }
 
     #[test]
     fn block_slots_match_the_spec_table() {

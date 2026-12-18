@@ -46,7 +46,11 @@ impl KeyBinding {
                 }
             }
         } else {
-            for (on, name) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
+            for (on, name) in [
+                (self.ctrl, "Ctrl+"),
+                (self.alt, "Alt+"),
+                (self.shift, "Shift+"),
+            ] {
                 if on {
                     s.push_str(name);
                 }
@@ -59,7 +63,13 @@ impl KeyBinding {
 
 /// A Command/Ctrl shortcut as this platform writes it (`Ctrl+S` / `⌘S`), for hints in the UI.
 pub fn command_shortcut_label(key: &str) -> String {
-    KeyBinding { key: key.to_string(), ctrl: true, alt: false, shift: false }.label()
+    KeyBinding {
+        key: key.to_string(),
+        ctrl: true,
+        alt: false,
+        shift: false,
+    }
+    .label()
 }
 
 /// One persisted binding -> hardware target pair.
@@ -98,22 +108,38 @@ impl<T: PartialEq> KeyMapData<T> {
 
     /// The key's label with its press, e.g. "T", "T tap", "T hold".
     pub fn label_of(&self, target: &T) -> Option<String> {
-        self.mapping_of(target).map(|m| format!("{}{}", m.binding.label(), m.press.suffix()))
+        self.mapping_of(target)
+            .map(|m| format!("{}{}", m.binding.label(), m.press.suffix()))
     }
 
     /// The target `binding` runs on the press (or, with only tap / hold mappings, the first of them).
     pub fn target_of(&self, binding: &KeyBinding) -> Option<&T> {
-        let on = |p: fn(&Press) -> bool| self.mappings.iter().find(|m| &m.binding == binding && p(&m.press));
-        on(Press::is_any).or_else(|| on(|_| true)).map(|m| &m.target)
+        let on = |p: fn(&Press) -> bool| {
+            self.mappings
+                .iter()
+                .find(|m| &m.binding == binding && p(&m.press))
+        };
+        on(Press::is_any)
+            .or_else(|| on(|_| true))
+            .map(|m| &m.target)
     }
 
     /// The targets `binding` runs at `press`.
-    pub fn targets_at<'a>(&'a self, binding: &'a KeyBinding, press: Press) -> impl Iterator<Item = &'a T> + 'a {
-        self.mappings.iter().filter(move |m| &m.binding == binding && m.press == press).map(|m| &m.target)
+    pub fn targets_at<'a>(
+        &'a self,
+        binding: &'a KeyBinding,
+        press: Press,
+    ) -> impl Iterator<Item = &'a T> + 'a {
+        self.mappings
+            .iter()
+            .filter(move |m| &m.binding == binding && m.press == press)
+            .map(|m| &m.target)
     }
 
     fn is_timed(&self, binding: &KeyBinding) -> bool {
-        self.mappings.iter().any(|m| &m.binding == binding && !m.press.is_any())
+        self.mappings
+            .iter()
+            .any(|m| &m.binding == binding && !m.press.is_any())
     }
 
     /// Maps `binding` to `target` at `press`: `target` moves here from any other key. A key does
@@ -125,12 +151,21 @@ impl<T: PartialEq> KeyMapData<T> {
         if press.is_any() {
             self.mappings.retain(|m| m.binding != binding);
         } else {
-            self.mappings.retain(|m| m.binding != binding || m.press != press);
-            for m in self.mappings.iter_mut().filter(|m| m.binding == binding && m.press.is_any()) {
+            self.mappings
+                .retain(|m| m.binding != binding || m.press != press);
+            for m in self
+                .mappings
+                .iter_mut()
+                .filter(|m| m.binding == binding && m.press.is_any())
+            {
                 m.press = press.partner();
             }
         }
-        self.mappings.push(KeyMapping { binding, target, press });
+        self.mappings.push(KeyMapping {
+            binding,
+            target,
+            press,
+        });
     }
 }
 
@@ -146,7 +181,11 @@ pub struct KeyPollOutcome<T> {
 
 impl<T> KeyPollOutcome<T> {
     fn none() -> Self {
-        KeyPollOutcome { consumed: false, triggered: Vec::new(), notice: None }
+        KeyPollOutcome {
+            consumed: false,
+            triggered: Vec::new(),
+            notice: None,
+        }
     }
 }
 
@@ -165,7 +204,10 @@ where
 {
     pub fn load(path: PathBuf, ctx_key: &'static str) -> Self {
         // An unreadable file is set aside (store::take_set_aside lists it), never saved over.
-        let mut data = store::read_json_or_set_aside::<KeyMapData<T>>(&path).ok().flatten().unwrap_or_default();
+        let mut data = store::read_json_or_set_aside::<KeyMapData<T>>(&path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         // Bindings saved under another name egui knows ("ArrowRight", "Esc", "Return") are stored
         // by egui's own name ("Right", "Escape", "Enter"), which is what a key press produces.
         for m in &mut data.mappings {
@@ -273,7 +315,13 @@ where
                 .events
                 .iter()
                 .filter_map(|ev| match ev {
-                    egui::Event::Key { key, pressed, repeat: false, modifiers, .. } => Some((*key, *modifiers, *pressed)),
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers, *pressed)),
                     _ => None,
                 })
                 .collect();
@@ -286,7 +334,8 @@ where
         let mut out = self.handle_keys(&events, typing, now, &target_label);
         for t in self.timer.tick(now) {
             if let Timed::Hold(b) = t {
-                out.triggered.extend(self.data.targets_at(&b, Press::Hold).cloned());
+                out.triggered
+                    .extend(self.data.targets_at(&b, Press::Hold).cloned());
             }
         }
         if let Some(due) = self.timer.next_deadline() {
@@ -295,25 +344,51 @@ where
         out
     }
 
-    fn handle_keys(&mut self, events: &[(Key, Modifiers, bool)], typing: bool, now: Instant, target_label: &impl Fn(&T) -> String) -> KeyPollOutcome<T> {
-        let presses: Vec<(Key, Modifiers)> = events.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect();
+    fn handle_keys(
+        &mut self,
+        events: &[(Key, Modifiers, bool)],
+        typing: bool,
+        now: Instant,
+        target_label: &impl Fn(&T) -> String,
+    ) -> KeyPollOutcome<T> {
+        let presses: Vec<(Key, Modifiers)> =
+            events.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect();
         if let Some((target, press)) = self.learning.clone() {
-            let Some(&(key, mods)) = presses.first() else { return KeyPollOutcome::none() };
+            let Some(&(key, mods)) = presses.first() else {
+                return KeyPollOutcome::none();
+            };
             self.learning = None;
             let notice = if key == Key::Escape {
                 Some("Key mapping cancelled".into())
             } else {
                 let binding = KeyBinding::from_egui(key, mods);
-                let mut msg = format!("Mapped key [{}{}] -> {}", binding.label(), press.suffix(), target_label(&target));
+                let mut msg = format!(
+                    "Mapped key [{}{}] -> {}",
+                    binding.label(),
+                    press.suffix(),
+                    target_label(&target)
+                );
                 self.assign_press(binding.clone(), target.clone(), press);
-                if let Some(other) = self.data.targets_at(&binding, press.partner()).find(|t| **t != target) {
+                if let Some(other) = self
+                    .data
+                    .targets_at(&binding, press.partner())
+                    .find(|t| **t != target)
+                {
                     if !press.is_any() {
-                        msg.push_str(&format!(" · {} = {}", press.partner().label().trim_end_matches(" (0.6 s)"), target_label(other)));
+                        msg.push_str(&format!(
+                            " · {} = {}",
+                            press.partner().label().trim_end_matches(" (0.6 s)"),
+                            target_label(other)
+                        ));
                     }
                 }
                 Some(msg)
             };
-            return KeyPollOutcome { consumed: true, triggered: Vec::new(), notice };
+            return KeyPollOutcome {
+                consumed: true,
+                triggered: Vec::new(),
+                notice,
+            };
         }
         if typing || self.data.mappings.is_empty() {
             return KeyPollOutcome::none();
@@ -323,7 +398,8 @@ where
             if pressed {
                 let binding = KeyBinding::from_egui(key, mods);
                 let before = out.triggered.len();
-                out.triggered.extend(self.data.targets_at(&binding, Press::Any).cloned());
+                out.triggered
+                    .extend(self.data.targets_at(&binding, Press::Any).cloned());
                 if self.data.is_timed(&binding) {
                     self.timer.press(binding, now);
                     out.consumed = true;
@@ -332,11 +408,17 @@ where
             } else {
                 // The key's release, whatever modifiers are still down by then.
                 let name = key.name();
-                let timed: Vec<KeyBinding> =
-                    self.data.mappings.iter().filter(|m| m.binding.key == name && !m.press.is_any()).map(|m| m.binding.clone()).collect();
+                let timed: Vec<KeyBinding> = self
+                    .data
+                    .mappings
+                    .iter()
+                    .filter(|m| m.binding.key == name && !m.press.is_any())
+                    .map(|m| m.binding.clone())
+                    .collect();
                 for b in timed {
                     if let Some(Timed::Tap(b)) = self.timer.release(&b, now) {
-                        out.triggered.extend(self.data.targets_at(&b, Press::Tap).cloned());
+                        out.triggered
+                            .extend(self.data.targets_at(&b, Press::Tap).cloned());
                     }
                 }
             }
@@ -355,20 +437,47 @@ mod tests {
         let t = KeyBinding::from_egui(Key::T, Modifiers::NONE);
         d.put(t.clone(), "tap tempo", Press::Any);
         d.put(t.clone(), "tuner", Press::Hold);
-        assert_eq!(d.mapping_of(&"tap tempo").unwrap().press, Press::Tap, "the key's press mapping became its tap");
+        assert_eq!(
+            d.mapping_of(&"tap tempo").unwrap().press,
+            Press::Tap,
+            "the key's press mapping became its tap"
+        );
         assert_eq!(d.label_of(&"tuner").as_deref(), Some("T hold"));
         assert_eq!(d.label_of(&"tap tempo").as_deref(), Some("T tap"));
         d.put(t.clone(), "bypass", Press::Hold);
-        assert!(d.mapping_of(&"tuner").is_none(), "a new hold replaces the key's hold");
-        assert_eq!(d.targets_at(&t, Press::Tap).count(), 1, "and leaves the tap");
+        assert!(
+            d.mapping_of(&"tuner").is_none(),
+            "a new hold replaces the key's hold"
+        );
+        assert_eq!(
+            d.targets_at(&t, Press::Tap).count(),
+            1,
+            "and leaves the tap"
+        );
         d.put(t.clone(), "save", Press::Any);
-        assert_eq!(d.mappings.len(), 1, "an on-press mapping takes the whole key");
-        d.put(KeyBinding::from_egui(Key::Y, Modifiers::NONE), "save", Press::Hold);
-        assert!(d.targets_at(&t, Press::Any).next().is_none(), "a function lives on one key");
+        assert_eq!(
+            d.mappings.len(),
+            1,
+            "an on-press mapping takes the whole key"
+        );
+        d.put(
+            KeyBinding::from_egui(Key::Y, Modifiers::NONE),
+            "save",
+            Press::Hold,
+        );
+        assert!(
+            d.targets_at(&t, Press::Any).next().is_none(),
+            "a function lives on one key"
+        );
         let json = serde_json::to_string(&d).unwrap();
         assert!(json.contains("\"press\":\"Hold\""));
-        let old: KeyMapData<String> = serde_json::from_str(r#"{"mappings":[{"binding":{"key":"A"},"target":"x"}]}"#).unwrap();
-        assert_eq!(old.mappings[0].press, Press::Any, "older files run on the press");
+        let old: KeyMapData<String> =
+            serde_json::from_str(r#"{"mappings":[{"binding":{"key":"A"},"target":"x"}]}"#).unwrap();
+        assert_eq!(
+            old.mappings[0].press,
+            Press::Any,
+            "older files run on the press"
+        );
     }
 
     #[test]
@@ -379,12 +488,22 @@ mod tests {
         let t = KeyBinding::from_egui(Key::T, Modifiers::NONE);
         map.assign_press(t.clone(), "tap".into(), Press::Tap);
         map.assign_press(t.clone(), "hold".into(), Press::Hold);
-        map.assign(KeyBinding::from_egui(Key::B, Modifiers::NONE), "bypass".into());
+        map.assign(
+            KeyBinding::from_egui(Key::B, Modifiers::NONE),
+            "bypass".into(),
+        );
         let t0 = Instant::now();
         let lbl = |s: &String| s.clone();
-        let down = [(Key::T, Modifiers::NONE, true), (Key::B, Modifiers::NONE, true)];
+        let down = [
+            (Key::T, Modifiers::NONE, true),
+            (Key::B, Modifiers::NONE, true),
+        ];
         let out = map.handle_keys(&down, false, t0, &lbl);
-        assert_eq!(out.triggered, vec!["bypass".to_string()], "only the on-press key runs at once");
+        assert_eq!(
+            out.triggered,
+            vec!["bypass".to_string()],
+            "only the on-press key runs at once"
+        );
         assert!(out.consumed);
         // Shift pressed meanwhile: the release still belongs to T
         let up = [(Key::T, Modifiers::SHIFT, false)];
@@ -407,7 +526,11 @@ mod tests {
                                     {"binding":{"key":"Esc","ctrl":false,"alt":false,"shift":false},"target":"stop"}]}"#;
         std::fs::write(&path, json).unwrap();
         let map: KeyMap<String> = KeyMap::load(path, "test_keymap");
-        let pressed = |k| map.data().target_of(&KeyBinding::from_egui(k, Modifiers::NONE)).cloned();
+        let pressed = |k| {
+            map.data()
+                .target_of(&KeyBinding::from_egui(k, Modifiers::NONE))
+                .cloned()
+        };
         assert_eq!(pressed(Key::ArrowRight).as_deref(), Some("next"));
         assert_eq!(pressed(Key::Escape).as_deref(), Some("stop"));
         let _ = std::fs::remove_dir_all(&dir);

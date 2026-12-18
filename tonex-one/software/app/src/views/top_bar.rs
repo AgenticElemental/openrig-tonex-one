@@ -67,6 +67,7 @@ fn desktop_bar(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let connected = tonex.is_connected();
+                    let meters_paused = openrig_core::ui_prefs::live_meters_paused(ctx);
                     shell.show_brand_badge(ui, ctx, connected, |ui| {
                         if connected {
                             let cpu_col = if tonex.cpu_pct >= 88 {
@@ -76,36 +77,47 @@ fn desktop_bar(
                             } else {
                                 Color32::from_rgb(75, 200, 225)
                             };
-                            ui.label(
+                            let cpu_resp = ui.label(
                                 RichText::new(format!("{}% CPU", tonex.cpu_pct))
                                     .monospace()
                                     .size(12.0)
                                     .strong()
                                     .color(cpu_col),
                             );
+                            if !meters_paused {
+                                cpu_resp.on_hover_text(
+                                    "Live meters & spectrum active (pause under Controllers -> MIDI for DAWs)",
+                                );
+                            }
+                            if let Some(temp_c) = tonex.temp_c {
+                                openrig_core::status_widgets::show_die_temp(ui, temp_c, 12.0, Color32::from_rgb(75, 200, 225));
+                            }
                         } else {
                             // No pedal to measure it: the same number worked out from the chain (r/tonex #114)
                             let est = tonex.cpu_estimate();
                             let pct = est.percent();
                             let col = if pct >= 88 { theme::ERR } else if pct >= 72 { theme::WARN } else { theme::MUTED };
-                            let mut tip = format!(
-                                "Estimated: the pedal isn't connected, so this adds up what each block costs on it                                  (measured on firmware v1.3.46). Bypassed blocks cost nothing.
-
-Base  {:.0}%",
-                                pod_midi::tonex_cpu::BASE
-                            );
-                            for &(blk, eff, cost) in &est.parts {
-                                tip.push_str(&format!("
-{}  {:.0}%", cpu_part_name(blk, eff), cost));
-                            }
-                            if pct >= 95 {
-                                tip.push_str("
-
-Over ~95% the pedal can crackle: bypass a block or use one amp.");
-                            }
+                            let tip = cpu_estimate_tip(&est);
                             ui.label(RichText::new(format!("≈{pct}% CPU")).monospace().size(12.0).strong().color(col))
                                 .on_hover_text(tip);
                             ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED));
+                        }
+                        if meters_paused {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("DAW: Meters Paused")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::WARN),
+                                    )
+                                    .min_size(egui::vec2(0.0, 20.0)),
+                                )
+                                .on_hover_text("Live meter & spectrum SysEx streaming is paused - click to resume")
+                                .clicked()
+                            {
+                                out.push(Intent::SetLiveMetersPaused(false));
+                            }
                         }
                     });
 
@@ -148,10 +160,10 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                                 .fw_version_label()
                                 .unwrap_or_else(|| "an older version".into());
                             format!(
-                                "Newer firmware {BUNDLED_FW_VERSION} available (pedal runs {cur}) — click to update"
+                                "Newer firmware {BUNDLED_FW_VERSION} available (pedal runs {cur}) - click to update"
                             )
                         } else {
-                            "Boot Open Firmware to RAM (zero risk), backup stock firmware, or manage custom firmware"
+                            "Boot OpenRig Firmware to RAM (RAM only), back up stock firmware, or manage custom firmware"
                                 .into()
                         };
                         let fw_resp = ui.add(fw_btn).on_hover_text(fw_hover);
@@ -172,7 +184,7 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         if !tight_touch
                             && ui
                                 .button("Stage")
-                                .on_hover_text("Stage view: full screen with the current preset, its notes and big previous / next buttons, for playing live (Esc to leave)")
+                                .on_hover_text("Stage View: live performance screen (windowed or full screen, F toggles, Esc leaves)")
                                 .clicked()
                         {
                             out.push(Intent::StageView(true));
@@ -347,24 +359,46 @@ fn app_bar(
                 }
                 if layout.medium() {
                     openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
+                    if tonex.is_connected() {
+                        if let Some(temp_c) = tonex.temp_c {
+                            ui.label(RichText::new("·").size(11.0).color(theme::MUTED));
+                            openrig_core::status_widgets::show_die_temp(ui, temp_c, 11.5, theme::MUTED);
+                        }
+                    }
                     // A tablet upright: the Controllers button in the bar; a phone: in the ⋯ sheet.
                     controllers_button(ui, midi, controllers, chrome, true);
                 }
                 if layout.medium()
                     && ui
                         .button("Stage")
-                        .on_hover_text("Stage view: the current preset in large type with big previous / next buttons, for playing live")
+                        .on_hover_text("Stage View: the current preset in large type with big previous / next buttons, for playing live")
                         .clicked()
                 {
                     out.push(Intent::StageView(true));
                 }
                 let side = egui::vec2(h, h);
                 let redo = tonex.redo_label();
-                if icon_square(ui, Icon::Redo, redo.is_some(), side).on_hover_text("Redo").clicked() {
+                let redo_tip = match redo {
+                    Some(lbl) => format!("Redo: {lbl}"),
+                    None => "Nothing to redo on this preset".to_string(),
+                };
+                if icon_square(ui, Icon::Redo, redo.is_some(), side)
+                    .on_hover_text(&redo_tip)
+                    .on_disabled_hover_text("Nothing to redo on this preset")
+                    .clicked()
+                {
                     out.push(Intent::Tonex(TonexIntent::Redo));
                 }
                 let undo = tonex.undo_label();
-                if icon_square(ui, Icon::Undo, undo.is_some(), side).on_hover_text("Undo").clicked() {
+                let undo_tip = match undo {
+                    Some(lbl) => format!("Undo: {lbl}"),
+                    None => "Nothing to undo on this preset".to_string(),
+                };
+                if icon_square(ui, Icon::Undo, undo.is_some(), side)
+                    .on_hover_text(&undo_tip)
+                    .on_disabled_hover_text("Nothing to undo on this preset")
+                    .clicked()
+                {
                     out.push(Intent::Tonex(TonexIntent::Undo));
                 }
                 let slot = tonex.active_slot;
@@ -435,7 +469,21 @@ fn paint_preset_title(ui: &egui::Ui, rect: egui::Rect, tonex: &TonexManager, dir
     ui.painter().galley(egui::pos2(x, y + total - bottom.size().y), bottom, sub_col);
 }
 
-fn cpu_color(pct: u8) -> Color32 {
+pub(super) fn cpu_estimate_tip(est: &pod_midi::tonex_cpu::CpuEstimate) -> String {
+    let mut tip = format!(
+        "Estimated CPU load from block costs measured on firmware v1.3.46. Bypassed blocks cost nothing.\n\nBase  {:.0}%",
+        pod_midi::tonex_cpu::BASE
+    );
+    for &(blk, eff, cost) in &est.parts {
+        tip.push_str(&format!("\n{}  {:.0}%", cpu_part_name(blk, eff), cost));
+    }
+    if est.percent() >= 95 {
+        tip.push_str("\n\nOver ~95% the pedal can crackle: bypass a block or use one amp.");
+    }
+    tip
+}
+
+pub(super) fn cpu_color(pct: u8) -> Color32 {
     if pct >= 88 {
         theme::ERR
     } else if pct >= 72 {

@@ -87,10 +87,6 @@ fn flag(out: Output) -> u8 {
     }
 }
 
-pub fn clamp(_out: Output, m: OutMode) -> OutMode {
-    m // both outputs offer all four modes
-}
-
 /// Any stored byte (old or new, wire or memory form) in the memory form.
 pub fn norm(b: u8) -> u8 {
     if b & NEW != 0 {
@@ -110,20 +106,19 @@ pub fn is_own(b: u8, out: Output) -> bool {
 
 pub fn own(b: u8, out: Output) -> OutMode {
     let b = norm(b);
-    let m = match out {
+    match out {
         Output::Usb => OutMode::from_u8(b),
         Output::Headphones => OutMode::from_u8(b >> 2),
-    };
-    clamp(out, m)
+    }
 }
 
 pub fn effective(b: u8, out: Output, global: OutMode) -> OutMode {
-    if is_own(b, out) { own(b, out) } else { clamp(out, global) }
+    if is_own(b, out) { own(b, out) } else { global }
 }
 
 fn put_own(b: u8, out: Output, m: OutMode) -> u8 {
     let b = norm(b);
-    let m = clamp(out, m) as u8;
+    let m = m as u8;
     match out {
         Output::Usb => (b & !3) | m,
         Output::Headphones => (b & !0x0C) | (m << 2),
@@ -136,7 +131,7 @@ pub fn set_mode(b: u8, out: Output, m: OutMode, global: &mut OutMode) -> u8 {
     if is_own(b, out) {
         put_own(b, out, m)
     } else {
-        *global = clamp(out, m);
+        *global = m;
         b
     }
 }

@@ -189,7 +189,14 @@ fn led_check_steps(ui: &mut egui::Ui, check: &mut LedCheck, out: &mut Vec<Intent
             ui.add_sized([60.0, 20.0], egui::Label::new(RichText::new(*name).size(11.0).color(theme::MUTED)));
             for s in Seen::ALL {
                 let on = check.seen[led][check.step] == s;
-                if ui.selectable_label(on, s.label()).clicked() {
+                if openrig_core::widgets::choice_chip(
+                    ui,
+                    on,
+                    s.label(),
+                    ui.visuals().selection.bg_fill,
+                )
+                .clicked()
+                {
                     check.seen[led][check.step] = s;
                 }
             }

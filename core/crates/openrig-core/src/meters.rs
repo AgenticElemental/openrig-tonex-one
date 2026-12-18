@@ -13,7 +13,13 @@ const VALUE_W: f32 = 72.0;
 
 fn row_label(ui: &mut egui::Ui, text: &str) {
     let (lab, _) = ui.allocate_exact_size(vec2(LABEL_W, 16.0), Sense::hover());
-    ui.painter().text(pos2(lab.left(), lab.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(12.0), theme::MUTED);
+    ui.painter().text(
+        pos2(lab.left(), lab.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        theme::MUTED,
+    );
 }
 
 fn bar_rect(ui: &mut egui::Ui, h: f32) -> (egui::Rect, egui::Response) {
@@ -26,14 +32,24 @@ fn track(p: &egui::Painter, rect: egui::Rect) {
 }
 
 fn frame(p: &egui::Painter, rect: egui::Rect) {
-    p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(55, 58, 66)), egui::StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, Color32::from_rgb(55, 58, 66)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Two-way Gain row: what a dynamics block does to the level right now, against bypass. 0 dB in
 /// the middle; orange to the left when it turns the signal down, green to the right when it lifts
 /// it (a compressor's sustain on a fading note). Marks every 6 dB up to `scale_db` each way.
 /// `gain_db` is `None` when the block is off.
-pub fn gain_meter(ui: &mut egui::Ui, label: &str, gain_db: Option<f32>, scale_db: f32) -> egui::Response {
+pub fn gain_meter(
+    ui: &mut egui::Ui,
+    label: &str,
+    gain_db: Option<f32>,
+    scale_db: f32,
+) -> egui::Response {
     ui.horizontal(|ui| {
         row_label(ui, label);
         let (rect, resp) = bar_rect(ui, 12.0);
@@ -87,13 +103,24 @@ pub fn level_row(ui: &mut egui::Ui, label: &str, db: Option<f32>, hint: &str) ->
             if frac > 0.004 {
                 let mut fill = rect;
                 fill.max.x = rect.min.x + rect.width() * frac;
-                let col = if d > -3.0 { theme::ERR } else if d > -12.0 { theme::WARN } else { theme::OK };
+                let col = if d > -3.0 {
+                    theme::ERR
+                } else if d > -12.0 {
+                    theme::WARN
+                } else {
+                    theme::OK
+                };
                 p.rect_filled(fill, CornerRadius::same(2), col);
             }
         }
         frame(p, rect);
         let txt = db.map_or("-".to_string(), |d| format!("{d:.0} dB"));
-        ui.label(RichText::new(txt).monospace().size(11.5).color(theme::MUTED));
+        ui.label(
+            RichText::new(txt)
+                .monospace()
+                .size(11.5)
+                .color(theme::MUTED),
+        );
         resp.on_hover_text(hint)
     })
     .inner

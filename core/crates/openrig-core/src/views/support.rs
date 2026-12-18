@@ -462,7 +462,7 @@ pub fn show_modal_with_licenses(
                     if !license_notices.is_empty() {
                         ui.add_space(2.0);
                         egui::CollapsingHeader::new(
-                            RichText::new("MIT License Notices")
+                            RichText::new("License Notices")
                                 .size(11.0)
                                 .strong()
                                 .color(LINK_COLOR),

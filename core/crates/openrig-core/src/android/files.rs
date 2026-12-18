@@ -51,13 +51,19 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 fn run_prefix() -> &'static str {
     static P: OnceLock<String> = OnceLock::new();
     P.get_or_init(|| {
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
         format!("{ms}")
     })
 }
 
 fn root() -> PathBuf {
-    CACHE.get().cloned().unwrap_or_else(std::env::temp_dir).join("openrig-files")
+    CACHE
+        .get()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("openrig-files")
 }
 
 /// Remembers the cache folder (at start, before any request).
@@ -68,7 +74,9 @@ pub(crate) fn set_cache(cache: &Path) {
 
 /// Removes earlier runs' copies (call off the UI thread).
 pub(crate) fn purge_old() {
-    let Ok(rd) = std::fs::read_dir(root()) else { return };
+    let Ok(rd) = std::fs::read_dir(root()) else {
+        return;
+    };
     let mine = format!("{}-", run_prefix());
     for e in rd.flatten() {
         if !e.file_name().to_string_lossy().starts_with(&mine) {
@@ -95,15 +103,23 @@ pub fn request(req: FileRequest) {
     let activity = match super::jvm::activity() {
         Some((a, true)) => a,
         Some((_, false)) => {
-            push(req.tag, FileOutcome::Failed(format!(
-                "File dialogs need the app's activity to be {} (AndroidManifest.xml).",
-                super::jvm::ACTIVITY_CLASS
-            )));
+            push(
+                req.tag,
+                FileOutcome::Failed(format!(
+                    "File dialogs need the app's activity to be {} (AndroidManifest.xml).",
+                    super::jvm::ACTIVITY_CLASS
+                )),
+            );
             return;
         }
         None => {
-            let why = super::jvm::get().err().unwrap_or_else(|| "No activity yet.".into());
-            push(req.tag, FileOutcome::Failed(format!("File dialogs aren't available: {why}")));
+            let why = super::jvm::get()
+                .err()
+                .unwrap_or_else(|| "No activity yet.".into());
+            push(
+                req.tag,
+                FileOutcome::Failed(format!("File dialogs aren't available: {why}")),
+            );
             return;
         }
     };
@@ -112,11 +128,18 @@ pub fn request(req: FileRequest) {
         if s.pending.is_some() {
             return true;
         }
-        s.pending = Some(Pending { id, tag: req.tag.clone(), save: mode == MODE_SAVE });
+        s.pending = Some(Pending {
+            id,
+            tag: req.tag.clone(),
+            save: mode == MODE_SAVE,
+        });
         false
     });
     if busy {
-        push(req.tag, FileOutcome::Failed("a file dialog is already open".into()));
+        push(
+            req.tag,
+            FileOutcome::Failed("a file dialog is already open".into()),
+        );
         return;
     }
     let dir = root().join(format!("{}-{id}", run_prefix()));
@@ -150,7 +173,10 @@ pub fn request(req: FileRequest) {
     });
     let failure = match started {
         Ok(true) => return,
-        Ok(false) => format!("File dialogs need the app's activity to be {}.", super::jvm::ACTIVITY_CLASS),
+        Ok(false) => format!(
+            "File dialogs need the app's activity to be {}.",
+            super::jvm::ACTIVITY_CLASS
+        ),
         Err(e) => format!("Couldn't show the file dialog: {e}"),
     };
     with_state(|s| s.pending = None);
@@ -172,13 +198,19 @@ pub(crate) extern "system" fn native_file_result<'l>(
         if !items.is_null() {
             let n = env.get_array_length(&items).unwrap_or(0);
             for i in 0..n {
-                let Ok(o) = env.get_object_array_element(&items, i) else { continue };
+                let Ok(o) = env.get_object_array_element(&items, i) else {
+                    continue;
+                };
                 if let Ok(s) = env.get_string(&JString::from(o)) {
                     list.push(s.into());
                 }
             }
         }
-        let error: String = if error.is_null() { String::new() } else { env.get_string(&error).map(Into::into).unwrap_or_default() };
+        let error: String = if error.is_null() {
+            String::new()
+        } else {
+            env.get_string(&error).map(Into::into).unwrap_or_default()
+        };
         let Some(p) = with_state(|s| match &s.pending {
             Some(p) if p.id == id => s.pending.take(),
             _ => None,
@@ -189,15 +221,29 @@ pub(crate) extern "system" fn native_file_result<'l>(
             0 if p.save => match <[String; 2]>::try_from(list) {
                 Ok([path, uri]) => {
                     let path = PathBuf::from(path);
-                    with_state(|s| s.saves.insert(path.clone(), SaveTarget { tag: p.tag.clone(), uri }));
+                    with_state(|s| {
+                        s.saves.insert(
+                            path.clone(),
+                            SaveTarget {
+                                tag: p.tag.clone(),
+                                uri,
+                            },
+                        )
+                    });
                     FileOutcome::Picked(vec![path])
                 }
                 Err(_) => FileOutcome::Failed("The save dialog gave no document.".into()),
             },
-            0 if !list.is_empty() => FileOutcome::Picked(list.into_iter().map(PathBuf::from).collect()),
+            0 if !list.is_empty() => {
+                FileOutcome::Picked(list.into_iter().map(PathBuf::from).collect())
+            }
             0 => FileOutcome::Cancelled,
             1 => FileOutcome::Cancelled,
-            _ => FileOutcome::Failed(if error.is_empty() { "The file dialog failed.".into() } else { error }),
+            _ => FileOutcome::Failed(if error.is_empty() {
+                "The file dialog failed.".into()
+            } else {
+                error
+            }),
         };
         push(p.tag, outcome);
     }));
@@ -205,7 +251,10 @@ pub(crate) extern "system" fn native_file_result<'l>(
 
 pub fn finish_save(path: &Path) -> Result<(), String> {
     let Some(target) = with_state(|s| s.saves.remove(path)) else {
-        return Err(format!("{} isn't a file the save dialog gave (or it was finished already)", path.display()));
+        return Err(format!(
+            "{} isn't a file the save dialog gave (or it was finished already)",
+            path.display()
+        ));
     };
     let path = path.to_path_buf();
     std::thread::Builder::new()
@@ -256,7 +305,10 @@ pub(crate) fn opened_ready() {
             super::jvm::class(c),
             "ready",
             "(Landroid/content/Context;Ljava/lang/String;)V",
-            &[jni::objects::JValue::Object(j.app_context.as_obj()), jni::objects::JValue::Object(&d)],
+            &[
+                jni::objects::JValue::Object(j.app_context.as_obj()),
+                jni::objects::JValue::Object(&d),
+            ],
         )?;
         Ok(())
     });
@@ -273,7 +325,13 @@ pub(crate) extern "system" fn native_opened<'l>(
     error: jni::objects::JString<'l>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut read = |s: &jni::objects::JString| if s.is_null() { None } else { env.get_string(s).ok().map(String::from) };
+        let mut read = |s: &jni::objects::JString| {
+            if s.is_null() {
+                None
+            } else {
+                env.get_string(s).ok().map(String::from)
+            }
+        };
         let item = match (read(&path), read(&error)) {
             (Some(p), _) => Ok(PathBuf::from(p)),
             (None, e) => Err(e.unwrap_or_else(|| "Couldn't open the file.".into())),

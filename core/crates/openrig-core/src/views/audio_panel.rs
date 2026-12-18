@@ -232,13 +232,15 @@ pub fn show_dual_rig_panel(
     // 3. Channel mix
     crate::widgets::form_row(ui, label_w, "Monitor Mix:", |ui| {
         let prev_mix = cfg.monitor_mix;
-        ui.selectable_value(&mut cfg.monitor_mix, ChannelMix::Stereo, "Stereo");
-        ui.selectable_value(
+        crate::widgets::choice(ui, &mut cfg.monitor_mix, ChannelMix::Stereo, "Stereo");
+        crate::widgets::choice(
+            ui,
             &mut cfg.monitor_mix,
             ChannelMix::LeftMono,
             labels.left_mono_label,
         );
-        ui.selectable_value(
+        crate::widgets::choice(
+            ui,
             &mut cfg.monitor_mix,
             ChannelMix::RightMono,
             labels.right_mono_label,
@@ -254,9 +256,7 @@ pub fn show_dual_rig_panel(
         crate::widgets::form_row(ui, label_w, &reamp_label, |ui| {
             if ui
                 .checkbox(&mut cfg.input_send_enabled, "")
-                .on_hover_text(format!(
-                    "Send this audio input to {rig} over USB (re-amp)"
-                ))
+                .on_hover_text(format!("Send this audio input to {rig} over USB (re-amp)"))
                 .changed()
             {
                 resp.config_changed = true;

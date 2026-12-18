@@ -157,10 +157,7 @@ impl Support {
     }
 
     pub fn wall_snapshot(&self) -> WallSnapshot {
-        self.shared
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     pub fn open_support_page(&self) {
@@ -359,7 +356,11 @@ fn fetch_wall(url: &str, user_agent: &str) -> Result<Wall, String> {
 mod http {
     use super::{MAX_BYTES, TIMEOUT_MS};
 
-    pub fn get_json(url: &str, user_agent: &str, api_key: Option<&str>) -> Result<(u16, Vec<u8>), String> {
+    pub fn get_json(
+        url: &str,
+        user_agent: &str,
+        api_key: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let mut headers = vec![("Accept", "application/json")];
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             headers.push(("X-API-Key", key));
@@ -385,7 +386,10 @@ mod tests {
     #[test]
     fn support_page_names_the_app() {
         assert_eq!(support_page_url(""), "https://askit.fun/openrig/support/");
-        assert_eq!(support_page_url("tonexone"), "https://askit.fun/openrig/support/?app=tonexone");
+        assert_eq!(
+            support_page_url("tonexone"),
+            "https://askit.fun/openrig/support/?app=tonexone"
+        );
     }
 
     const SAMPLE: &str = r#"{
@@ -501,7 +505,11 @@ mod tests {
         let state_path = dir.join("support_state.json");
         let cache_path = dir.join("supporters.json");
 
-        let mut s = Support::with_paths(state_path.clone(), cache_path.clone(), "OpenRig/test".into());
+        let mut s = Support::with_paths(
+            state_path.clone(),
+            cache_path.clone(),
+            "OpenRig/test".into(),
+        );
         assert!(!s.prompt_seen());
         assert!(s.wall_snapshot().wall.is_none());
 
@@ -526,7 +534,11 @@ mod tests {
         let cache_path = dir.join("supporters.json");
 
         let wall = parse_shoutouts(SAMPLE.as_bytes(), 1_700_000_000_000).unwrap();
-        store::write_atomic(&cache_path, serde_json::to_string(&wall).unwrap().as_bytes()).unwrap();
+        store::write_atomic(
+            &cache_path,
+            serde_json::to_string(&wall).unwrap().as_bytes(),
+        )
+        .unwrap();
 
         let s = Support::with_paths(state_path, cache_path, "OpenRig/test".into());
         let snap = s.wall_snapshot();

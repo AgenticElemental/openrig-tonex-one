@@ -9,7 +9,7 @@ use super::knob_menu;
 use crate::tonex::{TonexManager, UnsavedChanges};
 use eframe::egui;
 use openrig_core::rig::NodeId;
-use pod_midi::tonex::{fx_effective_block, CC_BASS, CC_GAIN, CC_MID, CC_TREBLE, CC_VOLUME, FX_CAB1, FX_CAB2, FX_EQ, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS};
+use pod_midi::tonex::{fx_effective_block, CC_BASS, CC_GAIN, CC_MID, CC_TREBLE, CC_VOLUME, FX_CAB1, FX_CAB2, FX_DYNEQ, FX_EQ, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS};
 use std::sync::Arc;
 
 fn published_id() -> egui::Id {
@@ -120,7 +120,7 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
                 out.push("Calibration".to_string());
             }
             let eff = fx_effective_block(b, tonex.fx[b].model);
-            if c.eq_ext && b == FX_EQ && eff == FX_EQ {
+            if c.eq_ext[b] && eff == FX_EQ {
                 out.push("EQ bands".to_string());
             }
             if c.eq_cut_ext[b] && b != FX_EQ && eff == FX_EQ {
@@ -134,6 +134,9 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             if c.mtap[b] {
                 out.push("Taps".to_string());
             }
+            if c.dyneq[b] && eff == FX_DYNEQ {
+                out.push("Dynamic EQ".to_string());
+            }
             if c.tempo[b].is_some() {
                 out.push("Tempo Sync".to_string());
             }
@@ -143,7 +146,7 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
                 out.push("Master volume".to_string());
             }
             if c.color_idx.is_some() {
-                out.push("LED colour".to_string());
+                out.push("LED Color".to_string());
             }
             if c.route_mode.is_some() {
                 out.push("Routing".to_string());

@@ -14,6 +14,7 @@
 //! `|1 + sum((g - 1) * BP(e^jw))|`. Device-neutral: the caller passes plain Hz / dB / Q per band and
 //! gets the edits back in the same units.
 
+use super::eq_spectrum::{self, SpectrumFeed, SpectrumShow};
 use crate::theme;
 use crate::widgets::wheel_steps;
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke};
@@ -42,8 +43,12 @@ pub struct DynEqBandView {
 /// What the user did on the graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DynEqGraphEdit {
-    /// Dragged band `band` to `freq_hz` / `static_db`.
-    Move { band: usize, freq_hz: f32, static_db: f32 },
+    /// Dragged band `band` to `freq_hz` / `static_db` (emitted even if `on == false` so callers can auto-enable it).
+    Move {
+        band: usize,
+        freq_hz: f32,
+        static_db: f32,
+    },
     /// Wheel on band `band`: Q up (`> 0`) or down by that many steps.
     Q { band: usize, steps: i32 },
     /// Double-click on band `band`: static gain back to 0 dB.
@@ -59,7 +64,10 @@ pub struct GainLimits {
 
 impl Default for GainLimits {
     fn default() -> Self {
-        Self { min_db: -36.0, max_db: 18.0 }
+        Self {
+            min_db: -36.0,
+            max_db: 18.0,
+        }
     }
 }
 
@@ -113,7 +121,8 @@ fn x_to_hz(rect: Rect, x: f32) -> f32 {
 }
 
 fn db_to_y(rect: Rect, db: f32) -> f32 {
-    let norm = (1.0 - (db.clamp(-GRAPH_DB, GRAPH_DB) + GRAPH_DB) / (2.0 * GRAPH_DB)).clamp(0.0, 1.0);
+    let norm =
+        (1.0 - (db.clamp(-GRAPH_DB, GRAPH_DB) + GRAPH_DB) / (2.0 * GRAPH_DB)).clamp(0.0, 1.0);
     rect.top() + norm * rect.height()
 }
 
@@ -130,12 +139,15 @@ fn fill_between(p: &egui::Painter, top: &[Pos2], bottom: &[Pos2], color: Color32
     let mut mesh = egui::Mesh::default();
     let uv = egui::epaint::WHITE_UV;
     for (a, b) in top.iter().zip(bottom) {
-        mesh.vertices.push(egui::epaint::Vertex { pos: *a, uv, color });
-        mesh.vertices.push(egui::epaint::Vertex { pos: *b, uv, color });
+        mesh.vertices
+            .push(egui::epaint::Vertex { pos: *a, uv, color });
+        mesh.vertices
+            .push(egui::epaint::Vertex { pos: *b, uv, color });
     }
     for i in 0..(top.len() - 1) as u32 {
         let v = i * 2;
-        mesh.indices.extend_from_slice(&[v, v + 2, v + 3, v, v + 3, v + 1]);
+        mesh.indices
+            .extend_from_slice(&[v, v + 2, v + 3, v, v + 3, v + 1]);
     }
     p.add(egui::Shape::mesh(mesh));
 }
@@ -155,15 +167,43 @@ fn grid(p: &egui::Painter, rect: Rect) {
         (16000.0, "16k"),
     ] {
         let x = hz_to_x(rect, hz);
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(30, 34, 42)));
-        p.text(pos2(x + 3.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, lbl, FontId::monospace(9.0), label);
+        p.line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, Color32::from_rgb(30, 34, 42)),
+        );
+        p.text(
+            pos2(x + 3.0, rect.bottom() - 4.0),
+            egui::Align2::LEFT_BOTTOM,
+            lbl,
+            FontId::monospace(9.0),
+            label,
+        );
     }
-    for &(db, lbl) in &[(12.0, "+12"), (6.0, ""), (0.0, "0 dB"), (-6.0, ""), (-12.0, "-12")] {
+    for &(db, lbl) in &[
+        (12.0, "+12"),
+        (6.0, ""),
+        (0.0, "0 dB"),
+        (-6.0, ""),
+        (-12.0, "-12"),
+    ] {
         let y = db_to_y(rect, db);
-        let col = if db == 0.0 { Color32::from_rgb(60, 66, 80) } else { Color32::from_rgb(28, 31, 40) };
-        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0_f32, col));
+        let col = if db == 0.0 {
+            Color32::from_rgb(60, 66, 80)
+        } else {
+            Color32::from_rgb(28, 31, 40)
+        };
+        p.line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, col),
+        );
         if !lbl.is_empty() {
-            p.text(pos2(rect.left() + 5.0, y - 2.0), egui::Align2::LEFT_BOTTOM, lbl, FontId::monospace(9.0), label);
+            p.text(
+                pos2(rect.left() + 5.0, y - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                lbl,
+                FontId::monospace(9.0),
+                label,
+            );
         }
     }
 }
@@ -182,15 +222,58 @@ pub fn show_dyneq_graph(
     selected: &mut usize,
     height: f32,
 ) -> Option<DynEqGraphEdit> {
+    show_dyneq_graph_live(ui, id, accent, bands, amount, limits, selected, height, None)
+}
+
+/// [`show_dyneq_graph`] with the live signal (`crate::views::eq_spectrum`): `live` `Some` =
+/// the app can feed frames (the "Live signal" choice shows; `Some(None)` = none yet), its newest
+/// frame behind the curves.
+#[allow(clippy::too_many_arguments)]
+pub fn show_dyneq_graph_live(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    accent: Color32,
+    bands: &[DynEqBandView],
+    amount: f32,
+    limits: GainLimits,
+    selected: &mut usize,
+    height: f32,
+    live: Option<Option<SpectrumFeed>>,
+) -> Option<DynEqGraphEdit> {
+    let spectrum = live.map(|feed| {
+        let shown = eq_spectrum::show_picker(ui, feed.is_some());
+        (
+            eq_spectrum::smoothed(
+                ui.ctx(),
+                id,
+                feed.filter(|_| shown != SpectrumShow::Off),
+            ),
+            shown,
+        )
+    });
+    let spectrum = spectrum.filter(|(_, shown)| *shown != SpectrumShow::Off);
+
     let width = ui.available_width().max(240.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter().with_clip_rect(rect);
     grid(&p, rect);
+    if let Some((s, shown)) = spectrum {
+        eq_spectrum::paint_curves(&p, rect, &s, shown, |hz| hz_to_x(rect, hz));
+    }
 
     let steps = ((rect.width() / 2.0) as usize).clamp(96, 720);
-    let xs: Vec<f32> = (0..=steps).map(|s| rect.left() + rect.width() * s as f32 / steps as f32).collect();
+    let xs: Vec<f32> = (0..=steps)
+        .map(|s| rect.left() + rect.width() * s as f32 / steps as f32)
+        .collect();
     let curve = |gains: &[f32]| -> Vec<Pos2> {
-        xs.iter().map(|&x| pos2(x, db_to_y(rect, response_db(bands, gains, x_to_hz(rect, x))))).collect()
+        xs.iter()
+            .map(|&x| {
+                pos2(
+                    x,
+                    db_to_y(rect, response_db(bands, gains, x_to_hz(rect, x))),
+                )
+            })
+            .collect()
     };
     let amount = amount.clamp(0.0, 1.0);
     let clamp = |db: f32| db.clamp(limits.min_db, limits.max_db);
@@ -204,7 +287,12 @@ pub fn show_dyneq_graph(
         let mut hi = lo.clone();
         lo[k] = clamp(b.static_db);
         hi[k] = clamp(b.static_db + b.range_db * amount);
-        let col = Color32::from_rgba_unmultiplied(b.color.r(), b.color.g(), b.color.b(), if k == *selected { 54 } else { 30 });
+        let col = Color32::from_rgba_unmultiplied(
+            b.color.r(),
+            b.color.g(),
+            b.color.b(),
+            if k == *selected { 54 } else { 30 },
+        );
         fill_between(&p, &curve(&lo), &curve(&hi), col);
     }
 
@@ -212,11 +300,25 @@ pub fn show_dyneq_graph(
     let statics: Vec<f32> = bands.iter().map(|b| clamp(b.static_db)).collect();
     let static_pts = curve(&statics);
     let zero: Vec<Pos2> = xs.iter().map(|&x| pos2(x, db_to_y(rect, 0.0))).collect();
-    fill_between(&p, &static_pts, &zero, Color32::from_rgba_unmultiplied(200, 205, 215, 14));
-    p.add(egui::Shape::line(static_pts, Stroke::new(1.5_f32, Color32::from_rgb(150, 156, 170))));
+    fill_between(
+        &p,
+        &static_pts,
+        &zero,
+        Color32::from_rgba_unmultiplied(200, 205, 215, 14),
+    );
+    p.add(egui::Shape::line(
+        static_pts,
+        Stroke::new(1.5_f32, Color32::from_rgb(150, 156, 170)),
+    ));
     if bands.iter().any(|b| b.on && b.live_db.is_some()) {
-        let live: Vec<f32> = bands.iter().map(|b| clamp(b.live_db.unwrap_or(b.static_db))).collect();
-        p.add(egui::Shape::line(curve(&live), Stroke::new(2.2_f32, accent)));
+        let live: Vec<f32> = bands
+            .iter()
+            .map(|b| clamp(b.live_db.unwrap_or(b.static_db)))
+            .collect();
+        p.add(egui::Shape::line(
+            curve(&live),
+            Stroke::new(2.2_f32, accent),
+        ));
     }
 
     // Band points.
@@ -249,22 +351,58 @@ pub fn show_dyneq_graph(
         if let (true, Some(live)) = (b.on, b.live_db) {
             let ly = db_to_y(rect, clamp(live));
             if (ly - center.y).abs() > 1.5 {
-                p.line_segment([center, pos2(center.x, ly)], Stroke::new(1.5_f32, b.color.gamma_multiply(0.7)));
+                p.line_segment(
+                    [center, pos2(center.x, ly)],
+                    Stroke::new(1.5_f32, b.color.gamma_multiply(0.7)),
+                );
                 p.circle_filled(pos2(center.x, ly), 3.0, b.color);
             }
         }
         let is_sel = *selected == k;
-        let r = if is_sel { 9.5 } else if resp.hovered() { 8.5 } else { 7.5 };
+        let r = if is_sel {
+            9.5
+        } else if resp.hovered() {
+            8.5
+        } else {
+            7.5
+        };
         if is_sel {
-            p.circle_stroke(center, r + 3.0, Stroke::new(1.5_f32, b.color.gamma_multiply(0.55)));
+            p.circle_stroke(
+                center,
+                r + 3.0,
+                Stroke::new(1.5_f32, b.color.gamma_multiply(0.55)),
+            );
         }
-        let fill = if b.on { b.color } else { Color32::from_rgb(44, 48, 60) };
+        let fill = if b.on {
+            b.color
+        } else {
+            Color32::from_rgb(44, 48, 60)
+        };
         p.circle_filled(center, r, fill);
-        p.circle_stroke(center, r, Stroke::new(1.2_f32, Color32::from_rgb(18, 20, 26)));
-        let txt = if b.on { Color32::from_rgb(14, 16, 20) } else { theme::MUTED };
-        p.text(center, egui::Align2::CENTER_CENTER, format!("{}", k + 1), FontId::proportional(if is_sel { 10.5 } else { 9.5 }), txt);
+        p.circle_stroke(
+            center,
+            r,
+            Stroke::new(1.2_f32, Color32::from_rgb(18, 20, 26)),
+        );
+        let txt = if b.on {
+            Color32::from_rgb(14, 16, 20)
+        } else {
+            theme::MUTED
+        };
+        p.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", k + 1),
+            FontId::proportional(if is_sel { 10.5 } else { 9.5 }),
+            txt,
+        );
+        let drag_hint = if b.on {
+            "Drag: Frequency / Gain"
+        } else {
+            "Drag: Enable & move Frequency / Gain"
+        };
         resp.on_hover_text(format!(
-            "Band {}{} · {:.0} Hz · Q {:.2}\nGain {:+.1} dB · Range {:+.1} dB\nDrag: Frequency / Gain · Wheel: Q · Double-click: Gain 0 dB",
+            "Band {}{} · {:.0} Hz · Q {:.2}\nGain {:+.1} dB · Range {:+.1} dB\n{drag_hint} · Wheel: Q · Double-click: Gain 0 dB",
             k + 1,
             if b.on { "" } else { " (off)" },
             b.freq_hz,
@@ -274,7 +412,12 @@ pub fn show_dyneq_graph(
         ));
     }
 
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 64)), egui::StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 64)),
+        egui::StrokeKind::Inside,
+    );
     edit
 }
 
@@ -283,13 +426,25 @@ mod tests {
     use super::*;
 
     fn band(freq_hz: f32, q: f32, static_db: f32) -> DynEqBandView {
-        DynEqBandView { on: true, freq_hz, q, static_db, range_db: -6.0, live_db: None, color: Color32::WHITE }
+        DynEqBandView {
+            on: true,
+            freq_hz,
+            q,
+            static_db,
+            range_db: -6.0,
+            live_db: None,
+            color: Color32::WHITE,
+        }
     }
 
     #[test]
     fn a_band_at_its_gain_peaks_there_and_leaves_the_rest_alone() {
         let b = [band(1000.0, 1.0, -6.0)];
-        assert!((response_db(&b, &[-6.0], 1000.0) + 6.0).abs() < 0.05, "{}", response_db(&b, &[-6.0], 1000.0));
+        assert!(
+            (response_db(&b, &[-6.0], 1000.0) + 6.0).abs() < 0.05,
+            "{}",
+            response_db(&b, &[-6.0], 1000.0)
+        );
         assert!(response_db(&b, &[-6.0], 30.0).abs() < 0.3);
         assert!(response_db(&b, &[-6.0], 18_000.0).abs() < 0.3);
         assert!(response_db(&b, &[0.0], 1000.0).abs() < 1e-4, "0 dB: flat");
@@ -316,5 +471,128 @@ mod tests {
         for db in [-18.0, -6.0, 0.0, 12.0] {
             assert!((y_to_db(r, db_to_y(r, db)) - db).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn live_spectrum_shows_picker_and_curves_only_when_enabled() {
+        let bands = [band(250.0, 1.4, -3.0), band(2000.0, 1.2, 2.5)];
+        let mut frame = super::eq_spectrum::SpectrumFrame::default();
+        frame.input[24] = -18.0;
+        frame.output[24] = -24.0;
+        let feed = SpectrumFeed {
+            frame: &frame,
+            seq: 1,
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0))),
+            ..Default::default()
+        };
+
+        let ctx_live = egui::Context::default();
+        let mut sel = 0;
+        let out_live = ctx_live.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_dyneq_graph_live(
+                    ui,
+                    egui::Id::new("dyneq_live_test"),
+                    Color32::from_rgb(95, 210, 175),
+                    &bands,
+                    1.0,
+                    GainLimits::default(),
+                    &mut sel,
+                    176.0,
+                    Some(Some(feed)),
+                );
+            });
+        });
+        let has_picker = out_live.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text() == "Live signal")
+        });
+        assert!(has_picker, "Some(Some(feed)) must show the Live signal picker");
+
+        let ctx_none = egui::Context::default();
+        let mut sel_none = 0;
+        let out_none = ctx_none.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_dyneq_graph_live(
+                    ui,
+                    egui::Id::new("dyneq_none_test"),
+                    Color32::from_rgb(95, 210, 175),
+                    &bands,
+                    1.0,
+                    GainLimits::default(),
+                    &mut sel_none,
+                    176.0,
+                    None,
+                );
+            });
+        });
+        let has_picker_none = out_none.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text() == "Live signal")
+        });
+        assert!(
+            !has_picker_none,
+            "None must hide the Live signal picker"
+        );
+    }
+
+    #[test]
+    fn dragging_disabled_band_handle_selects_and_emits_move() {
+        let mut bands = [band(100.0, 1.0, 0.0), band(1000.0, 1.0, 0.0)];
+        bands[1].on = false;
+        let graph_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 176.0));
+        let start = pos2(hz_to_x(graph_rect, 1000.0), db_to_y(graph_rect, 0.0));
+        let dest = pos2(start.x + 25.0, start.y - 20.0);
+        let ctx = egui::Context::default();
+        let mut sel = 0;
+
+        let mut run_frame = |t: f64, events: Vec<egui::Event>| -> Option<DynEqGraphEdit> {
+            let mut got = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        got = show_dyneq_graph_live(
+                            ui,
+                            egui::Id::new("dyneq_drag_disabled_test"),
+                            Color32::from_rgb(95, 210, 175),
+                            &bands,
+                            1.0,
+                            GainLimits::default(),
+                            &mut sel,
+                            176.0,
+                            None,
+                        );
+                    });
+            });
+            got
+        };
+
+        let _ = run_frame(0.0, vec![]);
+        let _ = run_frame(0.1, vec![]);
+        let _ = run_frame(
+            1.0,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        let edit = run_frame(1.03, vec![egui::Event::PointerMoved(dest)]);
+        assert_eq!(sel, 1);
+        assert!(
+            matches!(edit, Some(DynEqGraphEdit::Move { band: 1, .. })),
+            "expected Move for band 1, got {edit:?}"
+        );
     }
 }

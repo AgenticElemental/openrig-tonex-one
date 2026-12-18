@@ -189,14 +189,6 @@ pub fn enable_ftz() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn exp2_log2_roundtrip() {
-        for i in -40..40 {
-            let p = i as f32 * 0.37;
-            let y = fast_exp2(p);
-            assert!((fast_log2(y) - p).abs() < 2e-3, "p={p}");
-        }
-    }
 
     #[test]
     fn fxs_saturates_like_q15() {

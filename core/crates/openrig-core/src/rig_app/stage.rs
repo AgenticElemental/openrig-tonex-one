@@ -119,11 +119,7 @@ fn cycle_slots(state: &RigState) -> Vec<usize> {
         return (0..state.presets.slots.len()).collect();
     };
     let n = (fs.cycle_count as usize).clamp(2, fs.cycle_slots.len().max(2));
-    fs.cycle_slots
-        .iter()
-        .take(n)
-        .map(|&s| s as usize)
-        .collect()
+    fs.cycle_slots.iter().take(n).map(|&s| s as usize).collect()
 }
 
 fn step_in(state: &RigState, order: Vec<usize>, forward: bool) -> Option<u16> {
@@ -732,7 +728,8 @@ fn preset_card(
             }
             ui.ctx().data_mut(|d| d.insert_temp(open_id, open_blk));
 
-            let shown_id = open_blk.or_else(|| pb_focus.filter(|id| fx.iter().any(|b| b.id == *id)));
+            let shown_id =
+                open_blk.or_else(|| pb_focus.filter(|id| fx.iter().any(|b| b.id == *id)));
             if let Some(b) = shown_id.and_then(|id| fx.iter().find(|b| b.id == id)) {
                 ui.add_space(gap);
                 used += 1.0;
@@ -875,7 +872,11 @@ fn big_slider(
     let r = if active { 15.0 } else { 13.0 };
     p.circle_filled(thumb, r, Color32::WHITE);
     p.circle_stroke(thumb, r, Stroke::new(2.0_f32, col));
-    let val_col = if enabled { Color32::WHITE } else { theme::MUTED };
+    let val_col = if enabled {
+        Color32::WHITE
+    } else {
+        theme::MUTED
+    };
     let val = fit_galley(ui, shown, 20.0, val_col, w);
     bold_galley(
         ui.painter(),
@@ -924,7 +925,11 @@ fn fx_chip(
     let (rect, _) = ui.allocate_exact_size(vec2(w, 74.0), Sense::hover());
     let main_rect = egui::Rect::from_min_max(rect.min, pos2(rect.right() - gear_w, rect.bottom()));
     let gear_rect = egui::Rect::from_min_max(pos2(rect.right() - gear_w, rect.top()), rect.max);
-    let resp = ui.interact(main_rect, egui::Id::new(("u_stage_chip", b.id)), Sense::click());
+    let resp = ui.interact(
+        main_rect,
+        egui::Id::new(("u_stage_chip", b.id)),
+        Sense::click(),
+    );
     let gear = (gear_w > 0.0).then(|| {
         ui.interact(
             gear_rect,
@@ -1117,7 +1122,11 @@ fn footswitch_bar(ui: &mut egui::Ui, state: &RigState, cmds: &mut Vec<DeviceComm
                         cmds.push(DeviceCommand::SelectPreset(s));
                     }
                 }
-                let title = if state.bypass { "Bypassed" } else { "Rig active" };
+                let title = if state.bypass {
+                    "Bypassed"
+                } else {
+                    "Rig active"
+                };
                 let lit = state.bypass.then_some(theme::WARN);
                 if big_button(ui, mid, "TAP: BYPASS", None, title, lit, true)
                     .on_hover_text("Space / B")
@@ -1191,8 +1200,16 @@ fn footswitch_bar(ui: &mut egui::Ui, state: &RigState, cmds: &mut Vec<DeviceComm
                     }
                 };
                 let (pt, _, _) = title_for(prev_id);
-                if big_button(ui, side, "◀  FOCUS PREVIOUS", None, &pt, None, prev_id.is_some())
-                    .clicked()
+                if big_button(
+                    ui,
+                    side,
+                    "◀  FOCUS PREVIOUS",
+                    None,
+                    &pt,
+                    None,
+                    prev_id.is_some(),
+                )
+                .clicked()
                 {
                     if let Some(id) = prev_id {
                         cmds.push(DeviceCommand::SetPedalboardFocus(id));
@@ -1232,7 +1249,7 @@ fn footswitch_bar(ui: &mut egui::Ui, state: &RigState, cmds: &mut Vec<DeviceComm
                     None,
                     next_id.is_some(),
                 )
-                    .clicked()
+                .clicked()
                 {
                     if let Some(id) = next_id {
                         cmds.push(DeviceCommand::SetPedalboardFocus(id));
@@ -1260,7 +1277,11 @@ fn big_button(
     };
     let (rect, resp) = ui.allocate_exact_size(
         vec2(w, h),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
@@ -1290,7 +1311,11 @@ fn big_button(
             egui::TextFormat::simple(egui::FontId::monospace(26.0 * k), *c),
         );
     }
-    let title_col = if enabled { Color32::WHITE } else { theme::MUTED };
+    let title_col = if enabled {
+        Color32::WHITE
+    } else {
+        theme::MUTED
+    };
     job.append(
         title,
         0.0,

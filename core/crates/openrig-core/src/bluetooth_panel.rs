@@ -12,13 +12,19 @@
 
 use crate::theme;
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense};
-use openrig_midi::bluetooth::{Adapter, Bluetooth, BluetoothState, Found, Link, LinkState, Permission};
+use openrig_midi::bluetooth::{
+    Adapter, Bluetooth, BluetoothState, Found, Link, LinkState, Permission,
+};
 
 /// The panel's widest: fits a phone held upright, inside a menu.
 pub const PANEL_WIDTH: f32 = 320.0;
 
 /// A button's least height: finger-sized where the screen is touched.
-const BUTTON_HEIGHT: f32 = if cfg!(target_os = "android") { 40.0 } else { 0.0 };
+const BUTTON_HEIGHT: f32 = if cfg!(target_os = "android") {
+    40.0
+} else {
+    0.0
+};
 
 /// Where Bluetooth stands before anything can be scanned or connected, worst first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +65,20 @@ pub fn readiness(s: &BluetoothState) -> Readiness {
 pub fn readiness_text(r: &Readiness) -> Option<(String, Color32)> {
     Some(match r {
         Readiness::Checking => ("Checking Bluetooth…".into(), theme::MUTED),
-        Readiness::Unsupported => ("Bluetooth MIDI isn't available on this system.".into(), theme::MUTED),
+        Readiness::Unsupported => (
+            "Bluetooth MIDI isn't available on this system.".into(),
+            theme::MUTED,
+        ),
         Readiness::Missing => ("No Bluetooth LE radio found.".into(), theme::WARN),
         Readiness::Off => ("Bluetooth is off.".into(), theme::WARN),
-        Readiness::Ask => ("OpenRig needs your permission to use Bluetooth.".into(), theme::WARN),
-        Readiness::Denied => ("Bluetooth isn't allowed: allow it for OpenRig in the system settings.".into(), theme::ERR),
+        Readiness::Ask => (
+            "OpenRig needs your permission to use Bluetooth.".into(),
+            theme::WARN,
+        ),
+        Readiness::Denied => (
+            "Bluetooth isn't allowed: allow it for OpenRig in the system settings.".into(),
+            theme::ERR,
+        ),
         Readiness::Unavailable(why) => (format!("Bluetooth can't be used: {why}"), theme::ERR),
         Readiness::Ready => return None,
     })
@@ -84,8 +99,14 @@ pub fn link_status(state: &LinkState) -> (String, Color32) {
 
 /// The section header: how many remembered controllers are connected.
 pub fn header_text(s: Option<&BluetoothState>) -> String {
-    let Some(s) = s else { return "Bluetooth controllers".into() };
-    let on = s.links.iter().filter(|l| l.state == LinkState::Connected).count();
+    let Some(s) = s else {
+        return "Bluetooth controllers".into();
+    };
+    let on = s
+        .links
+        .iter()
+        .filter(|l| l.state == LinkState::Connected)
+        .count();
     match (s.links.len(), on) {
         (0, _) => "Bluetooth controllers".into(),
         (n, 0) => format!("Bluetooth controllers · {n} remembered"),
@@ -126,7 +147,11 @@ pub fn worst_connected_signal(state: &BluetoothState) -> Option<(i16, String)> {
         .filter(|l| l.state == LinkState::Connected)
         .filter_map(|l| {
             let dbm = l.rssi?;
-            let name = if l.name.trim().is_empty() { l.id.clone() } else { l.name.clone() };
+            let name = if l.name.trim().is_empty() {
+                l.id.clone()
+            } else {
+                l.name.clone()
+            };
             Some((dbm, name))
         })
         .min_by_key(|(dbm, _)| *dbm)
@@ -192,11 +217,18 @@ pub fn bluetooth_button(ui: &mut egui::Ui, bt: Option<&Bluetooth>, open: bool) -
         return false;
     }
     let bt_connected = bt_state
-        .map(|s| s.links.iter().filter(|l| l.state == LinkState::Connected).count())
+        .map(|s| {
+            s.links
+                .iter()
+                .filter(|l| l.state == LinkState::Connected)
+                .count()
+        })
         .unwrap_or(0);
     let bt_sig = bt_state.and_then(worst_connected_signal);
     let bt_label = if bt_connected > 0 {
-        RichText::new(format!("Bluetooth ({bt_connected})")).color(theme::OK).strong()
+        RichText::new(format!("Bluetooth ({bt_connected})"))
+            .color(theme::OK)
+            .strong()
     } else if open {
         RichText::new("Bluetooth").color(theme::CYAN).strong()
     } else {
@@ -207,11 +239,18 @@ pub fn bluetooth_button(ui: &mut egui::Ui, bt: Option<&Bluetooth>, open: bool) -
         let (_, q, _) = signal_quality(dbm);
         let (sr, sresp) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::click());
         signal_bars(ui.painter(), sr, dbm);
-        if sresp.on_hover_text(format!("{dev_name}: {q} signal ({dbm} dBm)")).clicked() {
+        if sresp
+            .on_hover_text(format!("{dev_name}: {q} signal ({dbm} dBm)"))
+            .clicked()
+        {
             clicked = true;
         }
     }
-    if ui.button(bt_label).on_hover_text("Connect Bluetooth LE MIDI controllers or pedals").clicked() {
+    if ui
+        .button(bt_label)
+        .on_hover_text("Connect wireless Bluetooth LE MIDI controllers to OpenRig (USB-C connects your audio device)")
+        .clicked()
+    {
         clicked = true;
     }
     clicked
@@ -226,7 +265,7 @@ pub fn show_bluetooth_modal(ctx: &egui::Context, open: &mut bool, bt: Option<&Bl
         ctx,
         "bluetooth",
         "Bluetooth",
-        "Connect Bluetooth LE MIDI controllers or pedals.",
+        "Connect wireless Bluetooth LE MIDI controllers to OpenRig (USB-C still connects your hardware).",
         PANEL_WIDTH + 24.0,
         open,
         |ui| need_start = bluetooth_panel_body(ui, bt),
@@ -237,6 +276,14 @@ pub fn show_bluetooth_modal(ctx: &egui::Context, open: &mut bool, bt: Option<&Bl
 fn body(ui: &mut egui::Ui, bt: &Bluetooth) {
     let s = bt.state();
     let ready = readiness(s);
+    ui.add(
+        egui::Label::new(small(
+            "USB-C connects OpenRig to your hardware device; Bluetooth connects wireless MIDI controllers (footswitches, apps) to OpenRig.",
+            theme::MUTED,
+        ))
+        .wrap(),
+    );
+    ui.add_space(4.0);
     if let Some((text, color)) = readiness_text(&ready) {
         ui.label(small(text, color));
         match ready {
@@ -248,7 +295,10 @@ fn body(ui: &mut egui::Ui, bt: &Bluetooth) {
 
     if !s.links.is_empty() {
         ui.add_space(4.0);
-        ui.label(small("Remembered (connected again whenever they're on):", theme::MUTED));
+        ui.label(small(
+            "Remembered (connected again whenever they're on):",
+            theme::MUTED,
+        ));
         for link in &s.links {
             link_row(ui, bt, link);
         }
@@ -259,11 +309,19 @@ fn body(ui: &mut egui::Ui, bt: &Bluetooth) {
         ui.horizontal_wrapped(|ui| {
             if s.scanning {
                 ui.spinner();
-                ui.label(small("Looking for Bluetooth MIDI controllers…", theme::MUTED));
+                ui.label(small(
+                    "Looking for Bluetooth MIDI controllers…",
+                    theme::MUTED,
+                ));
                 if button(ui, "Stop").clicked() {
                     bt.stop_scan();
                 }
-            } else if button(ui, "Scan for controllers").on_hover_text("Switch the controller on (or open OpenRig BT Midi on a phone) first.").clicked() {
+            } else if button(ui, "Scan for controllers")
+                .on_hover_text(
+                    "Switch the controller on (or open OpenRig BT Midi on a phone) first.",
+                )
+                .clicked()
+            {
                 bt.scan();
             }
         });
@@ -281,7 +339,11 @@ fn body(ui: &mut egui::Ui, bt: &Bluetooth) {
 
 fn link_row(ui: &mut egui::Ui, bt: &Bluetooth, link: &Link) {
     let (status, color) = link_status(&link.state);
-    let name = if link.name.trim().is_empty() { link.id.as_str() } else { link.name.as_str() };
+    let name = if link.name.trim().is_empty() {
+        link.id.as_str()
+    } else {
+        link.name.as_str()
+    };
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -305,10 +367,16 @@ fn link_row(ui: &mut egui::Ui, bt: &Bluetooth, link: &Link) {
                 if button(ui, "Connect").clicked() {
                     bt.connect(&link.id, &link.name);
                 }
-            } else if button(ui, "Disconnect").on_hover_text("Stays remembered: Connect brings it back.").clicked() {
+            } else if button(ui, "Disconnect")
+                .on_hover_text("Stays remembered: Connect brings it back.")
+                .clicked()
+            {
                 bt.disconnect(&link.id);
             }
-            if button(ui, "Forget").on_hover_text("Not connected again until you scan and pick it.").clicked() {
+            if button(ui, "Forget")
+                .on_hover_text("Not connected again until you scan and pick it.")
+                .clicked()
+            {
                 bt.forget(&link.id);
             }
         });
@@ -316,7 +384,11 @@ fn link_row(ui: &mut egui::Ui, bt: &Bluetooth, link: &Link) {
 }
 
 fn found_row(ui: &mut egui::Ui, bt: &Bluetooth, f: &Found) {
-    let name = if f.name.trim().is_empty() { "Unnamed device" } else { f.name.as_str() };
+    let name = if f.name.trim().is_empty() {
+        "Unnamed device"
+    } else {
+        f.name.as_str()
+    };
     let (_, _, q_col) = signal_quality(f.rssi);
     let w = ui.available_width();
     let h = BUTTON_HEIGHT.max(28.0);
@@ -333,20 +405,41 @@ fn found_row(ui: &mut egui::Ui, bt: &Bluetooth, f: &Found) {
         egui::Stroke::new(1.0_f32, theme::LINE),
         egui::StrokeKind::Inside,
     );
-    let bars_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 6.0), vec2(16.0, 12.0));
+    let bars_rect = Rect::from_min_size(
+        pos2(rect.left() + 10.0, rect.center().y - 6.0),
+        vec2(16.0, 12.0),
+    );
     signal_bars(ui.painter(), bars_rect, f.rssi);
     let text_x = bars_rect.right() + 8.0;
     let right_text = format!("{} dBm", f.rssi);
-    let right_galley = ui.painter().layout_no_wrap(right_text, egui::FontId::proportional(11.5), q_col);
+    let right_galley =
+        ui.painter()
+            .layout_no_wrap(right_text, egui::FontId::proportional(11.5), q_col);
     let right_x = (rect.right() - 10.0 - right_galley.size().x).max(text_x + 40.0);
-    ui.painter().galley(pos2(right_x, rect.center().y - right_galley.size().y / 2.0), right_galley, q_col);
-    let name_galley = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), theme::TEXT);
-    ui.painter().with_clip_rect(Rect::from_min_max(pos2(text_x, rect.top()), pos2((right_x - 6.0).max(text_x), rect.bottom()))).galley(
-        pos2(text_x, rect.center().y - name_galley.size().y / 2.0),
-        name_galley,
+    ui.painter().galley(
+        pos2(right_x, rect.center().y - right_galley.size().y / 2.0),
+        right_galley,
+        q_col,
+    );
+    let name_galley = ui.painter().layout_no_wrap(
+        name.to_string(),
+        egui::FontId::proportional(13.0),
         theme::TEXT,
     );
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(
+            pos2(text_x, rect.top()),
+            pos2((right_x - 6.0).max(text_x), rect.bottom()),
+        ))
+        .galley(
+            pos2(text_x, rect.center().y - name_galley.size().y / 2.0),
+            name_galley,
+            theme::TEXT,
+        );
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
         bt.connect(&f.id, &f.name);
     }
 }
@@ -357,7 +450,12 @@ mod tests {
     use std::time::Instant;
 
     fn state(adapter: Adapter, permission: Permission) -> BluetoothState {
-        BluetoothState { adapter, permission, generation: 1, ..Default::default() }
+        BluetoothState {
+            adapter,
+            permission,
+            generation: 1,
+            ..Default::default()
+        }
     }
 
     fn link(name: &str, state: LinkState) -> Link {
@@ -376,28 +474,88 @@ mod tests {
 
     #[test]
     fn every_link_state_has_its_own_words_and_colour() {
-        assert_eq!(link_status(&LinkState::Connected), ("Connected".into(), theme::OK));
-        assert_eq!(link_status(&LinkState::Connecting), ("Connecting…".into(), theme::CYAN));
-        assert_eq!(link_status(&LinkState::Waiting), ("Waiting · switch it on, in range".into(), theme::MUTED));
-        assert_eq!(link_status(&LinkState::Lost), ("Lost · reconnecting".into(), theme::WARN));
-        assert_eq!(link_status(&LinkState::Failed("timed out".into())), ("Failed · retrying (timed out)".into(), theme::ERR));
-        assert_eq!(link_status(&LinkState::Failed(" ".into())).0, "Failed · retrying");
-        assert_eq!(link_status(&LinkState::Idle), ("Disconnected by you".into(), theme::MUTED));
+        assert_eq!(
+            link_status(&LinkState::Connected),
+            ("Connected".into(), theme::OK)
+        );
+        assert_eq!(
+            link_status(&LinkState::Connecting),
+            ("Connecting…".into(), theme::CYAN)
+        );
+        assert_eq!(
+            link_status(&LinkState::Waiting),
+            ("Waiting · switch it on, in range".into(), theme::MUTED)
+        );
+        assert_eq!(
+            link_status(&LinkState::Lost),
+            ("Lost · reconnecting".into(), theme::WARN)
+        );
+        assert_eq!(
+            link_status(&LinkState::Failed("timed out".into())),
+            ("Failed · retrying (timed out)".into(), theme::ERR)
+        );
+        assert_eq!(
+            link_status(&LinkState::Failed(" ".into())).0,
+            "Failed · retrying"
+        );
+        assert_eq!(
+            link_status(&LinkState::Idle),
+            ("Disconnected by you".into(), theme::MUTED)
+        );
     }
 
     #[test]
     fn readiness_puts_the_radio_before_the_permission_and_waits_for_the_first_snapshot() {
-        assert_eq!(readiness(&BluetoothState::default()), Readiness::Checking, "no snapshot yet: never offer Allow by mistake");
-        assert_eq!(readiness(&state(Adapter::Unsupported, Permission::Unavailable("x".into()))), Readiness::Unsupported);
-        assert_eq!(readiness(&state(Adapter::Missing, Permission::Granted)), Readiness::Missing);
-        assert_eq!(readiness(&state(Adapter::Off, Permission::NotAsked)), Readiness::Off);
-        assert_eq!(readiness(&state(Adapter::On, Permission::NotAsked)), Readiness::Ask);
-        assert_eq!(readiness(&state(Adapter::On, Permission::Denied)), Readiness::Denied);
-        assert_eq!(readiness(&state(Adapter::On, Permission::Unavailable("no Info.plist key".into()))), Readiness::Unavailable("no Info.plist key".into()));
-        assert_eq!(readiness(&state(Adapter::Unknown, Permission::Granted)), Readiness::Checking);
-        assert_eq!(readiness(&state(Adapter::On, Permission::Granted)), Readiness::Ready);
+        assert_eq!(
+            readiness(&BluetoothState::default()),
+            Readiness::Checking,
+            "no snapshot yet: never offer Allow by mistake"
+        );
+        assert_eq!(
+            readiness(&state(
+                Adapter::Unsupported,
+                Permission::Unavailable("x".into())
+            )),
+            Readiness::Unsupported
+        );
+        assert_eq!(
+            readiness(&state(Adapter::Missing, Permission::Granted)),
+            Readiness::Missing
+        );
+        assert_eq!(
+            readiness(&state(Adapter::Off, Permission::NotAsked)),
+            Readiness::Off
+        );
+        assert_eq!(
+            readiness(&state(Adapter::On, Permission::NotAsked)),
+            Readiness::Ask
+        );
+        assert_eq!(
+            readiness(&state(Adapter::On, Permission::Denied)),
+            Readiness::Denied
+        );
+        assert_eq!(
+            readiness(&state(
+                Adapter::On,
+                Permission::Unavailable("no Info.plist key".into())
+            )),
+            Readiness::Unavailable("no Info.plist key".into())
+        );
+        assert_eq!(
+            readiness(&state(Adapter::Unknown, Permission::Granted)),
+            Readiness::Checking
+        );
+        assert_eq!(
+            readiness(&state(Adapter::On, Permission::Granted)),
+            Readiness::Ready
+        );
         assert_eq!(readiness_text(&Readiness::Ready), None);
-        assert!(readiness_text(&Readiness::Unavailable("no Info.plist key".into())).unwrap().0.contains("no Info.plist key"));
+        assert!(
+            readiness_text(&Readiness::Unavailable("no Info.plist key".into()))
+                .unwrap()
+                .0
+                .contains("no Info.plist key")
+        );
     }
 
     #[test]
@@ -405,8 +563,14 @@ mod tests {
         assert_eq!(header_text(None), "Bluetooth controllers");
         let mut s = state(Adapter::On, Permission::Granted);
         assert_eq!(header_text(Some(&s)), "Bluetooth controllers");
-        s.links = vec![link("M-VAVE Chocolate", LinkState::Waiting), link("OpenRig BT Midi · Moto", LinkState::Idle)];
-        assert_eq!(header_text(Some(&s)), "Bluetooth controllers · 2 remembered");
+        s.links = vec![
+            link("M-VAVE Chocolate", LinkState::Waiting),
+            link("OpenRig BT Midi · Moto", LinkState::Idle),
+        ];
+        assert_eq!(
+            header_text(Some(&s)),
+            "Bluetooth controllers · 2 remembered"
+        );
         s.links[0].state = LinkState::Connected;
         assert_eq!(header_text(Some(&s)), "Bluetooth controllers · 1 connected");
     }

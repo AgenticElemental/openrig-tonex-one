@@ -28,7 +28,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::apk::{self, status, AndroidVersion, CachedApk, Decision, Names};
-use super::{fetch_latest_body, local_time_hhmm, parse_sha256_text, GhRelease, ReleaseInfo, UpdateStatus, UpdaterConfig};
+use super::{
+    fetch_latest_body, local_time_hhmm, parse_sha256_text, GhRelease, ReleaseInfo, UpdateStatus,
+    UpdaterConfig,
+};
 use crate::android::installer::{self, InstallEvent, Permission, Signer};
 use crate::platform::http::{download_to_file, DownloadProgress, HttpRequest, CANCELLED};
 
@@ -80,7 +83,11 @@ impl Runner {
         if job.busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        *self.inner.last_check.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *self
+            .inner
+            .last_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         if !silent {
             job.set(UpdateStatus::Checking);
         }
@@ -94,7 +101,9 @@ impl Runner {
     /// Downloads (or takes from the cache), verifies and installs `info`. The caller took `busy`.
     pub(super) fn install(&mut self, job: Job, info: ReleaseInfo) {
         self.inner.cancel.store(false, Ordering::SeqCst);
-        self.inner.install_when_allowed.store(true, Ordering::SeqCst);
+        self.inner
+            .install_when_allowed
+            .store(true, Ordering::SeqCst);
         let job = job.with(&self.inner);
         spawn("openrig-update-install", move || {
             job.run_install(info);
@@ -106,7 +115,9 @@ impl Runner {
     /// dropped, off the UI thread: "Download & Install" starts over).
     pub(super) fn cancel(&mut self, shared: &Arc<Mutex<UpdateStatus>>) {
         self.inner.cancel.store(true, Ordering::SeqCst);
-        self.inner.install_when_allowed.store(false, Ordering::SeqCst);
+        self.inner
+            .install_when_allowed
+            .store(false, Ordering::SeqCst);
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         if let UpdateStatus::ReadyToInstall { info, .. } = &*st {
             *st = UpdateStatus::Available(info.clone());
@@ -119,11 +130,18 @@ impl Runner {
     }
 
     pub(super) fn needs_permission(&self) -> bool {
-        matches!(self.inner.permission.load(Ordering::Relaxed), PERMISSION_NOT_GRANTED | PERMISSION_NOT_DECLARED)
+        matches!(
+            self.inner.permission.load(Ordering::Relaxed),
+            PERMISSION_NOT_GRANTED | PERMISSION_NOT_DECLARED
+        )
     }
 
     pub(super) fn set_backup_hint(&mut self, hint: Option<String>) {
-        *self.inner.backup_hint.lock().unwrap_or_else(|e| e.into_inner()) = hint;
+        *self
+            .inner
+            .backup_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hint;
     }
 
     /// The installer's answers and the return to the foreground. Cheap when nothing happened (two
@@ -141,7 +159,12 @@ impl Runner {
             }
         }
         FrameOut {
-            notice: self.inner.notice.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            notice: self
+                .inner
+                .notice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
             open: self.inner.open.swap(false, Ordering::AcqRel),
         }
     }
@@ -186,7 +209,11 @@ impl Runner {
 fn quiet(status: &UpdateStatus) -> bool {
     matches!(
         status,
-        UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) | UpdateStatus::Available(_)
+        UpdateStatus::Idle
+            | UpdateStatus::Checking
+            | UpdateStatus::UpToDate { .. }
+            | UpdateStatus::Error(_)
+            | UpdateStatus::Available(_)
     )
 }
 
@@ -203,7 +230,10 @@ enum Stop {
 }
 
 fn failed(title: impl Into<String>, detail: impl Into<String>) -> Stop {
-    Stop::Failed { title: title.into(), detail: detail.into() }
+    Stop::Failed {
+        title: title.into(),
+        detail: detail.into(),
+    }
 }
 
 /// What a worker thread needs: the updater's shared status and the app's identity.
@@ -217,8 +247,19 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn new(config: UpdaterConfig, shared: Arc<Mutex<UpdateStatus>>, busy: Arc<AtomicBool>, ctx: egui::Context) -> Self {
-        Self { config, shared, busy, ctx, inner: None }
+    pub(super) fn new(
+        config: UpdaterConfig,
+        shared: Arc<Mutex<UpdateStatus>>,
+        busy: Arc<AtomicBool>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self {
+            config,
+            shared,
+            busy,
+            ctx,
+            inner: None,
+        }
     }
 
     fn with(mut self, inner: &Arc<Inner>) -> Self {
@@ -231,7 +272,10 @@ impl Job {
     }
 
     fn status(&self) -> UpdateStatus {
-        self.shared.lock().map(|s| s.clone()).unwrap_or(UpdateStatus::Idle)
+        self.shared
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(UpdateStatus::Idle)
     }
 
     fn set(&self, status: UpdateStatus) {
@@ -261,13 +305,15 @@ impl Job {
 
     /// The installed versionCode (if Android said) and package name. Asks Java once.
     fn installed_raw(&self) -> &(Option<i64>, String) {
-        self.inner().installed.get_or_init(|| match installer::installed() {
-            Ok((code, package)) => (Some(code), package),
-            Err(e) => {
-                log::warn!("updater: installed version: {e}");
-                (None, String::new())
-            }
-        })
+        self.inner()
+            .installed
+            .get_or_init(|| match installer::installed() {
+                Ok((code, package)) => (Some(code), package),
+                Err(e) => {
+                    log::warn!("updater: installed version: {e}");
+                    (None, String::new())
+                }
+            })
     }
 
     fn installed(&self) -> AndroidVersion {
@@ -278,7 +324,12 @@ impl Job {
         Names {
             product: self.config.product_name.clone(),
             package: self.installed_raw().1.clone(),
-            backup_hint: self.inner().backup_hint.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            backup_hint: self
+                .inner()
+                .backup_hint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -302,19 +353,24 @@ impl Job {
 
     fn check(&self, silent: bool) {
         let installed = self.installed();
-        let (cached, awaiting) =
-            if self.inner().started.swap(true, Ordering::SeqCst) { (None, false) } else { self.startup(installed) };
+        let (cached, awaiting) = if self.inner().started.swap(true, Ordering::SeqCst) {
+            (None, false)
+        } else {
+            self.startup(installed)
+        };
         let slug = self.config.repo_slug();
         let checked_at = local_time_hhmm();
         let outcome = fetch_latest_body(&slug, &self.config.user_agent).and_then(|body| {
             let Some(body) = body else { return Ok(None) };
-            let rel: GhRelease =
-                serde_json::from_slice(&body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+            let rel: GhRelease = serde_json::from_slice(&body)
+                .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
             apk::decide(rel, &slug, &self.config.exe_prefix, installed).map(Some)
         });
         let next = match outcome {
             Ok(Some(Decision::Available(info))) => match cached {
-                Some(c) if c.asset_name == info.asset_name => UpdateStatus::ReadyToInstall { info, note: None },
+                Some(c) if c.asset_name == info.asset_name => {
+                    UpdateStatus::ReadyToInstall { info, note: None }
+                }
                 stale => {
                     if stale.is_some() {
                         clear_cache();
@@ -334,9 +390,10 @@ impl Job {
                 UpdateStatus::UpToDate { checked_at, note }
             }
             // Offline at start with a verified APK waiting: offer it anyway.
-            Err(_) if cached.is_some() => {
-                UpdateStatus::ReadyToInstall { info: cached.expect("checked").info(), note: None }
-            }
+            Err(_) if cached.is_some() => UpdateStatus::ReadyToInstall {
+                info: cached.expect("checked").info(),
+                note: None,
+            },
             Err(_) if silent => UpdateStatus::Idle,
             Err(e) => UpdateStatus::Error(e),
         };
@@ -344,7 +401,9 @@ impl Job {
         self.set_if_quiet(next);
         if waiting && awaiting {
             // Back after granting the permission (Android 11 restarted the app): one tap to go on.
-            self.inner().install_when_allowed.store(true, Ordering::SeqCst);
+            self.inner()
+                .install_when_allowed
+                .store(true, Ordering::SeqCst);
             self.open_window();
         }
     }
@@ -352,10 +411,16 @@ impl Job {
     /// Start-up: if the update we installed went in, say so and clear the cache; if a verified
     /// APK is still waiting, return it, and whether it was waiting for "Install unknown apps".
     fn startup(&self, installed: AndroidVersion) -> (Option<CachedApk>, bool) {
-        let Some(dir) = updates_dir() else { return (None, false) };
+        let Some(dir) = updates_dir() else {
+            return (None, false);
+        };
         match read_record(&dir) {
             Some(r) if r.version_code <= installed.version_code() => {
-                *self.inner().notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Updated to {}", r.label()));
+                *self
+                    .inner()
+                    .notice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(format!("Updated to {}", r.label()));
                 clear_cache();
                 (None, false)
             }
@@ -377,14 +442,22 @@ impl Job {
         match self.install_steps(&info) {
             Ok(()) => {}
             Err(Stop::Cancelled) => {
-                self.inner().install_when_allowed.store(false, Ordering::SeqCst);
+                self.inner()
+                    .install_when_allowed
+                    .store(false, Ordering::SeqCst);
                 clear_cache();
                 self.set(UpdateStatus::Available(info));
             }
             Err(Stop::Failed { title, detail }) => {
                 log::warn!("updater: {title}: {detail}");
-                self.inner().install_when_allowed.store(false, Ordering::SeqCst);
-                self.set(UpdateStatus::InstallFailed { info: Some(info), title, detail });
+                self.inner()
+                    .install_when_allowed
+                    .store(false, Ordering::SeqCst);
+                self.set(UpdateStatus::InstallFailed {
+                    info: Some(info),
+                    title,
+                    detail,
+                });
                 self.open_window();
             }
         }
@@ -400,7 +473,12 @@ impl Job {
                 ),
             ));
         }
-        let dir = updates_dir().ok_or_else(|| failed("The update wasn't installed", "The app has no cache folder."))?;
+        let dir = updates_dir().ok_or_else(|| {
+            failed(
+                "The update wasn't installed",
+                "The app has no cache folder.",
+            )
+        })?;
         let apk_path = apk_file(&dir, &info.asset_name);
         let permission = self.refresh_permission();
         if permission == Permission::NotDeclared {
@@ -410,7 +488,8 @@ impl Job {
             ));
         }
 
-        let record = read_record(&dir).filter(|r| r.asset_name == info.asset_name && apk_path.is_file());
+        let record =
+            read_record(&dir).filter(|r| r.asset_name == info.asset_name && apk_path.is_file());
         let expected = match &record {
             Some(r) => r.sha256.clone(),
             None => {
@@ -423,7 +502,8 @@ impl Job {
         if record.is_some() {
             self.phase(info, "Checking the downloaded update…");
         }
-        let apk = installer::inspect(&apk_path).map_err(|e| failed("Couldn't read the downloaded update", e))?;
+        let apk = installer::inspect(&apk_path)
+            .map_err(|e| failed("Couldn't read the downloaded update", e))?;
         let reject = |stop: Stop| {
             clear_cache();
             Err(stop)
@@ -441,7 +521,10 @@ impl Job {
         if !apk.same_package {
             return reject(failed(
                 "This update is for another app",
-                format!("{} is the APK of {}, not of this app. Nothing was installed.", info.asset_name, apk.package),
+                format!(
+                    "{} is the APK of {}, not of this app. Nothing was installed.",
+                    info.asset_name, apk.package
+                ),
             ));
         }
         let installed = self.installed();
@@ -450,7 +533,8 @@ impl Job {
                 "This update isn't newer",
                 format!(
                     "The APK is build {} and the installed app is {}. Nothing was installed.",
-                    AndroidVersion::from_version_code(apk.version_code).map_or_else(|| apk.version_code.to_string(), |v| v.label()),
+                    AndroidVersion::from_version_code(apk.version_code)
+                        .map_or_else(|| apk.version_code.to_string(), |v| v.label()),
                     installed.label()
                 ),
             ));
@@ -460,7 +544,12 @@ impl Job {
             return reject(failed(title, detail));
         }
         if record.is_none() {
-            let json = serde_json::to_vec_pretty(&CachedApk::new(info, apk.sha256.to_ascii_lowercase(), apk.version_code)).unwrap_or_default();
+            let json = serde_json::to_vec_pretty(&CachedApk::new(
+                info,
+                apk.sha256.to_ascii_lowercase(),
+                apk.version_code,
+            ))
+            .unwrap_or_default();
             if let Err(e) = crate::store::write_atomic(&dir.join(RECORD), &json) {
                 log::warn!("updater: {RECORD}: {e}");
             }
@@ -473,32 +562,65 @@ impl Job {
         if self.refresh_permission() != Permission::Granted {
             // The window explains it; the install starts when the user comes back with it granted.
             let _ = std::fs::write(dir.join(AWAITING), b"");
-            self.set(UpdateStatus::ReadyToInstall { info: info.clone(), note: None });
+            self.set(UpdateStatus::ReadyToInstall {
+                info: info.clone(),
+                note: None,
+            });
             return Ok(());
         }
         let _ = std::fs::remove_file(dir.join(AWAITING));
-        self.set(UpdateStatus::Installing { info: info.clone(), phase: "Installing… Android may ask you to confirm.".into() });
-        installer::install(&apk_path).map_err(|e| failed("The update wasn't installed", format!("Android's installer couldn't start: {e}")))
+        self.set(UpdateStatus::Installing {
+            info: info.clone(),
+            phase: "Installing… Android may ask you to confirm.".into(),
+        });
+        installer::install(&apk_path).map_err(|e| {
+            failed(
+                "The update wasn't installed",
+                format!("Android's installer couldn't start: {e}"),
+            )
+        })
     }
 
     fn phase(&self, info: &ReleaseInfo, phase: &str) {
         let (done, total) = match self.status() {
-            UpdateStatus::Downloading { downloaded, total, .. } => (downloaded, total),
+            UpdateStatus::Downloading {
+                downloaded, total, ..
+            } => (downloaded, total),
             _ => (info.asset_size, info.asset_size),
         };
-        self.set(UpdateStatus::Downloading { info: info.clone(), downloaded: done, total, phase: phase.into() });
+        self.set(UpdateStatus::Downloading {
+            info: info.clone(),
+            downloaded: done,
+            total,
+            phase: phase.into(),
+        });
     }
 
     fn download(&self, info: &ReleaseInfo, dest: &Path) -> Result<(), Stop> {
         let phase = "Downloading update…";
-        self.set(UpdateStatus::Downloading { info: info.clone(), downloaded: 0, total: info.asset_size, phase: phase.into() });
+        self.set(UpdateStatus::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: info.asset_size,
+            phase: phase.into(),
+        });
         let req = HttpRequest::new(&info.asset_url)
             .user_agent(&self.config.user_agent)
             .timeouts(Duration::from_secs(15), Duration::from_secs(30));
-        let r = download_to_file(&req, dest, &self.inner().cancel, &mut |p: DownloadProgress| {
-            let total = p.total.unwrap_or(info.asset_size).max(p.received);
-            self.set(UpdateStatus::Downloading { info: info.clone(), downloaded: p.received, total, phase: phase.into() });
-        });
+        let r = download_to_file(
+            &req,
+            dest,
+            &self.inner().cancel,
+            &mut |p: DownloadProgress| {
+                let total = p.total.unwrap_or(info.asset_size).max(p.received);
+                self.set(UpdateStatus::Downloading {
+                    info: info.clone(),
+                    downloaded: p.received,
+                    total,
+                    phase: phase.into(),
+                });
+            },
+        );
         match r {
             Ok(_) => Ok(()),
             Err(_) if self.inner().cancel.load(Ordering::SeqCst) => {
@@ -506,17 +628,27 @@ impl Job {
                 Err(Stop::Cancelled)
             }
             Err(e) if e == CANCELLED => Err(Stop::Cancelled),
-            Err(e) => Err(failed("Download failed", format!("{e}. Nothing was installed; check the connection and try again."))),
+            Err(e) => Err(failed(
+                "Download failed",
+                format!("{e}. Nothing was installed; check the connection and try again."),
+            )),
         }
     }
 
     fn expected_sha256(&self, info: &ReleaseInfo) -> Result<String, Stop> {
         let url = info.sha256_url.as_deref().unwrap_or_default();
-        let fail = |e: String| failed("Can't verify this update", format!("{e}. Nothing was installed."));
+        let fail = |e: String| {
+            failed(
+                "Can't verify this update",
+                format!("{e}. Nothing was installed."),
+            )
+        };
         let (code, body) = super::http::get_bytes(url, &self.config.user_agent, None)
             .map_err(|e| fail(format!("The SHA-256 checksum didn't download ({e})")))?;
         if !(200..300).contains(&code) {
-            return Err(fail(format!("The SHA-256 checksum download returned HTTP {code}")));
+            return Err(fail(format!(
+                "The SHA-256 checksum download returned HTTP {code}"
+            )));
         }
         parse_sha256_text(&String::from_utf8_lossy(&body), &info.asset_name)
             .ok_or_else(|| fail("The release's checksum file holds no SHA-256".into()))
@@ -533,18 +665,26 @@ impl Job {
         match event.status {
             status::PENDING_USER_ACTION => {
                 if let Some(info) = info {
-                    self.set(UpdateStatus::Installing { info, phase: "Confirm the update in Android's dialog.".into() });
+                    self.set(UpdateStatus::Installing {
+                        info,
+                        phase: "Confirm the update in Android's dialog.".into(),
+                    });
                 }
             }
             status::SUCCESS => {
                 // Android ends this process as it replaces the app; the next start says so.
                 if let Some(info) = info {
-                    self.set(UpdateStatus::Installing { info, phase: "Installed. Android is restarting the app…".into() });
+                    self.set(UpdateStatus::Installing {
+                        info,
+                        phase: "Installed. Android is restarting the app…".into(),
+                    });
                 }
             }
             status::ABORTED => {
                 if let Some(info) = info {
-                    self.inner().install_when_allowed.store(false, Ordering::SeqCst);
+                    self.inner()
+                        .install_when_allowed
+                        .store(false, Ordering::SeqCst);
                     self.set(UpdateStatus::ReadyToInstall {
                         info,
                         note: Some("Installation cancelled. Tap Install to try again.".into()),
@@ -553,9 +693,16 @@ impl Job {
                 }
             }
             code => {
-                let (title, detail) = apk::install_failure(code, event.message.as_deref(), &self.names_cached());
-                self.inner().install_when_allowed.store(false, Ordering::SeqCst);
-                self.set(UpdateStatus::InstallFailed { info, title, detail });
+                let (title, detail) =
+                    apk::install_failure(code, event.message.as_deref(), &self.names_cached());
+                self.inner()
+                    .install_when_allowed
+                    .store(false, Ordering::SeqCst);
+                self.set(UpdateStatus::InstallFailed {
+                    info,
+                    title,
+                    detail,
+                });
                 self.open_window();
             }
         }
@@ -565,8 +712,18 @@ impl Job {
     fn names_cached(&self) -> Names {
         Names {
             product: self.config.product_name.clone(),
-            package: self.inner().installed.get().map(|(_, p)| p.clone()).unwrap_or_default(),
-            backup_hint: self.inner().backup_hint.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            package: self
+                .inner()
+                .installed
+                .get()
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default(),
+            backup_hint: self
+                .inner()
+                .backup_hint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -580,7 +737,13 @@ fn updates_dir() -> Option<PathBuf> {
 fn apk_file(dir: &Path, name: &str) -> PathBuf {
     let safe: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     dir.join(safe.trim_start_matches('.'))
 }

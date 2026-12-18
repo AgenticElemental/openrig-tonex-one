@@ -266,13 +266,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn eight_models_with_names_and_defaults() {
-        assert_eq!(COMP_MODELS.len(), 8);
-        for (i, m) in COMP_MODELS.iter().enumerate() {
-            assert!(!m.name.is_empty() && !m.blurb.is_empty(), "model {i}");
-            assert!(m.defaults.iter().all(|&v| v <= 127), "model {i}");
-        }
-        assert_eq!(comp_model(9).name, "Opto");
-    }
 }

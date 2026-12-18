@@ -118,7 +118,9 @@ impl AssetKind {
     }
 
     pub fn from_role(role: &str) -> Option<AssetKind> {
-        [AssetKind::Nam, AssetKind::Ir, AssetKind::Ir2].into_iter().find(|k| k.role() == role)
+        [AssetKind::Nam, AssetKind::Ir, AssetKind::Ir2]
+            .into_iter()
+            .find(|k| k.role() == role)
     }
 }
 
@@ -247,7 +249,12 @@ pub struct CardOutput {
 }
 
 /// Draws the card for `block` and applies the user's edits to it.
-pub fn show(ui: &mut egui::Ui, block: &mut ChainBlock, ctx: &CardCtx, host: &mut dyn CardHost) -> CardOutput {
+pub fn show(
+    ui: &mut egui::Ui,
+    block: &mut ChainBlock,
+    ctx: &CardCtx,
+    host: &mut dyn CardHost,
+) -> CardOutput {
     let uid = block.uid;
     let mut card = Card::new(block, ctx, host);
     let response = ui
@@ -262,7 +269,11 @@ pub fn show(ui: &mut egui::Ui, block: &mut ChainBlock, ctx: &CardCtx, host: &mut
                 .response
         })
         .inner;
-    CardOutput { response, changed: card.changed, actions: card.actions }
+    CardOutput {
+        response,
+        changed: card.changed,
+        actions: card.actions,
+    }
 }
 
 /// One card being drawn: the block, what the host passed and what happened so far.
@@ -278,8 +289,21 @@ pub(crate) struct Card<'a> {
 }
 
 impl<'a> Card<'a> {
-    pub fn new(block: &'a mut ChainBlock, ctx: &'a CardCtx<'a>, host: &'a mut dyn CardHost) -> Self {
-        let mut c = Card { block, ctx, host, spec: None, family: None, style: FamilyStyle::UNKNOWN, actions: Vec::new(), changed: false };
+    pub fn new(
+        block: &'a mut ChainBlock,
+        ctx: &'a CardCtx<'a>,
+        host: &'a mut dyn CardHost,
+    ) -> Self {
+        let mut c = Card {
+            block,
+            ctx,
+            host,
+            spec: None,
+            family: None,
+            style: FamilyStyle::UNKNOWN,
+            actions: Vec::new(),
+            changed: false,
+        };
         c.resolve();
         c
     }
@@ -362,10 +386,21 @@ impl<'a> Card<'a> {
         crate::adaptive::row(ui, |ui| {
             ui.spacing_mut().interact_size.y = 26.0;
             let type_picker = self.ctx.families.len() > 1;
-            let changes = self.ctx.saved.map(|s| changes::list(self.block, s, self.spec, self.ctx.lanes)).unwrap_or_default();
+            let changes = self
+                .ctx
+                .saved
+                .map(|s| changes::list(self.block, s, self.spec, self.ctx.lanes))
+                .unwrap_or_default();
             let lit = self.block.enabled;
-            let (bar, _) = ui.allocate_exact_size(vec2(5.0, if type_picker { 26.0 } else { 30.0 }), Sense::hover());
-            ui.painter().rect_filled(bar, CornerRadius::same(3), if lit { self.style.color } else { theme::MUTED });
+            let (bar, _) = ui.allocate_exact_size(
+                vec2(5.0, if type_picker { 26.0 } else { 30.0 }),
+                Sense::hover(),
+            );
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius::same(3),
+                if lit { self.style.color } else { theme::MUTED },
+            );
 
             if !type_picker {
                 let title = self.family.map_or("Unknown effect", title);
@@ -385,10 +420,16 @@ impl<'a> Card<'a> {
                 gate_light(ui, open);
             }
             if let Some(locked) = self.ctx.lock {
-                let (text, col) = if locked { ("Locked", theme::WARN) } else { ("Lock", theme::MUTED) };
+                let (text, col) = if locked {
+                    ("Locked", theme::WARN)
+                } else {
+                    ("Lock", theme::MUTED)
+                };
                 if ui
                     .selectable_label(locked, RichText::new(text).size(11.0).color(col))
-                    .on_hover_text("Stomp Lock: keep this block's on / off state across preset switches")
+                    .on_hover_text(
+                        "Stomp Lock: keep this block's on / off state across preset switches",
+                    )
                     .clicked()
                 {
                     self.act(CardAction::ToggleLock);
@@ -398,7 +439,13 @@ impl<'a> Card<'a> {
                 picker::type_combo(self, ui);
                 // No title on these cards (the type picker names the block): the red `*` stands alone.
                 if let Some(line) = unsaved::hover_line(&changes) {
-                    ui.label(RichText::new("*").size(16.5).strong().color(unsaved::UNSAVED)).on_hover_text(line);
+                    ui.label(
+                        RichText::new("*")
+                            .size(16.5)
+                            .strong()
+                            .color(unsaved::UNSAVED),
+                    )
+                    .on_hover_text(line);
                 }
             }
             if self.spec.is_some() {
@@ -427,10 +474,17 @@ impl<'a> Card<'a> {
             hover.push_str(" · right-click: map a key or MIDI");
         }
         if let Some(s) = saved_on {
-            hover.push_str(if s { "\n\nSaved: ON" } else { "\n\nSaved: Bypassed" });
+            hover.push_str(if s {
+                "\n\nSaved: ON"
+            } else {
+                "\n\nSaved: Bypassed"
+            });
         }
         let r = ui
-            .add(egui::Button::new(RichText::new(if on { "ON" } else { "Bypassed" }).color(col)).min_size(vec2(76.0, 26.0)))
+            .add(
+                egui::Button::new(RichText::new(if on { "ON" } else { "Bypassed" }).color(col))
+                    .min_size(vec2(76.0, 26.0)),
+            )
             .on_hover_text(hover);
         if r.clicked() {
             self.block.enabled = !on;
@@ -445,7 +499,11 @@ impl<'a> Card<'a> {
         ui.separator();
         let lane = self.block.lane;
         let saved = self.ctx.saved.map(|s| s.lane).filter(|l| *l != lane);
-        let label = ui.label(RichText::new("Path:").size(11.0).color(if saved.is_some() { unsaved::UNSAVED } else { theme::MUTED }));
+        let label = ui.label(RichText::new("Path:").size(11.0).color(if saved.is_some() {
+            unsaved::UNSAVED
+        } else {
+            theme::MUTED
+        }));
         if let Some(l) = saved {
             label.on_hover_text(format!("Saved: {}", lane_name(l)));
         }
@@ -534,10 +592,20 @@ pub(crate) fn lane_name(l: Lane) -> &'static str {
 fn card_title(ui: &mut egui::Ui, title: &str, lit: bool, changes: &[String]) {
     match unsaved::hover_line(changes) {
         Some(line) => {
-            ui.label(RichText::new(format!("{title} *")).size(16.5).strong().color(unsaved::UNSAVED)).on_hover_text(line);
+            ui.label(
+                RichText::new(format!("{title} *"))
+                    .size(16.5)
+                    .strong()
+                    .color(unsaved::UNSAVED),
+            )
+            .on_hover_text(line);
         }
         None => {
-            ui.label(RichText::new(title).size(16.5).strong().color(if lit { theme::TEXT } else { theme::MUTED }));
+            ui.label(RichText::new(title).size(16.5).strong().color(if lit {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            }));
         }
     }
 }
@@ -552,7 +620,15 @@ fn gate_light(ui: &mut egui::Ui, open: bool) {
         p.circle_filled(c, 4.5, theme::OK);
     } else {
         p.circle_filled(c, 4.5, egui::Color32::from_rgb(58, 62, 72));
-        p.circle_stroke(c, 4.5, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(78, 82, 94)));
+        p.circle_stroke(
+            c,
+            4.5,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(78, 82, 94)),
+        );
     }
-    resp.on_hover_text(if open { "Gate open: the signal passes" } else { "Gate closed: the signal is held down" });
+    resp.on_hover_text(if open {
+        "Gate open: the signal passes"
+    } else {
+        "Gate closed: the signal is held down"
+    });
 }

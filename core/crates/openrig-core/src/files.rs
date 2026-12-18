@@ -103,7 +103,13 @@ static RESULTS: Mutex<Vec<FileResult>> = Mutex::new(Vec::new());
 
 /// Queues an answer and wakes the UI.
 pub(crate) fn push(tag: impl Into<String>, outcome: FileOutcome) {
-    RESULTS.lock().unwrap_or_else(|e| e.into_inner()).push(FileResult { tag: tag.into(), outcome });
+    RESULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(FileResult {
+            tag: tag.into(),
+            outcome,
+        });
     crate::wake::wake();
 }
 
@@ -176,7 +182,10 @@ mod imp {
             }
             FileKind::Folder => dialog.pick_folder().map(|p| vec![p]),
         };
-        push(req.tag, picked.map_or(FileOutcome::Cancelled, FileOutcome::Picked));
+        push(
+            req.tag,
+            picked.map_or(FileOutcome::Cancelled, FileOutcome::Picked),
+        );
     }
 
     pub fn finish_save(_path: &Path) -> Result<(), String> {
@@ -195,7 +204,9 @@ mod imp {
 pub(crate) fn mime_types(filters: &[(String, Vec<String>)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for ext in filters.iter().flat_map(|(_, exts)| exts) {
-        let Some(types) = mime_for_ext(ext) else { return vec!["*/*".into()] };
+        let Some(types) = mime_for_ext(ext) else {
+            return vec!["*/*".into()];
+        };
         for t in types {
             if !out.iter().any(|o| o == t) {
                 out.push((*t).to_string());
@@ -223,21 +234,23 @@ pub(crate) fn save_mime_type(name: &str) -> String {
 
 /// Types Android's providers report for an extension (the first is the canonical one).
 fn mime_for_ext(ext: &str) -> Option<&'static [&'static str]> {
-    Some(match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "json" => &["application/json"],
-        "wav" | "wave" => &["audio/x-wav", "audio/wav", "audio/wave", "audio/vnd.wave"],
-        "txt" => &["text/plain"],
-        "csv" => &["text/csv", "text/comma-separated-values"],
-        "xml" => &["text/xml", "application/xml"],
-        "zip" => &["application/zip", "application/x-zip-compressed"],
-        "pdf" => &["application/pdf"],
-        "png" => &["image/png"],
-        "jpg" | "jpeg" => &["image/jpeg"],
-        "mp3" => &["audio/mpeg"],
-        "flac" => &["audio/flac", "audio/x-flac"],
-        "mid" | "midi" => &["audio/midi", "audio/x-midi"],
-        _ => return None,
-    })
+    Some(
+        match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "json" => &["application/json"],
+            "wav" | "wave" => &["audio/x-wav", "audio/wav", "audio/wave", "audio/vnd.wave"],
+            "txt" => &["text/plain"],
+            "csv" => &["text/csv", "text/comma-separated-values"],
+            "xml" => &["text/xml", "application/xml"],
+            "zip" => &["application/zip", "application/x-zip-compressed"],
+            "pdf" => &["application/pdf"],
+            "png" => &["image/png"],
+            "jpg" | "jpeg" => &["image/jpeg"],
+            "mp3" => &["audio/mpeg"],
+            "flac" => &["audio/flac", "audio/x-flac"],
+            "mid" | "midi" => &["audio/midi", "audio/x-midi"],
+            _ => return None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -250,10 +263,20 @@ mod tests {
 
     #[test]
     fn known_extensions_become_mime_types_and_unknown_ones_show_every_file() {
-        assert_eq!(mime_types(&[f("MIDI mappings", &["json"])]), vec!["application/json"]);
-        assert_eq!(mime_types(&[f("IR", &["wav", "WAV"])]), vec!["audio/x-wav", "audio/wav", "audio/wave", "audio/vnd.wave"]);
+        assert_eq!(
+            mime_types(&[f("MIDI mappings", &["json"])]),
+            vec!["application/json"]
+        );
+        assert_eq!(
+            mime_types(&[f("IR", &["wav", "WAV"])]),
+            vec!["audio/x-wav", "audio/wav", "audio/wave", "audio/vnd.wave"]
+        );
         assert_eq!(mime_types(&[f("NAM", &["nam", "namb"])]), vec!["*/*"]);
-        assert_eq!(mime_types(&[f("Bundle", &["txpreset", "json"])]), vec!["*/*"], "one unknown shows all");
+        assert_eq!(
+            mime_types(&[f("Bundle", &["txpreset", "json"])]),
+            vec!["*/*"],
+            "one unknown shows all"
+        );
         assert_eq!(mime_types(&[]), vec!["*/*"]);
     }
 
@@ -271,7 +294,10 @@ mod tests {
         push("a", FileOutcome::Cancelled);
         push("b", FileOutcome::Failed("x".into()));
         let got = take_results();
-        assert_eq!(got.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            got.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert!(take_results().is_empty());
     }
 

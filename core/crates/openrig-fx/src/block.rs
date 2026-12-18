@@ -55,6 +55,8 @@ pub const TONE_FLAG_KILL_DRY: u8 = 0x01;
 pub const TONE_FLAG_GATE_SC: u8 = 0x02;
 pub const TONE_EQ_LO_SLOPE_SH: u8 = 2;
 pub const TONE_EQ_HI_SLOPE_SH: u8 = 4;
+/// Compressor hiss guard disabled (bit 6 clear = ON by default).
+pub const FX_TONE_FLAG_COMP_NO_HISS: u8 = 0x40;
 
 impl Default for ToneCfg {
     fn default() -> Self {
@@ -95,6 +97,17 @@ impl ToneCfg {
     }
     pub fn eq_hi_slope(&self) -> u8 {
         (self.flags >> TONE_EQ_HI_SLOPE_SH) & 3
+    }
+    /// Compressor low-level hiss guard (ON by default when `FX_TONE_FLAG_COMP_NO_HISS` is clear).
+    pub fn comp_hiss_guard(&self) -> bool {
+        (self.flags & FX_TONE_FLAG_COMP_NO_HISS) == 0
+    }
+    pub fn set_comp_hiss_guard(&mut self, on: bool) {
+        if on {
+            self.flags &= !FX_TONE_FLAG_COMP_NO_HISS;
+        } else {
+            self.flags |= FX_TONE_FLAG_COMP_NO_HISS;
+        }
     }
 }
 

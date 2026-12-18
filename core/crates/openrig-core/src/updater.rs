@@ -23,14 +23,14 @@ use crate::meta::AppMeta;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use crate::store;
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "android", test))]
 pub mod apk;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 const MIN_EXE_BYTES: usize = 512 * 1024;
@@ -323,7 +323,9 @@ impl Updater {
         Self {
             open: last_failure.is_some(),
             config,
-            shared: Arc::new(Mutex::new(last_failure.map_or(UpdateStatus::Idle, UpdateStatus::Error))),
+            shared: Arc::new(Mutex::new(
+                last_failure.map_or(UpdateStatus::Idle, UpdateStatus::Error),
+            )),
             want_exit: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
             source: None,
@@ -362,7 +364,13 @@ impl Updater {
     pub fn update_anyway(&mut self, ctx: egui::Context) {
         #[cfg(target_os = "linux")]
         {
-            let UpdateStatus::ManualSteps { anyway: Some(anyway), .. } = self.status() else { return };
+            let UpdateStatus::ManualSteps {
+                anyway: Some(anyway),
+                ..
+            } = self.status()
+            else {
+                return;
+            };
             if self.busy.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -383,7 +391,9 @@ impl Updater {
     pub fn restart_to_update(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            let UpdateStatus::Built { info, .. } = self.status() else { return };
+            let UpdateStatus::Built { info, .. } = self.status() else {
+                return;
+            };
             match self.linux.spawn_swap() {
                 Ok(()) => {
                     self.set(UpdateStatus::ReadyToRestart { version: info.tag });
@@ -575,7 +585,12 @@ impl Updater {
 #[cfg(target_os = "android")]
 impl Updater {
     fn android_job(&self, ctx: egui::Context) -> android::Job {
-        android::Job::new(self.config.clone(), Arc::clone(&self.shared), Arc::clone(&self.busy), ctx)
+        android::Job::new(
+            self.config.clone(),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.busy),
+            ctx,
+        )
     }
 
     /// Stops the running download, or the wait for "Install unknown apps". Nothing is installed;
@@ -593,7 +608,10 @@ impl Updater {
     /// [`UpdateStatus::InstallFailed`] (from the cache when the verified APK is still there).
     pub fn install(&mut self, ctx: egui::Context) {
         let info = match self.status() {
-            UpdateStatus::ReadyToInstall { info, .. } | UpdateStatus::InstallFailed { info: Some(info), .. } => info,
+            UpdateStatus::ReadyToInstall { info, .. }
+            | UpdateStatus::InstallFailed {
+                info: Some(info), ..
+            } => info,
             _ => return,
         };
         if self.busy.swap(true, Ordering::SeqCst) {
@@ -629,7 +647,14 @@ impl Updater {
     /// "Install unknown apps", the 24 h update check). Returns a notice for the status line
     /// ("Updated to …"). Never waits: anything that asks Android runs on a worker thread.
     pub(crate) fn android_frame(&mut self, ctx: &egui::Context) -> Option<String> {
-        let out = self.android.frame(|| android::Job::new(self.config.clone(), Arc::clone(&self.shared), Arc::clone(&self.busy), ctx.clone()));
+        let out = self.android.frame(|| {
+            android::Job::new(
+                self.config.clone(),
+                Arc::clone(&self.shared),
+                Arc::clone(&self.busy),
+                ctx.clone(),
+            )
+        });
         if out.open {
             self.open = true;
         }
@@ -753,7 +778,9 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
         notes: rel.body.unwrap_or_default().trim().to_string(),
         html_url,
         asset_name: exe_asset.map(|a| a.name.clone()).unwrap_or_default(),
-        asset_url: exe_asset.map(|a| a.browser_download_url.clone()).unwrap_or_default(),
+        asset_url: exe_asset
+            .map(|a| a.browser_download_url.clone())
+            .unwrap_or_default(),
         asset_size: exe_asset.map_or(0, |a| a.size),
         sha256_url,
     })
@@ -769,7 +796,11 @@ fn pick_package_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
             let low = a.name.to_ascii_lowercase();
             low.contains("openrig") && low.ends_with(".exe")
         })
-        .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -1063,7 +1094,12 @@ fn spawn_apply_script(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+)))]
 fn spawn_apply_script(
     _staging_path: &Path,
     _target_exe: &Path,
@@ -1081,7 +1117,11 @@ mod http {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     use std::path::Path;
 
-    pub fn get_bytes(url: &str, user_agent: &str, accept: Option<&str>) -> Result<(u16, Vec<u8>), String> {
+    pub fn get_bytes(
+        url: &str,
+        user_agent: &str,
+        accept: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let mut headers = Vec::new();
         if let Some(a) = accept {
             headers.push(("Accept", a));
@@ -1176,8 +1216,7 @@ mod tests {
         assert!(del);
 
         let cur_custom = Path::new("C:/Apps/my-rig.exe");
-        let (dst2, del2) =
-            resolve_target_path(cur_custom, true, "OpenRig-v", "OpenRig-v1.2.1.exe");
+        let (dst2, del2) = resolve_target_path(cur_custom, true, "OpenRig-v", "OpenRig-v1.2.1.exe");
         assert_eq!(dst2, cur_custom);
         assert!(!del2);
     }

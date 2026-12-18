@@ -20,12 +20,9 @@ pub enum BackupStatus {
         detail: String,
     },
     Verified {
-        #[allow(dead_code)]
         path: PathBuf,
         sha256_hex: String,
         chip_summary: String,
-        #[allow(dead_code)]
-        size_bytes: u32,
         elapsed_s: f32,
     },
     /// Saved, but some flash bits read differently from one read to the next (#31): the backup
@@ -120,7 +117,6 @@ impl StockBackupJob {
                             path: out.path,
                             sha256_hex: out.sha256_hex,
                             chip_summary: out.chip_summary,
-                            size_bytes: out.size_bytes,
                             elapsed_s: out.elapsed_s,
                         },
                         Duration::ZERO,

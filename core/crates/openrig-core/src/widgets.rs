@@ -60,7 +60,11 @@ pub fn form_row<R>(
     if crate::layout::get(ui.ctx()).compact() {
         // A phone: the name over its choices, which wrap, so no row runs off the screen.
         if !label.is_empty() {
-            ui.label(RichText::new(label).size(FORM_LABEL_TEXT).color(theme::MUTED));
+            ui.label(
+                RichText::new(label)
+                    .size(FORM_LABEL_TEXT)
+                    .color(theme::MUTED),
+            );
         }
         return ui
             .horizontal_wrapped(|ui| {
@@ -114,7 +118,11 @@ pub fn choice_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     // Centred on the height of the controls next to it, so its text lines up with theirs.
     let h = choice_row_height(ui);
     // In the parent's direction, so it also sits right in a right-to-left row.
-    let layout = if ui.layout().prefer_right_to_left() { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    let layout = if ui.layout().prefer_right_to_left() {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
     ui.allocate_ui_with_layout(vec2(0.0, h), layout, |ui| {
         ui.label(RichText::new(text).size(CHOICE_TEXT).color(theme::MUTED))
     })
@@ -122,9 +130,138 @@ pub fn choice_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// One exclusive choice in such a row ("Focused · Active Only · All", "A/B Dual · Stomp Bypass ·
-/// Extended Cycle"): one size and look everywhere, so rows in different panels line up.
-pub fn choice<V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, text: &str) -> egui::Response {
-    ui.selectable_value(current, value, RichText::new(text).size(CHOICE_TEXT))
+/// Extended Cycle"): uses bordered clickable chips so inactive options clearly read as controls.
+pub fn choice<V: PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut V,
+    value: V,
+    text: &str,
+) -> egui::Response {
+    let accent = ui.visuals().selection.bg_fill;
+    let selected = *current == value;
+    let mut r = choice_chip(ui, selected, text, accent);
+    if r.clicked() && !selected {
+        *current = value;
+        r.mark_changed();
+    }
+    r
+}
+
+/// Compact pill button for secondary inline actions ("Pull from Pedal", "EQ block ->") that
+/// would otherwise read like static text when unhovered.
+pub fn action_link(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    accent: Color32,
+) -> egui::Response {
+    let h = choice_row_height(ui);
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(CHOICE_TEXT),
+        );
+        let v = ui.visuals_mut();
+        v.override_text_color = None;
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            w.corner_radius = CornerRadius::same(6);
+        }
+        v.widgets.inactive.weak_bg_fill = theme::CARD;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.35));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.25);
+        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        ui.add(
+            egui::Button::new(label)
+                .min_size(vec2(0.0, h))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+    })
+    .inner
+}
+
+/// Explains a disabled control on pointer hover and (when `notice` is provided) on touch/primary tap.
+pub fn disabled_hint(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    reason: &str,
+    notice: Option<&mut Option<String>>,
+) -> egui::Response {
+    if let Some(slot) = notice {
+        let tapped = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| resp.rect.contains(p))
+        });
+        if tapped {
+            *slot = Some(reason.to_string());
+        }
+    }
+    resp.on_disabled_hover_text(reason)
+}
+
+/// Interactive pill/chip for mutually-exclusive choices. Unlike `ui.selectable_value` (which
+/// draws inactive options as plain text with no fill or border), inactive chips keep a resting
+/// fill and crisp 1px border so they clearly read as clickable controls, while active chips use
+/// `accent` for clear contrast and hover feedback.
+pub fn choice_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: impl Into<egui::WidgetText>,
+    accent: Color32,
+) -> egui::Response {
+    let h = choice_row_height(ui);
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(CHOICE_TEXT),
+        );
+        let v = ui.visuals_mut();
+        v.override_text_color = None;
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            w.corner_radius = CornerRadius::same(6);
+        }
+        if selected {
+            v.widgets.inactive.weak_bg_fill = accent.gamma_multiply(0.36);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+            v.widgets.hovered.weak_bg_fill = accent.gamma_multiply(0.50);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.60);
+            v.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        } else {
+            let resting_fg = Color32::from_rgb(0xc4, 0xc9, 0xd4);
+            v.widgets.inactive.weak_bg_fill = theme::CARD;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, theme::LINE);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, resting_fg);
+            v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.6));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+            v.widgets.active.weak_bg_fill = theme::CARD_HOVER;
+            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+        }
+        ui.add(
+            egui::Button::new(label)
+                .min_size(vec2(0.0, h))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+    })
+    .inner
 }
 
 /// Framed card container with a fixed outer width and inner padding.
@@ -221,16 +358,15 @@ pub fn paint_scrolling_text(
         ui.ctx().data_mut(|d| {
             d.remove::<f64>(hover_id);
         });
-        let truncated = truncate_galley_with_ellipsis(ui.painter(), &galley, text, font_id, color, box_w);
+        let truncated =
+            truncate_galley_with_ellipsis(ui.painter(), &galley, text, font_id, color, box_w);
         let ty = clip_rect.center().y - truncated.size().y * 0.5;
         painter.galley(pos2(clip_rect.left(), ty), truncated, color);
         return;
     }
 
     let now = ui.input(|i| i.time);
-    let start_t = ui
-        .ctx()
-        .data_mut(|d| *d.get_temp_mut_or(hover_id, now));
+    let start_t = ui.ctx().data_mut(|d| *d.get_temp_mut_or(hover_id, now));
     let elapsed = (now - start_t).max(0.0);
 
     let overflow = (text_w - box_w) as f64;
@@ -365,13 +501,7 @@ pub fn row_with(
         pos2(x, rect.top()),
         pos2((rect.right() - 8.0).max(x), rect.bottom()),
     );
-    paint_scrolling_text(
-        ui,
-        text_rect,
-        text,
-        egui::FontId::proportional(14.0),
-        color,
-    );
+    paint_scrolling_text(ui, text_rect, text, egui::FontId::proportional(14.0), color);
     resp
 }
 
@@ -457,7 +587,8 @@ fn arrow_steps(ui: &egui::Ui, resp: &egui::Response) -> i32 {
         ui.ctx().data_mut(|d| d.insert_temp(active_key, resp.id));
     }
     if resp.hovered() {
-        ui.ctx().data_mut(|d| d.insert_temp(hover_key, (frame, resp.id)));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(hover_key, (frame, resp.id)));
     }
     if ui.ctx().wants_keyboard_input() {
         return 0;
@@ -472,8 +603,8 @@ fn arrow_steps(ui: &egui::Ui, resp: &egui::Response) -> i32 {
     } else {
         let active: Option<egui::Id> = ui.ctx().data(|d| d.get_temp(active_key));
         let last_hover: Option<(u64, egui::Id)> = ui.ctx().data(|d| d.get_temp(hover_key));
-        let another_hovered = last_hover
-            .is_some_and(|(f, id)| id != resp.id && frame.saturating_sub(f) <= 1);
+        let another_hovered =
+            last_hover.is_some_and(|(f, id)| id != resp.id && frame.saturating_sub(f) <= 1);
         active == Some(resp.id) && !another_hovered
     };
     if !is_target || resp.has_focus() {
@@ -567,8 +698,8 @@ pub fn apply_wheel_u8(
         return false;
     }
     let step_i = step.max(1) as i32;
-    let next = (*value as i32 + steps * step_i)
-        .clamp(*range.start() as i32, *range.end() as i32) as u8;
+    let next =
+        (*value as i32 + steps * step_i).clamp(*range.start() as i32, *range.end() as i32) as u8;
     if next != *value {
         *value = next;
         resp.mark_changed();
@@ -700,6 +831,105 @@ mod tests {
     }
 
     #[test]
+    fn choice_chip_draws_resting_fill_and_border_when_inactive() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let accent = theme::CYAN;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = super::choice_chip(ui, true, "Active Only", accent);
+                    let _ = super::choice_chip(ui, false, "All", accent);
+                });
+            });
+        });
+        let has_inactive_rect = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                r.fill == theme::CARD && r.stroke.width >= 1.0 && r.stroke.color == theme::LINE
+            }
+            _ => false,
+        });
+        let has_active_rect = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.stroke.width >= 1.0 && r.stroke.color == accent,
+            _ => false,
+        });
+        assert!(
+            has_inactive_rect,
+            "inactive choice_chip must paint resting CARD fill and LINE border"
+        );
+        assert!(
+            has_active_rect,
+            "active choice_chip must paint accent border"
+        );
+    }
+
+    #[test]
+    fn choice_chip_wraps_to_next_row_without_vertical_character_squeezing() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 300.0))),
+            ..Default::default()
+        };
+        let mut heights = Vec::new();
+        let mut max_h = 0.0_f32;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(240.0);
+                max_h = choice_row_height(ui) + 6.0;
+                ui.horizontal_wrapped(|ui| {
+                    for label in [
+                        "All",
+                        "Widgets",
+                        "Global & Actions",
+                        "Block Knobs",
+                        "Cab / Split / Delay & Rev",
+                    ] {
+                        let resp = super::choice_chip(ui, label == "All", label, theme::CYAN);
+                        heights.push(resp.rect.height());
+                    }
+                });
+            });
+        });
+        assert!(!heights.is_empty());
+        for (i, h) in heights.into_iter().enumerate() {
+            assert!(
+                h <= max_h,
+                "choice_chip #{i} height {h:.1} exceeded single-line cap {max_h:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn choice_draws_resting_fill_and_border_for_unselected_options() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut selected = 0u8;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = super::choice(ui, &mut selected, 0, "Focused");
+                    let _ = super::choice(ui, &mut selected, 1, "Active Only");
+                    let _ = super::choice(ui, &mut selected, 2, "All");
+                });
+            });
+        });
+        let inactive_rects = out
+            .shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == theme::CARD && r.stroke.width >= 1.0 && r.stroke.color == theme::LINE
+                }
+                _ => false,
+            })
+            .count();
+        assert!(
+            inactive_rects >= 2,
+            "unselected widgets::choice options must draw resting fill and border (got {inactive_rects})"
+        );
+    }
+
+    #[test]
     fn wheel_f32_steps_by_exact_tenth_db() {
         let mut v = -6.1_f32;
         v = step_f32_quantized(v, -24.0..=24.0, 0.1, 1);
@@ -752,19 +982,32 @@ mod tests {
     fn panels_menu_right_click_context_menu_fires_cleanly() {
         let ctx = egui::Context::default();
         let panels = [
-            PanelToggle { key: "p_a", label: "Panel A", hint: "" },
-            PanelToggle { key: "p_b", label: "Panel B", hint: "" },
+            PanelToggle {
+                key: "p_a",
+                label: "Panel A",
+                hint: "",
+            },
+            PanelToggle {
+                key: "p_b",
+                label: "Panel B",
+                hint: "",
+            },
         ];
         let mut t = 0.0;
         let mut clicked_map = false;
 
-        let mut step = |clicked_map: &mut bool, events: Vec<egui::Event>| -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
+        let mut step = |clicked_map: &mut bool,
+                        events: Vec<egui::Event>|
+         -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
             t += 1.0 / 60.0;
             let mut btn_rect = egui::Rect::NOTHING;
             let mut row_rect = None;
             let mut menu_item_rect = None;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(600.0, 400.0),
+                )),
                 time: Some(t),
                 events,
                 ..Default::default()
@@ -792,25 +1035,54 @@ mod tests {
         // 1. Open Panels popup
         let (btn, _, _) = step(&mut clicked_map, vec![]);
         let btn_pt = pos2(btn.left() + 10.0, btn.center().y);
-        step(&mut clicked_map, vec![
-            egui::Event::PointerMoved(btn_pt),
-            egui::Event::PointerButton { pos: btn_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
-        ]);
-        let (_, row_r, _) = step(&mut clicked_map, vec![
-            egui::Event::PointerButton { pos: btn_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
-        ]);
-        assert!(row_r.is_some(), "Panels popup should open and render Panel A");
+        step(
+            &mut clicked_map,
+            vec![
+                egui::Event::PointerMoved(btn_pt),
+                egui::Event::PointerButton {
+                    pos: btn_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, row_r, _) = step(
+            &mut clicked_map,
+            vec![egui::Event::PointerButton {
+                pos: btn_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            row_r.is_some(),
+            "Panels popup should open and render Panel A"
+        );
 
         // 2. Hover, then right-click Panel A checkbox inside popup
         let (_, r2, _) = step(&mut clicked_map, vec![]);
         let row_pt = r2.expect("settled row rect").center();
         step(&mut clicked_map, vec![egui::Event::PointerMoved(row_pt)]);
-        step(&mut clicked_map, vec![
-            egui::Event::PointerButton { pos: row_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
-        ]);
-        let (_, _, item_r) = step(&mut clicked_map, vec![
-            egui::Event::PointerButton { pos: row_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
-        ]);
+        step(
+            &mut clicked_map,
+            vec![egui::Event::PointerButton {
+                pos: row_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, _, item_r) = step(
+            &mut clicked_map,
+            vec![egui::Event::PointerButton {
+                pos: row_pt,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         let (_, _, item_r2) = step(&mut clicked_map, vec![]);
         let item_pt = item_r2
             .or(item_r)
@@ -819,12 +1091,24 @@ mod tests {
 
         // 3. Hover, then left-click "Map Key" inside the context menu
         let (_, _, ir_h) = step(&mut clicked_map, vec![egui::Event::PointerMoved(item_pt)]);
-        let (_, _, ir_p) = step(&mut clicked_map, vec![
-            egui::Event::PointerButton { pos: item_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
-        ]);
-        let (_, _, ir_r) = step(&mut clicked_map, vec![
-            egui::Event::PointerButton { pos: item_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
-        ]);
+        let (_, _, ir_p) = step(
+            &mut clicked_map,
+            vec![egui::Event::PointerButton {
+                pos: item_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, _, ir_r) = step(
+            &mut clicked_map,
+            vec![egui::Event::PointerButton {
+                pos: item_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         assert!(clicked_map, "Clicking 'Map Key' inside Panels row context_menu must fire (item_pt={item_pt:?} ir_h={ir_h:?} ir_p={ir_p:?} ir_r={ir_r:?})");
     }
 
@@ -836,23 +1120,36 @@ mod tests {
         let mut t = 0.0;
         let pct = |v: u8| format!("{}%", (v as u32 * 100) / 127);
 
-        let mut step = |a: &mut u8, b: &mut u8, shift: bool, events: Vec<egui::Event>| -> (egui::Rect, egui::Rect) {
+        let mut step = |a: &mut u8,
+                        b: &mut u8,
+                        shift: bool,
+                        events: Vec<egui::Event>|
+         -> (egui::Rect, egui::Rect) {
             t += 1.0 / 60.0;
             let mut ra = egui::Rect::NOTHING;
             let mut rb = egui::Rect::NOTHING;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 200.0),
+                )),
                 time: Some(t),
-                modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                modifiers: if shift {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
                 events,
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut r1 = ui.add(crate::rig::primary_slider(ui, a, 0..=127).show_value(false));
+                    let mut r1 =
+                        ui.add(crate::rig::primary_slider(ui, a, 0..=127).show_value(false));
                     apply_wheel_u8_distinct(ui, &mut r1, a, 0..=127, pct);
                     ra = r1.rect;
-                    let mut r2 = ui.add(crate::rig::primary_slider(ui, b, 0..=127).show_value(false));
+                    let mut r2 =
+                        ui.add(crate::rig::primary_slider(ui, b, 0..=127).show_value(false));
                     apply_wheel_u8_distinct(ui, &mut r2, b, 0..=127, pct);
                     rb = r2.rect;
                 });
@@ -865,40 +1162,83 @@ mod tests {
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+            modifiers: if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            },
         };
 
         let (ra, rb) = step(&mut a, &mut b, false, vec![]);
         // Hover slider A and tap ArrowRight -> advances A by 1 distinct %, leaves B alone.
         let p0 = pct(a);
-        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(ra.center()), key(egui::Key::ArrowRight, false)]);
+        step(
+            &mut a,
+            &mut b,
+            false,
+            vec![
+                egui::Event::PointerMoved(ra.center()),
+                key(egui::Key::ArrowRight, false),
+            ],
+        );
         assert_ne!(pct(a), p0, "hovered slider must step on ArrowRight");
         assert_eq!(b, 50);
 
         // Move mouse completely away from both sliders: A is still the active target -> ArrowLeft steps it back.
         let after_right = a;
-        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(pos2(380.0, 180.0)), key(egui::Key::ArrowLeft, false)]);
-        assert!(a < after_right, "last-adjusted slider stays arrow-tunable after pointer leaves");
+        step(
+            &mut a,
+            &mut b,
+            false,
+            vec![
+                egui::Event::PointerMoved(pos2(380.0, 180.0)),
+                key(egui::Key::ArrowLeft, false),
+            ],
+        );
+        assert!(
+            a < after_right,
+            "last-adjusted slider stays arrow-tunable after pointer leaves"
+        );
 
         // Now hover slider B and tap Shift+ArrowRight -> B takes priority and steps coarsely (+5%).
         let a_before_b = a;
-        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(rb.center())]);
+        step(
+            &mut a,
+            &mut b,
+            false,
+            vec![egui::Event::PointerMoved(rb.center())],
+        );
         step(&mut a, &mut b, true, vec![key(egui::Key::ArrowRight, true)]);
-        assert_eq!(a, a_before_b, "hovering B must prevent A from consuming arrow key");
+        assert_eq!(
+            a, a_before_b,
+            "hovering B must prevent A from consuming arrow key"
+        );
         assert!(b >= 55, "Shift+ArrowRight must step B coarsely, got {b}");
     }
 }
-
 
 /// Badges showing how a control is mapped: its keyboard key (green) and/or its MIDI control
 /// (cyan), e.g. `1` and `CC 20`. Every OpenRig app draws mappings with this, so they look the
 /// same everywhere. Laid out from `anchor` (vertical centre) to the right, or to the left when
 /// `align_right`; returns the width used.
-pub fn paint_mapping_badges(painter: &egui::Painter, anchor: Pos2, align_right: bool, key: Option<&str>, midi: Option<&str>) -> f32 {
-    let badges = [(key, theme::OK, Color32::from_rgb(28, 42, 34)), (midi, theme::CYAN, Color32::from_rgb(22, 38, 44))];
+pub fn paint_mapping_badges(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align_right: bool,
+    key: Option<&str>,
+    midi: Option<&str>,
+) -> f32 {
+    let badges = [
+        (key, theme::OK, Color32::from_rgb(28, 42, 34)),
+        (midi, theme::CYAN, Color32::from_rgb(22, 38, 44)),
+    ];
     let mut x = anchor.x;
     let mut used = 0.0;
-    let items: Vec<_> = if align_right { badges.iter().rev().collect() } else { badges.iter().collect() };
+    let items: Vec<_> = if align_right {
+        badges.iter().rev().collect()
+    } else {
+        badges.iter().collect()
+    };
     for (text, fg, bg) in items {
         let Some(text) = text else { continue };
         let g = painter.layout_no_wrap(text.to_string(), egui::FontId::monospace(9.0), *fg);
@@ -906,9 +1246,22 @@ pub fn paint_mapping_badges(painter: &egui::Painter, anchor: Pos2, align_right: 
         let left = if align_right { x - w } else { x };
         let r = egui::Rect::from_min_size(pos2(left, anchor.y - 6.5), vec2(w, 13.0));
         painter.rect_filled(r, CornerRadius::same(3), *bg);
-        painter.rect_stroke(r, CornerRadius::same(3), egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.65)), egui::StrokeKind::Inside);
-        painter.galley(pos2(r.left() + 3.0, r.center().y - g.size().y * 0.5), g, *fg);
-        x = if align_right { left - 3.0 } else { r.right() + 3.0 };
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(3),
+            egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(r.left() + 3.0, r.center().y - g.size().y * 0.5),
+            g,
+            *fg,
+        );
+        x = if align_right {
+            left - 3.0
+        } else {
+            r.right() + 3.0
+        };
         used += w + 3.0;
     }
     used
@@ -929,7 +1282,11 @@ pub fn panel_visible(ctx: &egui::Context, key: &str) -> bool {
 
 /// A compact top-bar `Panels ▾` menu button that toggles visibility of any number of workspace
 /// sections in one place (instead of scattered collapse buttons), persisted via [`crate::ui_prefs`].
-pub fn panels_menu_button(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, panels: &[PanelToggle<'_>]) {
+pub fn panels_menu_button(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    panels: &[PanelToggle<'_>],
+) {
     panels_menu_button_with(ui, id_salt, panels, None, |_, _, _| {});
 }
 
@@ -944,77 +1301,98 @@ pub fn panels_menu_button_with(
     mut decorate_row: impl FnMut(&mut egui::Ui, &PanelToggle<'_>, &egui::Response),
 ) {
     let ctx = ui.ctx().clone();
-    let hidden_count = panels.iter().filter(|p| !panel_visible(&ctx, p.key)).count();
+    let hidden_count = panels
+        .iter()
+        .filter(|p| !panel_visible(&ctx, p.key))
+        .count();
     // An icon, tinted as a warning while some sections are hidden (the hover says how many).
     let tint = (hidden_count > 0).then_some(theme::WARN);
     let hover = if hidden_count > 0 {
-        format!("Panels: show or hide workspace sections ({} of {} shown)", panels.len() - hidden_count, panels.len())
+        format!(
+            "Panels: show or hide workspace sections ({} of {} shown)",
+            panels.len() - hidden_count,
+            panels.len()
+        )
     } else {
         "Panels: show or hide workspace sections".to_string()
     };
-    let btn = crate::icons::icon_button_colored(ui, crate::icons::Icon::Panels, true, tint).on_hover_text(hover);
+    let btn = crate::icons::icon_button_colored(ui, crate::icons::Icon::Panels, true, tint)
+        .on_hover_text(hover);
     let popup_id = ui.make_persistent_id((id_salt, "panels_menu"));
     if btn.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id));
     }
-        let mut any_ctx_open = false;
-        let popup_rect = egui::popup_below_widget(
-            ui,
-            popup_id,
-            &btn,
-            egui::PopupCloseBehavior::IgnoreClicks,
-            |ui| {
-                ui.set_min_width(210.0);
-                ui.label(RichText::new("Visible Sections").size(10.5).strong().color(theme::MUTED));
-                ui.add_space(2.0);
-                for p in panels {
-                    let mut visible = panel_visible(&ctx, p.key);
-                    ui.horizontal(|ui| {
-                        let r = ui.checkbox(&mut visible, p.label).on_hover_text(p.hint);
-                        if r.changed() {
-                            crate::ui_prefs::set_panel_folded(&ctx, p.key, !visible);
-                        }
-                        decorate_row(ui, p, &r);
-                        if r.context_menu_opened() {
-                            any_ctx_open = true;
-                        }
-                    });
-                }
-                if hidden_count > 0 {
-                    ui.separator();
-                    if ui.button("Show all sections").clicked() {
-                        for p in panels {
-                            crate::ui_prefs::set_panel_folded(&ctx, p.key, false);
-                        }
-                        ui.memory_mut(|m| m.close_popup());
+    let mut any_ctx_open = false;
+    let popup_rect = egui::popup_below_widget(
+        ui,
+        popup_id,
+        &btn,
+        egui::PopupCloseBehavior::IgnoreClicks,
+        |ui| {
+            ui.set_min_width(210.0);
+            ui.label(
+                RichText::new("Visible Sections")
+                    .size(10.5)
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            ui.add_space(2.0);
+            for p in panels {
+                let mut visible = panel_visible(&ctx, p.key);
+                ui.horizontal(|ui| {
+                    let r = ui.checkbox(&mut visible, p.label).on_hover_text(p.hint);
+                    if r.changed() {
+                        crate::ui_prefs::set_panel_folded(&ctx, p.key, !visible);
                     }
-                }
-                if let Some(hint) = footer_hint {
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(hint).size(10.0).color(theme::MUTED));
-                }
-                ui.min_rect()
-            },
-        );
-        // Close on outside press only when no row context_menu is open (otherwise clicking an item
-        // in the right-click Key/MIDI menu closes the parent popup before the menu click fires).
-        if let Some(rect) = popup_rect {
-            let outside_press = !any_ctx_open
-                && !btn.hovered()
-                && ui.input(|i| {
-                    i.pointer.any_pressed()
-                        && i.pointer.interact_pos().is_some_and(|pos| !rect.expand(12.0).contains(pos))
+                    decorate_row(ui, p, &r);
+                    if r.context_menu_opened() {
+                        any_ctx_open = true;
+                    }
                 });
-            if outside_press {
-                ui.memory_mut(|m| m.close_popup());
             }
+            if hidden_count > 0 {
+                ui.separator();
+                if ui.button("Show all sections").clicked() {
+                    for p in panels {
+                        crate::ui_prefs::set_panel_folded(&ctx, p.key, false);
+                    }
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+            if let Some(hint) = footer_hint {
+                ui.add_space(3.0);
+                ui.label(RichText::new(hint).size(10.0).color(theme::MUTED));
+            }
+            ui.min_rect()
+        },
+    );
+    // Close on outside press only when no row context_menu is open (otherwise clicking an item
+    // in the right-click Key/MIDI menu closes the parent popup before the menu click fires).
+    if let Some(rect) = popup_rect {
+        let outside_press = !any_ctx_open
+            && !btn.hovered()
+            && ui.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !rect.expand(12.0).contains(pos))
+            });
+        if outside_press {
+            ui.memory_mut(|m| m.close_popup());
         }
+    }
 }
 
 /// A left side panel the user can fold away to a thin strip, to give the rig the full width
 /// (remembered in [`crate::ui_prefs`] under `key`). `panel` is the app's configured panel (width,
 /// frame…); `label` runs up the folded strip, which unfolds it on click.
-pub fn foldable_left_panel(ctx: &egui::Context, key: &str, label: &str, panel: egui::SidePanel, add_contents: impl FnOnce(&mut egui::Ui)) {
+pub fn foldable_left_panel(
+    ctx: &egui::Context,
+    key: &str,
+    label: &str,
+    panel: egui::SidePanel,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     if crate::ui_prefs::panel_folded(ctx, key) {
         egui::SidePanel::left(egui::Id::new((key, "folded")))
             .exact_width(28.0)
@@ -1022,17 +1400,36 @@ pub fn foldable_left_panel(ctx: &egui::Context, key: &str, label: &str, panel: e
             .frame(egui::Frame::default().fill(theme::PANEL))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let resp = ui.interact(rect, ui.id().with("unfold"), Sense::click()).on_hover_text(format!("Show {label}"));
-                let col = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                let resp = ui
+                    .interact(rect, ui.id().with("unfold"), Sense::click())
+                    .on_hover_text(format!("Show {label}"));
+                let col = if resp.hovered() {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                };
                 let p = ui.painter();
                 if resp.hovered() {
                     p.rect_filled(rect, CornerRadius::ZERO, theme::CARD_HOVER);
                 }
-                p.text(pos2(rect.center().x, rect.top() + 18.0), egui::Align2::CENTER_CENTER, "»", egui::FontId::proportional(16.0), col);
+                p.text(
+                    pos2(rect.center().x, rect.top() + 18.0),
+                    egui::Align2::CENTER_CENTER,
+                    "»",
+                    egui::FontId::proportional(16.0),
+                    col,
+                );
                 // The label reads bottom to top, starting under the arrow.
-                let g = p.layout_no_wrap(label.to_uppercase(), egui::FontId::proportional(10.5), col);
-                let origin = pos2(rect.center().x - g.size().y * 0.5, rect.top() + 36.0 + g.size().x);
-                p.add(egui::epaint::TextShape::new(origin, g, col).with_angle(-std::f32::consts::FRAC_PI_2));
+                let g =
+                    p.layout_no_wrap(label.to_uppercase(), egui::FontId::proportional(10.5), col);
+                let origin = pos2(
+                    rect.center().x - g.size().y * 0.5,
+                    rect.top() + 36.0 + g.size().x,
+                );
+                p.add(
+                    egui::epaint::TextShape::new(origin, g, col)
+                        .with_angle(-std::f32::consts::FRAC_PI_2),
+                );
                 if resp.clicked() {
                     crate::ui_prefs::set_panel_folded(ctx, key, false);
                 }
@@ -1043,13 +1440,27 @@ pub fn foldable_left_panel(ctx: &egui::Context, key: &str, label: &str, panel: e
             add_contents(ui);
             // Hit-test and paint only: allocating space here would widen the panel a little every
             // frame (a resizable panel takes the width its content used).
-            let at = egui::Rect::from_min_size(pos2(r.right() - 20.0, r.top() - 6.0), vec2(20.0, 20.0));
-            let fold = ui.interact(at, ui.id().with((key, "fold")), Sense::click()).on_hover_text(format!("Hide {label} (more room for the rig)"));
-            let col = if fold.hovered() { theme::TEXT } else { theme::MUTED };
+            let at =
+                egui::Rect::from_min_size(pos2(r.right() - 20.0, r.top() - 6.0), vec2(20.0, 20.0));
+            let fold = ui
+                .interact(at, ui.id().with((key, "fold")), Sense::click())
+                .on_hover_text(format!("Hide {label} (more room for the rig)"));
+            let col = if fold.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            };
             if fold.hovered() {
-                ui.painter().rect_filled(at, CornerRadius::same(4), theme::CARD_HOVER);
+                ui.painter()
+                    .rect_filled(at, CornerRadius::same(4), theme::CARD_HOVER);
             }
-            ui.painter().text(at.center(), egui::Align2::CENTER_CENTER, "«", egui::FontId::proportional(16.0), col);
+            ui.painter().text(
+                at.center(),
+                egui::Align2::CENTER_CENTER,
+                "«",
+                egui::FontId::proportional(16.0),
+                col,
+            );
             if fold.clicked() {
                 crate::ui_prefs::set_panel_folded(ctx, key, true);
             }

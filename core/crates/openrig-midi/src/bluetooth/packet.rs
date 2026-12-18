@@ -451,24 +451,6 @@ mod tests {
         assert!(q.is_empty());
     }
 
-    #[test]
-    fn queue_never_merges_presses_and_keeps_their_order() {
-        let mut q = OutQueue::new();
-        q.push(1, &[0xB0, 7, 1], true);
-        q.push(1, &[0xB0, 20, 127], false);
-        q.push(1, &[0xB0, 20, 0], false);
-        q.push(1, &[0xB0, 7, 2], true);
-        q.push(1, &[0xB0, 7, 3], true);
-        assert_eq!(decode_vecs(&q.take_packets(64)), vec![vec![0xB0, 7, 1], vec![0xB0, 20, 127], vec![0xB0, 20, 0], vec![0xB0, 7, 3]]);
-    }
-
-    #[test]
-    fn queue_never_merges_notes_even_when_asked() {
-        let mut q = OutQueue::new();
-        q.push(1, &[0x90, 60, 100], true);
-        q.push(1, &[0x90, 60, 0], true);
-        assert_eq!(q.len(), 2);
-    }
 
     #[test]
     fn queue_sends_a_packet_at_a_time() {

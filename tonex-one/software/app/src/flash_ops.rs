@@ -64,8 +64,6 @@ pub enum FlashOpStatus {
         kind: FlashOpKind,
         summary: String,
         sha256_hex: String,
-        #[allow(dead_code)]
-        rebooted: bool,
     },
     Failed {
         kind: FlashOpKind,
@@ -171,7 +169,6 @@ impl FlashOpJob {
                             kind: kind.clone(),
                             summary: out.summary,
                             sha256_hex: out.sha256_hex,
-                            rebooted: out.rebooted,
                         },
                         Duration::ZERO,
                     );

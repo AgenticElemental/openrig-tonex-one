@@ -64,7 +64,9 @@ pub fn open_url(url: &str) {
 /// `url` without its path, query and fragment (`https://host`), for logs.
 pub fn url_for_log(url: &str) -> &str {
     let after_scheme = url.find("://").map_or(0, |i| i + 3);
-    let end = url[after_scheme..].find(['/', '?', '#']).map_or(url.len(), |i| after_scheme + i);
+    let end = url[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| after_scheme + i);
     &url[..end]
 }
 
@@ -82,7 +84,9 @@ pub fn app_link(path: &str) -> Option<String> {
             return None;
         }
         let pkg = crate::android::links::package()?;
-        Some(format!("intent://{path}#Intent;scheme={pkg};package={pkg};end"))
+        Some(format!(
+            "intent://{path}#Intent;scheme={pkg};package={pkg};end"
+        ))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -125,7 +129,11 @@ mod imp {
     }
 
     pub fn open_folder(path: &Path) -> Result<(), String> {
-        std::process::Command::new("explorer.exe").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -143,7 +151,11 @@ mod imp {
     }
 
     pub fn open_folder(path: &Path) -> Result<(), String> {
-        std::process::Command::new(OPENER).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+        std::process::Command::new(OPENER)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -157,9 +169,20 @@ mod imp {
 mod tests {
     #[test]
     fn logged_urls_keep_scheme_and_host_only() {
-        assert_eq!(super::url_for_log("https://www.tone3000.com/api/v1/oauth/authorize?client_id=t3k_pub_x"), "https://www.tone3000.com");
-        assert_eq!(super::url_for_log("http://127.0.0.1:9?code=1"), "http://127.0.0.1:9");
-        assert_eq!(super::url_for_log("intent://tone3000#Intent;end"), "intent://tone3000");
+        assert_eq!(
+            super::url_for_log(
+                "https://www.tone3000.com/api/v1/oauth/authorize?client_id=t3k_pub_x"
+            ),
+            "https://www.tone3000.com"
+        );
+        assert_eq!(
+            super::url_for_log("http://127.0.0.1:9?code=1"),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            super::url_for_log("intent://tone3000#Intent;end"),
+            "intent://tone3000"
+        );
         assert_eq!(super::url_for_log("example.com/x"), "example.com");
     }
 }

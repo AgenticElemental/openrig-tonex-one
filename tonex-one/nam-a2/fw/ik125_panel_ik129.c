@@ -1072,21 +1072,9 @@ void ik125_panel_ui_tick(const board_controls_t *hw_ctrl, uint32_t tick_count, i
     ik125_panel_ui_tick_cold(hw_ctrl, tick_count, skip_leds);
 }
 
-void ik125_panel_set_led_blink(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b, uint8_t on_t, uint8_t off_t) {
-    if (!cold_code_ready()) return;
-    ik125_set_led_blink_cold(led_id, r, g, b, on_t, off_t);
-}
-
 void ik125_panel_set_led(uint8_t led_id, uint8_t r, uint8_t g, uint8_t b) {
     if (!cold_code_ready()) return;
     ik125_set_led_blink_cold(led_id, r, g, b, 0u, 0u);
-}
-
-void ik125_panel_clear_leds(void) {
-    if (!cold_code_ready()) return;
-    for (uint8_t i = 0u; i < IK125_NUM_LEDS; i++) {
-        ik125_set_led_blink_cold(i, 0u, 0u, 0u, 0u, 0u);
-    }
 }
 
 void ik125_panel_set_display(const char *text, uint8_t scroll_mode, uint8_t align) {

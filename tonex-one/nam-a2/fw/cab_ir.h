@@ -91,8 +91,7 @@ void cab_ir_init(void);
 void cab_ir_reset(int unit);
 void cab_ir_reset_all(void);
 
-/* Load a 1024-sample float / int16 custom IR into active unit (0=CAB1, 1=CAB2) */
-void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]);
+/* Load a 1024-sample int16 custom IR into active unit (0=CAB1, 1=CAB2) */
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale);
 /* Blend two 1024-sample custom IRs directly into CAB 1 using cfg->mic_blend, mic2_phase & mute bits. */
 void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,

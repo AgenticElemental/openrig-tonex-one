@@ -200,6 +200,18 @@ pub struct VerifiedRead {
 
 const CANCELLED: &str = "Backup cancelled (read-only - nothing written to flash).";
 
+/// Diagnostic tail appended to verified-backup errors so Copy error details captures JEDEC + mode.
+fn backup_diag(info: &TonexFlashInfo, running_fw: Option<(u8, u8, u8)>, mode: u8, tried: u8, probe_fail: u8) -> String {
+    let fw = running_fw
+        .map(|(a, b, c)| format!("v{a}.{b}.{c}"))
+        .unwrap_or_else(|| "unknown".into());
+    format!(
+        "Diag: JEDEC={} size={} fw={fw} mode={mode} tried=0x{tried:02X} probe_fail=0x{probe_fail:02X}",
+        info.jedec_hex(),
+        info.flash_size
+    )
+}
+
 /// The pedal's answer to a backup command, `Err` when it refused one (stops the backup).
 fn refused(ev: &TonexEvent) -> Result<(), String> {
     flash_refusal(ev).map_or(Ok(()), Err)
@@ -238,7 +250,7 @@ pub fn read_verified_with(
     let started = Instant::now();
     dev.request_flash_prepare().map_err(|e| format!("Failed to start the backup: {e}"))?;
     let mut last_heard: Option<Instant> = None;
-    let mode = loop {
+    let (mode, tried, probe_fail) = loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -256,12 +268,15 @@ pub fn read_verified_with(
                 });
             }
             Some(TonexEvent::FlashPrepared { status, mode, tried, probe_fail }) => match status {
-                0 => break mode,
+                0 => break (mode, tried, probe_fail),
                 2 => return Ok(None),
-                4 => return Err(format!(
-                    "The pedal couldn't read its flash during the check pass (mode {mode}, tried 0x{tried:02X}, \
-                     probe failed 0x{probe_fail:02X}). Nothing was written to flash."
-                )),
+                4 => {
+                    let diag = backup_diag(info, running_fw, mode, tried, probe_fail);
+                    return Err(format!(
+                        "The pedal couldn't read its flash during the check pass (mode {mode}, tried 0x{tried:02X}, \
+                         probe failed 0x{probe_fail:02X}). Nothing was written to flash.\n{diag}"
+                    ));
+                }
                 s => return Err(format!("The flash isn't ready (status {s}). Reload the firmware in Step 1 and try again.")),
             },
             Some(ev) => refused(&ev)?,
@@ -279,6 +294,7 @@ pub fn read_verified_with(
             }
         }
     };
+    let diag = backup_diag(info, running_fw, mode, tried, probe_fail);
     let check_crcs = read_check_crcs(dev, size.div_ceil(VSECTOR), cancel)?;
     let check_s = started.elapsed().as_secs_f32();
 
@@ -316,7 +332,7 @@ pub fn read_verified_with(
                 last_rx = Instant::now();
                 stalls = 0;
                 let idx = c.offset as usize / VCHUNK;
-                asm.accept(&c)?;
+                asm.accept(&c).map_err(|e| format!("{e}\n{diag}"))?;
                 // The pedal answers requests in order: what an earlier one still misses was lost.
                 if let Some(p) = inflight.iter().position(|&(s, n)| (s..s + n).contains(&idx)) {
                     let lost: Vec<(usize, usize)> =
@@ -366,7 +382,7 @@ pub fn read_verified_with(
         }
     }
     let uniform = asm.uniform;
-    let (data, weak) = asm.finish(&check_crcs)?;
+    let (data, weak) = asm.finish(&check_crcs).map_err(|e| format!("{e}\n{diag}"))?;
     Ok(Some(VerifiedRead { data, weak, mode, check_s, download_s: dl_started.elapsed().as_secs_f32(), uniform, resent }))
 }
 
@@ -611,6 +627,8 @@ mod tests {
             pub lose_part: BTreeSet<usize>,
             /// A check-table part that never arrives.
             pub always_lose_part: Option<usize>,
+            /// Chunk reported as status=3 (unstable sector).
+            pub unstable: Option<usize>,
             pub served: usize,
             pub sink: Option<InputSink>,
         }
@@ -683,7 +701,8 @@ mod tests {
                                 let n = raw.len();
                                 raw[n - 1] ^= 0x10;
                             }
-                            self.private(0x2F, &[0], &raw);
+                            let status = if self.unstable == Some(idx) { 3 } else { 0 };
+                            self.private(0x2F, &[status], &raw);
                         }
                     }
                     _ => {}
@@ -830,5 +849,22 @@ mod tests {
         let (mut dev, _) = sim::connect(sim::Pedal { flash: image(size), ..Default::default() });
         let r = read_verified(&mut dev, &sim::info(size), Some((1, 3, 69)), &AtomicBool::new(false), &mut |_| {});
         assert!(r.unwrap().is_none(), "known older firmware: not even asked");
+    }
+
+    #[test]
+    fn an_unstable_chunk_error_includes_jedec_and_mode_diagnostics() {
+        let (r, _) = run(sim::Pedal {
+            flash: image(SIM_SIZE),
+            unstable: Some(4),
+            ..Default::default()
+        });
+        let err = match r {
+            Err(e) => e,
+            Ok(_) => panic!("expected unstable chunk error"),
+        };
+        assert!(err.contains("too inconsistently"), "{err}");
+        assert!(err.contains("Diag: JEDEC=EF4018"), "{err}");
+        assert!(err.contains("fw=v1.3.70"), "{err}");
+        assert!(err.contains("mode=2 tried=0x04 probe_fail=0x00"), "{err}");
     }
 }

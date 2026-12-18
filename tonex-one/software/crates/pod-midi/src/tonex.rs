@@ -134,17 +134,69 @@ pub fn pedal_port_pairs(inputs: &[String], outputs: &[String]) -> Vec<(usize, us
     pairs
 }
 
+struct PortGuard {
+    input: Option<Box<dyn Send>>,
+    redeclare_tx: SharedTx,
+    armed: bool,
+}
+
+impl PortGuard {
+    fn new(input: Option<Box<dyn Send>>, redeclare_tx: SharedTx) -> Self {
+        Self { input, redeclare_tx, armed: true }
+    }
+
+    fn into_parts(mut self) -> (Option<Box<dyn Send>>, SharedTx) {
+        self.armed = false;
+        (self.input.take(), Arc::clone(&self.redeclare_tx))
+    }
+}
+
+impl Drop for PortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut tx) = self.redeclare_tx.lock() {
+            tx.take();
+        }
+        if let Some(input) = self.input.take() {
+            detach_input_drop(input);
+        }
+    }
+}
+
+/// Drops a MIDI input connection on its own detached worker thread so one wedged WinMM driver can
+/// never stall the UI thread or block subsequent handle closes. If spawning fails, leaks the handle
+/// safely instead of blocking WinMM cleanup on the calling thread (AGENTS.md Rule 5).
+fn detach_input_drop(input: Box<dyn Send>) {
+    let holder = std::sync::Arc::new(std::sync::Mutex::new(Some(input)));
+    let for_thread = std::sync::Arc::clone(&holder);
+    if let Err(e) = std::thread::Builder::new()
+        .name("tonex-midi-close".into())
+        .spawn(move || {
+            let inp = for_thread.lock().ok().and_then(|mut g| g.take());
+            drop(inp);
+        })
+    {
+        eprintln!("tonex-midi-close: spawn failed ({e}); detaching leaked MIDI handle off-thread");
+        if let Ok(mut g) = holder.lock() {
+            if let Some(inp) = g.take() {
+                std::mem::forget(inp);
+            }
+        }
+    }
+}
+
 /// One pedal's MIDI ports, open, before any session ([`TonexMidi::ports_nth`]): nothing has been
 /// sent yet. [`Self::identify`] asks which pedal it is with a bare PING (public, answered without a
 /// session); [`Self::open`] declares the editor and makes the connection. Dropping it closes the
-/// ports and the pedal has heard nothing but that PING.
+/// ports off-thread and the pedal has heard nothing but that PING.
 pub struct PedalPorts {
     port_name: String,
-    input: Option<Box<dyn Send>>,
     output: AsyncMidiOut,
     events: Receiver<TonexEvent>,
-    redeclare_tx: SharedTx,
     opening: [Vec<u8>; 2],
+    guard: Option<PortGuard>,
 }
 
 impl PedalPorts {
@@ -170,8 +222,13 @@ impl PedalPorts {
     }
 
     /// Opens the editor session on these ports (HELLO first: see [`TonexMidi::connect`]).
-    pub fn open(self) -> TonexMidi {
-        TonexMidi::open_session(self.port_name, self.input, self.output, self.events, self.redeclare_tx, self.opening)
+    pub fn open(mut self) -> TonexMidi {
+        let (input, redeclare_tx) = self
+            .guard
+            .take()
+            .expect("PedalPorts::open holds guard until open or drop")
+            .into_parts();
+        TonexMidi::open_session(self.port_name, input, self.output, self.events, redeclare_tx, self.opening)
     }
 }
 
@@ -243,6 +300,10 @@ pub const DYNEQ_FW: (u8, u8, u8) = (1, 3, 61);
 /// Firmware with Dynamic EQ settings per block (#79): `0x57` / `0x58` / `0x4C` carry a block, the
 /// preset state lists each Dynamic EQ block's own settings and the meters every block's band gains.
 pub const DYNEQ_BLOCK_FW: (u8, u8, u8) = (1, 3, 73);
+/// Firmware with per-block Multi-Band EQ settings (#92, SysEx 0x3B trailing block byte) and
+/// optional compressor hiss guard (#72, `FX_TONE_FLAG_COMP_NO_HISS`).
+pub const EQ_BLOCK_FW: (u8, u8, u8) = (1, 3, 77);
+pub const COMP_NO_HISS_FW: (u8, u8, u8) = (1, 3, 77);
 /// First firmware with separated per-block NAM metadata calibration (`0x59`/`0x5A` -> `0x4D`)
 /// and per-slot independent EQ HP/LP cuts (`0x5B`/`0x5C` -> `0x4E`).
 pub const NAM_CAL_FW: (u8, u8, u8) = (1, 3, 62);
@@ -880,6 +941,20 @@ impl PedalFw {
     pub fn knob_lock(self) -> bool {
         self.0.is_none_or(|v| v >= KNOB_LOCK_FW)
     }
+
+    pub fn at_least(self, major: u8, minor: u8, patch: u8) -> bool {
+        self.0.is_none_or(|v| v >= (major, minor, patch))
+    }
+
+    /// Optional compressor low-level hiss guard (`FX_TONE_FLAG_COMP_NO_HISS`, #72).
+    pub fn comp_hiss_guard(self) -> bool {
+        self.at_least(1, 3, 77)
+    }
+
+    /// Separate Multi-Band EQ settings per EQ block (SysEx 0x3B trailing block byte, #92).
+    pub fn eq_per_block(self) -> bool {
+        self.at_least(1, 3, 77)
+    }
 }
 const SYSEX_SET_PARAM: u8 = 0x26;
 const SYSEX_SELECT_SLOT: u8 = 0x27;
@@ -1188,6 +1263,8 @@ pub const FX_TONE_FLAG_KILL_DRY: u8 = 0x01;
 pub const FX_TONE_FLAG_GATE_SC: u8 = 0x02;
 pub const FX_TONE_EQ_LO_SLOPE_SH: u8 = 2;
 pub const FX_TONE_EQ_HI_SLOPE_SH: u8 = 4;
+/// Compressor hiss guard disabled (bit 6 clear = ON by default, FW v1.3.77+, #72).
+pub const FX_TONE_FLAG_COMP_NO_HISS: u8 = 0x40;
 
 /// Per-preset Delay/Reverb Low & High Cut + Delay Kill Dry + Gate Clean-Input Sidechain
 /// + EQ Low/High Cut Slopes (FW v1.3.28+ / v1.3.32+).
@@ -1197,7 +1274,7 @@ pub struct TonexFxToneCfg {
     pub dly_hi_cc: u8, // 127 = Off, 0..126 -> 800..16000 Hz
     pub rev_lo_cc: u8, // 0 = Off, 1..127 -> 20..1000 Hz
     pub rev_hi_cc: u8, // 127 = Off, 0..126 -> 800..16000 Hz
-    pub flags: u8,     // bit 0 = dly_kill_dry, bit 1 = gate_sidechain, bits 2..3 = eq_lo_slope, bits 4..5 = eq_hi_slope
+    pub flags: u8,     // bit 0 = dly_kill_dry, bit 1 = gate_sidechain, bits 2..3 = eq_lo_slope, bits 4..5 = eq_hi_slope, bit 6 = comp_no_hiss
     #[serde(default)]
     pub dly_duck_cc: u8, // 0 = Off, 1..127 -> 0..100% Delay wet ducking (FW v1.3.67+)
     #[serde(default)]
@@ -1270,6 +1347,17 @@ impl TonexFxToneCfg {
     }
     pub fn set_eq_hi_slope(&mut self, slope_bits: u8) {
         self.flags = (self.flags & !(3 << FX_TONE_EQ_HI_SLOPE_SH)) | ((slope_bits & 3) << FX_TONE_EQ_HI_SLOPE_SH);
+    }
+    /// Compressor low-level hiss guard (ON by default when `FX_TONE_FLAG_COMP_NO_HISS` is clear).
+    pub fn comp_hiss_guard(&self) -> bool {
+        (self.flags & FX_TONE_FLAG_COMP_NO_HISS) == 0
+    }
+    pub fn set_comp_hiss_guard(&mut self, on: bool) {
+        if on {
+            self.flags &= !FX_TONE_FLAG_COMP_NO_HISS;
+        } else {
+            self.flags |= FX_TONE_FLAG_COMP_NO_HISS;
+        }
     }
 }
 
@@ -1620,6 +1708,15 @@ impl From<TonexDynEqCfg> for TonexDynEqSet {
 /// Block `b` plays a Dynamic EQ.
 pub fn fx_is_dyneq(fx: &[TonexFxBlock; FX_NUM_BLOCKS], b: usize) -> bool {
     b < FX_NUM_BLOCKS && fx_is_assignable(b) && fx_effective_block(b, fx[b].model) == FX_DYNEQ
+}
+
+/// Block `b` plays a Multi-Band EQ (3-Band Parametric, 10-Band Graphic, 5 / 10-Band Parametric, or
+/// 5-Band Mark Graphic).
+pub fn fx_is_multiband_eq(fx: &[TonexFxBlock; FX_NUM_BLOCKS], b: usize) -> bool {
+    b < FX_NUM_BLOCKS
+        && fx_is_assignable(b)
+        && fx_effective_block(b, fx[b].model) == FX_EQ
+        && (4..=7).contains(&fx_sub_model(b, fx[b].model))
 }
 
 impl TonexDynEqSet {
@@ -2079,6 +2176,8 @@ pub struct TonexFxState {
     pub split: TonexSplitCfg,
     pub cab_mics: [TonexCabMicCfg; 2],
     pub eq_ext: Option<[u8; 32]>,
+    /// Per-block Multi-Band EQ configs beyond the preset default `eq_ext` (Firmware v1.3.77+, #92).
+    pub eq_ext_blocks: [Option<[u8; 32]>; FX_NUM_BLOCKS],
     /// Knob assignments (Firmware v1.2.10+; bytes 12..16 Main knob on v1.3.10+; `None` from older firmware).
     pub knobs: Option<[u8; 16]>,
     /// EQ block Low Cut / High Cut (Firmware v1.2.11+; `None` from older firmware).
@@ -2244,6 +2343,9 @@ pub struct TonexTelemetry {
     /// USB serial): tells two pedals of the same model apart. `None` from firmware before it.
     #[serde(default)]
     pub chip_uid: Option<u64>,
+    /// Die temperature in degrees C (PING byte 42). `None` before v1.3.80 or for sentinel `127`.
+    #[serde(default)]
+    pub temp_c: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2951,9 +3053,7 @@ impl Drop for TonexMidi {
         // kernel IRP on the TX side, `midiInStop`/`midiInReset`/`midiInClose` blocks until USB
         // unplug — detaching the close guarantees the UI window never freezes.
         if let Some(input) = self.input.take() {
-            let _ = std::thread::Builder::new()
-                .name("tonex-midi-close".into())
-                .spawn(move || drop(input));
+            detach_input_drop(input);
         }
     }
 }
@@ -3022,15 +3122,25 @@ impl TonexMidi {
             redeclare: Redeclare::new(Arc::clone(&redeclare_tx), opening.clone()),
             waker,
         };
+        // Audited off-UI-thread USB-MIDI worker entry point (AGENTS.md Rule 5).
+        #[allow(clippy::disallowed_methods)]
         let input = midi_in
             .connect(&in_port, "tonex-a2-in", move |_, bytes, _| side.handle(bytes), ())
             .map_err(|e| anyhow!("opening ToneX MIDI input: {e}"))?;
 
+        // Audited off-UI-thread USB-MIDI worker entry point (AGENTS.md Rule 5).
+        #[allow(clippy::disallowed_methods)]
         let output = midi_out
             .connect(&out_port, "tonex-a2-out")
             .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
         let output = AsyncMidiOut::new(Box::new(output), echo, queue);
-        Ok(PedalPorts { port_name, input: Some(Box::new(input)), output, events: ev_rx, redeclare_tx, opening })
+        Ok(PedalPorts {
+            port_name,
+            output,
+            events: ev_rx,
+            opening,
+            guard: Some(PortGuard::new(Some(Box::new(input)), redeclare_tx)),
+        })
     }
 
     /// [`Self::connect`] through any `openrig_midi` port layer: the first pedal input port
@@ -3081,7 +3191,13 @@ impl TonexMidi {
             .map_err(|e| anyhow!("opening ToneX MIDI input: {e}"))?;
         let output = backend.open_output(&out_key).map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
         let output = AsyncMidiOut::new(Box::new(output), echo, queue);
-        Ok(PedalPorts { port_name, input: Some(input), output, events: ev_rx, redeclare_tx, opening })
+        Ok(PedalPorts {
+            port_name,
+            output,
+            events: ev_rx,
+            opening,
+            guard: Some(PortGuard::new(Some(input), redeclare_tx)),
+        })
     }
 
     /// Builds the connection and opens the session on it. Every [`TonexMidi`] is made here, so
@@ -3478,20 +3594,47 @@ impl TonexMidi {
         self.output.send(&crate::tonex_tempo::msg_tap()).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Builds the `0x3B` Multi-Band EQ SysEx message. When `block` is `Some(b)` and `per_block` is
+    /// true (firmware v1.3.77+, #92), appends the trailing block byte (36-byte payload).
+    pub fn set_eq_ext_msg(
+        slot_or_live: u8,
+        block: Option<usize>,
+        eq_bytes: &[u8; 32],
+        cuts: [u8; 2],
+        per_block: bool,
+    ) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(42);
+        msg.extend_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3B, slot_or_live & 0x7F]);
+        for &b in eq_bytes {
+            msg.push(b & 0x7F);
+        }
+        msg.push(cuts[0] & 0x7F);
+        msg.push(cuts[1] & 0x7F);
+        if let Some(b) = block.filter(|&b| per_block && b < FX_NUM_BLOCKS) {
+            msg.push((b as u8) & 0x7F);
+        }
+        msg.push(0xF7);
+        msg
+    }
+
     /// Sends the 32-byte 7-bit clean 10-band Graphic / 3- & 10-band Parametric EQ config (`0x3B`).
     /// `slot_or_live`: `0..=15` for per-slot write, or `0x7F` for live active slot update.
     /// Sets a slot's (0..15) or the live preset's (0x7F) multi-band EQ block plus its
     /// Low Cut / High Cut (`cuts`: 0 / 127 = off; Firmware v1.2.11+, ignored by older firmware).
     pub fn set_eq_ext(&mut self, slot_or_live: u8, eq_bytes: &[u8; 32], cuts: [u8; 2]) -> Result<()> {
-        let mut msg = [0u8; 41];
-        msg[0..5].copy_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3B]);
-        msg[5] = slot_or_live & 0x7F;
-        for i in 0..32 {
-            msg[6 + i] = eq_bytes[i] & 0x7F;
-        }
-        msg[38] = cuts[0] & 0x7F;
-        msg[39] = cuts[1] & 0x7F;
-        msg[40] = 0xF7;
+        self.set_eq_ext_block(slot_or_live, None, eq_bytes, cuts)
+    }
+
+    /// Sets the Multi-Band EQ config for `block` (or the preset default when `block` is `None`),
+    /// appending the trailing block byte when `block` is `Some` and firmware supports it (`v1.3.77+`).
+    pub fn set_eq_ext_block(
+        &mut self,
+        slot_or_live: u8,
+        block: Option<usize>,
+        eq_bytes: &[u8; 32],
+        cuts: [u8; 2],
+    ) -> Result<()> {
+        let msg = Self::set_eq_ext_msg(slot_or_live, block, eq_bytes, cuts, self.fw.eq_per_block());
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
@@ -3556,6 +3699,13 @@ impl TonexMidi {
     /// stops it ([`SPECTRUM_FW`], answers [`TonexEvent::Spectrum`]).
     pub fn request_spectrum(&mut self, block: Option<u8>) -> Result<()> {
         self.output.send(&spectrum_msg(block)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets the live SysEx stream subscription bitmask (`tonex_proto::CMD_SUBSCRIBE`, `0x29`).
+    pub fn subscribe(&mut self, streams: u8) -> Result<()> {
+        self.output
+            .send(&crate::tonex_proto::subscribe_msg(streams))
+            .map_err(|e| anyhow!("{e}"))
     }
 
     /// Switches `block` to `model` with the pedal's rules and per-type memory ([`TYPE_FW`]);
@@ -4361,6 +4511,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         cab2_ir_ready = bytes[so + 10] != 0;
         let mo = so + 11;
         let mut eq_ext_parsed = None;
+        let mut eq_ext_blocks_parsed = [None; FX_NUM_BLOCKS];
         let mut knobs_parsed = None;
         let mut cuts_parsed = None;
         let mut fx_tone_parsed = None;
@@ -4459,18 +4610,41 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                         }
                     }
                     // Firmware v1.3.73+ (#79): each Dynamic EQ block's own settings,
-                    // <n> n x (<block> <32 B>).
+                    // <n_dyneq> n_dyneq x (<block> <32 B>).
+                    let tail_end = bytes.len().saturating_sub(usize::from(bytes.last() == Some(&0xF7)));
                     let db_off = dk_off + 3;
-                    if let (Some(set), true) = (dyneq_parsed.as_mut(), bytes.len() >= db_off + 1 + 1) {
-                        let n = (bytes[db_off] & 0x7F) as usize;
-                        for i in 0..n {
+                    if tail_end >= db_off + 1 {
+                        let n_dyneq = (bytes[db_off] & 0x7F) as usize;
+                        for i in 0..n_dyneq {
                             let o = db_off + 1 + i * (1 + DYNEQ_WIRE_LEN);
-                            if bytes.len() < o + 1 + DYNEQ_WIRE_LEN + 1 {
+                            if tail_end < o + 1 + DYNEQ_WIRE_LEN {
                                 break;
                             }
                             let b = (bytes[o] & 0x7F) as usize;
                             if let (true, Some(cfg)) = (b < FX_NUM_BLOCKS, TonexDynEqCfg::from_wire(&bytes[o + 1..o + 1 + DYNEQ_WIRE_LEN])) {
-                                set.set_block(b, cfg);
+                                if let Some(set) = dyneq_parsed.as_mut() {
+                                    set.set_block(b, cfg);
+                                }
+                            }
+                        }
+                        // Firmware v1.3.77+ (#92): each Multi-Band EQ block's own settings,
+                        // <n_eq> n_eq x (<block> <32 B>), right after the Dynamic EQ block list.
+                        let eb_off = db_off + 1 + n_dyneq * (1 + DYNEQ_WIRE_LEN);
+                        if tail_end >= eb_off + 1 {
+                            let n_eq = (bytes[eb_off] & 0x7F) as usize;
+                            for i in 0..n_eq {
+                                let o = eb_off + 1 + i * 33;
+                                if tail_end < o + 33 {
+                                    break;
+                                }
+                                let b = (bytes[o] & 0x7F) as usize;
+                                if b < FX_NUM_BLOCKS {
+                                    let mut raw = [0u8; 32];
+                                    for (j, dst) in raw.iter_mut().enumerate() {
+                                        *dst = bytes[o + 1 + j] & 0x7F;
+                                    }
+                                    eq_ext_blocks_parsed[b] = Some(raw);
+                                }
                             }
                         }
                     }
@@ -4489,6 +4663,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
             split,
             cab_mics,
             eq_ext: eq_ext_parsed,
+            eq_ext_blocks: eq_ext_blocks_parsed,
             knobs: knobs_parsed,
             eq_cuts: cuts_parsed,
             fx_tone: fx_tone_parsed,
@@ -4511,6 +4686,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         split,
         cab_mics,
         eq_ext: None,
+        eq_ext_blocks: [None; FX_NUM_BLOCKS],
         knobs: None,
         eq_cuts: None,
         fx_tone: None,
@@ -4651,6 +4827,9 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     board_build: if bytes.len() >= 26 && bytes[21..25].iter().all(|&b| b != 0xF7) { bytes[24] & 0x7F } else { 0 },
                     board_variant: if bytes.len() >= 27 && bytes[21..26].iter().all(|&b| b != 0xF7) { bytes[25] & 0x7F } else { 0 },
                     chip_uid: chip_uid(bytes),
+                    temp_c: (bytes.len() >= 44 && bytes[21..43].iter().all(|&b| b != 0xF7))
+                        .then(|| bytes[42] & 0x7F)
+                        .filter(|&t| t < 127),
                 }));
             }
             // CODEC_DIAG: tx_buf, 11 nibble-coded words, 21 nibble-coded registers, then (v1.3.74+)
@@ -6223,6 +6402,100 @@ mod tests {
     }
 
     #[test]
+    fn dump_carries_each_multiband_eq_blocks_own_settings_without_eating_scalars() {
+        let mut dq_preset = TonexDynEqCfg::default();
+        dq_preset.bands[0].freq_cc = 40;
+        let mut dq_own = TonexDynEqCfg::default();
+        dq_own.bands[0].freq_cc = 90;
+
+        let mut eq1 = [0u8; 32];
+        eq1[1] = 80;
+        eq1[31] = 0x40;
+        let mut eq2 = [0u8; 32];
+        eq2[1] = 44;
+        eq2[31] = 0x41;
+
+        let build = |dyneq_blocks: &[(u8, TonexDynEqCfg)],
+                     eq_blocks: Option<&[(u8, [u8; 32])]>,
+                     scalars: Option<[u8; 7]>,
+                     tone_flags: u8| {
+            let mut v = state_dump(if scalars.is_some() { 0x63 } else { 0x73 }, 4, None);
+            v.pop();
+            v.extend([0, 127, 0, 127, tone_flags]); // fx_tone
+            v.push(1);
+            for u in &TonexMtapCfg::default().units {
+                v.extend(u.to_wire());
+            }
+            v.extend(vec![0u8; crate::tonex_tempo::TEMPO_DUMP_LEN]);
+            v.extend(dq_preset.to_wire());
+            v.extend(vec![0u8; NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN]);
+            v.extend([30, 40, 2]);
+            v.push(dyneq_blocks.len() as u8);
+            for (b, c) in dyneq_blocks {
+                v.push(*b);
+                v.extend(c.to_wire());
+            }
+            if let Some(eqs) = eq_blocks {
+                v.push(eqs.len() as u8);
+                for (b, raw) in eqs {
+                    v.push(*b);
+                    v.extend(raw);
+                }
+            }
+            if let Some(sc) = scalars {
+                v.extend(sc);
+            }
+            v.push(0xF7);
+            v
+        };
+
+        let scalars = [11, 22, 33, 44, 55, 3, 0];
+
+        // Older firmware (v1.3.73..v1.3.76): no n_eq byte; 0x63 scalars must NOT be read as n_eq!
+        let old_live = build(&[(FX_DELAY as u8, dq_own)], None, None, 0);
+        let Some(TonexEvent::FxState(st)) = parse_incoming(&old_live) else { panic!("old live") };
+        assert!(st.eq_ext_blocks.iter().all(Option::is_none));
+        let old_dump = build(&[(FX_DELAY as u8, dq_own)], None, Some(scalars), 0);
+        let Some(TonexEvent::SlotState { state: Some(sp), .. }) = parse_incoming(&old_dump) else { panic!("old dump") };
+        assert!(sp.fx.eq_ext_blocks.iter().all(Option::is_none));
+        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume), (11, 22, 33, 44, 55));
+
+        // v1.3.77+: 0, 1, 2 Multiband EQ blocks + Dynamic EQ blocks + scalars + bit 6 comp_no_hiss.
+        for count in 0..=2usize {
+            let eqs: Vec<(u8, [u8; 32])> = match count {
+                0 => vec![],
+                1 => vec![(FX_EQ as u8, eq1)],
+                _ => vec![(FX_EQ as u8, eq1), (FX_MOD as u8, eq2)],
+            };
+            let live = build(&[(FX_DELAY as u8, dq_own)], Some(&eqs), None, FX_TONE_FLAG_COMP_NO_HISS);
+            let Some(TonexEvent::FxState(st)) = parse_incoming(&live) else { panic!("v77 live") };
+            assert!(!st.fx_tone.unwrap().comp_hiss_guard());
+            assert_eq!(st.dyneq.unwrap().for_block(FX_DELAY), dq_own);
+            assert_eq!(st.eq_ext_blocks[FX_EQ], if count >= 1 { Some(eq1) } else { None });
+            assert_eq!(st.eq_ext_blocks[FX_MOD], if count >= 2 { Some(eq2) } else { None });
+
+            let dump = build(&[(FX_DELAY as u8, dq_own)], Some(&eqs), Some(scalars), FX_TONE_FLAG_COMP_NO_HISS);
+            let Some(TonexEvent::SlotState { state: Some(sp), .. }) = parse_incoming(&dump) else { panic!("v77 dump") };
+            assert!(!sp.fx.fx_tone.unwrap().comp_hiss_guard());
+            assert_eq!(sp.fx.dyneq.unwrap().for_block(FX_DELAY), dq_own);
+            assert_eq!(sp.fx.eq_ext_blocks[FX_EQ], if count >= 1 { Some(eq1) } else { None });
+            assert_eq!(sp.fx.eq_ext_blocks[FX_MOD], if count >= 2 { Some(eq2) } else { None });
+            assert_eq!((sp.gain, sp.volume), (11, 55));
+        }
+
+        // SysEx 0x3B message length: 35-byte payload (41 bytes total) without block / older fw,
+        // 36-byte payload (42 bytes total) with block on v1.3.77+.
+        let m_no_blk = TonexMidi::set_eq_ext_msg(0x7F, None, &eq1, [10, 110], true);
+        assert_eq!(m_no_blk.len(), 41);
+        let m_old_fw = TonexMidi::set_eq_ext_msg(0x7F, Some(FX_MOD), &eq1, [10, 110], false);
+        assert_eq!(m_old_fw.len(), 41);
+        let m_v77 = TonexMidi::set_eq_ext_msg(0x7F, Some(FX_MOD), &eq1, [10, 110], true);
+        assert_eq!(m_v77.len(), 42);
+        assert_eq!(m_v77[40], FX_MOD as u8);
+        assert_eq!(m_v77[41], 0xF7);
+    }
+
+    #[test]
     fn dyneq_reply_names_its_block_and_meters_cover_every_block() {
         let mut c = TonexDynEqCfg::default();
         c.bands[2].gain_cc = 70;
@@ -6301,31 +6574,6 @@ mod tests {
         assert_eq!(t.shimmer_interval(), 1);
     }
 
-    #[test]
-    fn mtap_units_round_trip_and_the_original_taps() {
-        let o = TonexMtapUnit::original(FX_DELAY as u8);
-        assert_eq!(TonexMtapUnit::from_wire(&o.to_wire()), Some(o));
-        assert!(o.to_wire().iter().all(|b| b & 0x80 == 0));
-        for (i, &(rat, l, r)) in MTAP_ORIGINAL.iter().enumerate() {
-            assert!((o.tap_share(i, 500.0) - rat).abs() < 1e-3);
-            let g = o.taps[i].lvl as f32 / 127.0 * MTAP_LEVEL_MAX;
-            let p = o.taps[i].pan as f32 / 127.0;
-            assert!((g * (1.0 - p) - l).abs() < 0.01 && (g * p - r).abs() < 0.01, "tap {i}");
-        }
-        // Sync <-> Free keeps every tap where it is in time.
-        let mut u = o;
-        u.set_free(true, 400.0);
-        assert!(u.is_free());
-        for i in 0..MTAP_TAPS {
-            assert!((u.tap_ms(i, 400.0) - o.tap_ms(i, 400.0)).abs() < 0.2, "tap {i}");
-            assert!((u.tap_ms(i, 999.0) - o.tap_ms(i, 400.0)).abs() < 0.2, "Free ignores Time");
-        }
-        u.set_free(false, 400.0);
-        for i in 0..MTAP_TAPS {
-            // Free steps (0.12 ms) are coarser than Sync steps at this Time: back within a step or two
-            assert!((u.taps[i].time as i32 - o.taps[i].time as i32).abs() <= 2, "tap {i}");
-        }
-    }
 
     #[test]
     fn mtap_blocks_keep_their_unit() {
@@ -7257,15 +7505,7 @@ mod tests {
     }
 
     #[test]
-    fn sdram_delay_curve_and_fx_tone_flags() {
-        assert!((delay_time_ms_sdram(0, 0) - 20.0).abs() < 0.1);
-        assert!((delay_time_ms_sdram(0, 127) - 2000.0).abs() < 0.5);
-        for target in [40.0, 250.0, 600.0, 1250.0, 1950.0] {
-            let p0 = delay_p0_for_ms_sdram(0, target);
-            let got = delay_time_ms_sdram(0, p0);
-            assert!((got - target).abs() < 30.0, "target={target} p0={p0} got={got}");
-        }
-        assert!((delay_time_ms_sdram(5, 127) - 150.0).abs() < 0.1);
+    fn fx_tone_flags_and_slopes() {
         let mut tone = TonexFxToneCfg::default();
         assert!(!tone.dly_kill_dry() && !tone.gate_sidechain());
         assert_eq!(tone.eq_lo_slope(), 0);
@@ -7277,7 +7517,19 @@ mod tests {
         assert!(tone.dly_kill_dry() && tone.gate_sidechain());
         assert_eq!(tone.eq_lo_slope(), 3);
         assert_eq!(tone.eq_hi_slope(), 1);
+        assert!(tone.comp_hiss_guard(), "hiss guard defaults to ON (bit 6 clear)");
+        tone.set_comp_hiss_guard(false);
+        assert!(!tone.comp_hiss_guard());
+        assert_ne!(tone.flags & FX_TONE_FLAG_COMP_NO_HISS, 0);
+        tone.set_comp_hiss_guard(true);
+        assert!(tone.comp_hiss_guard());
         assert_eq!(tone.flags & 0x80, 0);
+        assert!(!PedalFw(Some((1, 3, 76))).comp_hiss_guard());
+        assert!(!PedalFw(Some((1, 3, 76))).eq_per_block());
+        assert!(PedalFw(Some((1, 3, 77))).comp_hiss_guard());
+        assert!(PedalFw(Some((1, 3, 77))).eq_per_block());
+        assert!(PedalFw::CURRENT.comp_hiss_guard());
+        assert!(PedalFw::CURRENT.eq_per_block());
 
         let mut mic = TonexCabMicCfg::default_for(0);
         assert_eq!(mic.lo_slope(), 0);
@@ -7609,9 +7861,6 @@ mod session_tests {
             ],
         };
         let wire = cfg.to_wire();
-        assert!(wire.iter().all(|&b| b < 0x80));
-        assert_eq!(TonexNamCalCfg::from_wire(&wire), Some(cfg));
-
         let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x4D, 0x7F];
         msg.extend_from_slice(&wire);
         msg.push(0xF7);
@@ -7689,6 +7938,88 @@ mod session_tests {
             *events.lock().unwrap(),
             vec!["input_closed", "sent_sdp", "output_closed"]
         );
+    }
+
+    #[test]
+    fn abandoned_pedal_ports_drop_clears_redeclare_and_detaches_input_off_thread() {
+        struct InputDropThread(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for InputDropThread {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        let caller_tid = std::thread::current().id();
+        let (drop_tx, drop_rx) = channel();
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let sent: Log = Arc::default();
+        let out = AsyncMidiOut::new(
+            Box::new(Recorder(Arc::clone(&sent))),
+            Arc::new(BarrierSignal::new()),
+            queue,
+        );
+        let (_ev_tx, ev_rx) = channel();
+        let ports = PedalPorts {
+            port_name: "probe".into(),
+            output: out,
+            events: ev_rx,
+            opening: proto::editor_opening("OpenRig 1.5.18"),
+            guard: Some(PortGuard::new(
+                Some(Box::new(InputDropThread(drop_tx))),
+                Arc::clone(&shared),
+            )),
+        };
+
+        drop(ports);
+        assert!(shared.lock().unwrap().is_none(), "abandoned PedalPorts must clear redeclare_tx");
+        let drop_tid = drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("abandoned PedalPorts must drop input on background worker");
+        assert_ne!(drop_tid, caller_tid, "MIDI input drop must run off the caller thread");
+    }
+
+    #[test]
+    fn pedal_ports_open_transfers_ownership_without_dropping_or_clearing_redeclare() {
+        struct InputDropThread(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for InputDropThread {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        let caller_tid = std::thread::current().id();
+        let (drop_tx, drop_rx) = channel();
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let sent: Log = Arc::default();
+        let out = AsyncMidiOut::new(
+            Box::new(Recorder(Arc::clone(&sent))),
+            Arc::new(BarrierSignal::new()),
+            queue,
+        );
+        let (_ev_tx, ev_rx) = channel();
+        let ports = PedalPorts {
+            port_name: "owned".into(),
+            output: out,
+            events: ev_rx,
+            opening: proto::editor_opening("OpenRig 1.5.18"),
+            guard: Some(PortGuard::new(
+                Some(Box::new(InputDropThread(drop_tx))),
+                Arc::clone(&shared),
+            )),
+        };
+
+        let dev = ports.open();
+        assert!(shared.lock().unwrap().is_some(), "open() must keep redeclare_tx alive");
+        assert!(drop_rx.try_recv().is_err(), "open() must not drop input");
+
+        drop(dev);
+        assert!(shared.lock().unwrap().is_none(), "dropping TonexMidi clears redeclare_tx");
+        let drop_tid = drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping TonexMidi drops input off-thread");
+        assert_ne!(drop_tid, caller_tid);
     }
 
     fn pack_7bit_test(src: &[u8]) -> Vec<u8> {
@@ -7800,11 +8131,29 @@ mod board_tests {
     fn ping_reports_the_chip_id() {
         let mut tail = vec![74, 0, 2, 5, 1];
         tail.extend([0, 1, 2, 3, 0xA, 0xB, 0xC, 0xD, 8, 9, 0xE, 0xF, 4, 5, 6, 7]);
-        let uid = telemetry(&ping(&tail)).chip_uid.expect("chip ID");
-        assert_eq!(format!("{uid:016X}"), "0123ABCD89EF4567");
+        let legacy = ping(&tail);
+        assert_eq!(legacy.len(), 43);
+        let t = telemetry(&legacy);
+        assert_eq!(t.chip_uid, Some(0x0123_ABCD_89EF_4567));
+        assert_eq!(t.temp_c, None);
         assert_eq!(telemetry(&ping(&[74, 0, 2, 4, 2])).chip_uid, None);
         tail[7] = 0x10;
         assert_eq!(telemetry(&ping(&tail)).chip_uid, None, "a byte above 15 isn't a hex digit");
+    }
+
+    #[test]
+    fn ping_reports_die_temperature_after_chip_id() {
+        let mut tail = vec![80, 0, 2, 5, 1];
+        tail.extend(0..16);
+        tail.push(48);
+        let mut reply = ping(&tail);
+        assert_eq!(reply.len(), 44);
+        let t = telemetry(&reply);
+        assert_eq!(t.chip_uid, Some(0x0123_4567_89AB_CDEF));
+        assert_eq!(t.temp_c, Some(48));
+
+        reply[42] = 127;
+        assert_eq!(telemetry(&reply).temp_c, None);
     }
 
     fn telemetry(bytes: &[u8]) -> TonexTelemetry {

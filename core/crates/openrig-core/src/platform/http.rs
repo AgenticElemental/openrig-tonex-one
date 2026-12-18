@@ -127,7 +127,9 @@ pub struct DownloadProgress {
 impl DownloadProgress {
     /// 0.0 ..= 1.0, or `None` without a known size.
     pub fn fraction(&self) -> Option<f32> {
-        self.total.filter(|&t| t > 0).map(|t| (self.received as f64 / t as f64).clamp(0.0, 1.0) as f32)
+        self.total
+            .filter(|&t| t > 0)
+            .map(|t| (self.received as f64 / t as f64).clamp(0.0, 1.0) as f32)
     }
 }
 
@@ -190,39 +192,50 @@ impl Download {
             cancel: AtomicBool::new(false),
         });
         let s = shared.clone();
-        let spawned = std::thread::Builder::new().name("openrig-download".into()).spawn(move || {
-            let mut last_wake = std::time::Instant::now();
-            let result = download_to_file(&req, &dest, &s.cancel, &mut |p| {
-                *s.progress.lock().unwrap_or_else(|e| e.into_inner()) = p;
-                if let Some(ctx) = &repaint {
-                    if last_wake.elapsed() >= Duration::from_millis(100) {
-                        last_wake = std::time::Instant::now();
-                        ctx.request_repaint();
+        let spawned = std::thread::Builder::new()
+            .name("openrig-download".into())
+            .spawn(move || {
+                let mut last_wake = std::time::Instant::now();
+                let result = download_to_file(&req, &dest, &s.cancel, &mut |p| {
+                    *s.progress.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                    if let Some(ctx) = &repaint {
+                        if last_wake.elapsed() >= Duration::from_millis(100) {
+                            last_wake = std::time::Instant::now();
+                            ctx.request_repaint();
+                        }
                     }
+                });
+                let state = match result {
+                    Ok(resp) => DownloadState::Done(resp),
+                    Err(_) if s.cancel.load(Ordering::Relaxed) => DownloadState::Cancelled,
+                    Err(e) => DownloadState::Failed(e),
+                };
+                *s.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
                 }
             });
-            let state = match result {
-                Ok(resp) => DownloadState::Done(resp),
-                Err(_) if s.cancel.load(Ordering::Relaxed) => DownloadState::Cancelled,
-                Err(e) => DownloadState::Failed(e),
-            };
-            *s.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
-            if let Some(ctx) = &repaint {
-                ctx.request_repaint();
-            }
-        });
         if let Err(e) = spawned {
-            *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = DownloadState::Failed(format!("can't start the download: {e}"));
+            *shared.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                DownloadState::Failed(format!("can't start the download: {e}"));
         }
         Self { shared }
     }
 
     pub fn progress(&self) -> DownloadProgress {
-        *self.shared.progress.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .shared
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn state(&self) -> DownloadState {
-        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_finished(&self) -> bool {

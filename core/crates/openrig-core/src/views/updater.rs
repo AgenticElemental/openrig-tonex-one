@@ -51,7 +51,9 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
     }
 
     // As wide as the window leaves room for: a phone held upright (desktop windows are wider).
-    let card_w = CARD_W.min(ctx.screen_rect().width() - 2.0 * CARD_PAD - 32.0).max(240.0);
+    let card_w = CARD_W
+        .min(ctx.screen_rect().width() - 2.0 * CARD_PAD - 32.0)
+        .max(240.0);
     // How a release is named: its tag; on Android its full build (`v1.4.81-android.3`).
     #[cfg(target_os = "android")]
     let shown = |info: &ReleaseInfo| updater.release_label(info);
@@ -71,7 +73,9 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         #[cfg(target_os = "android")]
         UpdateStatus::ReadyToInstall { info, .. }
         | UpdateStatus::Installing { info, .. }
-        | UpdateStatus::InstallFailed { info: Some(info), .. } => info.html_url.clone(),
+        | UpdateStatus::InstallFailed {
+            info: Some(info), ..
+        } => info.html_url.clone(),
         _ => releases_url.clone(),
     };
 

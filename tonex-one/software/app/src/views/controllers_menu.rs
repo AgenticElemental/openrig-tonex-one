@@ -25,11 +25,30 @@ pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>)
         ui.add_space(4.0);
     }
 
+    let wired_ports: Vec<openrig_core::midi_ports::WiredPortOption<'_>> = menu
+        .ports
+        .iter()
+        .filter(|p| !p.is_bluetooth)
+        .map(|p| openrig_core::midi_ports::WiredPortOption {
+            name: &p.name,
+            active: p.active,
+            ignored: p.ignored,
+        })
+        .collect();
+    if let Some(pick) = openrig_core::midi_ports::show_wired_port_picker(
+        ui,
+        max_w,
+        &wired_ports,
+        menu.preferred_wired.as_deref(),
+    ) {
+        out.push(Intent::MidiSelectWiredPort(pick));
+    }
+
     if !menu.ports.is_empty() || !menu.ignored_unplugged.is_empty() {
         let n_ignored = menu.ports.iter().filter(|p| p.ignored).count() + menu.ignored_unplugged.len();
         ui.horizontal(|ui| {
             ui.set_max_width(max_w);
-            ui.label(RichText::new("MIDI devices on this computer:").size(11.5).strong().color(theme::MUTED));
+            ui.label(RichText::new("MIDI devices on this device:").size(11.5).strong().color(theme::MUTED));
             if n_ignored > 0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -102,6 +121,16 @@ pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>)
         );
         ui.add_space(4.0);
     }
+
+    let mut paused = openrig_core::ui_prefs::live_meters_paused(ui.ctx());
+    if ui
+        .checkbox(&mut paused, "Pause live meters & spectrum (DAW mode)")
+        .on_hover_text("Stops continuous 25 Hz pedal meters, EQ spectrum, and keepalive pings so DAWs (e.g. Logic Pro) are not flooded with SysEx. Preset and parameter editing continue normally.")
+        .changed()
+    {
+        out.push(Intent::SetLiveMetersPaused(paused));
+    }
+    ui.add_space(4.0);
 
     false
 }

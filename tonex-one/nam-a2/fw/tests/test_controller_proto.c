@@ -24,7 +24,7 @@ static int bytes_are(const uint8_t *got, int n, const uint8_t *want, int wn) {
 
 /* ---- gate ------------------------------------------------------------------------------------ */
 
-static const uint8_t PUBLIC[] = { 0x01, 0x0B, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x30, 0x31 };
+static const uint8_t PUBLIC[] = { 0x01, 0x0B, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x30, 0x31, 0x50 };
 static const uint8_t PRIVATE[] = { 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0E, 0x10, 0x11, 0x12,
     0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2B, 0x2E, 0x2F, 0x32, 0x33, 0x34, 0x35, 0x36,
     0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
@@ -74,7 +74,7 @@ static const struct { uint8_t cmd; uint8_t min; } MIN_LEN[] = {
     { 0x2D, 0 }, { 0x30, 3 }, { 0x31, 2 }, { 0x32, 14 }, { 0x33, 0 }, { 0x34, 22 }, { 0x35, 106 }, { 0x36, 1 },
     { 0x37, 2 }, { 0x38, 9 }, { 0x39, 13 }, { 0x3A, 0 }, { 0x3B, 33 }, { 0x3C, 13 }, { 0x3D, 2 }, { 0x3E, 2 },
     { 0x3F, 6 }, { 0x40, 0 }, { 0x41, 0 }, { 0x42, 7 }, { 0x43, 6 }, { 0x44, 1 }, { 0x45, 0 }, { 0x46, 3 },
-    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x4F, 1 }, { 0x51, 0 }, { 0x53, 1 }, { 0x54, 0 }, { 0x55, 1 }, { 0x56, 6 }, { 0x57, 33 }, { 0x58, 1 }, { 0x59, 10 }, { 0x5A, 1 }, { 0x5B, 5 }, { 0x5C, 1 }, { 0x7F, 3 },
+    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x4F, 1 }, { 0x50, 0 }, { 0x51, 0 }, { 0x53, 1 }, { 0x54, 0 }, { 0x55, 1 }, { 0x56, 6 }, { 0x57, 33 }, { 0x58, 1 }, { 0x59, 10 }, { 0x5A, 1 }, { 0x5B, 5 }, { 0x5C, 1 }, { 0x7F, 3 },
 };
 
 static void too_short_payloads_answer_error_3(void) {
@@ -97,7 +97,7 @@ static void busy_refuses_what_would_disturb_an_install(void) {
         CHECK(proto_gate(mut[i], 8, PROTO_ROLE_NONE, 1) == PROTO_ERR_BUSY, "...also before HELLO");
         CHECK(proto_gate(mut[i], 8, PROTO_ROLE_EDITOR, 1) == 0u, "the editor's own commands keep running (it drives the install)");
     }
-    const uint8_t reads[] = { 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x01 };
+    const uint8_t reads[] = { 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x50, 0x01 };
     for (size_t i = 0; i < sizeof reads; i++) {
         CHECK(proto_gate(reads[i], 8, PROTO_ROLE_CONTROLLER, 1) == 0u, "reads, HELLO, SUBSCRIBE and PING still run while busy");
     }
@@ -274,6 +274,55 @@ static void blocks_go_out_in_signal_chain_order(void) {
     CHECK(ok, "records follow chain_order");
 }
 
+static void chain_topology_msg_and_features(void) {
+    CHECK(PROTO_CMD_CHAIN_GET == 0x50u && PROTO_MSG_CHAIN == 0x4Fu && PROTO_FEAT_CHAIN == 0x20u,
+          "CHAIN_GET / CHAIN / PROTO_FEAT_CHAIN opcodes and bit 5");
+    CHECK(proto_gate(PROTO_CMD_CHAIN_GET, 0, PROTO_ROLE_NONE, 0) == 0u
+          && proto_gate(PROTO_CMD_CHAIN_GET, 0, PROTO_ROLE_CONTROLLER, 1) == 0u,
+          "CHAIN_GET is read-only public even while busy");
+
+    proto_hello_info_t h = { PROTO_WIRE_CONTROLLER, 1, 3, 77, 2,
+                             (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_BLOCKS | PROTO_FEAT_CHAIN), 1 };
+    uint8_t hm[PROTO_HELLO_REPLY_LEN];
+    CHECK(proto_hello_reply_msg(hm, &h) == (int)PROTO_HELLO_REPLY_LEN
+          && (hm[14] & PROTO_FEAT_CHAIN) == PROTO_FEAT_CHAIN,
+          "HELLO_REPLY advertises PROTO_FEAT_CHAIN in features_lo7");
+
+    const uint8_t order[PROTO_BLOCKS] = { 0, 1, 9, 10, 2, 4, 3, 12, 13, 5, 6, 11, 7, 8 };
+    const uint8_t lanes[PROTO_BLOCKS] = { 0, 0, 1, 1, 2, 3, 1, 3, 3, 0, 1, 2, 1, 2 };
+    const proto_split_t sp = { 1u, 1u, 45u, 96u, 102u, 32u, 96u, 1u, 64u };
+    uint8_t m[PROTO_CHAIN_LEN];
+    int n = proto_chain_msg(m, 5u, order, lanes, &sp);
+    const uint8_t want[PROTO_CHAIN_LEN] = {
+        0xF0, 0x7D, 0x4E, 0x32, 0x4F, 5, 14,
+        0, 1, 9, 10, 2, 4, 3, 12, 13, 5, 6, 11, 7, 8,
+        0, 0, 1, 1, 2, 3, 1, 3, 3, 0, 1, 2, 1, 2,
+        1, 1, 45, 96, 102, 32, 96, 1, 64,
+        0xF7
+    };
+    CHECK(n == 45 && bytes_are(m, n, want, sizeof want), "CHAIN carries slot, order, lanes and split config");
+    for (int i = 5; i < n - 1; i++) CHECK(m[i] < 0x80u, "CHAIN payload bytes stay 7-bit clean");
+
+    uint8_t bad_order[PROTO_BLOCKS], bad_lanes[PROTO_BLOCKS];
+    for (uint8_t i = 0; i < PROTO_BLOCKS; i++) { bad_order[i] = (uint8_t)(20u + i); bad_lanes[i] = 0xFFu; }
+    const proto_split_t bad_sp = { 0xFFu, 0xFFu, 0xFFu, 0x80u, 0xFFu, 0x81u, 0xFFu, 0xFFu, 0xFFu };
+    n = proto_chain_msg(m, 0xFFu, bad_order, bad_lanes, &bad_sp);
+    CHECK(n == (int)PROTO_CHAIN_LEN && m[0] == 0xF0u && m[4] == 0x4Fu && m[5] == 0x0Fu && m[6] == PROTO_BLOCKS
+          && m[n - 1] == 0xF7u, "out-of-range active_slot and framing are clamped");
+    for (uint8_t i = 0; i < PROTO_BLOCKS; i++) {
+        CHECK(m[7u + i] == i, "out-of-range chain_order falls back to block index");
+        CHECK(m[7u + PROTO_BLOCKS + i] == 3u, "lanes masked to 0..3");
+    }
+    CHECK(m[35] == 1u && m[36] == 1u && m[37] == 0x7Fu && m[38] == 0u && m[39] == 0x7Fu
+          && m[40] == 1u && m[41] == 0x7Fu && m[42] == 0x7Fu && m[43] == 0x7Fu,
+          "split fields masked cleanly");
+
+    n = proto_chain_msg(m, 1u, NULL, NULL, NULL);
+    CHECK(n == (int)PROTO_CHAIN_LEN && m[5] == 1u && m[7] == 0u && m[20] == 13u
+          && m[21] == 0u && m[35] == 0u && m[43] == 0u && m[n - 1] == 0xF7u,
+          "NULL order/lanes/split fall back to serial defaults");
+}
+
 static void block_reports_name_only_what_changed(void) {
     proto_session_t s;
     memset(&s, 0, sizeof s);
@@ -394,6 +443,7 @@ int main(void) {
     block_reports_name_only_what_changed();
     presets_carry_names_and_flags();
     preset_names_parse_and_ack();
+    chain_topology_msg_and_features();
     if (g_fail) {
         printf("test_controller_proto: FAILED\n");
         return 1;

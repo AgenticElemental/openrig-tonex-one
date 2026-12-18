@@ -15,6 +15,8 @@
 #include "tempo.h"
 #include "ptype.h"
 #include "dyneq_store.h"
+#include "eq_store.h"
+#include "spillover.h"
 #include "nam_plan.h"
 #include "nam_dcb.h"
 #include "sw_keep.h"
@@ -24,6 +26,7 @@
 #include "usb_dev.h"
 #include "cold.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
+#include "namb_guard.h"
 #include "nam_loader.h"
 #include "spectrum.h"
 #include "../deps/tone3000-embedded/namb/namb_reader.h"
@@ -84,43 +87,82 @@ static float            g_usb_last_l = 0.0f, g_usb_last_r = 0.0f;
  *   0x2027BFE0: 16 per-slot reverb extras (16 x 1 B -> 0x2027BFF0; v1.3.71: Shimmer Plate interval).
  *               Not REV_EXT_MAGIC (older flash) = defaults.
  *   The persisted pool ends at 0x2027BFFF (QSPI_PERSIST_POOL_LEN, 16 B still free). */
-static preset_slot_t       * const SLOTS            = (preset_slot_t *)0x20248000u;
-static fx_tone_cfg_t       * const FX_TONE_SLOTS    = (fx_tone_cfg_t *)0x20248C40u;
-static eq_cut_cfg_t        * const EQ_CUT_SLOTS     = (eq_cut_cfg_t *)0x20248CC0u;
-static knob_map_t          * const KNOB_SLOTS       = (knob_map_t *)0x20248D00u;
-static eq_ext_cfg_t        * const EQ_SLOTS         = (eq_ext_cfg_t *)0x20248E00u;
-static capture_pool_slot_t * const CAP_POOL         = (capture_pool_slot_t *)0x20249000u;
-static cab_ir_pool_slot_t  * const IR_POOL          = (cab_ir_pool_slot_t *)0x20271600u;
-static mtap_cfg_t          * const MTAP_SLOTS       = (mtap_cfg_t *)0x2027B880u;
-static tempo_cfg_t         * const TEMPO_SLOTS      = (tempo_cfg_t *)0x2027BB60u;
-static dyneq_cfg_t         * const DYNEQ_SLOTS      = (dyneq_cfg_t *)0x2027BC60u;
-static nam_cal_cfg_t       * const NAM_CAL_SLOTS    = (nam_cal_cfg_t *)0x2027BE80u;
-static eq_cut_ext_t        * const EQ_CUT_EXT_SLOTS = (eq_cut_ext_t *)0x2027BF20u;
-static uint8_t             * const REV_EXT_SLOTS    = (uint8_t *)0x2027BFE0u;
-typedef char rev_ext_fits_check[(0x2027BF20u + DSP_NUM_SLOTS * 12u <= 0x2027BFE0u &&
-                                 0x2027BFE0u + DSP_NUM_SLOTS <= 0x2027C000u) ? 1 : -1];
+#define OCRAM2_SLOTS_ADDR       0x20248000u
+#define OCRAM2_FX_TONE_ADDR     0x20248C40u
+#define OCRAM2_EQ_CUT_ADDR      0x20248CC0u
+#define OCRAM2_KNOB_ADDR        0x20248D00u
+#define OCRAM2_EQ_EXT_ADDR      0x20248E00u
+#define OCRAM2_CAP_POOL_ADDR    0x20249000u
+#define OCRAM2_IR_POOL_ADDR     0x20271600u
+#define OCRAM2_MTAP_ADDR        0x2027B880u
+#define OCRAM2_TEMPO_ADDR       0x2027BB60u
+#define OCRAM2_DYNEQ_ADDR       0x2027BC60u
+#define OCRAM2_NAM_CAL_ADDR     0x2027BE80u
+#define OCRAM2_EQ_CUT_EXT_ADDR  0x2027BF20u
+#define OCRAM2_REV_EXT_ADDR     0x2027BFE0u
+#define OCRAM2_POOL_END_ADDR    (OCRAM2_SLOTS_ADDR + QSPI_PERSIST_POOL_LEN)
 
-typedef char slots_fx_tone_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0C40u) ? 1 : -1];
-typedef char fx_tone_size_check[(sizeof(fx_tone_cfg_t) == 8u) ? 1 : -1];
-typedef char eq_cut_size_check[(sizeof(eq_cut_cfg_t) == 4u) ? 1 : -1];
+static preset_slot_t       * const SLOTS            = (preset_slot_t *)OCRAM2_SLOTS_ADDR;
+static fx_tone_cfg_t       * const FX_TONE_SLOTS    = (fx_tone_cfg_t *)OCRAM2_FX_TONE_ADDR;
+static eq_cut_cfg_t        * const EQ_CUT_SLOTS     = (eq_cut_cfg_t *)OCRAM2_EQ_CUT_ADDR;
+static knob_map_t          * const KNOB_SLOTS       = (knob_map_t *)OCRAM2_KNOB_ADDR;
+static eq_ext_cfg_t        * const EQ_SLOTS         = (eq_ext_cfg_t *)OCRAM2_EQ_EXT_ADDR;
+static capture_pool_slot_t * const CAP_POOL         = (capture_pool_slot_t *)OCRAM2_CAP_POOL_ADDR;
+static cab_ir_pool_slot_t  * const IR_POOL          = (cab_ir_pool_slot_t *)OCRAM2_IR_POOL_ADDR;
+static mtap_cfg_t          * const MTAP_SLOTS       = (mtap_cfg_t *)OCRAM2_MTAP_ADDR;
+static tempo_cfg_t         * const TEMPO_SLOTS      = (tempo_cfg_t *)OCRAM2_TEMPO_ADDR;
+static dyneq_cfg_t         * const DYNEQ_SLOTS      = (dyneq_cfg_t *)OCRAM2_DYNEQ_ADDR;
+static nam_cal_cfg_t       * const NAM_CAL_SLOTS    = (nam_cal_cfg_t *)OCRAM2_NAM_CAL_ADDR;
+static eq_cut_ext_t        * const EQ_CUT_EXT_SLOTS = (eq_cut_ext_t *)OCRAM2_EQ_CUT_EXT_ADDR;
+static uint8_t             * const REV_EXT_SLOTS    = (uint8_t *)OCRAM2_REV_EXT_ADDR;
 
 static void eq_cut_default(eq_cut_cfg_t *c);
 COLD_TEXT static void nam_cal_default(nam_cal_cfg_t *c);
 COLD_TEXT static void eq_cut_ext_default(eq_cut_ext_t *c);
 COLD_TEXT static void dsp_apply_nam_cal(const nam_cal_cfg_t *c);
 COLD_TEXT static void dsp_apply_eq_cut_ext(const eq_cut_ext_t *ext);
-typedef char knob_map_size_check[(sizeof(knob_map_t) == 16u) ? 1 : -1];
-typedef char eq_ext_size_check[(sizeof(eq_ext_cfg_t) == 32u) ? 1 : -1];
-typedef char mtap_size_check[(sizeof(mtap_cfg_t) == 46u) ? 1 : -1];
-typedef char mtap_fits_check[(0x2027B880u + DSP_NUM_SLOTS * sizeof(mtap_cfg_t) <= 0x2027BB60u) ? 1 : -1];
-typedef char tempo_size_check[(sizeof(tempo_cfg_t) == 16u) ? 1 : -1];
-typedef char tempo_fits_check[(0x2027BB60u + DSP_NUM_SLOTS * sizeof(tempo_cfg_t) <= 0x2027BC60u) ? 1 : -1];
-typedef char dyneq_size_check[(sizeof(dyneq_cfg_t) == 34u) ? 1 : -1];
-typedef char dyneq_fits_check[(0x2027BC60u + DSP_NUM_SLOTS * sizeof(dyneq_cfg_t) <= 0x2027BE80u) ? 1 : -1];
-typedef char nam_cal_size_check[(sizeof(nam_cal_cfg_t) == 10u) ? 1 : -1];
-typedef char nam_cal_fits_check[(0x2027BE80u + DSP_NUM_SLOTS * sizeof(nam_cal_cfg_t) <= 0x2027BF20u) ? 1 : -1];
-typedef char eq_cut_ext_size_check[(sizeof(eq_cut_ext_t) == 12u) ? 1 : -1];
-typedef char eq_cut_ext_fits_check[(0x2027BF20u + DSP_NUM_SLOTS * sizeof(eq_cut_ext_t) <= 0x2027C000u) ? 1 : -1];
+
+/* Exact element sizes for the OCRAM2 persisted pool tables. */
+_Static_assert(sizeof(fx_tone_cfg_t) == 8u, "fx_tone_cfg_t size");
+_Static_assert(sizeof(eq_cut_cfg_t) == 4u, "eq_cut_cfg_t size");
+_Static_assert(sizeof(knob_map_t) == 16u, "knob_map_t size");
+_Static_assert(sizeof(eq_ext_cfg_t) == 32u, "eq_ext_cfg_t size");
+_Static_assert(sizeof(mtap_cfg_t) == 46u, "mtap_cfg_t size");
+_Static_assert(sizeof(tempo_cfg_t) == 16u, "tempo_cfg_t size");
+_Static_assert(sizeof(dyneq_cfg_t) == 34u, "dyneq_cfg_t size");
+_Static_assert(sizeof(nam_cal_cfg_t) == 10u, "nam_cal_cfg_t size");
+_Static_assert(sizeof(eq_cut_ext_t) == 12u, "eq_cut_ext_t size");
+
+/* Exact non-overlapping adjacency and bounds across all 13 OCRAM2 pool tables. */
+_Static_assert(OCRAM2_POOL_END_ADDR == 0x2027C000u, "OCRAM2 pool end mismatch");
+_Static_assert(OCRAM2_SLOTS_ADDR      + DSP_NUM_SLOTS    * sizeof(preset_slot_t)       <= OCRAM2_FX_TONE_ADDR,    "SLOTS overlaps FX_TONE");
+_Static_assert(OCRAM2_FX_TONE_ADDR    + DSP_NUM_SLOTS    * sizeof(fx_tone_cfg_t)       <= OCRAM2_EQ_CUT_ADDR,     "FX_TONE overlaps EQ_CUT");
+_Static_assert(OCRAM2_EQ_CUT_ADDR     + DSP_NUM_SLOTS    * sizeof(eq_cut_cfg_t)        <= OCRAM2_KNOB_ADDR,       "EQ_CUT overlaps KNOB");
+_Static_assert(OCRAM2_KNOB_ADDR       + DSP_NUM_SLOTS    * sizeof(knob_map_t)          <= OCRAM2_EQ_EXT_ADDR,     "KNOB overlaps EQ_EXT");
+_Static_assert(OCRAM2_EQ_EXT_ADDR     + DSP_NUM_SLOTS    * sizeof(eq_ext_cfg_t)        <= OCRAM2_CAP_POOL_ADDR,   "EQ_EXT overlaps CAP_POOL");
+_Static_assert(OCRAM2_CAP_POOL_ADDR   + DSP_CAP_POOL_SIZE* sizeof(capture_pool_slot_t) <= OCRAM2_IR_POOL_ADDR,    "CAP_POOL overlaps IR_POOL");
+_Static_assert(OCRAM2_IR_POOL_ADDR    + CAB_IR_POOL_SIZE * sizeof(cab_ir_pool_slot_t)  <= OCRAM2_MTAP_ADDR,       "IR_POOL overlaps MTAP");
+_Static_assert(OCRAM2_MTAP_ADDR       + DSP_NUM_SLOTS    * sizeof(mtap_cfg_t)          <= OCRAM2_TEMPO_ADDR,      "MTAP overlaps TEMPO");
+_Static_assert(OCRAM2_TEMPO_ADDR      + DSP_NUM_SLOTS    * sizeof(tempo_cfg_t)         <= OCRAM2_DYNEQ_ADDR,      "TEMPO overlaps DYNEQ");
+_Static_assert(OCRAM2_DYNEQ_ADDR      + DSP_NUM_SLOTS    * sizeof(dyneq_cfg_t)         <= OCRAM2_NAM_CAL_ADDR,    "DYNEQ overlaps NAM_CAL");
+_Static_assert(OCRAM2_NAM_CAL_ADDR    + DSP_NUM_SLOTS    * sizeof(nam_cal_cfg_t)       <= OCRAM2_EQ_CUT_EXT_ADDR, "NAM_CAL overlaps EQ_CUT_EXT");
+_Static_assert(OCRAM2_EQ_CUT_EXT_ADDR + DSP_NUM_SLOTS    * sizeof(eq_cut_ext_t)        <= OCRAM2_REV_EXT_ADDR,    "EQ_CUT_EXT overlaps REV_EXT");
+_Static_assert(OCRAM2_REV_EXT_ADDR    + DSP_NUM_SLOTS    * sizeof(uint8_t)             <= OCRAM2_POOL_END_ADDR,   "REV_EXT exceeds OCRAM2 pool");
+
+/* Alignment checks for every OCRAM2 table base address. */
+_Static_assert((OCRAM2_SLOTS_ADDR      % _Alignof(preset_slot_t))       == 0u, "SLOTS alignment");
+_Static_assert((OCRAM2_FX_TONE_ADDR    % _Alignof(fx_tone_cfg_t))       == 0u, "FX_TONE alignment");
+_Static_assert((OCRAM2_EQ_CUT_ADDR     % _Alignof(eq_cut_cfg_t))        == 0u, "EQ_CUT alignment");
+_Static_assert((OCRAM2_KNOB_ADDR       % _Alignof(knob_map_t))          == 0u, "KNOB alignment");
+_Static_assert((OCRAM2_EQ_EXT_ADDR     % _Alignof(eq_ext_cfg_t))        == 0u, "EQ_EXT alignment");
+_Static_assert((OCRAM2_CAP_POOL_ADDR   % _Alignof(capture_pool_slot_t)) == 0u, "CAP_POOL alignment");
+_Static_assert((OCRAM2_IR_POOL_ADDR    % _Alignof(cab_ir_pool_slot_t))  == 0u, "IR_POOL alignment");
+_Static_assert((OCRAM2_MTAP_ADDR       % _Alignof(mtap_cfg_t))          == 0u, "MTAP alignment");
+_Static_assert((OCRAM2_TEMPO_ADDR      % _Alignof(tempo_cfg_t))         == 0u, "TEMPO alignment");
+_Static_assert((OCRAM2_DYNEQ_ADDR      % _Alignof(dyneq_cfg_t))         == 0u, "DYNEQ alignment");
+_Static_assert((OCRAM2_NAM_CAL_ADDR    % _Alignof(nam_cal_cfg_t))       == 0u, "NAM_CAL alignment");
+_Static_assert((OCRAM2_EQ_CUT_EXT_ADDR % _Alignof(eq_cut_ext_t))        == 0u, "EQ_CUT_EXT alignment");
+_Static_assert((OCRAM2_REV_EXT_ADDR    % _Alignof(uint8_t))             == 0u, "REV_EXT alignment");
 
 /* Live linear NAM 1/2 metadata calibration multipliers (1.0 = Raw / Off; separated from p[0]/p[1]) */
 static float g_nam_in_cal[2]  = { 1.0f, 1.0f };
@@ -277,35 +319,14 @@ static fx_block_t g_last_rev_cfg[FX_TIME_INSTANCES] __attribute__((section(".dtc
  * TIME_INST_NONE for a third one, which is skipped: the app never makes one). By slot order,
  * so a block keeps its instance (and its tail) when the chain is reordered or a preset with its
  * delay in another slot comes in. */
-#define TIME_INST_NONE 0xFFu
 static uint8_t g_time_inst[FX_NUM_BLOCKS];
-static const uint8_t SLOT_BLOCKS[FX_ASSIGNABLE_SLOTS] = {
-    FX_GATE, FX_COMP, FX_DRIVE, FX_EQ, FX_MOD, FX_DELAY, FX_REVERB, FX_PITCH, FX_FILTER, FX_MOD2
-};
-
-static void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt) {
-    uint8_t n_dly = 0u, n_rev = 0u, n_pitch = 0u;
-    uint32_t dly_need[FX_TIME_INSTANCES] = { 0u, 0u };
-    for (int b = 0; b < FX_NUM_BLOCKS; b++) g_time_inst[b] = TIME_INST_NONE;
-    for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
-        uint8_t blk = SLOT_BLOCKS[s];
-        uint8_t cat = fx_effective_cat(blk, fx[blk].model);
-        uint8_t *n = (cat == FXCAT_DELAY) ? &n_dly : (cat == FXCAT_REVERB) ? &n_rev : (cat == FXCAT_PITCH) ? &n_pitch : NULL;
-        if (!n) continue;
-        if (*n < FX_TIME_INSTANCES) {
-            g_time_inst[blk] = *n;
-            if (cat == FXCAT_DELAY) {
-                fx_set_mtap(*n, mtap_find(mt, blk));
-                if (fx[blk].enabled)              dly_need[*n] = fx_delay_need(&fx[blk], *n);
-                else if (fx_delay_has_tail(*n))   dly_need[*n] = fx_delay_need(&g_last_dly_cfg[*n], *n); /* ringing out */
-            }
-        }
-        (*n)++;
-    }
-    fx_set_delay_needs(dly_need[0], dly_need[1]); /* a delay that is off and silent frees its memory */
-}
 
 static dsp_state_t g_dsp __attribute__((section(".dtcm")));
+
+__attribute__((noinline, optimize("Os")))
+static void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt) {
+    spillover_assign_time_fx(fx, mt, g_dsp.trails_en, g_last_dly_cfg, g_time_inst);
+}
 
 /* ---- Tempo sync, per slot (v1.3.52). Cold: none of it runs at audio rate. ---- */
 COLD_TEXT static void tempo_cfg_default(tempo_cfg_t *t) {
@@ -997,10 +1018,6 @@ int dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float sca
     return 1;
 }
 
-int dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name) {
-    return dsp_load_ir_unit_ex(slot, cab_unit, pcm, scale, name, 0) != 0;
-}
-
 void dsp_clear_ir_unit(int slot, int cab_unit) {
     if (slot < 0 || slot >= DSP_NUM_SLOTS || (cab_unit != 0 && cab_unit != 1)) return;
     preset_slot_t *s = &SLOTS[slot];
@@ -1029,7 +1046,7 @@ void dsp_clear_ir_unit(int slot, int cab_unit) {
 int dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t namb_len, const char *name) {
     if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
     namb_model_t m;
-    if (namb_parse(namb_data, namb_len, &m) != NAMB_OK) return 0;
+    if (namb_safe_parse(namb_data, namb_len, &m) != NAMB_OK) return 0;
     if (namb_verify_crc(namb_data, namb_len) != NAMB_OK) return 0;
     if (namb_check_a2lite(&m) != NAMB_OK) return 0;
     return dsp_load_raw_weights_unit(slot, 0, m.weights, (int)m.weight_count, name);
@@ -1081,10 +1098,6 @@ int dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, i
 
 int dsp_load_raw_weights_unit(int slot, int nam_unit, const float *weights, int count, const char *name) {
     return dsp_load_raw_weights_unit_ex(slot, nam_unit, weights, count, name, 0) != 0;
-}
-
-int dsp_load_raw_weights_to_slot(int slot, const float *weights, int count, const char *name) {
-    return dsp_load_raw_weights_unit(slot, 0, weights, count, name);
 }
 
 void dsp_clear_nam2(int slot) {
@@ -1278,13 +1291,15 @@ COLD_TEXT static int commit_step(void) {
         return 0;
     case CS_TONE:
         if (g_sw_reload_irs) {
-            fx_set_eq_ext(&g_dsp.eq_ext);
             if (cold_code_ready()) {
+                dsp_apply_eq_ext();
                 fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
                 fx_set_tone_cfg(&g_dsp.fx_tone);
                 dsp_apply_nam_cal(&g_dsp.nam_cal);
                 dsp_apply_eq_cut_ext(&g_dsp.eq_cut_ext);
                 dsp_apply_dyneq();
+            } else {
+                fx_set_eq_ext(&g_dsp.eq_ext);
             }
         }
         return 0;
@@ -1541,8 +1556,9 @@ static int nam_block_plays(const fx_block_t *fx, uint8_t blk) {
     return fx[blk].enabled && fx[blk].model == 0u;
 }
 
-/* nam_plan.h's inputs for a switch to slot `s`, from what the engines hold and what is heard now. */
-static nam_plan_t nam_plan_for(const preset_slot_t *s, int want1, int want2, const uint8_t holds[2][2]) {
+/* nam_plan.h's inputs for a switch or live NAM reload, from what the engines hold and what is heard now. */
+COLD_TEXT static nam_plan_t nam_plan_for(const fx_block_t *fx_new, int respect_stomp_lock,
+                                         int want1, int want2, const uint8_t holds[2][2]) {
     nam_plan_in_t in;
     memset(&in, 0, sizeof(in));
     int snap = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT); /* the old chain still plays */
@@ -1560,20 +1576,17 @@ static nam_plan_t nam_plan_for(const preset_slot_t *s, int want1, int want2, con
     for (int u = 0; u < 2; u++) {
         if (!in.want[u]) continue;
         /* a stomp-locked block keeps its live on/off across the switch (dsp_select_slot) */
-        int locked = (g_dsp.stomp_lock_mask & (uint16_t)(1u << blk[u])) != 0u;
-        fx_block_t b = s->fx[blk[u]];
-        if (locked) b.enabled = g_dsp.fx[blk[u]].enabled;
+        fx_block_t b = fx_new[blk[u]];
+        if (respect_stomp_lock && (g_dsp.stomp_lock_mask & (uint16_t)(1u << blk[u])) != 0u) {
+            b.enabled = g_dsp.fx[blk[u]].enabled;
+        }
         in.audible[u] = (uint8_t)(b.enabled && b.model == 0u);
         for (uint8_t e = 0; e < 2u; e++) in.holds[e][u] = holds[e][u];
     }
     return nam_plan(&in);
 }
 
-int dsp_select_slot(int slot) {
-    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
-    preset_slot_t *s = &SLOTS[slot];
-    if (s->valid != SLOT_VALID_MAGIC) return 0;
-
+COLD_TEXT static void nam_switch_plan_apply(const preset_slot_t *s, const fx_block_t *fx_new, int respect_stomp_lock) {
     int want_nam1 = (s->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam1_cap_idx].valid == CAP_VALID_MAGIC);
     int want_nam2 = (s->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam2_cap_idx].valid == CAP_VALID_MAGIC);
     uint32_t h1 = want_nam1 ? weights_hash(CAP_POOL[s->nam1_cap_idx].weights) : 0u;
@@ -1589,9 +1602,84 @@ int dsp_select_slot(int slot) {
     int same_nam1 = holds[g_nam1_eng & 1u][0];
     int same_nam2 = holds[g_nam2_eng & 1u][1];
 
+    nam_plan_t p = nam_plan_for(fx_new, respect_stomp_lock, want_nam1, want_nam2, (const uint8_t (*)[2])holds);
+    g_sw_warm.eng = NAM_PLAN_NO_ENG;
+    g_sw_pending_nam1_ready = want_nam1 ? 1u : 0u;
+    g_sw_pending_nam2_ready = want_nam2 ? 1u : 0u;
+    g_sw_reload_n1_cap = s->nam1_cap_idx;
+    g_sw_reload_n1_h   = h1;
+    g_sw_reload_n2_cap = s->nam2_cap_idx;
+    g_sw_reload_n2_h   = h2;
+    if (p.path != NAM_PLAN_RELOAD) {
+        snapshot_old_audio_chain();
+        g_sw_set_roles = 1u;
+        g_sw_eng_of[0] = p.eng_of[0];
+        g_sw_eng_of[1] = p.eng_of[1];
+        g_sw_late[0]   = p.late[0];
+        g_sw_late[1]   = p.late[1];
+        g_sw_reload_n1 = (uint8_t)(p.late[0] && p.late_load[0]);
+        g_sw_reload_n2 = (uint8_t)(p.late[1] && p.late_load[1]);
+        if (p.path == NAM_PLAN_PREWARM) {
+            g_sw_warm_unit = p.eng_of[0] == p.warm_eng ? 0u : 1u;
+            nam_warm_begin(&g_sw_warm, p.warm_eng,
+                           g_sw_warm_unit ? s->nam2_cap_idx : s->nam1_cap_idx,
+                           g_sw_warm_unit ? h2 : h1, p.warm_load);
+            g_sw_state = SW_PREWARM;
+        } else if (g_sw_state != SW_FADEOUT) {
+            g_sw_state = SW_FADEOUT;
+        }
+    } else {
+        if (g_sw_state != SW_COMMIT) snapshot_old_audio_chain();
+        g_sw_set_roles = 0u;
+        g_sw_reload_n1 = (want_nam1 && !same_nam1) ? 1u : 0u;
+        g_sw_reload_n2 = (want_nam2 && !same_nam2) ? 1u : 0u;
+        if (g_sw_state == SW_COMMIT) {
+            g_cs_step = 0u;
+        } else if (g_sw_state != SW_FADEOUT) {
+            g_sw_state = SW_FADEOUT;
+        }
+    }
+}
+
+int dsp_reload_live_nam_unit(int nam_unit) {
+    if (nam_unit != 0 && nam_unit != 1) return 0;
+    preset_slot_t *s = &SLOTS[g_dsp.active_slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+
+    late_cancel();
+    g_sw_late[0] = g_sw_late[1] = 0u;
+    if (!g_hw_clock_seen) {
+        int want = (nam_unit == 0)
+            ? (s->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam1_cap_idx].valid == CAP_VALID_MAGIC)
+            : (s->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam2_cap_idx].valid == CAP_VALID_MAGIC);
+        uint8_t cap = (nam_unit == 0) ? s->nam1_cap_idx : s->nam2_cap_idx;
+        uint32_t h  = want ? weights_hash(CAP_POOL[cap].weights) : 0u;
+        g_sw_state = SW_IDLE;
+        g_sw_warm.eng = NAM_PLAN_NO_ENG;
+        g_sw_set_roles = 0u;
+        if (nam_unit == 0) {
+            g_dsp.nam1_ready = want ? (uint8_t)load_nam_unit_sync(g_nam1_eng & 1u, cap, h, 1) : 0u;
+        } else {
+            g_dsp.nam2_ready = want ? (uint8_t)load_nam_unit_sync(g_nam2_eng & 1u, cap, h, 1) : 0u;
+        }
+    } else {
+        nam_switch_plan_apply(s, g_dsp.fx, 0);
+    }
+    return 1;
+}
+
+int dsp_select_slot(int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+
     late_cancel(); /* this switch plans the engines again */
     g_sw_late[0] = g_sw_late[1] = 0u;
     if (!g_hw_clock_seen) {
+        int want_nam1 = (s->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam1_cap_idx].valid == CAP_VALID_MAGIC);
+        int want_nam2 = (s->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam2_cap_idx].valid == CAP_VALID_MAGIC);
+        uint32_t h1 = want_nam1 ? weights_hash(CAP_POOL[s->nam1_cap_idx].weights) : 0u;
+        uint32_t h2 = want_nam2 ? weights_hash(CAP_POOL[s->nam2_cap_idx].weights) : 0u;
         /* Boot-time initial load before codec IRQ starts: full synchronous prewarm */
         g_sw_state = SW_IDLE;
         g_sw_warm.eng = NAM_PLAN_NO_ENG;
@@ -1601,50 +1689,7 @@ int dsp_select_slot(int slot) {
         g_dsp.nam1_ready = want_nam1 ? (uint8_t)load_nam_unit_sync(0u, s->nam1_cap_idx, h1, 1) : 0u;
         g_dsp.nam2_ready = want_nam2 ? (uint8_t)load_nam_unit_sync(1u, s->nam2_cap_idx, h2, 1) : 0u;
     } else {
-        nam_plan_t p = nam_plan_for(s, want_nam1, want_nam2, (const uint8_t (*)[2])holds);
-        g_sw_warm.eng = NAM_PLAN_NO_ENG;
-        g_sw_pending_nam1_ready = want_nam1 ? 1u : 0u;
-        g_sw_pending_nam2_ready = want_nam2 ? 1u : 0u;
-        g_sw_reload_n1_cap = s->nam1_cap_idx;
-        g_sw_reload_n1_h   = h1;
-        g_sw_reload_n2_cap = s->nam2_cap_idx;
-        g_sw_reload_n2_h   = h2;
-        if (p.path != NAM_PLAN_RELOAD) {
-            /* Gapless: fade out, put the preset in place at 0.0, fade in; the NAM it plays warmed
-             * first when it isn't playing already (SW_PREWARM), a NAM it has off warms afterwards. */
-            snapshot_old_audio_chain();
-            g_sw_set_roles = 1u;
-            g_sw_eng_of[0] = p.eng_of[0];
-            g_sw_eng_of[1] = p.eng_of[1];
-            g_sw_late[0]   = p.late[0];
-            g_sw_late[1]   = p.late[1];
-            g_sw_reload_n1 = (uint8_t)(p.late[0] && p.late_load[0]); /* loaded at the commit, no hold */
-            g_sw_reload_n2 = (uint8_t)(p.late[1] && p.late_load[1]);
-            if (p.path == NAM_PLAN_PREWARM) {
-                g_sw_warm_unit = p.eng_of[0] == p.warm_eng ? 0u : 1u;
-                nam_warm_begin(&g_sw_warm, p.warm_eng,
-                               g_sw_warm_unit ? s->nam2_cap_idx : s->nam1_cap_idx,
-                               g_sw_warm_unit ? h2 : h1, p.warm_load);
-                g_sw_state = SW_PREWARM;
-            } else if (g_sw_state != SW_FADEOUT) {
-                g_sw_state = SW_FADEOUT;
-            }
-        } else {
-            /* Two NAMs playing in the new preset, or no engine free while the old one plays:
-             * fade out, reload at 0.0, 8 ms SW_HOLDZERO, fade in. Also a switch while the previous
-             * one is still being put in place (SW_COMMIT): the output is at 0.0 already, so the
-             * commit starts over for this preset (a pending engine swap is dropped: the NAMs reload
-             * straight away, the same way). */
-            if (g_sw_state != SW_COMMIT) snapshot_old_audio_chain();
-            g_sw_set_roles = 0u;
-            g_sw_reload_n1 = (want_nam1 && !same_nam1) ? 1u : 0u;
-            g_sw_reload_n2 = (want_nam2 && !same_nam2) ? 1u : 0u;
-            if (g_sw_state == SW_COMMIT) {
-                g_cs_step = 0u;
-            } else if (g_sw_state != SW_FADEOUT) {
-                g_sw_state = SW_FADEOUT;
-            }
-        }
+        nam_switch_plan_apply(s, s->fx, 1);
     }
 
     g_dsp.active_slot = (uint8_t)slot;
@@ -1723,6 +1768,7 @@ int dsp_select_slot(int slot) {
         fx_eq_ext_default(&g_dsp.eq_ext);
         EQ_SLOTS[slot] = g_dsp.eq_ext;
     }
+    if (cold_code_ready()) eqs_slot_load(slot, &g_dsp.eq_ext); /* each block's own (v1.3.77, #92) */
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         uint8_t prev_en = g_dsp.fx[i].enabled;
         g_dsp.chain_order[i] = s->chain_order[i];
@@ -1737,7 +1783,8 @@ int dsp_select_slot(int slot) {
     if (!g_hw_clock_seen) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
-        fx_set_eq_ext(&g_dsp.eq_ext);
+        if (cold_code_ready()) dsp_apply_eq_ext();
+        else fx_set_eq_ext(&g_dsp.eq_ext);
         fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
         fx_set_tone_cfg(&g_dsp.fx_tone);
         if (cold_code_ready()) dsp_apply_dyneq();
@@ -1767,7 +1814,8 @@ void dsp_save_params_to_slot(int slot) {
     s->split      = g_dsp.split;
     s->cab_mic[0] = g_dsp.cab_mic[0];
     s->cab_mic[1] = g_dsp.cab_mic[1];
-    EQ_SLOTS[slot] = g_dsp.eq_ext;
+    if (cold_code_ready()) dsp_eq_ext_save(slot);
+    else EQ_SLOTS[slot] = g_dsp.eq_ext;
     KNOB_SLOTS[slot] = g_dsp.knobs;
     EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
     FX_TONE_SLOTS[slot] = g_dsp.fx_tone;
@@ -1865,6 +1913,7 @@ int dsp_clear_slot(int slot) {
     if (cold_code_ready()) {
         pt_slot_clear(slot);
         dqs_slot_clear(slot);
+        eqs_slot_clear(slot);
     }
     return 1;
 }
@@ -1903,6 +1952,7 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     if (cold_code_ready()) {
         pt_slot_copy(src_slot, dst_slot);
         dqs_slot_copy(src_slot, dst_slot);
+        eqs_slot_copy(src_slot, dst_slot);
     }
     dst->nam1_cap_idx = DSP_CAP_NONE;
     dst->nam2_cap_idx = prev_nam2_cap;
@@ -2164,11 +2214,15 @@ int dsp_live_differs_from_slot(int slot) {
     nam_cal_cfg_t nc;
     if (NAM_CAL_SLOTS[slot].magic == NAM_CAL_MAGIC) nc = NAM_CAL_SLOTS[slot];
     else nam_cal_default(&nc);
+    eq_ext_cfg_t eq;
+    if ((EQ_SLOTS[slot].flags & EQ_FLAG_VALID) != 0u) eq = EQ_SLOTS[slot];
+    else fx_eq_ext_default(&eq);
     eq_cut_ext_t ec;
     if (EQ_CUT_EXT_SLOTS[slot].magic == EQ_CUT_EXT_MAGIC) ec = EQ_CUT_EXT_SLOTS[slot];
     else eq_cut_ext_default(&ec);
     return bytes_differ(&g_dsp.knobs, &k, sizeof(k)) ||
-           bytes_differ(&g_dsp.eq_ext, &EQ_SLOTS[slot], sizeof(eq_ext_cfg_t)) ||
+           bytes_differ(&g_dsp.eq_ext, &eq, sizeof(eq_ext_cfg_t)) ||
+           (cold_code_ready() && eqs_live_differs(slot, &eq)) ||
            bytes_differ(&g_dsp.eq_cut, &EQ_CUT_SLOTS[slot], sizeof(eq_cut_cfg_t)) ||
            bytes_differ(&g_dsp.fx_tone, &FX_TONE_SLOTS[slot], sizeof(fx_tone_cfg_t)) ||
            bytes_differ(&g_dsp.mtap, &MTAP_SLOTS[slot], sizeof(mtap_cfg_t)) ||
@@ -2681,7 +2735,8 @@ COLD_TEXT void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
 COLD_TEXT int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
     uint8_t m = fx_sub_model(g_dsp.fx[FX_EQ].model);
     if (m < 4u || m > 6u || knob > 2u) return 0;
-    eq_ext_cfg_t cfg = g_dsp.eq_ext;
+    eq_ext_cfg_t cfg;
+    dsp_get_eq_ext(-1, FX_EQ, &cfg);
     int n = (m == 4u) ? 3 : EQ_EXT_MAX_BANDS;
 
     /* Band indices by frequency (the graphic EQ's bands are fixed and already in order). */
@@ -2717,12 +2772,96 @@ COLD_TEXT int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
             cfg.bands[b].gain_cc = (uint8_t)(g < 0 ? 0 : (g > 127 ? 127 : g));
         }
     }
-    dsp_set_eq_ext(0x7F, &cfg);
+    dsp_set_eq_ext_block(-1, FX_EQ, &cfg);
     return 1;
 }
 
+COLD_TEXT static int dsp_is_multiband_eq(const fx_block_t *fb, uint8_t blk) {
+    uint8_t sub = fx_sub_model(fb->model);
+    return fx_effective_cat(blk, fb->model) == FXCAT_EQ && sub >= 4u && sub <= 7u;
+}
+
+COLD_TEXT void dsp_apply_eq_ext(void) {
+    if (eqs_ready()) eqs_live_apply();
+    else fx_set_eq_ext(&g_dsp.eq_ext);
+}
+
+COLD_TEXT void dsp_eq_ext_save(int slot) {
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        uint8_t blk = g_dsp.chain_order[i];
+        if (blk >= FX_NUM_BLOCKS || !dsp_is_multiband_eq(&g_dsp.fx[blk], blk)) continue;
+        eq_ext_cfg_t first;
+        eqs_live_get(fx_slot_index(blk), &g_dsp.eq_ext, &first);
+        g_dsp.eq_ext = first;
+        break;
+    }
+    EQ_SLOTS[slot] = g_dsp.eq_ext;
+    eqs_slot_save(slot, &g_dsp.eq_ext);
+}
+
+COLD_TEXT static void eq_ext_clean(eq_ext_cfg_t *clean, const eq_ext_cfg_t *cfg) {
+    if (!cfg || (cfg->flags & EQ_FLAG_VALID) == 0u) {
+        fx_eq_ext_default(clean);
+        return;
+    }
+    for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+        clean->bands[i].freq_cc = cfg->bands[i].freq_cc & 0x7Fu;
+        clean->bands[i].gain_cc = cfg->bands[i].gain_cc & 0x7Fu;
+        clean->bands[i].q_cc    = cfg->bands[i].q_cc & 0x7Fu;
+    }
+    clean->level_cc = cfg->level_cc & 0x7Fu;
+    clean->flags    = (cfg->flags | EQ_FLAG_VALID) & 0x7Fu;
+}
+
+COLD_TEXT void dsp_set_eq_ext_block(int slot_or_live, int blk, const eq_ext_cfg_t *cfg) {
+    if (!cfg) return;
+    eq_ext_cfg_t clean;
+    eq_ext_clean(&clean, cfg);
+    const int sidx = (blk >= 0 && blk < FX_NUM_BLOCKS) ? fx_slot_index((uint8_t)blk) : -1;
+    if (blk >= 0 && sidx < 0) return;
+    const int is_slot = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS);
+    const int live = !is_slot || (uint8_t)slot_or_live == g_dsp.active_slot;
+    if (is_slot) {
+        if (sidx >= 0) {
+            eqs_slot_set(slot_or_live, sidx, &clean);
+        } else {
+            EQ_SLOTS[slot_or_live] = clean;
+            eqs_slot_set_all(slot_or_live);
+        }
+    }
+    if (!live) return;
+    if (sidx >= 0 && eqs_ready()) {
+        eqs_live_set(sidx, &clean);
+    } else {
+        g_dsp.eq_ext = clean;
+        if (eqs_ready()) eqs_live_set_all(&clean);
+        else fx_set_eq_ext(&clean);
+    }
+}
+
+COLD_TEXT void dsp_get_eq_ext(int slot_or_live, int blk, eq_ext_cfg_t *out) {
+    const int is_slot = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS);
+    eq_ext_cfg_t legacy;
+    const eq_ext_cfg_t *src = is_slot ? &EQ_SLOTS[slot_or_live] : &g_dsp.eq_ext;
+    if ((src->flags & EQ_FLAG_VALID) != 0u) legacy = *src;
+    else fx_eq_ext_default(&legacy);
+    const int sidx = (blk >= 0 && blk < FX_NUM_BLOCKS) ? fx_slot_index((uint8_t)blk) : -1;
+    if (sidx < 0) *out = legacy;
+    else if (is_slot) eqs_slot_get(slot_or_live, sidx, &legacy, out);
+    else eqs_live_get(sidx, &legacy, out);
+}
+
+COLD_TEXT int dsp_block_is_multiband_eq(const dsp_state_t *st, uint8_t blk) {
+    return blk < FX_NUM_BLOCKS && fx_slot_index(blk) >= 0 && dsp_is_multiband_eq(&st->fx[blk], blk);
+}
+
+__attribute__((optimize("Os")))
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg) {
     if (!cfg) return;
+    if (cold_code_ready()) {
+        dsp_set_eq_ext_block(slot_or_live, -1, cfg);
+        return;
+    }
     eq_ext_cfg_t clean;
     if ((cfg->flags & EQ_FLAG_VALID) == 0u) {
         fx_eq_ext_default(&clean);
@@ -3009,6 +3148,7 @@ void dsp_init(void) {
     if (cold_code_ready()) {
         (void)dyneq_init(); /* every block at the defaults (v1.3.73) */
         dqs_init();
+        eqs_init();
     }
     g_dsp.rev_ext = REV_EXT_DEFAULT;
     fx_set_rev_ext(g_dsp.rev_ext);
@@ -3443,9 +3583,27 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
 
 /* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it,
  * and active blocks record their post-block output peak for live per-block chain meters (v1.3.59). */
+__attribute__((noinline, optimize("Os")))
+static void finish_orphaned_tails(uint8_t dly_ran_mask, uint8_t rev_ran_mask) {
+    spillover_finish_tails(g_dsp.trails_en, dly_ran_mask, rev_ran_mask, g_buf_l, g_buf_r,
+                           g_last_dly_cfg, g_last_rev_cfg);
+}
+
 static __attribute__((noinline)) void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
-                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
+                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied,
+                             uint8_t ran_masks[2]) {
+    if (blk < FX_NUM_BLOCKS) {
+        uint8_t cat = fx_effective_cat(blk, fb->model);
+        uint8_t inst = g_time_inst[blk];
+        if (inst < FX_TIME_INSTANCES) {
+            if (cat == FXCAT_DELAY && (fb->enabled || (g_dsp.trails_en && fx_delay_has_tail(inst)))) {
+                ran_masks[0] |= (uint8_t)(1u << inst);
+            } else if (cat == FXCAT_REVERB && (fb->enabled || (g_dsp.trails_en && fx_reverb_has_tail(inst)))) {
+                ran_masks[1] |= (uint8_t)(1u << inst);
+            }
+        }
+    }
     if (blk != g_spec_block || !ext_itcm_ready()) {
         run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
     } else {
@@ -3590,6 +3748,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     if (!committing || g_dsp.trails_en) assign_time_fx_instances(fx_arr, &g_dsp.mtap);
     fx_set_gate_sidechain(dry_mono);
     if (run_rig && !committing) {
+        uint8_t ran_masks[2] = { 0u, 0u };
         fx_begin_block();
         if (!sp->enabled) {
             /* Serial Mode: execute all 14 modular blocks in chain_order[0..13] */
@@ -3597,7 +3756,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk >= FX_NUM_BLOCKS) continue;
                 run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                 pre_env, &pre_faded);
+                                 pre_env, &pre_faded, ran_masks);
             }
         } else {
             /* 2-Path Parallel Split Mode:
@@ -3610,7 +3769,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_PRE) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     pre_env, &pre_faded);
+                                     pre_env, &pre_faded, ran_masks);
                 }
             }
 
@@ -3651,7 +3810,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_A) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     pre_env, &pre_faded);
+                                     pre_env, &pre_faded, ran_masks);
                 }
             }
 
@@ -3661,7 +3820,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_B) {
                     run_single_block(blk, g_pathb_l, g_pathb_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     pre_env, &pf_b);
+                                     pre_env, &pf_b, ran_masks);
                 }
             }
             if (pre_faded && !pf_b) apply_env(g_pathb_l, g_pathb_r, pre_env);
@@ -3697,11 +3856,12 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_POST) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     pre_env, &pre_faded);
+                                     pre_env, &pre_faded, ran_masks);
                 }
             }
         }
         if (!pre_faded) apply_env(g_buf_l, g_buf_r, pre_env);
+        finish_orphaned_tails(ran_masks[0], ran_masks[1]);
     } else {
         /* Fully bypassed (the output adds the dry signal back) or committing: only the tails run. */
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {

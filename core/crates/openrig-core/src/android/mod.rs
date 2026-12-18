@@ -155,12 +155,20 @@ pub(crate) fn start<R: RigModule>(app: &AndroidApp) -> AppMeta {
     crash::init_logging(&meta.product_name);
     log::info!("{} v{} starting", meta.product_name, meta.version);
     let data_dir = meta.data_dir();
-    crash::install_panic_hook(meta.product_name.clone(), meta.version.clone(), data_dir.clone());
+    crash::install_panic_hook(
+        meta.product_name.clone(),
+        meta.version.clone(),
+        data_dir.clone(),
+    );
     log::info!(
         "data {} (under {}, {}), cache {}",
         data_dir.display(),
         dirs.data_root.display(),
-        if dirs.internal_fallback { "internal: no external storage" } else { "external app folder" },
+        if dirs.internal_fallback {
+            "internal: no external storage"
+        } else {
+            "external app folder"
+        },
         dirs.cache.display()
     );
     if let Err(e) = &java {
@@ -196,15 +204,17 @@ pub(crate) fn start<R: RigModule>(app: &AndroidApp) -> AppMeta {
 
     // Off the start-up path: the first frame doesn't wait for these.
     let title = meta.product_name.clone();
-    let _ = std::thread::Builder::new().name("openrig-android-start".into()).spawn(move || {
-        if java.is_ok() {
-            documents::configure(&data_dir, &title);
-        }
-        #[cfg(feature = "files")]
-        {
-            files::purge_old();
-            files::opened_ready();
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("openrig-android-start".into())
+        .spawn(move || {
+            if java.is_ok() {
+                documents::configure(&data_dir, &title);
+            }
+            #[cfg(feature = "files")]
+            {
+                files::purge_old();
+                files::opened_ready();
+            }
+        });
     meta
 }

@@ -4,10 +4,10 @@
 
 use super::knob::setting_row;
 use super::{AssetKind, Card, CardAction, MapTarget, SettingKey, LABEL_W};
+use crate::meters;
 use crate::rig::{inline_label, unsaved};
 use crate::theme;
 use crate::widgets::step_u8_distinct;
-use crate::meters;
 use eframe::egui::{self, RichText, Sense};
 use openrig_fx::block::{ToneCfg, SHIMMER_INTERVALS, TONE_FLAG_GATE_SC, TONE_FLAG_KILL_DRY};
 use openrig_fx::catalog::{settings, Family, ParamSpec, UiExtra};
@@ -17,7 +17,11 @@ use std::path::PathBuf;
 const GAIN_SCALE_DB: f32 = 24.0;
 
 /// Recent ▾ menu of files; returns the one picked.
-pub(crate) fn recent_menu(ui: &mut egui::Ui, id: impl std::hash::Hash, recent: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn recent_menu(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    recent: &[PathBuf],
+) -> Option<PathBuf> {
     if recent.is_empty() {
         return None;
     }
@@ -25,8 +29,14 @@ pub(crate) fn recent_menu(ui: &mut egui::Ui, id: impl std::hash::Hash, recent: &
     ui.push_id(id, |ui| {
         ui.menu_button("Recent ▾", |ui| {
             for path in recent {
-                let leaf = path.file_name().map_or_else(|| path.to_string_lossy(), |s| s.to_string_lossy());
-                if ui.button(leaf.as_ref()).on_hover_text(path.to_string_lossy().as_ref()).clicked() {
+                let leaf = path
+                    .file_name()
+                    .map_or_else(|| path.to_string_lossy(), |s| s.to_string_lossy());
+                if ui
+                    .button(leaf.as_ref())
+                    .on_hover_text(path.to_string_lossy().as_ref())
+                    .clicked()
+                {
                     pick = Some(path.clone());
                     ui.close_menu();
                 }
@@ -37,15 +47,32 @@ pub(crate) fn recent_menu(ui: &mut egui::Ui, id: impl std::hash::Hash, recent: &
 }
 
 /// Load / Recent / TONE3000 / Clear for one asset; `small` for the buttons inside a panel.
-pub(crate) fn asset_buttons(card: &mut Card, ui: &mut egui::Ui, kind: AssetKind, load: &str, clear: &str, small: bool) {
-    let button = |ui: &mut egui::Ui, text: &str| if small { ui.small_button(text) } else { ui.button(text) };
+pub(crate) fn asset_buttons(
+    card: &mut Card,
+    ui: &mut egui::Ui,
+    kind: AssetKind,
+    load: &str,
+    clear: &str,
+    small: bool,
+) {
+    let button = |ui: &mut egui::Ui, text: &str| {
+        if small {
+            ui.small_button(text)
+        } else {
+            ui.button(text)
+        }
+    };
     if button(ui, load).clicked() {
         card.act(CardAction::LoadAsset(kind));
     }
     if let Some(p) = recent_menu(ui, ("fx_recent", kind), card.ctx.recent) {
         card.act(CardAction::OpenRecent(kind, p));
     }
-    if card.ctx.tone3000 && button(ui, "TONE3000…").on_hover_text("Find one on TONE3000").clicked() {
+    if card.ctx.tone3000
+        && button(ui, "TONE3000…")
+            .on_hover_text("Find one on TONE3000")
+            .clicked()
+    {
         card.act(CardAction::BrowseTone3000(kind));
     }
     if card.block.asset(kind.role()).is_some() && button(ui, clear).clicked() {
@@ -57,7 +84,14 @@ pub(crate) fn asset_buttons(card: &mut Card, ui: &mut egui::Ui, kind: AssetKind,
 pub(crate) fn loaders(card: &mut Card, ui: &mut egui::Ui) {
     if card.has(UiExtra::NamLoader) {
         ui.separator();
-        asset_buttons(card, ui, AssetKind::Nam, "Load .nam / .namb…", "Unload", false);
+        asset_buttons(
+            card,
+            ui,
+            AssetKind::Nam,
+            "Load .nam / .namb…",
+            "Unload",
+            false,
+        );
     }
     if card.has(UiExtra::IrLoader) {
         ui.separator();
@@ -80,14 +114,25 @@ fn loader(card: &Card) -> Option<AssetKind> {
 /// host's status and a red mark when it isn't the saved one.
 pub(crate) fn asset_line(card: &mut Card, ui: &mut egui::Ui) {
     let Some(kind) = loader(card) else { return };
-    let changed = card.saved().is_some_and(|s| s.asset(kind.role()) != card.block.asset(kind.role()));
+    let changed = card
+        .saved()
+        .is_some_and(|s| s.asset(kind.role()) != card.block.asset(kind.role()));
     let status = card.ctx.asset_status;
     let asset = card.block.asset(kind.role());
     ui.horizontal_wrapped(|ui| {
-        let col = if changed { unsaved::UNSAVED } else { theme::MUTED };
+        let col = if changed {
+            unsaved::UNSAVED
+        } else {
+            theme::MUTED
+        };
         match asset {
             Some(a) => {
-                let r = inline_label(ui, RichText::new(format!("{}: {}", kind.label(), a.name)).size(11.0).color(col));
+                let r = inline_label(
+                    ui,
+                    RichText::new(format!("{}: {}", kind.label(), a.name))
+                        .size(11.0)
+                        .color(col),
+                );
                 if !a.path.is_empty() {
                     r.on_hover_text(a.path.as_str());
                 }
@@ -101,7 +146,12 @@ pub(crate) fn asset_line(card: &mut Card, ui: &mut egui::Ui) {
             }
         }
         if let Some(s) = status {
-            inline_label(ui, RichText::new(format!("· {s}")).size(11.0).color(theme::CYAN));
+            inline_label(
+                ui,
+                RichText::new(format!("· {s}"))
+                    .size(11.0)
+                    .color(theme::CYAN),
+            );
         }
     });
 }
@@ -126,8 +176,30 @@ pub(crate) fn wet_cuts(card: &mut Card, ui: &mut egui::Ui) {
         None => (None, None),
     };
     let (lo, hi) = wet_fields(&mut tone, family);
-    let a = setting_row(card, ui, "wet_lo", "Wet Low Cut", &settings::WET_LOW_CUT, lo, s_lo, None, Some(MapTarget::Setting(SettingKey::WetLowCut))).0;
-    let b = setting_row(card, ui, "wet_hi", "Wet High Cut", &settings::WET_HIGH_CUT, hi, s_hi, None, Some(MapTarget::Setting(SettingKey::WetHighCut))).0;
+    let a = setting_row(
+        card,
+        ui,
+        "wet_lo",
+        "Wet Low Cut",
+        &settings::WET_LOW_CUT,
+        lo,
+        s_lo,
+        None,
+        Some(MapTarget::Setting(SettingKey::WetLowCut)),
+    )
+    .0;
+    let b = setting_row(
+        card,
+        ui,
+        "wet_hi",
+        "Wet High Cut",
+        &settings::WET_HIGH_CUT,
+        hi,
+        s_hi,
+        None,
+        Some(MapTarget::Setting(SettingKey::WetHighCut)),
+    )
+    .0;
     if a || b {
         card.block.tone = Some(tone);
         card.changed = true;
@@ -137,16 +209,26 @@ pub(crate) fn wet_cuts(card: &mut Card, ui: &mut egui::Ui) {
 pub(crate) fn kill_dry(card: &mut Card, ui: &mut egui::Ui) {
     let mut tone = card.block.tone.unwrap_or_default();
     let on = tone.kill_dry();
-    let saved = card.saved().map(|s| s.tone.unwrap_or_default().kill_dry()).filter(|s| *s != on);
+    let saved = card
+        .saved()
+        .map(|s| s.tone.unwrap_or_default().kill_dry())
+        .filter(|s| *s != on);
     ui.horizontal(|ui| {
         ui.add_space(LABEL_W + 4.0);
         let mut kd = on;
-        let col = if saved.is_some() { unsaved::UNSAVED } else { theme::TEXT };
-        let mut hover = String::from("Mute the dry signal through this block, for parallel wet / dry rigs");
+        let col = if saved.is_some() {
+            unsaved::UNSAVED
+        } else {
+            theme::TEXT
+        };
+        let mut hover =
+            String::from("Mute the dry signal through this block, for parallel wet / dry rigs");
         if let Some(s) = saved {
             hover.push_str(if s { "\n\nSaved: on" } else { "\n\nSaved: off" });
         }
-        let r = ui.checkbox(&mut kd, RichText::new("Kill Dry (100% Wet)").color(col)).on_hover_text(hover);
+        let r = ui
+            .checkbox(&mut kd, RichText::new("Kill Dry (100% Wet)").color(col))
+            .on_hover_text(hover);
         if kd != on {
             tone.flags ^= TONE_FLAG_KILL_DRY;
             card.block.tone = Some(tone);
@@ -159,7 +241,10 @@ pub(crate) fn kill_dry(card: &mut Card, ui: &mut egui::Ui) {
 pub(crate) fn gate_sidechain(card: &mut Card, ui: &mut egui::Ui) {
     let mut tone = card.block.tone.unwrap_or_default();
     let sc = tone.gate_sidechain();
-    let saved = card.saved().map(|s| s.tone.unwrap_or_default().gate_sidechain()).filter(|s| *s != sc);
+    let saved = card
+        .saved()
+        .map(|s| s.tone.unwrap_or_default().gate_sidechain())
+        .filter(|s| *s != sc);
     ui.horizontal(|ui| {
         let col = if saved.is_some() { unsaved::UNSAVED } else { theme::MUTED };
         let l = inline_label(ui, RichText::new("Key Source:").size(11.5).color(col));
@@ -183,16 +268,24 @@ pub(crate) fn gate_sidechain(card: &mut Card, ui: &mut egui::Ui) {
 pub(crate) fn shimmer_interval(card: &mut Card, ui: &mut egui::Ui) {
     let mut tone = card.block.tone.unwrap_or_default();
     let cur = tone.shimmer_interval();
-    let saved = card.saved().map(|s| s.tone.unwrap_or_default().shimmer_interval()).filter(|s| *s != cur);
+    let saved = card
+        .saved()
+        .map(|s| s.tone.unwrap_or_default().shimmer_interval())
+        .filter(|s| *s != cur);
     ui.horizontal_wrapped(|ui| {
-        let col = if saved.is_some() { unsaved::UNSAVED } else { theme::MUTED };
+        let col = if saved.is_some() {
+            unsaved::UNSAVED
+        } else {
+            theme::MUTED
+        };
         let l = inline_label(ui, RichText::new("Interval:").size(11.5).color(col));
         if let Some(s) = saved {
             l.on_hover_text(format!("Saved: {}", SHIMMER_INTERVALS[s as usize].0));
         }
         let mut v = cur;
         for (i, (name, hover)) in SHIMMER_INTERVALS.iter().enumerate() {
-            ui.selectable_value(&mut v, i as u8, *name).on_hover_text(*hover);
+            ui.selectable_value(&mut v, i as u8, *name)
+                .on_hover_text(*hover);
         }
         if v != cur {
             tone.set_shimmer_interval(v);
@@ -222,7 +315,12 @@ pub(crate) fn freeze_trigger(card: &mut Card, ui: &mut egui::Ui, momentary: bool
         if card.host.mappable(MapTarget::FreezeTrigger) {
             hover.push_str(" · right-click: map a key or MIDI pedal");
         }
-        let r = ui.add(egui::Button::new(RichText::new(text).strong().color(col)).sense(Sense::click_and_drag())).on_hover_text(hover);
+        let r = ui
+            .add(
+                egui::Button::new(RichText::new(text).strong().color(col))
+                    .sense(Sense::click_and_drag()),
+            )
+            .on_hover_text(hover);
         if momentary {
             let held = r.is_pointer_button_down_on();
             if held != was {
@@ -305,10 +403,18 @@ pub(crate) fn drop_tune_steps(card: &mut Card, ui: &mut egui::Ui) {
         ui.add_space(LABEL_W + 4.0);
         let up = step(p, cur, -1);
         let down = step(p, cur, 1);
-        if ui.add_enabled(up != cur, egui::Button::new("Up (+1 st)").small()).on_hover_text("Raise the tuning one semitone toward standard").clicked() {
+        if ui
+            .add_enabled(up != cur, egui::Button::new("Up (+1 st)").small())
+            .on_hover_text("Raise the tuning one semitone toward standard")
+            .clicked()
+        {
             to = Some(up);
         }
-        if ui.add_enabled(down != cur, egui::Button::new("Down (-1 st)").small()).on_hover_text("Drop the tuning one more semitone").clicked() {
+        if ui
+            .add_enabled(down != cur, egui::Button::new("Down (-1 st)").small())
+            .on_hover_text("Drop the tuning one more semitone")
+            .clicked()
+        {
             to = Some(down);
         }
         if p.format(cur) != p.format(0) && ui.small_button("Standard").clicked() {
@@ -328,9 +434,20 @@ pub(crate) fn comp_meters(card: &mut Card, ui: &mut egui::Ui) {
     let live = |d: Option<f32>| if on { d } else { None };
     ui.add_space(4.0);
     meters::gain_meter(ui, "Gain", live(m.comp_gain_db), GAIN_SCALE_DB);
-    meters::level_row(ui, "In", live(m.comp_in_db), "Level going into the compressor (peak).");
-    meters::level_row(ui, "Out", live(m.comp_out_db), "Level coming out of the compressor (peak): even picking shows as a steady Out.");
+    meters::level_row(
+        ui,
+        "In",
+        live(m.comp_in_db),
+        "Level going into the compressor (peak).",
+    );
+    meters::level_row(
+        ui,
+        "Out",
+        live(m.comp_out_db),
+        "Level coming out of the compressor (peak): even picking shows as a steady Out.",
+    );
     if on && (m.comp_gain_db.is_some() || m.comp_in_db.is_some()) {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
     }
 }

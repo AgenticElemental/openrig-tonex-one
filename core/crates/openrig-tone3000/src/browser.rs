@@ -27,8 +27,7 @@ pub fn is_return_link(link: &str) -> bool {
     link.split_once("://").is_some_and(|(_, rest)| rest.trim_end_matches('/') == RETURN_LINK_PATH)
 }
 
-/// Where the browser keeps its files: the app's data folder. The names are the ones the ToneX
-/// One editor used before this crate, so nothing moves and nobody signs in again.
+/// The app's data folder. Preserve the original file names so existing sign-ins still work.
 #[derive(Debug, Clone)]
 pub struct Dirs {
     pub data: PathBuf,
@@ -46,6 +45,14 @@ impl Dirs {
     /// Downloads: one folder per tone, each file next to its credit note.
     pub fn downloads(&self) -> PathBuf {
         self.data.join("tone3000")
+    }
+
+    /// Where a [`Request::DownloadPack`] puts its files: beside the downloads, not in them, so a
+    /// download again never replaces a file something already uses until the app takes the
+    /// pack (it moves the files to [`Dirs::downloads`], see [`unstage`]). Emptied when a pack
+    /// starts.
+    pub fn pack_staging(&self) -> PathBuf {
+        self.data.join("tone3000-pack-staging")
     }
 
     /// The files starred on this computer, by their path under [`Dirs::downloads`].
@@ -104,8 +111,7 @@ impl Local {
     }
 }
 
-/// Where the app puts a file: a preset slot and a unit in it (ToneX One: NAM 1 / Cab 1 or
-/// NAM 2 / Cab 2). Apps without slots leave it at zero.
+/// Where the app puts a file: a preset slot and a unit in it. Apps without slots use slot zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Placement {
     pub slot: usize,
@@ -186,6 +192,8 @@ impl Listing {
 #[derive(Debug, Clone)]
 pub enum Request {
     SetKey(String),
+    /// Sign in (or up) in the browser, nothing else.
+    SignIn,
     /// Sign in (or up) in the browser, and pick a tone there (TONE3000's own picker, with previews).
     Pick(Filter),
     /// A new search (replaces the results).
@@ -200,6 +208,9 @@ pub enum Request {
     /// Search, open the first result with a file this app loads, take its suggested file
     /// ([`crate::pick::best`]) and load it there.
     TopMatch { search: Search, into: Placement },
+    /// Download a list of files (tone, part of the model's name), in order; their answers come from
+    /// [`Browser::take_pack`], and nothing loads by itself.
+    DownloadPack(Vec<(u64, Option<String>)>),
     /// Stop waiting for the browser.
     Cancel,
     SignOut,
@@ -209,7 +220,101 @@ pub enum Request {
     Remove(PathBuf),
 }
 
+static UNSTAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn move_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let seq = UNSTAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = dst
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("tone3000"));
+    tmp_name.push(format!(".{}.{}.unstage.tmp", std::process::id(), seq));
+    let tmp = dst.with_file_name(tmp_name);
+    {
+        use std::io::Write;
+        let bytes = std::fs::read(src)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let copy_res = f.write_all(&bytes).and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        if dst.exists() {
+            let mut bak_name = dst
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from("tone3000"));
+            bak_name.push(format!(".{}.{}.unstage.bak", std::process::id(), seq));
+            let bak = dst.with_file_name(bak_name);
+            if let Err(e_bak) = std::fs::rename(dst, &bak) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e_bak);
+            }
+            if let Err(e2) = std::fs::rename(&tmp, dst) {
+                let _ = std::fs::rename(&bak, dst);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e2);
+            }
+            let _ = std::fs::remove_file(&bak);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+/// Moves a file a pack downloaded (under `staging`, [`Dirs::pack_staging`]) and its credit note
+/// to the same place under `downloads`, replacing what is there only after transfer succeeds.
+pub fn unstage(file: &Path, staging: &Path, downloads: &Path) -> std::io::Result<PathBuf> {
+    let rel = file.strip_prefix(staging).map_err(|_| std::io::Error::other("not a staged file"))?;
+    let to = downloads.join(rel);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let note = pod_tone3000::api::provenance_path(file);
+    let note_to = pod_tone3000::api::provenance_path(&to);
+    move_replacing(file, &to)?;
+    if note.exists() {
+        move_replacing(&note, &note_to)?;
+    }
+    Ok(to)
+}
+
+/// What a [`Request::DownloadPack`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackEvent {
+    /// One file: its index in the list, and the file or why not.
+    Item(usize, Result<PathBuf, String>),
+    /// The downloads ended, and how.
+    Over(PackEnd),
+}
+
+/// How a [`Request::DownloadPack`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackEnd {
+    /// Every file has an answer (some may be errors).
+    Complete,
+    /// Stop was clicked: the files after it have no answer.
+    Stopped,
+    /// The run broke off (signed out, an internal error): the files after it have no answer.
+    Failed(String),
+}
+
 enum Job {
+    /// Sign in only: no tone picker (a pack needs the account, not a pick).
+    SignIn,
+    Pack(Vec<(u64, Option<String>)>),
     Pick(Filter),
     Page { source: Source, page: u32, append: bool },
     Open(u64),
@@ -228,6 +333,7 @@ enum Event {
     Opened(Box<(Tone, Vec<Model>)>),
     Loaded(Loaded),
     Info(String),
+    Pack(PackEvent),
     Failed(Error),
     Done,
 }
@@ -245,6 +351,8 @@ pub struct Browser {
     pub downloading: Option<u64>,
     /// Waiting on TONE3000's page in the browser: its address.
     pub waiting: Option<String>,
+    /// That page is TONE3000's tone picker (it comes back with a tone), not a sign-in alone.
+    pub picking: bool,
     pub error: Option<String>,
     /// A note that isn't an error ("signed in, nothing picked").
     pub info: Option<String>,
@@ -268,6 +376,8 @@ pub struct Browser {
     removals: (Sender<Removal>, Receiver<Removal>),
     /// Orders the stars' writes: a write runs only if it is still the newest.
     stars_seq: Arc<std::sync::Mutex<u64>>,
+    /// Pack answers not taken yet ([`Browser::take_pack`]).
+    pack: Vec<PackEvent>,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
@@ -279,18 +389,6 @@ pub struct Browser {
 /// Checks a pasted key: only publishable keys belong in an app (`pod_tone3000::key::check`).
 pub fn check_key(k: &str) -> Result<String, String> {
     key::check(k).map(str::to_string).map_err(|e| e.to_string())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 /// The starred files the device plays, as the app last published them ([`Browser::publish`]):
@@ -342,6 +440,7 @@ impl Browser {
             busy: None,
             downloading: None,
             waiting: None,
+            picking: false,
             error: None,
             info: None,
             search: None,
@@ -356,6 +455,7 @@ impl Browser {
             scan: None,
             removals: channel(),
             stars_seq: Arc::new(std::sync::Mutex::new(0)),
+            pack: Vec::new(),
             jobs: None,
             events: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -439,7 +539,7 @@ impl Browser {
         let _ = std::thread::Builder::new().name("tone3000-stars".into()).spawn(move || {
             let s = seq.lock().unwrap_or_else(|e| e.into_inner());
             if *s == mine {
-                let _ = write_atomic(&file, &bytes);
+                let _ = openrig_core::store::write_atomic(&file, &bytes);
             }
         });
     }
@@ -537,7 +637,7 @@ impl Browser {
         match r {
             Request::SetKey(k) => match check_key(&k) {
                 Ok(k) => {
-                    if let Err(e) = write_atomic(&self.dirs.key_file(), k.as_bytes()) {
+                    if let Err(e) = openrig_core::store::write_atomic(&self.dirs.key_file(), k.as_bytes()) {
                         self.info = Some(format!("Key kept for this session only (couldn't save it: {e})."));
                     }
                     self.key = Some(k);
@@ -547,7 +647,15 @@ impl Browser {
                 }
                 Err(e) => self.error = Some(e),
             },
-            Request::Pick(filter) => self.start("Opening TONE3000 in your browser…", Job::Pick(filter)),
+            Request::SignIn => {
+                self.picking = false;
+                self.start("Waiting for the TONE3000 sign-in in your browser…", Job::SignIn)
+            }
+            Request::DownloadPack(items) => self.start("Downloading the pack…", Job::Pack(items)),
+            Request::Pick(filter) => {
+                self.picking = true;
+                self.start("Opening TONE3000 in your browser…", Job::Pick(filter))
+            }
             Request::Search(s) => {
                 let page = s.page.max(1);
                 self.start("Searching…", Job::Page { source: Source::Search(s), page, append: false });
@@ -591,6 +699,11 @@ impl Browser {
                 self.opened = None;
             }
         }
+    }
+
+    /// Pack answers since the last call.
+    pub fn take_pack(&mut self) -> Vec<PackEvent> {
+        std::mem::take(&mut self.pack)
     }
 
     /// Takes in what the worker and the file listing finished; returns the files to load now.
@@ -648,6 +761,12 @@ impl Browser {
                     self.rescan();
                 }
                 Event::Info(i) => self.info = Some(i),
+                Event::Pack(p) => {
+                    if matches!(p, PackEvent::Over(_)) {
+                        self.rescan();
+                    }
+                    self.pack.push(p);
+                }
                 Event::Failed(Error::Canceled) => {}
                 Event::Failed(e) => self.error = Some(e.to_string()),
                 Event::Done => {
@@ -669,8 +788,18 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
         ctx.request_repaint();
     };
     for job in jobs {
+        let is_pack = matches!(job, Job::Pack(_));
         // A panic in a job must not leave the window "busy" for good: report it, then `Done`.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Error> {
+            if let Job::SignIn = job {
+                let tokens = pod_tone3000::oauth::sign_in_for(&app, &key, &cancel, |url| send(Event::Waiting(url.to_string())))?;
+                if let Err(e) = dirs.store(&app).save(&tokens) {
+                    send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+                }
+                client = Some(Client::with_app(app.clone(), key.clone(), tokens, dirs.store(&app)));
+                send(Event::SignedIn);
+                return Ok(());
+            }
             if let Job::Pick(filter) = job {
                 let picked = pod_tone3000::oauth::select_tone_for(&app, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
                 if let Err(e) = dirs.store(&app).save(&picked.tokens) {
@@ -690,7 +819,28 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
             }
             let c = client.as_mut().ok_or(Error::SignedOut)?;
             match job {
-                Job::Pick(_) => unreachable!(),
+                Job::Pick(_) | Job::SignIn => unreachable!(),
+                Job::Pack(items) => {
+                    let staging = dirs.pack_staging();
+                    let _ = std::fs::remove_dir_all(&staging);
+                    // A failed file doesn't stop the rest; a lost sign-in does.
+                    for (i, (tone_id, wanted)) in items.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let one = (|| -> Result<PathBuf, Error> {
+                            let tone = c.tone(*tone_id)?;
+                            let models = c.models(*tone_id)?;
+                            let m = crate::pick::named_a2(&models, wanted.as_deref())
+                                .ok_or_else(|| Error::Other(format!("no matching A2 model in \"{}\"", tone.title)))?;
+                            c.download(&tone, m, &staging)
+                        })();
+                        match one {
+                            Err(Error::SignedOut) => return Err(Error::SignedOut),
+                            r => send(Event::Pack(PackEvent::Item(i, r.map_err(|e| e.to_string())))),
+                        }
+                    }
+                }
                 Job::Page { source, page, append } => {
                     let p = match &source {
                         Source::Search(s) => c.search_with(&Search { page, ..s.clone() })?,
@@ -739,6 +889,16 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
             let what = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
             Err(Error::Other(format!("TONE3000 stopped with an internal error: {what}")))
         });
+        if is_pack {
+            // Whatever happened, the app must not wait for good, and must know whether the list
+            // ran to its end: a stopped or broken-off pack is not a whole one.
+            let end = match &result {
+                _ if cancel.load(Ordering::Relaxed) => PackEnd::Stopped,
+                Ok(()) => PackEnd::Complete,
+                Err(e) => PackEnd::Failed(e.to_string()),
+            };
+            send(Event::Pack(PackEvent::Over(end)));
+        }
         if let Err(e) = result {
             if e == Error::SignedOut {
                 dirs.store(&app).clear();
@@ -764,6 +924,61 @@ mod tests {
         let data = std::env::temp_dir().join(format!("openrig-t3k-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         Dirs { data }
+    }
+
+    #[test]
+    fn first_login_shows_search_in_the_open_window() {
+        use crate::window::{show, BrowserUi, TargetSpec};
+        for (name, size, touch, tab) in [
+            ("login-desktop", egui::vec2(1000.0, 700.0), false, Tab::Favorites),
+            ("login-phone", egui::vec2(390.0, 820.0), true, Tab::Downloads),
+            ("login-default", egui::vec2(1000.0, 700.0), false, Tab::Search),
+        ] {
+            let dirs = temp_dirs(name);
+            let ctx = egui::Context::default();
+            openrig_core::theme::apply(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), openrig_core::layout::Layout::classify(size, touch)));
+            let mut b = Browser::new(ctx.clone(), AppInfo::new("OpenRig", "OpenRig/test", "test"), dirs.clone(), None);
+            b.key = Some("t3k_pub_test".into());
+            let (jobs, rx) = channel();
+            let (tx, events) = channel();
+            b.jobs = Some(jobs);
+            b.events = Some(events);
+            let target = TargetSpec { device: "Test Rig", slots: &[], units: &[], note: None, loaded: [None, None], sending: false };
+            let mut st = BrowserUi::default();
+            st.open = true;
+            // The same sign-in button is available on every catalog tab.
+            st.tab = tab;
+            let frame = |b: &Browser, st: &mut BrowserUi, events| {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+                ctx.run(raw, |ctx| show(ctx, b, st, &target, &mut Vec::new()))
+            };
+            frame(&b, &mut st, vec![]);
+            b.request(Request::SignIn);
+            assert!(matches!(rx.try_recv(), Ok(Job::SignIn)));
+            tx.send(Event::Waiting("https://example.org".into())).unwrap();
+            b.poll();
+            frame(&b, &mut st, vec![]);
+            assert!(!b.signed_in && b.waiting.is_some());
+            tx.send(Event::SignedIn).unwrap();
+            if tab == Tab::Search {
+                // A repaint can run between the worker's two sends.
+                b.poll();
+                assert!(b.signed_in && b.busy.is_some());
+                frame(&b, &mut st, vec![]);
+            }
+            tx.send(Event::Done).unwrap();
+            b.poll();
+            assert!(b.signed_in && b.waiting.is_none() && b.busy.is_none() && b.error.is_none());
+            let output = frame(&b, &mut st, vec![]);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Search: plexi"))), "{name}");
+            assert_eq!(ctx.wants_keyboard_input(), !touch);
+            if !touch {
+                frame(&b, &mut st, vec![egui::Event::Text("plexi".into())]);
+                assert_eq!(st.query, "plexi");
+            }
+            let _ = std::fs::remove_dir_all(&dirs.data);
+        }
     }
 
     #[test]
@@ -894,7 +1109,7 @@ mod tests {
 
     #[test]
     fn the_sign_in_link_is_recognised() {
-        assert!(is_return_link("fun.askit.openrig.tonexone://tone3000/"));
-        assert!(!is_return_link("fun.askit.openrig.tonexone://other"));
+        assert!(is_return_link("fun.askit.openrig.test://tone3000/"));
+        assert!(!is_return_link("fun.askit.openrig.test://other"));
     }
 }

@@ -39,11 +39,13 @@ enum {
     PROTO_CMD_BLOCKS_GET       = 0x2C,
     PROTO_CMD_PARAMS_GET       = 0x2D,
     PROTO_CMD_BLOCK_SET_PARAM  = 0x30,
-    PROTO_CMD_BLOCK_SET_ENABLE = 0x31
+    PROTO_CMD_BLOCK_SET_ENABLE = 0x31,
+    PROTO_CMD_CHAIN_GET        = 0x50
 };
 
 /* Pedal -> host messages the protocol adds. */
 enum {
+    PROTO_MSG_CHAIN    = 0x4F,
     PROTO_MSG_ERROR    = 0x5F,
     PROTO_MSG_HELLO    = 0x65,
     PROTO_MSG_PRESETS  = 0x66,
@@ -69,6 +71,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_METERS 0x04u
 #define PROTO_FEAT_NAMES  0x08u
 #define PROTO_FEAT_BLOCKS 0x10u
+#define PROTO_FEAT_CHAIN  0x20u
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */
@@ -108,6 +111,8 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_PARAMS_LEN      (8u + PROTO_PARAM_COUNT)
 #define PROTO_BLOCK_LEN       (6u + PROTO_BLOCK_REC_LEN)
 #define PROTO_BLOCKS_LEN      (8u + PROTO_BLOCKS * PROTO_BLOCK_REC_LEN)
+#define PROTO_SPLIT_LEN       9u
+#define PROTO_CHAIN_LEN       (8u + PROTO_BLOCKS * 2u + PROTO_SPLIT_LEN)
 #define PROTO_PRESETS_MAX     (8u + PROTO_SLOTS * (2u + PROTO_NAME_MAX))
 #define PROTO_NAME_ACK_LEN    8u
 
@@ -192,6 +197,24 @@ COLD_TEXT int  proto_block_msg(uint8_t out[PROTO_BLOCK_LEN], const uint8_t rec[P
 COLD_TEXT int  proto_blocks_msg(uint8_t out[PROTO_BLOCKS_LEN], uint8_t active_slot,
                                 const uint8_t recs[PROTO_BLOCKS][PROTO_BLOCK_REC_LEN],
                                 const uint8_t order[PROTO_BLOCKS]);
+
+typedef struct {
+    uint8_t enabled;    /* 0 = serial, 1 = parallel split (PRE -> A // B -> POST) */
+    uint8_t split_type; /* 0 = Y-split, 1 = crossover */
+    uint8_t xover_cc;   /* 0..127 crossover frequency */
+    uint8_t level_a;    /* 0..127 Path A output level */
+    uint8_t level_b;    /* 0..127 Path B output level */
+    uint8_t pan_a;      /* 0..127 Path A stereo pan */
+    uint8_t pan_b;      /* 0..127 Path B stereo pan */
+    uint8_t flags;      /* bit 0 = invert Path B phase */
+    uint8_t blend_cc;   /* 0..127 A/B blend */
+} proto_split_t;
+/* Chain topology: order[i] (signal-chain order, ids 0..13), lanes[id] (0=PRE, 1=A, 2=B, 3=POST),
+ * and the 9-byte split/merge configuration. */
+COLD_TEXT int  proto_chain_msg(uint8_t out[PROTO_CHAIN_LEN], uint8_t active_slot,
+                               const uint8_t order[PROTO_BLOCKS],
+                               const uint8_t lanes[PROTO_BLOCKS],
+                               const proto_split_t *split);
 
 typedef struct {
     uint8_t     flags; /* PROTO_PRESET_* */
