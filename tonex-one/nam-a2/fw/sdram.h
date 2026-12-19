@@ -20,6 +20,9 @@
  * use SDRAM features when this returns 0. Safe to call once after clocks + IO. */
 int sdram_init(void);
 
+/* Clean, invalidate, and disable L1 D-cache + MPU before jumping to ROM or resetting. */
+void sdram_dcache_disable(void);
+
 /* 1 after a successful sdram_init(), else 0. */
 int sdram_ok(void);
 

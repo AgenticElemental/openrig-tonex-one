@@ -22,7 +22,7 @@ use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, 
 /// Sample rate the response is computed at (the devices run their DSP at 48 kHz).
 pub const GRAPH_FS: f32 = 48_000.0;
 /// The graph's dB range: +-this.
-pub const GRAPH_DB: f32 = 18.0;
+pub const GRAPH_DB: f32 = 26.0;
 
 /// One band, as the graph shows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,11 +180,15 @@ fn grid(p: &egui::Painter, rect: Rect) {
         );
     }
     for &(db, lbl) in &[
+        (24.0, "+24"),
+        (18.0, ""),
         (12.0, "+12"),
         (6.0, ""),
         (0.0, "0 dB"),
         (-6.0, ""),
         (-12.0, "-12"),
+        (-18.0, ""),
+        (-24.0, "-24"),
     ] {
         let y = db_to_y(rect, db);
         let col = if db == 0.0 {
@@ -197,13 +201,12 @@ fn grid(p: &egui::Painter, rect: Rect) {
             Stroke::new(1.0_f32, col),
         );
         if !lbl.is_empty() {
-            p.text(
-                pos2(rect.left() + 5.0, y - 2.0),
-                egui::Align2::LEFT_BOTTOM,
-                lbl,
-                FontId::monospace(9.0),
-                label,
-            );
+            let (pos, align) = if db >= 24.0 {
+                (pos2(rect.left() + 5.0, y + 1.0), egui::Align2::LEFT_TOP)
+            } else {
+                (pos2(rect.left() + 5.0, y - 2.0), egui::Align2::LEFT_BOTTOM)
+            };
+            p.text(pos, align, lbl, FontId::monospace(9.0), label);
         }
     }
 }
@@ -468,8 +471,10 @@ mod tests {
         for hz in [20.0, 108.0, 1000.0, 19_000.0] {
             assert!((x_to_hz(r, hz_to_x(r, hz)) - hz).abs() / hz < 1e-3);
         }
-        for db in [-18.0, -6.0, 0.0, 12.0] {
-            assert!((y_to_db(r, db_to_y(r, db)) - db).abs() < 1e-3);
+        for db in [-24.0, -18.0, -6.0, 0.0, 12.0, 24.0] {
+            let y = db_to_y(r, db);
+            assert!(r.top() < y && y < r.bottom());
+            assert!((y_to_db(r, y) - db).abs() < 1e-3);
         }
     }
 

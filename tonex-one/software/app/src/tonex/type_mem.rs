@@ -31,6 +31,8 @@ struct PendingSwitch {
     at: Instant,
     /// The pedal's answer; `None` until 0x1C.
     status: Option<TypeSwitchStatus>,
+    enable_on_ok: bool,
+    fixed_source: Option<usize>,
 }
 
 /// The app's mirror of the pedal's per-type memory.
@@ -349,7 +351,18 @@ impl TonexManager {
             label,
             at: Instant::now(),
             status: None,
+            enable_on_ok: false,
+            fixed_source: None,
         });
+    }
+
+    pub(super) fn mark_pending_enable(&mut self, block: usize, fixed_source: Option<usize>) -> bool {
+        let Some(p) = self.types.pending.as_mut().filter(|p| p.block == block && p.status.is_none()) else {
+            return false;
+        };
+        p.enable_on_ok = true;
+        p.fixed_source = fixed_source;
+        true
     }
 
     /// 0x1C: the pedal's answer to a switch (from the app, or one of its own MIDI mappings).
@@ -361,23 +374,21 @@ impl TonexManager {
         let ours = self.types.pending.as_ref().is_some_and(|p| p.block == block && p.status.is_none());
         match status {
             TypeSwitchStatus::Switched | TypeSwitchStatus::Same => {
-                if ours {
-                    if let Some(p) = self.types.pending.as_mut() {
-                        p.status = Some(status);
-                    }
+                if let Some(p) = self.types.pending.as_mut().filter(|_| ours) {
+                    p.status = Some(status);
                 }
                 if status == TypeSwitchStatus::Switched {
                     self.after_type_switched(block, model);
                 }
             }
             refused => {
-                let asked = self.types.pending.as_ref().filter(|_| ours).map(|p| p.asked);
-                if ours {
-                    self.types.pending = None;
-                }
                 self.fx[block].model = model & 0x7F;
-                if let Some(asked) = asked {
-                    self.limit_prompt = Some(self.type_refusal(block, asked, refused));
+                if let Some(p) = self.types.pending.take_if(|_| ours) {
+                    if p.enable_on_ok {
+                        self.empty_blocks = p.flow_before.empty;
+                        self.removed_blocks = p.flow_before.removed;
+                    }
+                    self.limit_prompt = Some(self.type_refusal(block, p.asked, refused));
                 }
             }
         }
@@ -537,6 +548,14 @@ impl TonexManager {
     /// Records the undo step of the pending switch, if any.
     fn finish_type_switch(&mut self) {
         if let Some(p) = self.types.pending.take() {
+            // The pedal's 0x73 still carries the old enables, order and lanes.
+            if p.enable_on_ok && matches!(p.status, Some(TypeSwitchStatus::Switched | TypeSwitchStatus::Same)) {
+                if let Some(source) = p.fixed_source {
+                    self.swap_fixed_to_fx(source, p.block);
+                } else {
+                    self.enable_flow_placeholder(p.block);
+                }
+            }
             self.record_undo(p.before, p.globals, p.flow_before, p.label, None);
             self.stash_active_if_dirty();
         }

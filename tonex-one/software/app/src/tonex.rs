@@ -6404,9 +6404,14 @@ impl TonexManager {
                 block,
                 target_cat_block,
             } if self.pedal_types()
-                && fx_is_assignable(*block)
+                && *block < FX_NUM_BLOCKS
                 && !matches!(*target_cat_block, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2)
-                && fx_effective_block(*block, self.fx[*block].model) != *target_cat_block =>
+                && fx_slot_can_run(*target_cat_block)
+                && self.flow_fx_slot(*block, *target_cat_block).is_some_and(|slot| {
+                    let sub = default_fx_params_for_category(*target_cat_block).0;
+                    fx_effective_block(slot, self.fx[slot].model) != *target_cat_block
+                        && self.fx_limit_reason(slot, *target_cat_block, sub).is_none()
+                }) =>
             {
                 UndoKind::Keep
             }
@@ -8996,38 +9001,30 @@ impl TonexManager {
             .or_else(|| (0..FX_NUM_BLOCKS).find(|&b| is_free(b)))
     }
 
+    fn is_flow_slot_free(&self, b: usize) -> bool {
+        !self.fx[b].enabled
+            && !self.empty_blocks[b]
+            && (self.removed_blocks[b] || openrig_core::ui_prefs::flow_active_only(&self.ctx, "tonex"))
+    }
+
     /// True when at least one of the 14 hardware DSP slots is available for `+ Add Block` or
     /// `Insert After` (all 14 occupied plus Input and Output = 16 blocks max).
     pub fn has_free_flow_slot(&self) -> bool {
-        (0..FX_NUM_BLOCKS).any(|b| !self.fx[b].enabled && !self.empty_blocks[b])
+        (0..FX_NUM_BLOCKS).any(|b| self.is_flow_slot_free(b))
     }
 
     /// Adds a blank placeholder block right after `after_block` (or right after Input if none).
     fn add_empty_flow_block(&mut self, after_block: Option<usize>) {
-        let slot = (0..FX_NUM_BLOCKS)
-            .find(|&b| {
-                fx_is_assignable(b)
-                    && !self.fx[b].enabled
-                    && !self.empty_blocks[b]
-                    && self.removed_blocks[b]
-            })
-            .or_else(|| {
-                [FX_NAM2, FX_CAB2, FX_NAM1, FX_CAB1]
-                    .into_iter()
-                    .find(|&b| !self.fx[b].enabled && !self.empty_blocks[b] && self.removed_blocks[b])
-            })
-            .or_else(|| {
-                (0..FX_NUM_BLOCKS)
-                    .find(|&b| fx_is_assignable(b) && !self.fx[b].enabled && !self.empty_blocks[b])
-            })
-            .or_else(|| {
-                [FX_NAM2, FX_CAB2, FX_NAM1, FX_CAB1]
-                    .into_iter()
-                    .find(|&b| !self.fx[b].enabled && !self.empty_blocks[b])
-            });
+        let fixed = [FX_NAM2, FX_CAB2, FX_NAM1, FX_CAB1];
+        let assignable = (0..FX_NUM_BLOCKS).filter(|&b| fx_is_assignable(b));
+        let mut slots = assignable.chain(fixed);
+        let slot = slots
+            .clone()
+            .find(|&b| self.removed_blocks[b] && self.is_flow_slot_free(b))
+            .or_else(|| slots.find(|&b| self.is_flow_slot_free(b)));
         let Some(slot) = slot else {
             self.status = Some(
-                "All 14 blocks are active or awaiting type selection - remove a block first or change an existing block's Type."
+                "All 14 blocks are visible - remove a block first or change an existing block's Type."
                     .into(),
             );
             return;
@@ -9083,17 +9080,8 @@ impl TonexManager {
             }
         }
 
-        if fx_effective_block(slot, self.fx[slot].model) == FX_DELAY {
-            let mut after = self.fx;
-            after[slot].enabled = true;
-            let long = self.delay_fit_plan(&after, slot);
-            if !long.is_empty() {
-                self.delay_cap_prompt = Some(DelayCapPrompt {
-                    pending: DelayCapPending::Enable(slot),
-                    long,
-                });
-                return;
-            }
+        if self.prompt_delay_enable(slot) {
+            return;
         }
         if slot == FX_CAB2 && self.cab1_long(self.active_slot) {
             self.ir_prompt = Some(IrPrompt::MemoryFull {
@@ -9145,28 +9133,50 @@ impl TonexManager {
         }
     }
 
+    fn prompt_delay_enable(&mut self, slot: usize) -> bool {
+        if fx_effective_block(slot, self.fx[slot].model) == FX_DELAY {
+            let mut after = self.fx;
+            after[slot].enabled = true;
+            let long = self.delay_fit_plan(&after, slot);
+            if !long.is_empty() {
+                self.delay_cap_prompt = Some(DelayCapPrompt {
+                    pending: DelayCapPending::Enable(slot),
+                    long,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn flow_fx_slot(&self, block: usize, target: usize) -> Option<usize> {
+        if fx_is_assignable(block) { Some(block) } else { self.find_spare_assignable_slot(target) }
+    }
+
+    fn enable_flow_placeholder(&mut self, block: usize) {
+        if self.fx[block].enabled {
+            self.empty_blocks[block] = false;
+            self.removed_blocks[block] = false;
+        } else if !self.prompt_delay_enable(block) {
+            self.set_fx_enable(block, true);
+        }
+    }
+
     /// Changes any block's type in the unified block header, including swapping Amp/NAM/Cab and FX slots.
     fn swap_flow_block(&mut self, block: usize, target_cat_block: usize) {
-        if block >= FX_NUM_BLOCKS || target_cat_block >= FX_NUM_BLOCKS {
+        let target_is_fixed = matches!(target_cat_block, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2);
+        if block >= FX_NUM_BLOCKS || (!target_is_fixed && !fx_slot_can_run(target_cat_block)) {
             return;
         }
         let was_empty = self.empty_blocks[block];
-        let target_is_fixed = matches!(target_cat_block, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2);
-        if fx_is_assignable(block) && !target_is_fixed {
-            if fx_effective_block(block, self.fx[block].model) != target_cat_block {
-                self.set_block_category(block, target_cat_block, false);
-                if self.limit_prompt.is_some() || self.delay_cap_prompt.is_some() {
-                    return;
-                }
-            }
-            self.empty_blocks[block] = false;
-            self.removed_blocks[block] = false;
-            if was_empty && !self.fx[block].enabled {
-                self.set_fx_enable(block, true);
-            }
-            return;
-        }
         if target_is_fixed {
+            if target_cat_block == FX_CAB2 && (was_empty || !self.fx[FX_CAB2].enabled) && self.cab1_long(self.active_slot) {
+                self.ir_prompt = Some(IrPrompt::MemoryFull {
+                    slot: self.active_slot,
+                    then: Cab2Action::Enable,
+                });
+                return;
+            }
             if block == target_cat_block {
                 self.empty_blocks[block] = false;
                 self.removed_blocks[block] = false;
@@ -9175,14 +9185,10 @@ impl TonexManager {
                 }
                 return;
             }
-            if target_cat_block == FX_CAB2 && self.cab1_long(self.active_slot) {
-                self.ir_prompt = Some(IrPrompt::MemoryFull {
-                    slot: self.active_slot,
-                    then: Cab2Action::Enable,
-                });
-                return;
-            }
             self.empty_blocks[block] = false;
+            if was_empty {
+                self.removed_blocks[block] = true;
+            }
             self.empty_blocks[target_cat_block] = false;
             self.removed_blocks[target_cat_block] = false;
             self.set_fx_enable(block, false);
@@ -9193,10 +9199,7 @@ impl TonexManager {
             return;
         }
 
-        if !fx_slot_can_run(target_cat_block) {
-            return;
-        }
-        let Some(slot) = self.find_spare_assignable_slot(target_cat_block) else {
+        let Some(slot) = self.flow_fx_slot(block, target_cat_block) else {
             self.status = Some(
                 "All 10 FX slots are active - remove a block first to switch this slot to an FX type."
                     .into(),
@@ -9210,13 +9213,32 @@ impl TonexManager {
                 return;
             }
             self.set_block_category(slot, target_cat_block, false);
-            if self.limit_prompt.is_some() || self.delay_cap_prompt.is_some() {
+            if fx_effective_block(slot, self.fx[slot].model) != target_cat_block
+                || self.limit_prompt.is_some() || self.delay_cap_prompt.is_some()
+            {
                 return;
             }
         }
+        if slot == block {
+            if !was_empty {
+                self.removed_blocks[block] = false;
+            } else if !self.mark_pending_enable(block, None) {
+                self.enable_flow_placeholder(block);
+            }
+        } else if !self.mark_pending_enable(slot, Some(block)) {
+            self.swap_fixed_to_fx(block, slot);
+        }
+    }
+
+    fn swap_fixed_to_fx(&mut self, block: usize, slot: usize) {
+        if self.prompt_delay_enable(slot) {
+            return;
+        }
+        let was_empty = self.empty_blocks[block];
         self.empty_blocks[block] = false;
-        self.empty_blocks[slot] = false;
-        self.removed_blocks[slot] = false;
+        if was_empty {
+            self.removed_blocks[block] = true;
+        }
         self.set_fx_enable(block, false);
         self.set_fx_enable(slot, true);
         self.swap_chain_slots(block, slot);
@@ -13167,8 +13189,233 @@ mod undo_tests {
     }
 
     #[test]
+    fn flow_all_reuses_only_deleted_slots() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fx[FX_GATE].enabled = false;
+        mgr.fx[FX_NAM1].enabled = true;
+        let gate = mgr.fx[FX_GATE];
+        let order = mgr.chain_order;
+        assert!(!mgr.has_free_flow_slot());
+        mgr.add_empty_flow_block(None);
+        assert_eq!(mgr.fx[FX_GATE], gate);
+        assert_eq!(mgr.chain_order, order);
+        assert!(!mgr.empty_blocks[FX_GATE]);
+
+        let deleted = [FX_EQ, FX_NAM2, FX_CAB1];
+        for b in deleted {
+            mgr.remove_flow_block(b);
+        }
+        for b in deleted {
+            assert!(mgr.has_free_flow_slot());
+            mgr.add_empty_flow_block(None);
+            assert_eq!(mgr.selected_node, TonexSelection::Block(b));
+            assert!(mgr.empty_blocks[b] && !mgr.removed_blocks[b]);
+        }
+        assert!(!mgr.has_free_flow_slot());
+    }
+
+    #[test]
+    fn flow_active_only_can_fill_all_hidden_slots() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        openrig_core::ui_prefs::set_flow_active_only(&mgr.ctx, "tonex", true);
+        for b in 0..FX_NUM_BLOCKS {
+            mgr.fx[b].enabled = b == FX_NAM1;
+        }
+        for _ in 1..FX_NUM_BLOCKS {
+            assert!(mgr.has_free_flow_slot());
+            mgr.add_empty_flow_block(None);
+        }
+        assert!(!mgr.has_free_flow_slot());
+        assert!((0..FX_NUM_BLOCKS).all(|b| mgr.fx[b].enabled || mgr.empty_blocks[b]));
+    }
+
+    #[test]
+    fn swap_flow_block_accepts_extended_categories_from_active_and_empty_slots() {
+        for target_cat_block in [FX_ACOUSTIC, FX_FREEZE, FX_DRIVE2, FX_FEEDBACK, FX_DYNEQ] {
+            for empty in [false, true] {
+                let mut mgr = TonexManager::new(egui::Context::default());
+                mgr.fx[FX_EQ].enabled = !empty;
+                mgr.empty_blocks[FX_EQ] = empty;
+                mgr.apply(TonexIntent::SwapFlowBlock { block: FX_EQ, target_cat_block });
+                assert_eq!(fx_effective_block(FX_EQ, mgr.fx[FX_EQ].model), target_cat_block);
+                assert!(mgr.fx[FX_EQ].enabled && !mgr.empty_blocks[FX_EQ]);
+            }
+        }
+    }
+
+    #[test]
+    fn swap_flow_block_keeps_placeholder_when_delay_limit_is_reached() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        for b in [FX_DELAY, FX_COMP] {
+            mgr.fx[b].model = fx_encode_model(b, FX_DELAY, 0);
+        }
+        mgr.fx[FX_EQ].enabled = false;
+        mgr.empty_blocks[FX_EQ] = true;
+        mgr.swap_flow_block(FX_EQ, FX_DELAY);
+        assert!(mgr.limit_prompt.is_some());
+        assert!(mgr.empty_blocks[FX_EQ] && !mgr.fx[FX_EQ].enabled);
+        assert_eq!(fx_effective_block(FX_EQ, mgr.fx[FX_EQ].model), FX_EQ);
+    }
+
+    #[test]
+    fn swap_empty_fixed_to_fx_hides_vacated_slot() {
+        let mut m = mgr();
+        m.fx[FX_NAM1].enabled = false;
+        m.empty_blocks[FX_NAM1] = true;
+        m.fx[FX_EQ].enabled = false;
+        m.swap_flow_block(FX_NAM1, FX_EQ);
+        assert!(m.removed_blocks[FX_NAM1] && !m.empty_blocks[FX_NAM1]);
+        assert!(m.fx[FX_EQ].enabled);
+    }
+
+    #[test]
+    fn swap_empty_cab2_checks_long_cab1() {
+        let mut m = mgr();
+        let slot = m.active_slot as usize;
+        m.presets_mut()[slot].cab1_ir_long = true;
+        m.fx[FX_CAB1].model = 0;
+        m.fx[FX_CAB2].enabled = false;
+        m.empty_blocks[FX_CAB2] = true;
+        m.swap_flow_block(FX_CAB2, FX_CAB2);
+        assert!(matches!(m.ir_prompt, Some(IrPrompt::MemoryFull { then: Cab2Action::Enable, .. })));
+        assert!(m.empty_blocks[FX_CAB2] && !m.fx[FX_CAB2].enabled);
+    }
+
+    #[test]
+    fn swap_empty_delay_checks_shared_memory() {
+        let mut m = mgr();
+        m.fw_ver = Some((1, 3, 27));
+        for b in [FX_DELAY, FX_EQ] {
+            m.fx[b].model = fx_encode_model(b, FX_DELAY, 0);
+            m.fx[b].enabled = b == FX_DELAY;
+            m.fx[b].p[0] = 127;
+        }
+        m.empty_blocks[FX_EQ] = true;
+        m.swap_flow_block(FX_EQ, FX_DELAY);
+        assert!(matches!(m.delay_cap_prompt, Some(DelayCapPrompt { pending: DelayCapPending::Enable(FX_EQ), .. })));
+        assert!(m.empty_blocks[FX_EQ] && !m.fx[FX_EQ].enabled);
+
+        m.delay_cap_prompt = None;
+        m.empty_blocks[FX_EQ] = false;
+        m.fx[FX_NAM1].enabled = true;
+        let before = m.live_snapshot();
+        m.swap_fixed_to_fx(FX_NAM1, FX_EQ);
+        assert!(matches!(m.delay_cap_prompt, Some(DelayCapPrompt { pending: DelayCapPending::Enable(FX_EQ), .. })));
+        assert_eq!(m.live_snapshot(), before);
+    }
+
+    fn live_swap_manager() -> TonexManager {
+        let mut m = mgr();
+        let mut backend = FakePedal { answer_below: 0, unplug_after: None, sink: Default::default() };
+        m.device = Some(TonexMidi::connect_via(&mut backend, std::sync::Arc::new(|| {}), "test").unwrap());
+        m.fw_ver = Some((1, 3, 65));
+        m.draft_replayed_slot = Some(m.active_slot);
+        m.fx[FX_EQ].enabled = false;
+        m.removed_blocks[FX_EQ] = true;
+        assert!(m.pedal_types());
+        m
+    }
+
+    fn pedal_accepts_swap(m: &mut TonexManager, mut st: TonexFxState, status: tonex::TypeSwitchStatus) {
+        st.blocks[FX_EQ].model = m.fx[FX_EQ].model;
+        st.blocks[FX_EQ].p = [12, 34, 56, 78];
+        m.on_type_switched(FX_EQ as u8, st.blocks[FX_EQ].model, status);
+        assert!(!m.fx[FX_EQ].enabled);
+        m.apply_fx_state(st);
+        if status == tonex::TypeSwitchStatus::Switched {
+            assert!(!m.fx[FX_EQ].enabled && m.undo_label().is_none());
+            m.on_type_mem(None, 0, false, vec![]);
+        }
+        assert_eq!(m.fx[FX_EQ].p, [12, 34, 56, 78]);
+    }
+
+    fn undo_live_swap(m: &mut TonexManager, before: SavedSnapshot, masks: FlowSlotMasks) {
+        assert!(m.undo_label().is_some());
+        m.apply(TonexIntent::Undo);
+        assert!(m.undo_label().is_none());
+        assert_eq!(m.live_snapshot(), before);
+        assert_eq!(m.flow_slot_masks(), masks);
+    }
+
+    #[test]
+    fn live_fixed_to_fx_records_only_the_pedal_step() {
+        let mut m = live_swap_manager();
+        m.fx[FX_NAM1].enabled = true;
+        m.block_lane[FX_NAM1] = tonex::LANE_A;
+        m.block_lane[FX_EQ] = tonex::LANE_B;
+        let before = m.live_snapshot();
+        let masks = m.flow_slot_masks();
+        let st = m.known_state_for_test();
+        let mut order = m.chain_order;
+        let a = order.iter().position(|&b| b as usize == FX_NAM1).unwrap();
+        let b = order.iter().position(|&b| b as usize == FX_EQ).unwrap();
+        order.swap(a, b);
+        let mut lanes = m.block_lane;
+        lanes.swap(FX_NAM1, FX_EQ);
+        let intent = TonexIntent::SwapFlowBlock { block: FX_NAM1, target_cat_block: FX_FREEZE };
+        assert_eq!(m.find_spare_assignable_slot(FX_FREEZE), Some(FX_EQ));
+        assert!(matches!(m.undo_kind(&intent), UndoKind::Keep));
+        m.apply(intent);
+        assert!(m.type_switch_waiting() && m.undo_label().is_none());
+        assert!(m.fx[FX_NAM1].enabled && !m.fx[FX_EQ].enabled);
+        pedal_accepts_swap(&mut m, st, tonex::TypeSwitchStatus::Switched);
+        assert!(!m.empty_blocks[FX_NAM1] && !m.empty_blocks[FX_EQ] && !m.removed_blocks[FX_EQ]);
+        assert!(!m.fx[FX_NAM1].enabled && m.fx[FX_EQ].enabled);
+        assert_eq!(m.chain_order, order);
+        assert_eq!(m.block_lane, lanes);
+        undo_live_swap(&mut m, before, masks);
+    }
+
+    #[test]
+    fn refused_fixed_swap_keeps_the_source_active() {
+        let mut m = live_swap_manager();
+        m.fx[FX_NAM1].enabled = true;
+        let old = m.fx[FX_EQ].model;
+        m.swap_flow_block(FX_NAM1, FX_FREEZE);
+        m.on_type_switched(FX_EQ as u8, old, tonex::TypeSwitchStatus::CategoryLimit);
+        assert!(m.limit_prompt.is_some() && m.undo_label().is_none());
+        assert!(m.fx[FX_NAM1].enabled && !m.fx[FX_EQ].enabled && m.removed_blocks[FX_EQ]);
+    }
+
+    #[test]
+    fn live_empty_swap_waits_for_acceptance_and_survives_refusal() {
+        use pod_midi::tonex::TypeSwitchStatus;
+        let mut m = live_swap_manager();
+        m.removed_blocks[FX_EQ] = false;
+        m.empty_blocks[FX_EQ] = true;
+        let old = m.fx[FX_EQ].model;
+        m.swap_flow_block(FX_EQ, FX_FREEZE);
+        assert!(m.type_switch_waiting() && m.empty_blocks[FX_EQ] && !m.fx[FX_EQ].enabled);
+        m.on_type_switched(FX_EQ as u8, old, TypeSwitchStatus::CategoryLimit);
+        assert!(m.empty_blocks[FX_EQ] && !m.fx[FX_EQ].enabled);
+        assert!(m.limit_prompt.take().is_some() && m.undo_label().is_none());
+        for status in [TypeSwitchStatus::Switched, TypeSwitchStatus::Same] {
+            let before = m.live_snapshot();
+            let masks = m.flow_slot_masks();
+            let st = m.known_state_for_test();
+            m.apply(TonexIntent::SwapFlowBlock { block: FX_EQ, target_cat_block: FX_FREEZE });
+            pedal_accepts_swap(&mut m, st, status);
+            assert!(!m.empty_blocks[FX_EQ] && !m.removed_blocks[FX_EQ] && m.fx[FX_EQ].enabled);
+            assert_eq!(m.chain_order, before.chain_order);
+            assert_eq!(m.block_lane, before.block_lane);
+            undo_live_swap(&mut m, before, masks);
+        }
+    }
+
+    #[test]
+    fn swap_flow_block_to_fixed_slot_hides_old_placeholder() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fx[FX_EQ].enabled = false;
+        mgr.empty_blocks[FX_EQ] = true;
+        mgr.swap_flow_block(FX_EQ, FX_NAM1);
+        assert!(mgr.removed_blocks[FX_EQ] && !mgr.empty_blocks[FX_EQ]);
+        assert!(mgr.fx[FX_NAM1].enabled);
+    }
+
+    #[test]
     fn add_empty_flow_block_inserts_after_selected_or_after_input_and_activates_on_pick() {
         let mut mgr = TonexManager::new(egui::Context::default());
+        openrig_core::ui_prefs::set_flow_active_only(&mgr.ctx, "tonex", true);
         for b in 0..FX_NUM_BLOCKS {
             mgr.fx[b].enabled = false;
         }
@@ -13216,6 +13463,7 @@ mod undo_tests {
     #[test]
     fn flow_add_empty_swap_and_delete_all_support_undo_and_redo() {
         let mut mgr = TonexManager::new(egui::Context::default());
+        openrig_core::ui_prefs::set_flow_active_only(&mgr.ctx, "tonex", true);
         for b in 0..FX_NUM_BLOCKS {
             mgr.fx[b].enabled = false;
             mgr.empty_blocks[b] = false;

@@ -2990,7 +2990,8 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                     start_mode = QSPI_MODE_1BIT_FAST;
                 }
             }
-            for (uint8_t m = start_mode; m < QSPI_MODE_COUNT; m++) {
+            /* Legacy fail_stage has only four bits per stage. */
+            for (uint8_t m = start_mode; m < QSPI_MODE_1BIT_STD_IP; m++) {
                 if (m != qspi_ro_get_mode()) {
                     if (!qspi_ro_set_mode(m)) {
                         fail_stage |= (uint8_t)(1u << m);
@@ -3000,7 +3001,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 }
                 tried_mask |= (uint8_t)(1u << m);
                 uint32_t doff = 0xFFFFFFFFu, w1 = 0u, w2 = 0u;
-                if (!qspi_ro_quick_probe(&doff, &w1, &w2)) {
+                if (!qspi_ro_quick_probe(&doff, &w1, &w2, qspi_tx_keepalive)) {
                     fail_stage |= (uint8_t)(1u << m);
                     if (doff != 0xFFFFFFFFu) { diff_off = doff; diff_w1 = w1; diff_w2 = w2; }
                     status = 2u;
@@ -3090,10 +3091,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         g_backup_led_ticks = 300u;
     } else if (cmd == 0x2Eu) { /* FLASH_RO_PREPARE (v1.3.70, #31): read mode + check pass */
-        /* Reply F0 7D 4E 32 2E <status> <mode> <tried_mask> <probe_fail_mask> F7; status 0 ok,
+        /* Reply F0 7D 4E 32 2E <status> <mode> <tried_mask> <probe_fail_mask> [diag] F7; status 0 ok,
          * 1 flash not ready, 2 no backup buffers (use 0x41 + 0x43), 4 check pass failed. Progress
          * meanwhile: 0x4A verify ticks with pass 3. With payload 1: the CRCs (above). */
         uint8_t status = 1u, mode = 0u, tried = 0u, probe_fail = 0u;
+        uint32_t last_doff = 0xFFFFFFFFu, last_w1 = 0u, last_w2 = 0u;
         int can_prepare = (!g_flash_owner.pending_reboot) &&
                           (flash_owner_get(&g_flash_owner) == FLASH_BACKUP ||
                            flash_owner_try_acquire(&g_flash_owner, FLASH_BACKUP));
@@ -3125,12 +3127,18 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                     }
                     tried |= (uint8_t)(1u << m);
                     last_ok = m;
-                    uint32_t doff, w1, w2;
-                    if (qspi_ro_quick_probe(&doff, &w1, &w2)) {
+                    /* A read error can fail the probe before it records a mismatch. */
+                    uint32_t doff = 0xFFFFFFFFu, w1 = 0u, w2 = 0u;
+                    if (qspi_ro_quick_probe(&doff, &w1, &w2, qspi_tx_keepalive)) {
                         chosen = m;
                         break;
                     }
                     probe_fail |= (uint8_t)(1u << m);
+                    if (doff != 0xFFFFFFFFu || last_doff == 0xFFFFFFFFu) {
+                        last_doff = doff;
+                        last_w1 = w1;
+                        last_w2 = w2;
+                    }
                     qspi_tx_keepalive();
                 }
                 if (chosen == 0xFFu) chosen = last_ok;
@@ -3154,9 +3162,21 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
             }
         }
-        uint8_t ack[10] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, 0x2Eu, status, mode, tried, probe_fail, 0xF7u };
+        uint8_t ack[28] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, 0x2Eu, status, mode, tried, probe_fail };
+        int o = 9;
+        if (probe_fail != 0u) {
+            uint8_t raw15[15];
+            qspi_ro_get_sr(raw15);
+            for (unsigned i = 0; i < 4u; i++) {
+                raw15[3 + i] = (uint8_t)(last_doff >> (8u * i));
+                raw15[7 + i] = (uint8_t)(last_w1 >> (8u * i));
+                raw15[11 + i] = (uint8_t)(last_w2 >> (8u * i));
+            }
+            o += pack7_bytes(raw15, 15, ack + 9);
+        }
+        ack[o++] = 0xF7u;
         usb_midi_flush_tx(100u);
-        usb_midi_send_sysex(ack, (int)sizeof ack);
+        usb_midi_send_sysex(ack, o);
     } else if (cmd == 0x2Fu && plen >= 6) { /* FLASH_RO_READ_VERIFIED (v1.3.70, #31): <off_5B> <count 1..16> */
         if (g_flash_owner.pending_reboot ||
             (flash_owner_get(&g_flash_owner) != FLASH_BACKUP &&

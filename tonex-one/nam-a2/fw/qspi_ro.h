@@ -26,7 +26,7 @@ typedef struct {
     uint8_t  openrig_installed; /* 1 if "ORBG" magic present at flash 0x2080 */
 } qspi_ro_info_t;
 
-/* Progressive QSPI read modes: Mode 0 is ROM's SFDP Quad config; Modes 1..3 are strictly
+/* Progressive QSPI read modes: Mode 0 is ROM's SFDP Quad config; Modes 1..4 are strictly
  * read-only 1-1-1 SPI modes that re-init FlexSPI in 1-pad mode and hold SD_B1_10 (/WP) and
  * SD_B1_11 (/HOLD|/RESET, shared with AK4619VN I2C) solidly HIGH so chips with QE=0 (e.g.
  * factory Winbond W25Q128JV-IM EF7018) or tight DQS/clock margins read bit-identically. */
@@ -34,7 +34,8 @@ typedef struct {
 #define QSPI_MODE_1BIT_FAST    1u /* 1-1-1 Fast Read 0x0B/0x0C, DQS loopback, 30 MHz, SD_B1_10/11 HIGH */
 #define QSPI_MODE_1BIT_STD_INT 2u /* 1-1-1 Std Read 0x03/0x13 (0 dummy), internal loopback, PODF=/8, SD_B1_10/11 HIGH */
 #define QSPI_MODE_1BIT_STD_DQS 3u /* 1-1-1 Std Read 0x03/0x13 (0 dummy), DQS loopback, PODF=/8, SD_B1_10/11 HIGH */
-#define QSPI_MODE_COUNT        4u
+#define QSPI_MODE_1BIT_STD_IP  4u /* 1-1-1 Std Read 0x03/0x13 (0 dummy), internal loopback, PODF=/8, SD_B1_10/11 HIGH, ROM IP FIFO read bypassing FlexSPI AHB */
+#define QSPI_MODE_COUNT        5u
 
 /* Reserves the two 4 KB QSPI scratch/verify sector buffers in external SDRAM (must be called
  * after sdram_init() and before looper_init() claims the remaining SDRAM pool). Keeps 8 KB of
@@ -49,12 +50,13 @@ COLD_CALL int qspi_ro_init(qspi_ro_info_t *out_info);
  * Updates the active FCB returned by qspi_get_fcb_512(). Returns 1 on success, 0 on failure. */
 COLD_CALL int qspi_ro_set_mode(uint8_t mode);
 COLD_CALL uint8_t qspi_ro_get_mode(void);
+COLD_CALL void qspi_ro_get_sr(uint8_t out3[3]);
 /* Reclaims SD_B1_10/11 for FlexSPI after codec I2C borrowed them, without re-running api->init. */
 COLD_CALL void qspi_ro_reclaim_pins(void);
 
 /* Fast 256 KB double-read stability check across 4 spread-out 64 KB slices (0, 1/4, 1/2, 3/4).
  * Returns 1 if both passes match byte-for-byte; 0 on first mismatch (recording offset & words). */
-COLD_CALL int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2);
+COLD_CALL int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2, void (*keepalive_cb)(void));
 
 /* Packs a 32-byte "QDBG" diagnostic payload for failed 0x41 double-read replies. */
 COLD_CALL void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_t fw_pat,
@@ -111,7 +113,7 @@ COLD_CALL uint32_t qspi_crc32(const uint8_t *data, uint32_t len);
 COLD_CALL uint32_t qspi_crc32_update(uint32_t state, const uint8_t *data, uint32_t len);
 
 /* qspi_ro_read with the AHB READADDROPT bit set (alt = 1) or clear: two reads of the same bytes
- * that take different paths through the controller (the Step 2 backup's double read). */
+ * that take different paths through the controller. In IP mode, alt delays the second read. */
 COLD_CALL int qspi_ro_read_alt(uint32_t offset, uint8_t *dst, uint32_t len, uint8_t alt);
 /* Busy-waits `us` microseconds (600 MHz core). */
 COLD_CALL void qspi_ro_pause_us(uint32_t us);

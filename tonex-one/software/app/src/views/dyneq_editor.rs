@@ -230,7 +230,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
             );
             p.rect_filled(bar, 2.0, Color32::from_rgb(24, 28, 34));
             let center_x = bar.center().x;
-            let frac = (gr_db / 18.0).clamp(-1.0, 1.0);
+            let frac = (gr_db / 24.0).clamp(-1.0, 1.0);
             if frac.abs() > 0.01 {
                 let fill_rect = if frac < 0.0 {
                     egui::Rect::from_min_max(

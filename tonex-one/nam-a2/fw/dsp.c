@@ -3891,18 +3891,22 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
          * split is complete and the output gain is exactly VOL_POST_GAIN). */
         float post = (pre_gain[i] > 1e-6f) ? og_env[i] / pre_gain[i] : VOL_POST_GAIN;
         byp_s += 0.015f * (byp_tgt - byp_s); /* ~5 ms smooth bypass crossfade */
-        float yl, yr;
         if (run_rig) {
             float wl = g_buf_l[i] * post;
             float wr = g_buf_r[i] * post;
-            yl = wl * (1.0f - byp_s) + dry_mono[i] * byp_s;
-            yr = wr * (1.0f - byp_s) + dry_mono[i] * byp_s;
+            g_buf_l[i] = wl * (1.0f - byp_s) + dry_mono[i] * byp_s;
+            g_buf_r[i] = wr * (1.0f - byp_s) + dry_mono[i] * byp_s;
         } else {
             /* Tails keep the level they had while the rig was active. */
-            yl = dry_mono[i] + g_buf_l[i] * post;
-            yr = dry_mono[i] + g_buf_r[i] * post;
+            g_buf_l[i] = dry_mono[i] + g_buf_l[i] * post;
+            g_buf_r[i] = dry_mono[i] + g_buf_r[i] * post;
         }
-        looper_sample(&yl, &yr);
+    }
+    looper_process_block(g_buf_l, g_buf_r, DSP_BLOCK_SIZE);
+
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        float yl = g_buf_l[i];
+        float yr = g_buf_r[i];
         if (!is_finite_f32(yl) || !is_finite_f32(yr)) {
             yl = 0.0f;
             yr = 0.0f;

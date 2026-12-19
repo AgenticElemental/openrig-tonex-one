@@ -2444,6 +2444,14 @@ impl FlashVChunk {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashProbeDiag {
+    pub sr: [u8; 3],
+    pub diff_off: u32,
+    pub w1: u32,
+    pub w2: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
@@ -2509,7 +2517,7 @@ pub enum TonexEvent {
     /// Answer to [`TonexMidi::request_flash_prepare`] (`0x2E`, FW v1.3.70+, #31): the read mode
     /// the pedal settled on and its check pass. status 0 ok, 1 flash not ready, 2 no backup
     /// buffers, 4 check pass failed.
-    FlashPrepared { status: u8, mode: u8, tried: u8, probe_fail: u8 },
+    FlashPrepared { status: u8, mode: u8, tried: u8, probe_fail: u8, probe_diag: Option<FlashProbeDiag> },
     /// One part of the check pass's CRC-32 per 4 KB sector ([`TonexMidi::request_flash_check_crcs`]).
     FlashCheckCrcs { part: u8, parts: u8, crcs: Vec<u32> },
     /// One verified chunk of the Step 2 backup ([`TonexMidi::request_flash_verified`]).
@@ -5090,11 +5098,24 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 return Some(TonexEvent::FlashCheckCrcs { part: bytes[6], parts: bytes[7], crcs });
             }
             0x2E if bytes.len() >= 10 => {
+                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                let probe_diag = if end >= 27 {
+                    let raw = unpack_7bit(&bytes[9..end]);
+                    (raw.len() >= 15).then(|| FlashProbeDiag {
+                        sr: [raw[0], raw[1], raw[2]],
+                        diff_off: u32::from_le_bytes(raw[3..7].try_into().unwrap()),
+                        w1: u32::from_le_bytes(raw[7..11].try_into().unwrap()),
+                        w2: u32::from_le_bytes(raw[11..15].try_into().unwrap()),
+                    })
+                } else {
+                    None
+                };
                 return Some(TonexEvent::FlashPrepared {
                     status: bytes[5],
                     mode: bytes[6],
                     tried: bytes[7],
                     probe_fail: bytes[8],
+                    probe_diag,
                 });
             }
             0x2F if bytes.len() >= 8 => {
@@ -6831,6 +6852,30 @@ mod tests {
         w[12] = 40;
         assert_eq!(TonexKnobMap::from_wire(&w).layers[0][2], None);
         assert_eq!(TonexKnobMap::from_wire(&w).layers[0][3], None);
+    }
+
+    #[test]
+    fn parses_legacy_flash_prepared() {
+        let pkt = [0xF0, 0x7D, 0x4E, 0x32, 0x2E, 0, 2, 4, 0, 0xF7];
+        assert_eq!(parse_incoming(&pkt), Some(TonexEvent::FlashPrepared {
+            status: 0, mode: 2, tried: 4, probe_fail: 0, probe_diag: None,
+        }));
+    }
+
+    #[test]
+    fn parses_extended_flash_prepared() {
+        let mut pkt = vec![0xF0, 0x7D, 0x4E, 0x32, 0x2E, 4, 2, 7, 3];
+        pack_7bit_into(&[0x81, 2, 0xFF, 0xCD, 0xAB, 0, 0, 1, 2, 3, 0x80, 4, 5, 6, 0xFE], &mut pkt);
+        pkt.push(0xF7);
+        assert_eq!(pkt.len(), 28);
+        let expected = Some(TonexEvent::FlashPrepared {
+            status: 4, mode: 2, tried: 7, probe_fail: 3,
+            probe_diag: Some(FlashProbeDiag {
+                sr: [0x81, 2, 0xFF], diff_off: 0xABCD, w1: 0x80030201, w2: 0xFE060504,
+            }),
+        });
+        assert_eq!(parse_incoming(&pkt), expected);
+        assert_eq!(parse_incoming(&pkt[..27]), expected);
     }
 
     #[test]

@@ -144,6 +144,8 @@ if ($prerelease) {
     # 1.x -> 2.0.0-t005 -> 2.0.0-t006 -> 2.0.0 always upgrade monotonically on Android.
     if ($prerelease -match '^t(\d+)$' -and [int]$Matches[1] -lt 100) {
         $versionCode = $baseCode - 1000 + ([int]$Matches[1] * 10)
+    } elseif ($prerelease -match '^rc\.?(\d+)$' -and [int]$Matches[1] -ge 1 -and [int]$Matches[1] -lt 100) {
+        $versionCode = $baseCode - 100 + [int]$Matches[1]
     } else {
         $versionCode = $baseCode - 1
     }

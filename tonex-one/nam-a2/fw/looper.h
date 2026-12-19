@@ -10,7 +10,8 @@
 COLD_TEXT void looper_init(void);
 int  looper_ready(void);
 
-/* Record the live stereo frame (before any loop is added) and mix playback in. */
+/* Record live stereo frames (before any loop is added) and mix playback in. */
+void looper_process_block(float *l, float *r, int n);
 void looper_sample(float *l, float *r);
 
 COLD_TEXT void looper_select_next(void);

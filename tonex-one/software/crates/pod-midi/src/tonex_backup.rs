@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::tonex::{crc32_ieee, FlashVChunk, PedalErrorCode, TonexEvent, TonexFlashInfo, TonexMidi};
+use crate::tonex::{crc32_ieee, FlashProbeDiag, FlashVChunk, PedalErrorCode, TonexEvent, TonexFlashInfo, TonexMidi};
 use crate::tonex_flash::{flash_refusal, transfer_detail, FlashProgress};
 
 /// Bytes per verified chunk.
@@ -201,15 +201,29 @@ pub struct VerifiedRead {
 const CANCELLED: &str = "Backup cancelled (read-only - nothing written to flash).";
 
 /// Diagnostic tail appended to verified-backup errors so Copy error details captures JEDEC + mode.
-fn backup_diag(info: &TonexFlashInfo, running_fw: Option<(u8, u8, u8)>, mode: u8, tried: u8, probe_fail: u8) -> String {
+fn backup_diag(
+    info: &TonexFlashInfo,
+    running_fw: Option<(u8, u8, u8)>,
+    mode: u8,
+    tried: u8,
+    probe_fail: u8,
+    probe_diag: Option<FlashProbeDiag>,
+) -> String {
     let fw = running_fw
         .map(|(a, b, c)| format!("v{a}.{b}.{c}"))
         .unwrap_or_else(|| "unknown".into());
-    format!(
+    let mut diag = format!(
         "Diag: JEDEC={} size={} fw={fw} mode={mode} tried=0x{tried:02X} probe_fail=0x{probe_fail:02X}",
         info.jedec_hex(),
         info.flash_size
-    )
+    );
+    if let Some(d) = probe_diag {
+        diag.push_str(&format!(
+            " sr={:02X}/{:02X}/{:02X} diff=0x{:08X}({:08X}^={:08X})",
+            d.sr[0], d.sr[1], d.sr[2], d.diff_off, d.w1, d.w2
+        ));
+    }
+    diag
 }
 
 /// The pedal's answer to a backup command, `Err` when it refused one (stops the backup).
@@ -250,7 +264,7 @@ pub fn read_verified_with(
     let started = Instant::now();
     dev.request_flash_prepare().map_err(|e| format!("Failed to start the backup: {e}"))?;
     let mut last_heard: Option<Instant> = None;
-    let (mode, tried, probe_fail) = loop {
+    let (mode, tried, probe_fail, probe_diag) = loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -267,11 +281,11 @@ pub fn read_verified_with(
                     bytes_total: total_b,
                 });
             }
-            Some(TonexEvent::FlashPrepared { status, mode, tried, probe_fail }) => match status {
-                0 => break (mode, tried, probe_fail),
+            Some(TonexEvent::FlashPrepared { status, mode, tried, probe_fail, probe_diag }) => match status {
+                0 => break (mode, tried, probe_fail, probe_diag),
                 2 => return Ok(None),
                 4 => {
-                    let diag = backup_diag(info, running_fw, mode, tried, probe_fail);
+                    let diag = backup_diag(info, running_fw, mode, tried, probe_fail, probe_diag);
                     return Err(format!(
                         "The pedal couldn't read its flash during the check pass (mode {mode}, tried 0x{tried:02X}, \
                          probe failed 0x{probe_fail:02X}). Nothing was written to flash.\n{diag}"
@@ -294,7 +308,7 @@ pub fn read_verified_with(
             }
         }
     };
-    let diag = backup_diag(info, running_fw, mode, tried, probe_fail);
+    let diag = backup_diag(info, running_fw, mode, tried, probe_fail, probe_diag);
     let check_crcs = read_check_crcs(dev, size.div_ceil(VSECTOR), cancel)?;
     let check_s = started.elapsed().as_secs_f32();
 
@@ -753,6 +767,18 @@ mod tests {
                 openrig_installed: false,
             }
         }
+    }
+
+    #[test]
+    fn backup_diag_appends_optional_probe_details() {
+        let info = sim::info(4096);
+        let base = "Diag: JEDEC=EF4018 size=4096 fw=unknown mode=2 tried=0x07 probe_fail=0x03";
+        assert_eq!(backup_diag(&info, None, 2, 7, 3, None), base);
+        let d = FlashProbeDiag { sr: [0x81, 2, 0xFF], diff_off: 0xABCD, w1: 0x80030201, w2: 0xFE060504 };
+        assert_eq!(
+            backup_diag(&info, None, 2, 7, 3, Some(d)),
+            format!("{base} sr=81/02/FF diff=0x0000ABCD(80030201^=FE060504)")
+        );
     }
 
     fn run(p: sim::Pedal) -> (Result<Option<VerifiedRead>, String>, sim::Shared) {

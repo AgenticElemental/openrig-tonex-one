@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{parse_semver, GhAsset, GhRelease, ReleaseInfo};
+use super::{compare_semver_str, parse_semver, GhAsset, GhRelease, ReleaseInfo};
 
 /// One Android build: the release version plus the Android build number `N`. Orders by version,
 /// then build, which is the versionCode order.
@@ -85,15 +85,36 @@ pub fn apk_build(name: &str, exe_prefix: &str, version: (u32, u32, u32)) -> Opti
     digits.parse().ok()
 }
 
+/// Matches `<exe_prefix><tag_without_v>.apk` (so prerelease tags like `v1.5.20-rc.2` match
+/// `OpenRig-for-ToneX-One-v1.5.20-rc.2.apk`), falling back to [`apk_build`].
+pub fn apk_build_for_tag(
+    name: &str,
+    exe_prefix: &str,
+    tag_name: &str,
+    version: (u32, u32, u32),
+) -> Option<u32> {
+    let trimmed = tag_name.trim();
+    let tag_ver = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let exact = format!("{exe_prefix}{tag_ver}.apk").to_ascii_lowercase();
+    if name.to_ascii_lowercase() == exact {
+        return Some(0);
+    }
+    apk_build(name, exe_prefix, version)
+}
+
 /// This app's APK among a release's assets, the highest build if there are several.
 pub(super) fn pick_apk<'a>(
     assets: &'a [GhAsset],
     exe_prefix: &str,
+    tag_name: &str,
     version: (u32, u32, u32),
 ) -> Option<(&'a GhAsset, u32)> {
     assets
         .iter()
-        .filter_map(|a| apk_build(&a.name, exe_prefix, version).map(|n| (a, n)))
+        .filter_map(|a| apk_build_for_tag(&a.name, exe_prefix, tag_name, version).map(|n| (a, n)))
         .max_by_key(|&(_, n)| n)
 }
 
@@ -110,25 +131,34 @@ pub(super) enum Decision {
     Available(ReleaseInfo),
 }
 
-/// Compares the latest release with the installed build. A newer release without an APK for this
-/// app is "up to date" with a note (its Android build isn't out yet).
+/// Compares the latest release with the installed build using SemVer 2.0 (including prerelease
+/// tags) and the legacy Android build number. A newer release without an APK for this app is "up
+/// to date" with a note (its Android build isn't out yet).
 pub(super) fn decide(
     rel: GhRelease,
     slug: &str,
     exe_prefix: &str,
     installed: AndroidVersion,
+    installed_version_str: &str,
 ) -> Result<Decision, String> {
     let version = parse_semver(&rel.tag_name)
         .ok_or_else(|| format!("Unrecognized release tag version: {}", rel.tag_name))?;
-    let Some((apk, build)) = pick_apk(&rel.assets, exe_prefix, version) else {
-        let note = (version > installed.version).then(|| {
-            let (major, minor, patch) = version;
-            format!("v{major}.{minor}.{patch} has no Android build yet.")
-        });
+    let semver_ord = compare_semver_str(&rel.tag_name, installed_version_str);
+    let Some((apk, build)) = pick_apk(&rel.assets, exe_prefix, &rel.tag_name, version) else {
+        let is_newer = matches!(semver_ord, Some(std::cmp::Ordering::Greater))
+            || (semver_ord.is_none() && version > installed.version);
+        let note = is_newer.then(|| format!("{} has no Android build yet.", rel.tag_name));
         return Ok(Decision::UpToDate { note });
     };
-    if (AndroidVersion { version, build }) <= installed {
-        return Ok(Decision::UpToDate { note: None });
+    match semver_ord {
+        Some(std::cmp::Ordering::Less) => return Ok(Decision::UpToDate { note: None }),
+        Some(std::cmp::Ordering::Equal) if (AndroidVersion { version, build }) <= installed => {
+            return Ok(Decision::UpToDate { note: None });
+        }
+        None if (AndroidVersion { version, build }) <= installed => {
+            return Ok(Decision::UpToDate { note: None });
+        }
+        _ => {}
     }
     let html_url = if rel.html_url.is_empty() {
         format!("https://github.com/{slug}/releases/tag/{}", rel.tag_name)
@@ -329,6 +359,8 @@ mod tests {
     fn release(tag: &str, names: &[&str]) -> GhRelease {
         GhRelease {
             tag_name: tag.into(),
+            draft: false,
+            prerelease: false,
             body: Some(" notes ".into()),
             html_url: String::new(),
             assets: names.iter().map(|n| asset(n)).collect(),
@@ -434,7 +466,7 @@ mod tests {
         .iter()
         .map(|n| asset(n))
         .collect();
-        let (apk, n) = pick_apk(&assets, PREFIX, (1, 4, 81)).unwrap();
+        let (apk, n) = pick_apk(&assets, PREFIX, "v1.4.81", (1, 4, 81)).unwrap();
         assert_eq!(
             (apk.name.as_str(), n),
             ("OpenRig-for-ToneX-One-v1.4.81-android.10.apk", 10)
@@ -446,7 +478,7 @@ mod tests {
                 .name,
             "OpenRig-for-ToneX-One-v1.4.81-android.9.apk.sha256"
         );
-        assert!(pick_apk(&assets, PREFIX, (1, 4, 82)).is_none());
+        assert!(pick_apk(&assets, PREFIX, "v1.4.82", (1, 4, 82)).is_none());
     }
 
     #[test]
@@ -456,18 +488,23 @@ mod tests {
             "OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256",
         ];
         let slug = "askitcommv-bit/openrig-tonex-one";
-        let available = |installed| match decide(
-            release("v1.4.81", &names),
-            slug,
-            PREFIX,
-            installed,
-        )
-        .unwrap()
-        {
-            Decision::Available(info) => Some(info),
-            Decision::UpToDate { note } => {
-                assert_eq!(note, None);
-                None
+        let available = |installed: AndroidVersion| {
+            let (maj, min, pat) = installed.version;
+            let ver_str = format!("{maj}.{min}.{pat}");
+            match decide(
+                release("v1.4.81", &names),
+                slug,
+                PREFIX,
+                installed,
+                &ver_str,
+            )
+            .unwrap()
+            {
+                Decision::Available(info) => Some(info),
+                Decision::UpToDate { note } => {
+                    assert_eq!(note, None);
+                    None
+                }
             }
         };
         // Same version, older build: a rebuild to install.
@@ -494,7 +531,15 @@ mod tests {
             "OpenRig-for-ToneX-One-v1.4.91.apk",
             "OpenRig-for-ToneX-One-v1.4.91.apk.sha256",
         ];
-        match decide(release("v1.4.91", &plain), slug, PREFIX, v(1, 4, 90, 1)).unwrap() {
+        match decide(
+            release("v1.4.91", &plain),
+            slug,
+            PREFIX,
+            v(1, 4, 90, 1),
+            "1.4.90",
+        )
+        .unwrap()
+        {
             Decision::Available(info) => {
                 assert_eq!(info.asset_name, "OpenRig-for-ToneX-One-v1.4.91.apk");
                 assert_eq!(window_label(&info, PREFIX), "v1.4.91");
@@ -502,9 +547,82 @@ mod tests {
             other => panic!("expected Available, got {other:?}"),
         }
         assert!(matches!(
-            decide(release("v1.4.91", &plain), slug, PREFIX, v(1, 4, 91, 0)).unwrap(),
+            decide(
+                release("v1.4.91", &plain),
+                slug,
+                PREFIX,
+                v(1, 4, 91, 0),
+                "1.4.91",
+            )
+            .unwrap(),
             Decision::UpToDate { note: None }
         ));
+    }
+
+    #[test]
+    fn prerelease_rc_decisions_follow_semver() {
+        let slug = "askitcommv-bit/openrig-tonex-one";
+        let rc2_assets = [
+            "OpenRig-for-ToneX-One-v1.5.20-rc.2.apk",
+            "OpenRig-for-ToneX-One-v1.5.20-rc.2.apk.sha256",
+        ];
+        // rc.1 -> rc.2 is Available.
+        match decide(
+            release("v1.5.20-rc.2", &rc2_assets),
+            slug,
+            PREFIX,
+            v(1, 5, 20, 0),
+            "1.5.20-rc.1",
+        )
+        .unwrap()
+        {
+            Decision::Available(info) => {
+                assert_eq!(info.asset_name, "OpenRig-for-ToneX-One-v1.5.20-rc.2.apk");
+                assert_eq!(info.tag, "v1.5.20-rc.2");
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        // rc.2 -> final v1.5.20 is Available.
+        let final_assets = ["OpenRig-for-ToneX-One-v1.5.20.apk"];
+        match decide(
+            release("v1.5.20", &final_assets),
+            slug,
+            PREFIX,
+            v(1, 5, 20, 0),
+            "1.5.20-rc.2",
+        )
+        .unwrap()
+        {
+            Decision::Available(info) => assert_eq!(info.tag, "v1.5.20"),
+            other => panic!("expected Available, got {other:?}"),
+        }
+        // Stable v1.5.20 ignores older v1.5.20-rc.2.
+        assert!(matches!(
+            decide(
+                release("v1.5.20-rc.2", &rc2_assets),
+                slug,
+                PREFIX,
+                v(1, 5, 20, 0),
+                "1.5.20",
+            )
+            .unwrap(),
+            Decision::UpToDate { note: None }
+        ));
+        // rc.1 seeing rc.2 with no APK gets a note.
+        match decide(
+            release("v1.5.20-rc.2", &[]),
+            slug,
+            PREFIX,
+            v(1, 5, 20, 0),
+            "1.5.20-rc.1",
+        )
+        .unwrap()
+        {
+            Decision::UpToDate { note } => {
+                assert_eq!(note.as_deref(), Some("v1.5.20-rc.2 has no Android build yet."))
+            }
+            other => panic!("expected UpToDate note, got {other:?}"),
+        }
     }
 
     #[test]
@@ -516,24 +634,24 @@ mod tests {
                 "OpenRig-for-POD-HD-Pro-v1.4.82-android.1.apk",
             ],
         );
-        match decide(rel, "o/r", PREFIX, v(1, 4, 81, 3)).unwrap() {
+        match decide(rel, "o/r", PREFIX, v(1, 4, 81, 3), "1.4.81").unwrap() {
             Decision::UpToDate { note } => {
                 assert_eq!(note.as_deref(), Some("v1.4.82 has no Android build yet."))
             }
             other => panic!("{other:?}"),
         }
         // The installed version itself without an APK: no note.
-        match decide(release("v1.4.81", &[]), "o/r", PREFIX, v(1, 4, 81, 3)).unwrap() {
+        match decide(release("v1.4.81", &[]), "o/r", PREFIX, v(1, 4, 81, 3), "1.4.81").unwrap() {
             Decision::UpToDate { note } => assert_eq!(note, None),
             other => panic!("{other:?}"),
         }
-        assert!(decide(release("nightly", &[]), "o/r", PREFIX, v(1, 4, 81, 3)).is_err());
+        assert!(decide(release("nightly", &[]), "o/r", PREFIX, v(1, 4, 81, 3), "1.4.81").is_err());
     }
 
     #[test]
     fn a_missing_checksum_is_left_for_the_install_step_to_refuse() {
         let rel = release("v1.4.82", &["OpenRig-for-ToneX-One-v1.4.82-android.1.apk"]);
-        match decide(rel, "o/r", PREFIX, v(1, 4, 81, 3)).unwrap() {
+        match decide(rel, "o/r", PREFIX, v(1, 4, 81, 3), "1.4.81").unwrap() {
             Decision::Available(info) => assert_eq!(info.sha256_url, None),
             other => panic!("{other:?}"),
         }

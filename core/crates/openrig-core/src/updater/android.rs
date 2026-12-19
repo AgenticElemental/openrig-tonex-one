@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use super::apk::{self, status, AndroidVersion, CachedApk, Decision, Names};
 use super::{
-    fetch_latest_body, local_time_hhmm, parse_sha256_text, GhRelease, ReleaseInfo, UpdateStatus,
-    UpdaterConfig,
+    fetch_latest_gh_release, is_prerelease_version, local_time_hhmm, parse_sha256_text,
+    ReleaseInfo, UpdateStatus, UpdaterConfig,
 };
 use crate::android::installer::{self, InstallEvent, Permission, Signer};
 use crate::platform::http::{download_to_file, DownloadProgress, HttpRequest, CANCELLED};
@@ -360,12 +360,15 @@ impl Job {
         };
         let slug = self.config.repo_slug();
         let checked_at = local_time_hhmm();
-        let outcome = fetch_latest_body(&slug, &self.config.user_agent).and_then(|body| {
-            let Some(body) = body else { return Ok(None) };
-            let rel: GhRelease = serde_json::from_slice(&body)
-                .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
-            apk::decide(rel, &slug, &self.config.exe_prefix, installed).map(Some)
-        });
+        let cur_ver = &self.config.current_version_str;
+        let include_prereleases = is_prerelease_version(cur_ver);
+        let outcome =
+            fetch_latest_gh_release(&slug, &self.config.user_agent, include_prereleases).and_then(
+                |rel| {
+                    let Some(rel) = rel else { return Ok(None) };
+                    apk::decide(rel, &slug, &self.config.exe_prefix, installed, cur_ver).map(Some)
+                },
+            );
         let next = match outcome {
             Ok(Some(Decision::Available(info))) => match cached {
                 Some(c) if c.asset_name == info.asset_name => {

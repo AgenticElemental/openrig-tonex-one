@@ -2,6 +2,7 @@
 #include "codec.h"
 #include "din_midi.h"
 #include "ik125_panel.h"
+#include "sdram.h"
 #include "../deps/imxrt.h"
 
 #define DIN_MIDI_RX_RING_SIZE 256u
@@ -252,6 +253,7 @@ static void board_rom_boot(uint32_t arg) {
     }
     *(volatile uint32_t *)0xE000E010u = 0u;
     *(volatile uint32_t *)0xE000ED08u = 0x00200000u;
+    sdram_dcache_disable();
     __asm__ volatile("dsb\nisb" ::: "memory");
     {
         typedef struct { uint32_t version; const char *copyright; void (*runBootloader)(void *arg); } tree_t;
@@ -275,5 +277,6 @@ void board_reboot_to_flash(void) {
     codec_shutdown();
     USB1_USBCMD &= ~USB_USBCMD_RS;
     board_delay_ms(120);
+    sdram_dcache_disable();
     ik129_safe_reset();
 }

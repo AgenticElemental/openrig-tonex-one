@@ -299,7 +299,8 @@ int qspi_ro_set_mode(uint8_t mode) {
     if (mode != QSPI_MODE_QUAD) {
         uint8_t *fcb = (uint8_t *)&g_nor_cfg;
         uint8_t addr_bits = (g_info.flash_size > (16u * 1024u * 1024u)) ? 32u : 24u;
-        fcb[0x0C] = (mode == QSPI_MODE_1BIT_STD_INT) ? 0u : 1u; /* readSampleClkSrc: 0=Internal, 1=DQS */
+        /* readSampleClkSrc: 0=Internal, 1=DQS */
+        fcb[0x0C] = (mode == QSPI_MODE_1BIT_STD_INT || mode == QSPI_MODE_1BIT_STD_IP) ? 0u : 1u;
         fcb[0x0D] = 3u; /* csHoldTime */
         fcb[0x0E] = 3u; /* csSetupTime */
         fcb[0x10] = 0u; /* deviceModeCfgEnable = 0 (strictly read-only) */
@@ -325,7 +326,8 @@ int qspi_ro_set_mode(uint8_t mode) {
     __asm__ volatile("cpsid i" ::: "memory");
     int32_t rc = api->init(0u, &g_nor_cfg);
     CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | saved_pit_bits;
-    if (rc == 0 && (mode == QSPI_MODE_1BIT_STD_INT || mode == QSPI_MODE_1BIT_STD_DQS)) {
+    if (rc == 0 && (mode == QSPI_MODE_1BIT_STD_INT || mode == QSPI_MODE_1BIT_STD_DQS ||
+                    mode == QSPI_MODE_1BIT_STD_IP)) {
         /* Divide FlexSPI serial clock to max post-divider (/8) for generous setup/hold margin. */
         FLEXSPI_MCR0 |= FLEXSPI_MCR0_MDIS;
         CCM_CSCMR1 = (CCM_CSCMR1 & ~(7u << 23)) | (7u << 23);
@@ -347,6 +349,10 @@ int qspi_ro_set_mode(uint8_t mode) {
 
 uint8_t qspi_ro_get_mode(void) {
     return g_read_mode;
+}
+
+void qspi_ro_get_sr(uint8_t out3[3]) {
+    if (out3) memcpy(out3, g_sr, sizeof g_sr);
 }
 
 void qspi_ro_reclaim_pins(void) {
@@ -434,7 +440,7 @@ static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
     return 1;
 }
 
-/* Legacy ROM IP path kept as fallback if AHB is unavailable after a mode switch. */
+/* ROM IP FIFO reads for mode 4 and as fallback if AHB is unavailable. */
 static int qspi_ro_read_ip(uint32_t offset, uint8_t *dst, uint32_t len) {
     const rom_bootloader_tree_t *tree = rom_tree();
     if (!tree || !tree->flexspiNorDriver) return 0;
@@ -446,9 +452,7 @@ static int qspi_ro_read_ip(uint32_t offset, uint8_t *dst, uint32_t len) {
         uint32_t chunk = len - done;
         if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
         uint32_t aligned_len = (chunk + 3u) & ~3u;
-        __asm__ volatile("cpsid i" ::: "memory");
         int32_t rc = api->read(0u, &g_nor_cfg, tmp, offset + done, aligned_len);
-        __asm__ volatile("cpsie i" ::: "memory");
         if (rc != 0) {
             return 0;
         }
@@ -458,15 +462,24 @@ static int qspi_ro_read_ip(uint32_t offset, uint8_t *dst, uint32_t len) {
     return 1;
 }
 
+static int qspi_ro_read_valid(uint32_t offset, uint8_t *dst, uint32_t len) {
+    return g_info.ready && dst && len != 0u &&
+           offset < g_info.flash_size && len <= g_info.flash_size - offset;
+}
+
 int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
-    if (!g_info.ready || !dst || len == 0u) return 0;
-    if (offset >= g_info.flash_size || len > (g_info.flash_size - offset)) return 0;
-    /* Prefer AHB for data reads (backup SHA / chunks). JEDEC/SR still use IP elsewhere. */
+    if (!qspi_ro_read_valid(offset, dst, len)) return 0;
+    if (g_read_mode == QSPI_MODE_1BIT_STD_IP) return qspi_ro_read_ip(offset, dst, len);
     if (qspi_ro_read_ahb(offset, dst, len)) return 1;
     return qspi_ro_read_ip(offset, dst, len);
 }
 
 int qspi_ro_read_alt(uint32_t offset, uint8_t *dst, uint32_t len, uint8_t alt) {
+    if (g_read_mode == QSPI_MODE_1BIT_STD_IP) {
+        if (!qspi_ro_read_valid(offset, dst, len)) return 0;
+        if (alt != 0u) qspi_ro_pause_us(200u);
+        return qspi_ro_read_ip(offset, dst, len);
+    }
     g_ahb_readaddropt = alt ? 1u : 0u;
     int ok = qspi_ro_read(offset, dst, len);
     g_ahb_readaddropt = 0u;
@@ -477,7 +490,7 @@ void qspi_ro_pause_us(uint32_t us) {
     qspi_delay_cycles(us * 600u);
 }
 
-int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
+int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2, void (*keepalive_cb)(void)) {
     if (!g_info.ready || g_info.flash_size < 4096u || !g_verify_sec || !g_pad_sec) return 0;
     uint32_t sz = g_info.flash_size;
     uint32_t bases[5] = { 0u, 0x00140000u, sz / 4u, sz / 2u, (sz / 4u) * 3u };
@@ -499,6 +512,7 @@ int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
                     return 0;
                 }
             }
+            if (keepalive_cb) keepalive_cb();
         }
     }
     return 1;

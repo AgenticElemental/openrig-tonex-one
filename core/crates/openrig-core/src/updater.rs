@@ -166,6 +166,22 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     compare_semver_str(candidate, current) == Some(std::cmp::Ordering::Greater)
 }
 
+/// Returns `true` when `s` is a valid SemVer version carrying a non-empty `-prerelease` suffix.
+pub fn is_prerelease_version(s: &str) -> bool {
+    if parse_semver(s).is_none() {
+        return false;
+    }
+    let trimmed = s.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = stripped.split('+').next().unwrap_or("");
+    without_build
+        .split_once('-')
+        .is_some_and(|(_, pre)| !pre.trim().is_empty())
+}
+
 /// Where a source-built copy of an app lives, so the Linux updater can rebuild it in place.
 /// Build it with [`source_build!`](crate::source_build) from the app crate and return it from
 /// [`RigModule::source_build`](crate::RigModule::source_build).
@@ -473,8 +489,10 @@ impl Updater {
         let ua = self.config.user_agent.clone();
         let cur_ver_str = self.config.current_version_str.clone();
 
+        let include_prereleases = is_prerelease_version(&cur_ver_str);
+
         std::thread::spawn(move || {
-            let outcome = fetch_latest_release(&slug, &ua);
+            let outcome = fetch_latest_release(&slug, &ua, include_prereleases);
             let checked_at = local_time_hhmm();
             let next_status = match outcome {
                 Ok(LatestRelease::NonePublished) => UpdateStatus::UpToDate {
@@ -689,6 +707,11 @@ enum LatestRelease {
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prerelease: bool,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     html_url: String,
@@ -704,18 +727,28 @@ struct GhAsset {
     size: u64,
 }
 
-#[cfg(not(target_os = "android"))]
-fn fetch_latest_release(slug: &str, user_agent: &str) -> Result<LatestRelease, String> {
-    match fetch_latest_body(slug, user_agent)? {
-        None => Ok(LatestRelease::NonePublished),
-        Some(body) => Ok(LatestRelease::Found(parse_release_json(&body, slug)?)),
+fn select_latest_release(releases: Vec<GhRelease>) -> Option<GhRelease> {
+    let mut best: Option<GhRelease> = None;
+    for rel in releases {
+        if rel.draft || parse_semver(&rel.tag_name).is_none() {
+            continue;
+        }
+        let take = match best.as_ref() {
+            None => true,
+            Some(cur) => {
+                compare_semver_str(&rel.tag_name, &cur.tag_name)
+                    == Some(std::cmp::Ordering::Greater)
+            }
+        };
+        if take {
+            best = Some(rel);
+        }
     }
+    best
 }
 
-/// The repository's latest release as GitHub's JSON, `None` when none is published (HTTP 404).
-fn fetch_latest_body(slug: &str, user_agent: &str) -> Result<Option<Vec<u8>>, String> {
-    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
-    let (status, body) = http::get_bytes(&url, user_agent, Some("application/vnd.github+json"))?;
+fn fetch_json_body(url: &str, user_agent: &str) -> Result<Option<Vec<u8>>, String> {
+    let (status, body) = http::get_bytes(url, user_agent, Some("application/vnd.github+json"))?;
     if status == 404 {
         return Ok(None);
     }
@@ -733,9 +766,49 @@ fn fetch_latest_body(slug: &str, user_agent: &str) -> Result<Option<Vec<u8>>, St
 }
 
 #[cfg(not(target_os = "android"))]
-fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
-    let rel: GhRelease =
-        serde_json::from_slice(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+fn fetch_latest_release(
+    slug: &str,
+    user_agent: &str,
+    include_prereleases: bool,
+) -> Result<LatestRelease, String> {
+    match fetch_latest_gh_release(slug, user_agent, include_prereleases)? {
+        None => Ok(LatestRelease::NonePublished),
+        Some(rel) => Ok(LatestRelease::Found(release_info_from_gh(rel, slug)?)),
+    }
+}
+
+/// Fetches the latest GitHub release. Stable builds query `/releases/latest` (excluding
+/// prereleases); prerelease builds query `/releases?per_page=10` and pick the highest SemVer tag.
+fn fetch_latest_gh_release(
+    slug: &str,
+    user_agent: &str,
+    include_prereleases: bool,
+) -> Result<Option<GhRelease>, String> {
+    if !include_prereleases {
+        let Some(body) = fetch_latest_body(slug, user_agent)? else {
+            return Ok(None);
+        };
+        let rel: GhRelease =
+            serde_json::from_slice(&body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+        return Ok(Some(rel));
+    }
+    let url = format!("https://api.github.com/repos/{slug}/releases?per_page=10");
+    let Some(body) = fetch_json_body(&url, user_agent)? else {
+        return Ok(None);
+    };
+    let list: Vec<GhRelease> =
+        serde_json::from_slice(&body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    Ok(select_latest_release(list))
+}
+
+/// The repository's latest release as GitHub's JSON, `None` when none is published (HTTP 404).
+fn fetch_latest_body(slug: &str, user_agent: &str) -> Result<Option<Vec<u8>>, String> {
+    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    fetch_json_body(&url, user_agent)
+}
+
+#[cfg(not(target_os = "android"))]
+fn release_info_from_gh(rel: GhRelease, slug: &str) -> Result<ReleaseInfo, String> {
     let version = parse_semver(&rel.tag_name)
         .ok_or_else(|| format!("Unrecognized release tag version: {}", rel.tag_name))?;
 
@@ -1141,6 +1214,13 @@ mod http {
     }
 }
 
+#[cfg(all(test, not(target_os = "android")))]
+fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
+    let rel: GhRelease =
+        serde_json::from_slice(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    release_info_from_gh(rel, slug)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1229,7 +1309,50 @@ mod tests {
         assert!(is_newer_version("v2.0.0-test.2", "2.0.0-test.1"));
         assert!(is_newer_version("v2.0.0", "2.0.0-test.2"));
         assert!(is_newer_version("v2.0.0-t000", "1.4.89"));
+        assert!(is_newer_version("v1.5.20-rc.2", "1.5.20-rc.1"));
+        assert!(is_newer_version("v1.5.20", "1.5.20-rc.2"));
         assert!(!is_newer_version("v2.0.0-t000", "2.0.0"));
         assert!(!is_newer_version("v2.0.0", "2.0.0"));
+    }
+
+    #[test]
+    fn is_prerelease_version_detects_suffix() {
+        assert!(is_prerelease_version("1.5.20-rc.1"));
+        assert!(is_prerelease_version("v1.5.20-rc.2"));
+        assert!(is_prerelease_version("2.0.0-t005"));
+        assert!(!is_prerelease_version("1.5.20"));
+        assert!(!is_prerelease_version("v1.5.20+build1"));
+        assert!(!is_prerelease_version("not-a-version"));
+    }
+
+    #[test]
+    fn select_latest_release_skips_drafts_and_picks_highest_semver() {
+        let mk = |tag: &str, draft: bool, pre: bool| GhRelease {
+            tag_name: tag.into(),
+            draft,
+            prerelease: pre,
+            body: None,
+            html_url: String::new(),
+            assets: Vec::new(),
+        };
+        let list = vec![
+            mk("v1.5.20-rc.3", true, true),
+            mk("v1.5.19", false, false),
+            mk("v1.5.20-rc.2", false, true),
+            mk("v1.5.20-rc.1", false, true),
+        ];
+        assert_eq!(
+            select_latest_release(list).map(|r| r.tag_name),
+            Some("v1.5.20-rc.2".into())
+        );
+
+        let with_final = vec![
+            mk("v1.5.20-rc.2", false, true),
+            mk("v1.5.20", false, false),
+        ];
+        assert_eq!(
+            select_latest_release(with_final).map(|r| r.tag_name),
+            Some("v1.5.20".into())
+        );
     }
 }
