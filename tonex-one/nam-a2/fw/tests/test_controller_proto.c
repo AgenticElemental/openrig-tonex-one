@@ -24,11 +24,11 @@ static int bytes_are(const uint8_t *got, int n, const uint8_t *want, int wn) {
 
 /* ---- gate ------------------------------------------------------------------------------------ */
 
-static const uint8_t PUBLIC[] = { 0x01, 0x0B, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x30, 0x31, 0x50 };
+static const uint8_t PUBLIC[] = { 0x01, 0x0B, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x30, 0x31, 0x50, 0x52, 0x6B };
 static const uint8_t PRIVATE[] = { 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0E, 0x10, 0x11, 0x12,
     0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2B, 0x2E, 0x2F, 0x32, 0x33, 0x34, 0x35, 0x36,
     0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F, 0x51, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x7F };
+    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F, 0x51, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x6A, 0x7F };
 
 static int in_list(uint8_t c, const uint8_t *l, size_t n) {
     for (size_t i = 0; i < n; i++) if (l[i] == c) return 1;
@@ -74,7 +74,7 @@ static const struct { uint8_t cmd; uint8_t min; } MIN_LEN[] = {
     { 0x2D, 0 }, { 0x30, 3 }, { 0x31, 2 }, { 0x32, 14 }, { 0x33, 0 }, { 0x34, 22 }, { 0x35, 106 }, { 0x36, 1 },
     { 0x37, 2 }, { 0x38, 9 }, { 0x39, 13 }, { 0x3A, 0 }, { 0x3B, 33 }, { 0x3C, 13 }, { 0x3D, 2 }, { 0x3E, 2 },
     { 0x3F, 6 }, { 0x40, 0 }, { 0x41, 0 }, { 0x42, 7 }, { 0x43, 6 }, { 0x44, 1 }, { 0x45, 0 }, { 0x46, 3 },
-    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x4F, 1 }, { 0x50, 0 }, { 0x51, 0 }, { 0x53, 1 }, { 0x54, 0 }, { 0x55, 1 }, { 0x56, 6 }, { 0x57, 33 }, { 0x58, 1 }, { 0x59, 10 }, { 0x5A, 1 }, { 0x5B, 5 }, { 0x5C, 1 }, { 0x7F, 3 },
+    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x4F, 1 }, { 0x50, 0 }, { 0x51, 0 }, { 0x52, 3 }, { 0x53, 1 }, { 0x54, 0 }, { 0x55, 1 }, { 0x56, 6 }, { 0x57, 33 }, { 0x58, 1 }, { 0x59, 10 }, { 0x5A, 1 }, { 0x5B, 5 }, { 0x5C, 1 }, { 0x6A, 3 }, { 0x6B, 2 }, { 0x7F, 3 },
 };
 
 static void too_short_payloads_answer_error_3(void) {
@@ -307,7 +307,7 @@ static void chain_topology_msg_and_features(void) {
     for (uint8_t i = 0; i < PROTO_BLOCKS; i++) { bad_order[i] = (uint8_t)(20u + i); bad_lanes[i] = 0xFFu; }
     const proto_split_t bad_sp = { 0xFFu, 0xFFu, 0xFFu, 0x80u, 0xFFu, 0x81u, 0xFFu, 0xFFu, 0xFFu };
     n = proto_chain_msg(m, 0xFFu, bad_order, bad_lanes, &bad_sp);
-    CHECK(n == (int)PROTO_CHAIN_LEN && m[0] == 0xF0u && m[4] == 0x4Fu && m[5] == 0x0Fu && m[6] == PROTO_BLOCKS
+    CHECK(n == (int)PROTO_CHAIN_LEN && m[0] == 0xF0u && m[4] == 0x4Fu && m[5] == 0x7Fu && m[6] == PROTO_BLOCKS
           && m[n - 1] == 0xF7u, "out-of-range active_slot and framing are clamped");
     for (uint8_t i = 0; i < PROTO_BLOCKS; i++) {
         CHECK(m[7u + i] == i, "out-of-range chain_order falls back to block index");
@@ -426,6 +426,44 @@ static void every_command_main_handles_passes_the_gate(void) {
     CHECK(seen > 40, "main.c's commands were found");
 }
 
+static void slots_150_page_and_slot_ext(void) {
+    CHECK(PROTO_FEAT_SLOTS_150 == 0x40u, "PROTO_FEAT_SLOTS_150 is bit 6");
+    CHECK(proto_gate(PROTO_CMD_PRESETS_PAGE_GET, 3, PROTO_ROLE_CONTROLLER, 0) == 0u, "0x52 allowed for controller");
+    CHECK(proto_gate(PROTO_CMD_PRESETS_PAGE_GET, 3, PROTO_ROLE_EDITOR, 0) == 0u, "0x52 allowed for editor");
+    CHECK(proto_gate(PROTO_CMD_PRESETS_PAGE_GET, 2, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_SHORT, "0x52 needs 3 bytes");
+    CHECK(proto_gate(PROTO_CMD_SLOT_EXT, 3, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_ROLE, "0x6A editor only");
+    CHECK(proto_gate(PROTO_CMD_SLOT_EXT, 3, PROTO_ROLE_EDITOR, 0) == 0u, "0x6A allowed for editor");
+    CHECK(proto_gate(PROTO_CMD_SLOT_EXT, 2, PROTO_ROLE_EDITOR, 0) == PROTO_ERR_SHORT, "0x6A needs 3 bytes");
+    CHECK(proto_gate(SYSEX_V16_CMD, 1, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_SHORT, "0x6B needs 2 bytes");
+    CHECK(proto_gate(SYSEX_V16_CMD, 2, PROTO_ROLE_CONTROLLER, 0) == 0u, "0x6B allowed for controller (main.c gates writes)");
+    CHECK(proto_gate(SYSEX_V16_CMD, 2, PROTO_ROLE_EDITOR, 0) == 0u, "0x6B allowed for editor");
+
+    proto_preset_t page[3] = {
+        { PROTO_PRESET_FILLED, "Slot128" },
+        { 0u, NULL },
+        { PROTO_PRESET_FILLED | PROTO_PRESET_EDITED, "Slot130" },
+    };
+    uint8_t msg[PROTO_PRESETS_PAGE_MAX];
+    int n = proto_presets_page_msg(msg, 130u, 150u, 128u, 3u, page);
+    CHECK(msg[0] == 0xF0u && msg[1] == 0x7Du && msg[2] == 0x4Eu && msg[3] == 0x32u && msg[4] == PROTO_MSG_PRESETS_PAGE,
+          "PRESETS_PAGE header 0x0F");
+    CHECK(msg[5] == 2u && msg[6] == 1u, "active=130 encoded lo7/hi7");
+    CHECK(msg[7] == 22u && msg[8] == 1u, "total=150 encoded lo7/hi7");
+    CHECK(msg[9] == 0u && msg[10] == 1u, "start=128 encoded lo7/hi7");
+    CHECK(msg[11] == 3u, "count=3");
+    CHECK(msg[12] == PROTO_PRESET_FILLED && msg[13] == 7u && memcmp(&msg[14], "Slot128", 7) == 0, "entry 128");
+    CHECK(msg[21] == 0u && msg[22] == 0u, "entry 129 empty");
+    CHECK(msg[23] == (PROTO_PRESET_FILLED | PROTO_PRESET_EDITED) && msg[24] == 7u && memcmp(&msg[25], "Slot130", 7) == 0,
+          "entry 130 edited");
+    CHECK(msg[32] == 0xF7u && n == 33, "PRESETS_PAGE exact length and F7");
+
+    uint8_t ack[PROTO_NAME_ACK_MAX_LEN];
+    CHECK(proto_name_ack_msg_ext(ack, 127u, PROTO_NAME_STORED) == 8 && ack[5] == 127u && ack[6] == 0u && ack[7] == 0xF7u,
+          "NAME_ACK 8 bytes for slot < 128");
+    CHECK(proto_name_ack_msg_ext(ack, 149u, PROTO_NAME_STORED) == 9 && ack[5] == 21u && ack[6] == 0u && ack[7] == 1u && ack[8] == 0xF7u,
+          "NAME_ACK 9 bytes with trailing hi7 for slot >= 128");
+}
+
 int main(void) {
     every_command_main_handles_passes_the_gate();
     a_controller_runs_the_public_profile_and_nothing_else();
@@ -444,6 +482,7 @@ int main(void) {
     presets_carry_names_and_flags();
     preset_names_parse_and_ack();
     chain_topology_msg_and_features();
+    slots_150_page_and_slot_ext();
     if (g_fail) {
         printf("test_controller_proto: FAILED\n");
         return 1;

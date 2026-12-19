@@ -24,11 +24,13 @@
 
 #include "cold.h"
 
-#define PT_SLOT_LIVE    0x10u      /* record tag of the live preset */
+#define PT_SLOT_LIVE    150u       /* record tag of the live preset (slots are 0..149) */
 #define PT_WIRE_LIVE    0x7Fu      /* SysEx: the live preset instead of a slot */
-#define PT_FLASH_OFF    0x101000u  /* one 4 KB sector between the persist header and the pool */
+#define PT_FLASH_OFF    0x101000u  /* legacy v1 4 KB sector (read-only migration source) */
+#define PT_V2_FLASH_OFF 0x00431000u /* v2 ptype region: 4 x 4 KB sectors (16 KB) */
+#define PT_V2_BYTES     16384u
 #define PT_SECTOR_BYTES 4096u
-#define PT_RAM_BYTES    8192u      /* the saved slots (at most one sector) plus the live copy */
+#define PT_RAM_BYTES    65536u     /* 64 KB in SDRAM for 150 slots plus the live copy */
 #define PT_PAYLOAD_MAX  57u        /* mask + 4 knobs + division + every section */
 
 /* Payload: <mask> <p0> <p1> <p2> <p3> <div> then the sections the mask lists, in this order. */
@@ -52,8 +54,11 @@ enum {
 };
 
 COLD_TEXT void pt_init(void);                     /* dsp_init: no memory (factory) */
-COLD_TEXT void pt_load_flash(int from_flash);     /* boot: the saved slots' memory from PT_FLASH_OFF */
-COLD_TEXT int  pt_save_flash(uint16_t draft_mask);/* with a preset save: 1 ok/unchanged, 0 failed */
+COLD_TEXT void pt_set_install_finalize(int on);   /* scoped Step 3 install-finalization write permission */
+COLD_TEXT void pt_set_boot_from_flash(int from_flash); /* independent flash-boot auth even without a preset bank */
+COLD_TEXT void pt_load_flash(int from_flash);     /* boot: the saved slots' memory from v2 (or legacy fallback) */
+COLD_TEXT int  pt_save_flash(uint16_t draft_mask);/* legacy wrapper: 1 ok/unchanged, 0 refused/failed */
+COLD_TEXT int  pt_save_flash_bits(const uint32_t draft_bits[5]); /* full 150-slot v2 save (never writes 0x00101000) */
 COLD_TEXT void pt_slot_load(int slot);            /* dsp_select_slot: live := slot */
 COLD_TEXT void pt_slot_save(int slot);            /* dsp_save_params_to_slot: slot := live */
 COLD_TEXT void pt_slot_clear(int slot);           /* dsp_clear_slot */

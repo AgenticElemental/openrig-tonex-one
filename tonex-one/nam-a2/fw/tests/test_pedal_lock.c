@@ -15,6 +15,7 @@ static dsp_state_t g_st;
 dsp_state_t *dsp_state(void) { return &g_st; }
 void dsp_set_fx_enable(uint8_t block, uint8_t en) { (void)block; (void)en; }
 uint16_t dsp_valid_slot_mask(void) { return 0xFFFFu; }
+int dsp_slot_is_valid(int slot) { return slot >= 0 && slot < DSP_NUM_SLOTS; }
 void board_led_set(int led, int r, int g, int b) { (void)led; (void)r; (void)g; (void)b; }
 void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b) { (void)led; (void)r; (void)g; (void)b; }
 static uint8_t g_led[4];
@@ -34,6 +35,9 @@ void looper_stomp_press(uint32_t tick) { (void)tick; }
 void looper_stomp_hold(uint32_t ticks) { (void)ticks; }
 void looper_stomp_release(uint32_t ticks) { (void)ticks; }
 void looper_stomp_to_tuner(void) {}
+void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) { (void)op; (void)a; (void)b; (void)now; }
+void looper_stutter_set(int active, uint16_t bpm_x10) { (void)active; (void)bpm_x10; }
+void freeze_set_trigger(int pressed) { (void)pressed; }
 void looper_send_state(void) {}
 void looper_draw_leds(uint32_t tick) { (void)tick; }
 
@@ -78,7 +82,7 @@ static void reset(uint8_t stomp_mode, uint8_t lock) {
     g_knob_calls = g_saves = g_lock_reports = 0;
     g_last_lock_report = -1;
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100);
     g_lock_cue = 0u;
@@ -200,7 +204,7 @@ static void a_lock_change_from_midi_shows_on_the_lights(void) {
 static void powering_up_locked_blinks_red(void) {
     printf("powering_up_locked_blinks_red\n");
     reset(0u, 0u);                   /* the lock as last seen: off, as at power-up */
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none, h_none };
     g_st.pedal_lock = 1u;            /* read from the saved settings */
     pedal_ui_init(&h, &g_ctrl);
     CHECK(blinks(2u, 20));

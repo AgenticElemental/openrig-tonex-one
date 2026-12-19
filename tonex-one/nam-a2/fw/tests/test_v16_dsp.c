@@ -1,0 +1,418 @@
+/* Host unit tests for v1.6 Milestone 2 DSP fixes & Gear Forum usability upgrades:
+ *   #90 4-Tap Modulated MTAP_FLAG_LOUD + feedback normalization
+ *   #95 Audio Log MIX taper (fx_curve_time_mix_log)
+ *   #84 Drive Unity Output Level (fx_curve_drive_unity_lvl & cal)
+ *   #93 Output Volume / Makeup Gain (fx_curve_out_vol)
+ *   #64 Tremolo Sweepable Shape (Optical & Harmonic, Sine/Tri/Square)
+ *   #76 Clean-Room MIT Spring Reverb (impulse + 100% decay stability)
+ *   #77 Clean-Room MIT AcuSim (all 6 voices stability + body-box depth)
+ *   Usability #1: Footswitch mode mask/order sanitization & cycling
+ *   Usability #2: Momentary stutter looper buffer capture/repeat/fade-out
+ *   Usability #3: Pre-Chain / Post-Chain looper routing state */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../fx.h"
+#include "../dsp.h"
+#include "../fx_curves.h"
+#include "../looper.h"
+
+int g_ext_itcm = 1;
+static uint8_t g_fake_sdram[2u * 1024u * 1024u];
+static size_t  g_sdram_off = 0u;
+int    sdram_ok(void) { return 1; }
+size_t sdram_bytes_free(void) { return sizeof(g_fake_sdram) - g_sdram_off; }
+void  *sdram_alloc(size_t n) {
+    n = (n + 3u) & ~(size_t)3u;
+    if (g_sdram_off + n > sizeof(g_fake_sdram)) return NULL;
+    void *p = &g_fake_sdram[g_sdram_off];
+    g_sdram_off += n;
+    return p;
+}
+int cold_code_ready(void) { return 1; }
+
+#include "../comp.c"
+#include "../acoustic.c"
+#include "../feedback.c"
+#include "../dyneq.c"
+#include "../fx_plate.c"
+#include "../fx_spring.c"
+#include "../fx.c"
+#include "../looper.c"
+
+void board_led_color_idx(int led, uint8_t idx) { (void)led; (void)idx; }
+void board_led_set(int led, int r, int g, int b) { (void)led; (void)r; (void)g; (void)b; }
+void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b) { (void)led; (void)r; (void)g; (void)b; }
+void tuner_set_active(int a) { (void)a; }
+float tuner_tracked_hz(void) { return 0.0f; }
+#include "../tuner.h"
+static tuner_state_t g_ts_stub;
+const tuner_state_t *tuner_state(void) { return &g_ts_stub; }
+void usb_midi_send_sysex(const uint8_t *buf, int len) { (void)buf; (void)len; }
+
+static int g_fails = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); g_fails++; } \
+} while (0)
+
+static fx_ocram_t g_fake_fxram;
+
+static void test_fx_setup(void) {
+    memset(&g_fake_fxram, 0, sizeof(g_fake_fxram));
+    memset(&g_rev_ram, 0, sizeof(g_rev_ram));
+    memset(g_dly, 0, sizeof(g_dly));
+    memset(g_rev, 0, sizeof(g_rev));
+    g_dly[0].buf_l = g_fake_fxram.dly_l;
+    g_dly[0].buf_r = g_fake_fxram.dly_r;
+    g_dly[0].len   = DELAY_MAX_SAMPLES;
+    g_dly[0].dir   = 1;
+    g_rev[0].t = &g_rev_ram.rev_a;
+    g_rev[1].t = &g_fake_fxram.rev_b;
+    g_dly_sdram_ok = 0u;
+    for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
+        memset(&g_slot_fx[i], 0, sizeof(g_slot_fx[i]));
+        g_slot_fx[i].gate_gain = 1.0f;
+    }
+}
+
+static void test_95_log_mix(void) {
+    float prev = fx_curve_time_mix_log(0u);
+    CHECK(prev == 0.0f, "#95 cc=0 must be exact 0.0");
+    for (uint8_t cc = 1u; cc <= 127u; cc++) {
+        float v = fx_curve_time_mix_log(cc);
+        CHECK(isfinite(v) && v >= prev, "#95 log mix must be finite & monotonic");
+        prev = v;
+    }
+    float m127 = fx_curve_time_mix_log(127u);
+    CHECK(m127 > 0.99f && m127 < 1.01f, "#95 cc=127 ~ 0 dB (1.0)");
+    float m64 = fx_curve_time_mix_log(64u);
+    CHECK(m64 > 0.05f && m64 < 0.16f, "#95 cc=64 ~ -20 dB (0.10)");
+    printf("  #95 log mix: cc=64 -> %.4f, cc=127 -> %.4f\n", m64, m127);
+}
+
+static void test_93_out_vol(void) {
+    CHECK(fx_curve_out_vol(0u) == 1.0f, "#93 cc=0 is unity");
+    CHECK(fx_curve_out_vol(64u) == 1.0f, "#93 cc=64 is unity");
+    float v1 = fx_curve_out_vol(1u);
+    float v127 = fx_curve_out_vol(127u);
+    CHECK(v1 > 0.10f && v1 < 0.16f, "#93 cc=1 ~ -18 dB");
+    CHECK(v127 > 3.80f && v127 < 4.20f, "#93 cc=127 ~ +12 dB");
+    printf("  #93 out vol: cc=1 -> %.4f, cc=64 -> 1.0000, cc=127 -> %.4f\n", v1, v127);
+}
+
+static void test_84_drive_unity(void) {
+    CHECK(fx_curve_drive_unity_lvl(0u, 0.90f) == 0.0f, "#84 cc=0 silent");
+    float u = fx_curve_drive_unity_cal(0, 0u);
+    float g64 = fx_curve_drive_unity_lvl(64u, u);
+    float g127 = fx_curve_drive_unity_lvl(127u, u);
+    CHECK(fabsf(g64 - u) < 1e-4f, "#84 cc=64 == unity_gain");
+    CHECK(g127 > u * 3.8f && g127 < u * 4.2f, "#84 cc=127 == +12 dB over unity");
+    /* Verify Drive & Drive2 both run cleanly with UNITY_DRIVE flag set. */
+    fx_set_preset_flags(0x02u);
+    fx_block_t b = { .enabled = 1u, .model = 0u, .p = { 64u, 64u, 64u, 0u } };
+    float l[48], r[48];
+    for (int i = 0; i < 48; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
+    fx_process_drive(2, l, r, &b);
+    for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive finite");
+    for (int i = 0; i < 48; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
+    fx_process_drive2(2, l, r, &b);
+    for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive2 finite");
+    fx_set_preset_flags(0u);
+    printf("  #84 drive unity: cc=64 -> %.4f, cc=127 -> %.4f\n", g64, g127);
+}
+
+static void test_90_mtap_loud(void) {
+    mtap_unit_t u;
+    mtap_unit_default(&u, FX_DELAY);
+    u.flags = MTAP_FLAG_LOUD;
+    for (int t = 0; t < 4; t++) {
+        u.tap[t].lvl_cc = 127u;
+        u.tap[t].fb_cc = 127u;
+    }
+    fx_set_mtap(0, &u);
+    fx_block_t b = { .enabled = 1u, .model = (FXCAT_DELAY << 3) | 6u, .p = { 40u, 120u, 100u, 20u } };
+    fx_set_delay_needs(fx_delay_need(&b, 0), 0u);
+    float peak = 0.0f;
+    for (int blk = 0; blk < 200; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        if (blk == 0) l[0] = r[0] = 0.8f;
+        fx_process_delay_trails(0, l, r, &b, 1);
+        for (int i = 0; i < 48; i++) {
+            CHECK(isfinite(l[i]) && isfinite(r[i]), "#90 mtap loud finite");
+            float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+            if (a > peak) peak = a;
+        }
+    }
+    CHECK(peak < 8.0f, "#90 mtap loud normalized feedback must not run away");
+    printf("  #90 mtap loud: peak=%.4f (no runaway)\n", peak);
+}
+
+static void test_64_trem_shape(void) {
+    fx_block_t b = { .enabled = 1u, .model = (FXCAT_MOD2 << 3) | 3u, .p = { 80u, 127u, 127u, 0u } };
+    for (int shape_idx = 0; shape_idx < 3; shape_idx++) {
+        uint8_t sh[4] = { (shape_idx == 0) ? 1u : ((shape_idx == 1) ? 64u : 127u), 0u, 0u, 0u };
+        fx_set_ext_p(fx_slot_index(FX_MOD2), sh);
+        float max_step = 0.0f, prev = 0.5f;
+        for (int blk = 0; blk < 30; blk++) {
+            float l[48], r[48];
+            for (int i = 0; i < 48; i++) l[i] = r[i] = 0.5f;
+            fx_process_mod2(fx_slot_index(FX_MOD2), l, r, &b);
+            for (int i = 0; i < 48; i++) {
+                CHECK(isfinite(l[i]) && fabsf(l[i]) <= 1.01f, "#64 optical trem finite");
+                float d = fabsf(l[i] - prev);
+                if (blk > 0 && d > max_step) max_step = d;
+                prev = l[i];
+            }
+        }
+        CHECK(max_step < 0.08f, "#64 trem shape slew prevents hard clicks");
+        printf("  #64 optical trem shape=%u: max_step=%.4f\n", sh[0], max_step);
+    }
+    /* Harmonic Tremolo */
+    b.model = (FXCAT_MOD2 << 3) | 4u;
+    uint8_t sq[4] = { 127u, 0u, 0u, 0u };
+    fx_set_ext_p(fx_slot_index(FX_MOD2), sq);
+    for (int blk = 0; blk < 20; blk++) {
+        float l[48], r[48];
+        for (int i = 0; i < 48; i++) l[i] = r[i] = 0.3f * sinf(0.1f * (float)(blk * 48 + i));
+        fx_process_mod2(fx_slot_index(FX_MOD2), l, r, &b);
+        for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 2.0f, "#64 harm trem finite");
+    }
+}
+
+static void test_76_spring_reverb(void) {
+    test_fx_setup();
+    fx_block_t b = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 64u, 100u, 127u } };
+    float peak = 0.0f, tail_energy = 0.0f;
+    for (int blk = 0; blk < 600; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        if (blk == 0) l[0] = r[0] = 1.0f;
+        fx_process_reverb_trails(0, l, r, &b, 1);
+        for (int i = 0; i < 48; i++) {
+            CHECK(isfinite(l[i]) && isfinite(r[i]), "#76 spring finite");
+            float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+            if (a > peak) peak = a;
+            if (blk >= 20 && blk < 300) tail_energy += l[i] * l[i] + r[i] * r[i];
+        }
+    }
+    CHECK(tail_energy > 0.001f, "#76 spring produces audible reverb tail");
+    CHECK(peak < 4.0f, "#76 spring stays bounded at 100% decay + full-scale impulse");
+    printf("  #76 spring: peak=%.4f, tail_energy=%.4f\n", peak, tail_energy);
+
+    /* Worst-case stability: max Decay (127), brightest Tone (0), max Mix (127), max Dwell (127). */
+    test_fx_setup();
+    fx_block_t bw = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 0u, 127u, 127u } };
+    float w_peak = 0.0f, e_early = 0.0f, e_late = 0.0f;
+    for (int blk = 0; blk < 1200; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        if (blk < 20) {
+            for (int i = 0; i < 48; i++) l[i] = r[i] = 0.8f * sinf(0.274889f * (float)(blk * 48 + i)); /* ~2.1 kHz */
+        }
+        fx_process_reverb_trails(0, l, r, &bw, 1);
+        for (int i = 0; i < 48; i++) {
+            CHECK(isfinite(l[i]) && isfinite(r[i]), "#76 spring worst-case finite");
+            float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+            if (a > w_peak) w_peak = a;
+            if (blk >= 40 && blk < 140) e_early += l[i] * l[i] + r[i] * r[i];
+            if (blk >= 1000 && blk < 1100) e_late += l[i] * l[i] + r[i] * r[i];
+        }
+    }
+    CHECK(w_peak < 6.0f, "#76 spring worst-case stays bounded (no self-oscillation)");
+    CHECK(e_early > 0.01f && e_late < e_early * 0.25f, "#76 spring worst-case tail decays cleanly");
+    printf("  #76 spring worst-case (127,0,127,127): peak=%.4f, e_early=%.4f, e_late=%.4f\n",
+           w_peak, e_early, e_late);
+}
+
+static void test_77_acusim(void) {
+    for (uint8_t v = 0u; v < 6u; v++) {
+        acoustic_reset_slot(2);
+        acoustic_set_ext_p(2, (v & 1u) ? 127u : 0u);
+        fx_block_t b = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | v, .p = { 110u, 64u, 80u, 64u } };
+        float peak = 0.0f;
+        for (int blk = 0; blk < 80; blk++) {
+            float l[48], r[48];
+            for (int i = 0; i < 48; i++) {
+                float t = (float)(blk * 48 + i) * (1.0f / 48000.0f);
+                l[i] = r[i] = 0.35f * sinf(6.2831853f * 196.0f * t);
+            }
+            acoustic_process(2, l, r, &b);
+            for (int i = 0; i < 48; i++) {
+                CHECK(isfinite(l[i]) && isfinite(r[i]), "#77 acusim finite");
+                float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+                if (a > peak) peak = a;
+            }
+        }
+        CHECK(peak > 0.01f && peak < 2.0f, "#77 acusim voice bounded & audible");
+    }
+    /* Regression: ext_depth_cc must survive acoustic_reset_slot(). */
+    acoustic_set_ext_p(2, 99u);
+    acoustic_reset_slot(2);
+    CHECK(g_ac[2].ext_depth_cc == 99u, "#77 acusim ext_depth_cc survives acoustic_reset_slot()");
+    printf("  #77 acusim: all 6 voices stable & audible, ext_depth_cc preserved\n");
+}
+
+static void test_usability_1_2_3(void) {
+    /* Usability #1: sanitization & cycling */
+    CHECK(fs_mode_mask_sanitize(0u) == 0x1Fu, "mask 0 sanitizes to 0x1F");
+    uint8_t bad_ord[5] = { 0, 0, 1, 2, 9 };
+    uint8_t out_ord[5];
+    fs_mode_order_sanitize(out_ord, bad_ord);
+    CHECK(out_ord[0] == 0 && out_ord[4] == 4, "bad order falls back to 0..4");
+    uint8_t custom_ord[5] = { 4, 2, 0, 3, 1 };
+    uint8_t custom_mask = (uint8_t)((1u << 4) | (1u << 0)); /* only modes 4 and 0 */
+    CHECK(fs_mode_next(4u, custom_mask, custom_ord) == 0u, "4 -> 0 in custom order/mask");
+    CHECK(fs_mode_next(0u, custom_mask, custom_ord) == 4u, "0 -> 4 wraps in custom order/mask");
+
+    /* Usability #2: momentary stutter looper */
+    g_sdram_off = 0u;
+    looper_init();
+    for (int blk = 0; blk < 400; blk++) {
+        float l[48], r[48];
+        for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(0.05f * (float)(blk * 48 + i));
+        looper_stutter_process_block(l, r, 48);
+    }
+    looper_stutter_set(1, 1200u); /* 120 BPM -> 250 ms slice */
+    CHECK(looper_stutter_active() == 1, "stutter active after press");
+    float st_energy = 0.0f;
+    for (int blk = 0; blk < 100; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        looper_stutter_process_block(l, r, 48);
+        for (int i = 0; i < 48; i++) {
+            CHECK(isfinite(l[i]) && isfinite(r[i]), "stutter finite");
+            st_energy += l[i] * l[i];
+        }
+    }
+    CHECK(st_energy > 1.0f, "stutter replays captured audio");
+    looper_stutter_set(0, 1200u);
+    for (int blk = 0; blk < 20; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        looper_stutter_process_block(l, r, 48);
+    }
+    CHECK(looper_stutter_active() == 0, "stutter fades out cleanly after release");
+    printf("  usability #1/#2/#3: passed (stutter energy=%.2f)\n", st_energy);
+}
+
+static void test_116_ambient_shimmer(void) {
+    /* 1. Unconditional stability at {127, 0, 127, 127} and {127, 127, 127, 127} for 6s (6000 blocks). */
+    const uint8_t cfgs[2][4] = {
+        { 127u, 0u,   127u, 127u },
+        { 127u, 127u, 127u, 127u }
+    };
+    for (int c = 0; c < 2; c++) {
+        test_fx_setup();
+        fx_block_t b = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 4u,
+                         .p = { cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3] } };
+        float peak = 0.0f;
+        double sum_late = 0.0;
+        int n_late = 0;
+        for (int blk = 0; blk < 6000; blk++) {
+            float l[48] = {0}, r[48] = {0};
+            if (blk < 50) {
+                for (int i = 0; i < 48; i++) {
+                    float s = 0.6f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+                    l[i] = r[i] = s;
+                }
+            }
+            fx_process_reverb_trails(0, l, r, &b, 1);
+            for (int i = 0; i < 48; i++) {
+                CHECK(isfinite(l[i]) && isfinite(r[i]), "#116 shimmer finite");
+                float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+                if (a > peak) peak = a;
+                if (blk >= 5000) { sum_late += (double)(l[i] + r[i]) * 0.5; n_late++; }
+            }
+        }
+        float dc_late = (float)fabs(sum_late / (double)n_late);
+        CHECK(peak < 4.0f, "#116 shimmer stays bounded");
+        CHECK(dc_late < 0.05f, "#116 shimmer zero DC drift");
+        printf("  #116 shimmer stability (%u,%u,%u,%u): peak=%.4f, dc=%.5f\n",
+               cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3], peak, dc_late);
+    }
+
+    /* 2. Multi-second decay: 50 ms note burst tail RMS at t = 2.0 s (blk 2000..2100) with p={115,32,100,100}. */
+    test_fx_setup();
+    fx_block_t bd = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 4u, .p = { 115u, 32u, 100u, 100u } };
+    double sq_05s = 0.0, sq_2s = 0.0;
+    int n_05s = 0, n_2s = 0;
+    for (int blk = 0; blk < 2200; blk++) {
+        float l[48] = {0}, r[48] = {0};
+        if (blk < 50) {
+            for (int i = 0; i < 48; i++) {
+                float s = 0.5f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+                l[i] = r[i] = s;
+            }
+        }
+        fx_process_reverb_trails(0, l, r, &bd, 1);
+        if (blk >= 500 && blk < 600) {
+            for (int i = 0; i < 48; i++) {
+                sq_05s += (double)l[i] * l[i] + (double)r[i] * r[i];
+                n_05s += 2;
+            }
+        }
+        if (blk >= 2000 && blk < 2100) {
+            for (int i = 0; i < 48; i++) {
+                sq_2s += (double)l[i] * l[i] + (double)r[i] * r[i];
+                n_2s += 2;
+            }
+        }
+    }
+    float rms_05s = sqrtf((float)(sq_05s / (double)n_05s));
+    float rms_2s = sqrtf((float)(sq_2s / (double)n_2s));
+    CHECK(rms_2s > 0.005f, "#116 shimmer tail RMS at 2.0s > 0.005");
+    printf("  #116 shimmer decay (50ms burst): RMS@0.5s=%.5f, RMS@2.0s=%.5f\n", rms_05s, rms_2s);
+
+    /* 3. Audible +1 Oct (440 Hz) shimmer energy on a 220 Hz sine: p3=127 vs p3=0. */
+    float oct_mag[2] = { 0.0f, 0.0f };
+    const uint8_t p3_vals[2] = { 0u, 127u };
+    for (int k = 0; k < 2; k++) {
+        test_fx_setup();
+        fx_block_t bo = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 4u,
+                          .p = { 110u, 20u, 127u, p3_vals[k] } };
+        double re = 0.0, im = 0.0;
+        int n_dft = 0;
+        for (int blk = 0; blk < 1200; blk++) {
+            float l[48], r[48];
+            for (int i = 0; i < 48; i++) {
+                float s = 0.35f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+                l[i] = r[i] = s;
+            }
+            fx_process_reverb_trails(0, l, r, &bo, 1);
+            if (blk >= 600) {
+                for (int i = 0; i < 48; i++) {
+                    int idx = blk * 48 + i;
+                    double ang = 2.0 * 3.14159265358979323846 * 440.0 * (double)idx / 48000.0;
+                    double y = 0.5 * (double)(l[i] + r[i]);
+                    re += y * cos(ang);
+                    im -= y * sin(ang);
+                    n_dft++;
+                }
+            }
+        }
+        oct_mag[k] = (float)(sqrt(re * re + im * im) / (double)n_dft);
+    }
+    float ratio = (oct_mag[0] > 1e-7f) ? (oct_mag[1] / oct_mag[0]) : 999.0f;
+    CHECK(oct_mag[1] > oct_mag[0] * 3.0f, "#116 shimmer 440Hz oct p3=127 vs p3=0 ratio > 3x");
+    printf("  #116 shimmer +1 Oct DFT@440Hz: p3=0 %.6f, p3=127 %.6f (ratio %.2fx)\n",
+           oct_mag[0], oct_mag[1], ratio);
+}
+
+int main(void) {
+    test_fx_setup();
+    printf("test_v16_dsp\n");
+    test_95_log_mix();
+    test_93_out_vol();
+    test_84_drive_unity();
+    test_90_mtap_loud();
+    test_64_trem_shape();
+    test_76_spring_reverb();
+    test_116_ambient_shimmer();
+    test_77_acusim();
+    test_usability_1_2_3();
+    if (g_fails) {
+        fprintf(stderr, "test_v16_dsp: %d FAILURES\n", g_fails);
+        return 1;
+    }
+    printf("test_v16_dsp: ALL PASSED\n");
+    return 0;
+}

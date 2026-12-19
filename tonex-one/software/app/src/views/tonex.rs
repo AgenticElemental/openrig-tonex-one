@@ -212,11 +212,19 @@ fn model_picker_grouped(
     out: &mut Vec<Intent>,
 ) {
     inline_label(ui, RichText::new(label).size(12.0).color(theme::MUTED));
+    let narrow = ui.available_width() < 380.0;
     for (title, models) in groups {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized([96.0, 18.0], egui::Label::new(RichText::new(*title).size(11.0).color(theme::MUTED)));
-            model_chips(ui, blk, eff_blk, current_sub, models.iter().copied(), out);
-        });
+        if narrow {
+            ui.label(RichText::new(*title).size(11.0).color(theme::MUTED));
+            ui.horizontal_wrapped(|ui| {
+                model_chips(ui, blk, eff_blk, current_sub, models.iter().copied(), out);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([96.0, 18.0], egui::Label::new(RichText::new(*title).size(11.0).color(theme::MUTED)));
+                model_chips(ui, blk, eff_blk, current_sub, models.iter().copied(), out);
+            });
+        }
     }
 }
 
@@ -730,6 +738,58 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
             // Leave 14px on the right for the vertical scrollbar so rows sit cleanly beside it.
             let row_w = (panel_w - 14.0).max(120.0);
             let render_slots = |ui: &mut egui::Ui, tonex: &mut TonexManager, out: &mut Vec<Intent>, max_h: Option<f32>| {
+                let total_slots = tonex.slot_count().min(tonex.presets().len());
+                const BANK_SIZE: usize = 15;
+                let num_banks = if total_slots > 16 { total_slots.div_ceil(BANK_SIZE) } else { 1 };
+                if tonex.preset_bank >= num_banks {
+                    tonex.preset_bank = 0;
+                }
+                if total_slots > 16 {
+                    ui.horizontal(|ui| {
+                        let cur = tonex.preset_bank;
+                        let start_n = cur * BANK_SIZE + 1;
+                        let end_n = ((cur + 1) * BANK_SIZE).min(total_slots);
+                        if ui.small_button("<").clicked() {
+                            tonex.preset_bank = if cur == 0 { num_banks - 1 } else { cur - 1 };
+                        }
+                        egui::ComboBox::from_id_salt("tonex_bank_select")
+                            .selected_text(format!("Bank {:02} ({start_n}-{end_n})", cur + 1))
+                            .width((row_w - 64.0).max(90.0))
+                            .show_ui(ui, |ui| {
+                                for b in 0..num_banks {
+                                    let bs = b * BANK_SIZE + 1;
+                                    let be = ((b + 1) * BANK_SIZE).min(total_slots);
+                                    if ui
+                                        .selectable_label(cur == b, format!("Bank {:02} ({bs}-{be})", b + 1))
+                                        .clicked()
+                                    {
+                                        tonex.preset_bank = b;
+                                    }
+                                }
+                            });
+                        if ui.small_button(">").clicked() {
+                            tonex.preset_bank = (cur + 1) % num_banks;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tonex.preset_search)
+                                .hint_text("Filter slots...")
+                                .desired_width((row_w - 28.0).max(80.0)),
+                        );
+                        if !tonex.preset_search.is_empty() && ui.small_button("x").clicked() {
+                            tonex.preset_search.clear();
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                let query = tonex.preset_search.trim().to_ascii_lowercase();
+                let (range_start, range_end) = if total_slots > 16 && query.is_empty() {
+                    let s = tonex.preset_bank * BANK_SIZE;
+                    (s, (s + BANK_SIZE).min(total_slots))
+                } else {
+                    (0, total_slots)
+                };
             let mut sa = egui::ScrollArea::vertical()
                 .id_salt("tonex_slots_scroll")
                 .auto_shrink([true, false]);
@@ -740,20 +800,34 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     let active = tonex.active_slot;
                     let selected = tonex.selected_slot;
                     let setlist_on_pedal = tonex.is_active_setlist_on_pedal();
-                    let mask = if setlist_on_pedal { tonex.valid_mask } else { 0 };
                     let mut start_rename: Option<(u8, String)> = None;
                     let mut start_notes: Option<u8> = None;
-                    for s in 0..NUM_SLOTS {
+                    for s in range_start..range_end {
                         let s_u8 = s as u8;
                         let is_active = setlist_on_pedal && active == s_u8;
                         let is_selected = selected == s_u8;
                         let is_dirty = setlist_on_pedal && tonex.is_slot_dirty(s_u8);
                         let is_renaming = tonex.renaming_slot.as_ref().is_some_and(|(rs, _, _)| *rs == s_u8);
-                        let loaded_hw = (mask & (1u16 << s)) != 0;
+                        let loaded_hw = setlist_on_pedal && tonex.slot_is_loaded(s);
+                        let occupancy_unknown =
+                            setlist_on_pedal && tonex.slot_count() > 16 && !tonex.slot_occupancy_confirmed(s);
                         let raw_name = tonex.presets()[s].name.clone();
+                        if !query.is_empty() {
+                            let num_str = format!("{}", s + 1);
+                            let name_lc = raw_name.to_ascii_lowercase();
+                            if !num_str.contains(&query) && !name_lc.contains(&query) {
+                                continue;
+                            }
+                        }
                         let notes = tonex.presets()[s].notes.trim().to_string();
                         let title = if raw_name.is_empty() {
-                            if loaded_hw { format!("Slot {} (Loaded)", s + 1) } else { format!("Slot {} (Empty)", s + 1) }
+                            if loaded_hw {
+                                format!("Slot {} (Loaded)", s + 1)
+                            } else if occupancy_unknown {
+                                format!("Slot {} (...)", s + 1)
+                            } else {
+                                format!("Slot {} (Empty)", s + 1)
+                            }
                         } else {
                             raw_name.clone()
                         };
@@ -1088,7 +1162,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
 /// Escape changes nothing.
 pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let Some(slot) = tonex.clear_prompt else { return };
-    let idx = (slot as usize).min(NUM_SLOTS - 1);
+    let idx = (slot as usize).min(tonex.presets().len().saturating_sub(1));
     let p = &tonex.presets()[idx];
     let title = if p.name.trim().is_empty() { format!("slot {}", idx + 1) } else { format!("\"{}\"", p.name.trim()) };
     let on_pedal = tonex.is_active_setlist_on_pedal();
@@ -1168,7 +1242,7 @@ pub fn show_pull_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<
                 });
             }
             crate::tonex::PullPrompt::Slot(slot) => {
-                let idx = (slot as usize).min(NUM_SLOTS - 1);
+                let idx = (slot as usize).min(tonex.presets().len().saturating_sub(1));
                 let p = &tonex.presets()[idx];
                 let slot_label = if p.name.trim().is_empty() {
                     format!("Slot {}", idx + 1)
@@ -1279,7 +1353,9 @@ pub fn show_push_setlist_popup(ctx: &egui::Context, tonex: &TonexManager, out: &
 /// Modal editor for a preset's notes (`TonexManager::editing_notes`).
 pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mut Vec<Intent>) {
     let Some((setlist, slot, mut draft)) = tonex.editing_notes.clone() else { return };
-    let idx = (slot as usize).min(NUM_SLOTS - 1);
+    let idx = (slot as usize).min(
+        tonex.setlists.get(setlist).map(|sl| sl.slots.len()).unwrap_or(NUM_SLOTS).saturating_sub(1),
+    );
     let title = {
         let n = tonex.setlists.get(setlist).and_then(|sl| sl.slots.get(idx)).map_or("", |p| p.name.as_str());
         if n.is_empty() { format!("Slot {:02}", idx + 1) } else { format!("{:02} \"{n}\"", idx + 1) }
@@ -1346,7 +1422,7 @@ pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mu
 /// Modal dialog asking which Setlist & Slot to duplicate a ToneX One preset into.
 pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mut Vec<Intent>) {
     let Some(mut draft) = tonex.dup_modal.clone() else { return };
-    let src_idx = (draft.src_slot as usize).min(NUM_SLOTS - 1);
+    let src_idx = (draft.src_slot as usize).min(tonex.presets().len().saturating_sub(1));
     let src_title = {
         let n = &tonex.presets()[src_idx].name;
         if n.is_empty() { format!("Slot {:02}", src_idx + 1) } else { n.clone() }
@@ -1383,14 +1459,25 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
         let cols = if compact { 1 } else { 2 };
         let slot_w = if compact { ui.available_width() } else { 246.0 };
         let mut grid = |ui: &mut egui::Ui| {
+        let slot_total = dst_slots.len().min(tonex.slot_count());
         egui::Grid::new("tonex_dup_grid").num_columns(cols).spacing([8.0, 6.0]).show(ui, |ui| {
-            for s in 0..NUM_SLOTS {
+            for s in 0..slot_total {
                 let s_u8 = s as u8;
                 let is_same = same_setlist && s_u8 == draft.src_slot;
                 let p = &dst_slots[s];
-                let loaded_hw = same_setlist && (tonex.valid_mask & (1u16 << s)) != 0;
+                let loaded_hw = same_setlist && tonex.slot_is_loaded(s);
+                let occupancy_unknown = same_setlist
+                    && tonex.is_active_setlist_on_pedal()
+                    && tonex.slot_count() > 16
+                    && !tonex.slot_occupancy_confirmed(s);
                 let lbl = if p.name.is_empty() {
-                    if loaded_hw { format!("{:02}  Slot {} (Loaded)", s + 1, s + 1) } else { format!("{:02}  (Empty)", s + 1) }
+                    if loaded_hw {
+                        format!("{:02}  Slot {} (Loaded)", s + 1, s + 1)
+                    } else if occupancy_unknown {
+                        format!("{:02}  (...)", s + 1)
+                    } else {
+                        format!("{:02}  (Empty)", s + 1)
+                    }
                 } else {
                     format!("{:02}  {}", s + 1, p.name)
                 };
@@ -1400,7 +1487,11 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
                     PALETTE_COLORS[(p.color_idx as usize) & 7]
                 };
                 let btn = egui::Button::new(
-                    RichText::new(lbl).color(if is_same { theme::MUTED } else { theme::TEXT }),
+                    RichText::new(lbl).color(if is_same || (p.name.is_empty() && occupancy_unknown) {
+                        theme::MUTED
+                    } else {
+                        theme::TEXT
+                    }),
                 )
                 .min_size(vec2(slot_w, 26.0))
                 .stroke(Stroke::new(1.0_f32, if loaded_hw { dot_col.gamma_multiply(0.65) } else { Color32::from_rgb(55, 58, 66) }));
@@ -1899,8 +1990,9 @@ pub fn show_workspace(
                     if tonex.stomp_mode == 0 {
                         ui.add_space(4.0);
                         let presets = tonex.presets();
+                        let total = tonex.slot_count().min(presets.len());
                         let label_for = |s: u8| -> String {
-                            let idx = (s as usize).min(NUM_SLOTS - 1);
+                            let idx = (s as usize).min(total.saturating_sub(1));
                             let n = &presets[idx].name;
                             if n.is_empty() { format!("Slot {:02}", idx + 1) } else { format!("{:02}: {}", idx + 1, n) }
                         };
@@ -1909,7 +2001,7 @@ pub fn show_workspace(
                             .selected_text(label_for(tonex.ab_slot_a))
                             .fit_width(ui, 120.0)
                             .show_ui(ui, |ui| {
-                                for s in 0..NUM_SLOTS as u8 {
+                                for s in 0..total as u8 {
                                     if ui.selectable_label(tonex.ab_slot_a == s, label_for(s)).clicked() {
                                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_AB_SLOT_A, value: s }));
                                     }
@@ -1920,7 +2012,7 @@ pub fn show_workspace(
                             .selected_text(label_for(tonex.ab_slot_b))
                             .fit_width(ui, 120.0)
                             .show_ui(ui, |ui| {
-                                for s in 0..NUM_SLOTS as u8 {
+                                for s in 0..total as u8 {
                                     if ui.selectable_label(tonex.ab_slot_b == s, label_for(s)).clicked() {
                                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_AB_SLOT_B, value: s }));
                                     }
@@ -1977,6 +2069,8 @@ pub fn show_workspace(
                     ui.add_space(6.0);
                     show_pb_focus_picker(ui, tonex, out);
                 }
+                ui.add_space(6.0);
+                show_v16_footswitch_controls(ui, tonex, out);
             }
 
             if pedal_rows && tonex.show_knob_drawer {
@@ -2215,7 +2309,21 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
             let blk = b as usize;
             let fb = tonex.fx[blk];
             let eff_blk = fx_effective_block(blk, fb.model);
-            let (cat, _, color) = block_meta(eff_blk);
+            let sub_m = fx_sub_model(blk, fb.model);
+            let (base_cat, _, color) = block_meta(eff_blk);
+            let cat = if eff_blk == FX_DYNEQ {
+                match sub_m {
+                    pod_midi::tonex::FXEXT_AW_GALACTIC => "GALACTIC",
+                    pod_midi::tonex::FXEXT_AW_CYBERCITY => "CYBERCITY",
+                    pod_midi::tonex::FXEXT_LOFI_DELAY => "LOFI DLY",
+                    pod_midi::tonex::FXEXT_LOFI_REVERB => "LOFI REV",
+                    pod_midi::tonex::FXEXT_RESONATOR => "RESONATOR",
+                    pod_midi::tonex::FXEXT_FB_LOOPER => "FB LOOP",
+                    _ => base_cat,
+                }
+            } else {
+                base_cat
+            };
             let has_capture = match blk {
                 FX_NAM1 => fb.model >= 1 || tonex.nam1_ready,
                 FX_NAM2 => fb.model >= 1 || tonex.nam2_ready,
@@ -2687,7 +2795,322 @@ fn autosave_unavailable_hover(tonex: &TonexManager) -> String {
     )
 }
 
+fn show_v16_footswitch_controls(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let v16 = tonex.supports_v16();
+    let tip = "Requires OpenRig firmware v1.4.0+ on the pedal.";
+    const MODE_NAMES: [&str; 5] = ["A/B Dual", "Stomp", "Cycle", "Looper", "Board"];
+    const HOLD_NAMES: [&str; 8] = [
+        "Tuner",
+        "Bypass",
+        "Clear Looper",
+        "Freeze (Momentary)",
+        "Tap Tempo",
+        "Toggle Block",
+        "Momentary Stutter",
+        "Off",
+    ];
+    ui.add_enabled_ui(v16, |ui| {
+        // Mode Rotation (GF Usability #1)
+        let mut cfg = tonex.fs_mode_cfg;
+        let prev_cfg = cfg;
+        ui.horizontal_wrapped(|ui| {
+            openrig_core::widgets::choice_label(ui, "Mode Rotation:");
+            for pos in 0..5usize {
+                let m = (cfg.order[pos] as usize).min(4);
+                let bit = 1u8 << m;
+                let mut enabled = cfg.mask & bit != 0;
+                let cb = ui.checkbox(&mut enabled, MODE_NAMES[m]);
+                let cb = if v16 { cb } else { cb.on_disabled_hover_text(tip) };
+                if cb.changed() {
+                    let next_mask = if enabled { cfg.mask | bit } else { cfg.mask & !bit };
+                    if next_mask != 0 {
+                        cfg.mask = next_mask;
+                    }
+                }
+                if pos > 0 && ui.small_button("<").on_hover_text("Move earlier in rotation").clicked() {
+                    cfg.order.swap(pos, pos - 1);
+                }
+                if pos < 4 && ui.small_button(">").on_hover_text("Move later in rotation").clicked() {
+                    cfg.order.swap(pos, pos + 1);
+                }
+            }
+        });
+        if cfg != prev_cfg {
+            out.push(Intent::Tonex(TonexIntent::SetV16FsModeCfg(cfg)));
+        }
+
+        // Hold Action Picker (GF Usability #2)
+        let mut hold = tonex.fs_hold_cfg;
+        let prev_hold = hold;
+        ui.horizontal_wrapped(|ui| {
+            openrig_core::widgets::choice_label(ui, "Hold Action (v1.6):");
+            let sel_label = HOLD_NAMES[(hold.action as usize).min(7)];
+            let combo = egui::ComboBox::from_id_salt("v16_fs_hold_action")
+                .selected_text(sel_label)
+                .show_ui(ui, |ui| {
+                    for (idx, name) in HOLD_NAMES.iter().enumerate() {
+                        ui.selectable_value(&mut hold.action, idx as u8, *name);
+                    }
+                });
+            if !v16 {
+                combo.response.on_disabled_hover_text(tip);
+            }
+            if hold.action == pod_midi::tonex::FS_HOLD_TOGGLE_BLOCK {
+                let blk_idx = (hold.arg0 as usize).min(pod_midi::tonex::FX_NUM_BLOCKS - 1);
+                egui::ComboBox::from_id_salt("v16_fs_hold_block")
+                    .selected_text(block_category_title(blk_idx))
+                    .show_ui(ui, |ui| {
+                        for b in 0..pod_midi::tonex::FX_NUM_BLOCKS {
+                            ui.selectable_value(&mut hold.arg0, b as u8, block_category_title(b));
+                        }
+                    });
+            }
+        });
+        if hold != prev_hold {
+            out.push(Intent::Tonex(TonexIntent::SetV16FsHoldCfg(hold)));
+        }
+    });
+}
+
+fn v16_flag_toggle(ui: &mut egui::Ui, tonex: &TonexManager, flag: u16, label: &str, help: &str, out: &mut Vec<Intent>) {
+    let v16 = tonex.supports_v16();
+    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    let mut on = tonex.v16_extras.flags & flag != 0;
+    adaptive::row(ui, |ui| {
+        if ui.available_width() >= 430.0 {
+            ui.add_space(132.0);
+        }
+        ui.add_enabled_ui(v16, |ui| {
+            let r = ui.checkbox(&mut on, label).on_hover_text(tip);
+            let r = if v16 { r } else { r.on_disabled_hover_text(tip) };
+            if r.changed() {
+                let flags = if on {
+                    tonex.v16_extras.flags | flag
+                } else {
+                    tonex.v16_extras.flags & !flag
+                };
+                out.push(Intent::Tonex(TonexIntent::SetV16PresetFlags(flags)));
+            }
+        });
+    });
+}
+
+fn v16_out_vol_row(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<Intent>) {
+    let v16 = tonex.supports_v16();
+    let tip = if v16 {
+        "Per-block output level trim (-18..+12 dB, default 0 dB)"
+    } else {
+        "Requires OpenRig firmware v1.4.0+ on the pedal."
+    };
+    let stored = tonex.v16_extras.fx_out_vol[blk].min(127);
+    let mut val = if stored == 0 { 64 } else { stored };
+    let prev = val;
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Output Level").size(12.0).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:+.1} dB", pod_midi::tonex::fx_out_vol_to_db(val))).size(11.5).color(theme::TEXT));
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                ui.add_enabled_ui(v16, |ui| {
+                    let r = ui.add(egui::Slider::new(&mut val, 1..=127).show_value(false)).on_hover_text(tip);
+                    if !v16 {
+                        r.on_disabled_hover_text(tip);
+                    }
+                });
+            });
+        });
+    } else {
+        adaptive::row(ui, |ui| {
+            ui.add_space(4.0);
+            ui.add_sized([124.0, 18.0], egui::Label::new(RichText::new("Output Level").size(12.0).color(theme::MUTED)));
+            ui.add_enabled_ui(v16, |ui| {
+                let r = ui.add(egui::Slider::new(&mut val, 1..=127).show_value(false)).on_hover_text(tip);
+                if !v16 {
+                    r.on_disabled_hover_text(tip);
+                }
+                ui.label(RichText::new(format!("{:+.1} dB", pod_midi::tonex::fx_out_vol_to_db(val))).size(11.5).color(theme::TEXT));
+            });
+        });
+    }
+    if val != prev {
+        out.push(Intent::Tonex(TonexIntent::SetV16FxOutVol { block: blk, vol: val }));
+    }
+}
+
+fn v16_ext_p0_row(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, label: &str, help: &str, fmt: impl Fn(u8) -> String, out: &mut Vec<Intent>) {
+    let v16 = tonex.supports_v16();
+    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    let mut params = tonex.v16_extras.fx_ext_p[blk];
+    if params[0] == 0 {
+        params[0] = 64;
+    }
+    let prev = params[0];
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(fmt(params[0])).size(11.5).color(theme::TEXT));
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                ui.add_enabled_ui(v16, |ui| {
+                    let r = ui.add(egui::Slider::new(&mut params[0], 1..=127).show_value(false)).on_hover_text(tip);
+                    if !v16 {
+                        r.on_disabled_hover_text(tip);
+                    }
+                });
+            });
+        });
+    } else {
+        adaptive::row(ui, |ui| {
+            ui.add_space(4.0);
+            ui.add_sized([124.0, 18.0], egui::Label::new(RichText::new(label).size(12.0).color(theme::MUTED)));
+            ui.add_enabled_ui(v16, |ui| {
+                let r = ui.add(egui::Slider::new(&mut params[0], 1..=127).show_value(false)).on_hover_text(tip);
+                if !v16 {
+                    r.on_disabled_hover_text(tip);
+                }
+                ui.label(RichText::new(fmt(params[0])).size(11.5).color(theme::TEXT));
+            });
+        });
+    }
+    if params[0] != prev {
+        out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: blk, params }));
+    }
+}
+
+fn v16_ext_p_slider(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    default_val: u8,
+    fmt: impl Fn(u8) -> String,
+    out: &mut Vec<Intent>,
+) {
+    let v16 = tonex.supports_v16();
+    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    let mut params = tonex.v16_extras.fx_ext_p[blk];
+    let stored = params[idx].min(127);
+    let min_val = if default_val > 0 { 1 } else { 0 };
+    let mut val = if stored == 0 && default_val > 0 { default_val } else { stored };
+    let prev = val;
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(fmt(val)).size(11.5).color(theme::TEXT));
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                ui.add_enabled_ui(v16, |ui| {
+                    let r = ui.add(egui::Slider::new(&mut val, min_val..=127).show_value(false)).on_hover_text(tip);
+                    if !v16 {
+                        r.on_disabled_hover_text(tip);
+                    }
+                });
+            });
+        });
+    } else {
+        adaptive::row(ui, |ui| {
+            ui.add_space(4.0);
+            ui.add_sized([124.0, 18.0], egui::Label::new(RichText::new(label).size(12.0).color(theme::MUTED)));
+            ui.add_enabled_ui(v16, |ui| {
+                let r = ui.add(egui::Slider::new(&mut val, min_val..=127).show_value(false)).on_hover_text(tip);
+                if !v16 {
+                    r.on_disabled_hover_text(tip);
+                }
+                ui.label(RichText::new(fmt(val)).size(11.5).color(theme::TEXT));
+            });
+        });
+    }
+    if val != prev {
+        params[idx] = val;
+        out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: blk, params }));
+    }
+}
+
+fn v16_ext_p_chips(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    choices: &[(u8, &str)],
+    out: &mut Vec<Intent>,
+) {
+    let v16 = tonex.supports_v16();
+    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    let mut params = tonex.v16_extras.fx_ext_p[blk];
+    let mut cur = params[idx];
+    let prev = cur;
+    if ui.available_width() < 380.0 {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
+            ui.add_enabled_ui(v16, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for &(val, text) in choices {
+                        let r = chip_value(ui, &mut cur, val, text, theme::CYAN).on_hover_text(tip);
+                        if !v16 {
+                            r.on_disabled_hover_text(tip);
+                        }
+                    }
+                });
+            });
+        });
+    } else {
+        adaptive::row(ui, |ui| {
+            ui.add_space(4.0);
+            ui.add_sized([124.0, 18.0], egui::Label::new(RichText::new(label).size(12.0).color(theme::MUTED)));
+            ui.add_enabled_ui(v16, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for &(val, text) in choices {
+                        let r = chip_value(ui, &mut cur, val, text, theme::CYAN).on_hover_text(tip);
+                        if !v16 {
+                            r.on_disabled_hover_text(tip);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    if cur != prev {
+        params[idx] = cur;
+        out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: blk, params }));
+    }
+}
+
 fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, out: &mut Vec<Intent>) {
+    let v16 = tonex.supports_v16();
+    let tip = "Requires OpenRig firmware v1.4.0+ on the pedal.";
+    ui.horizontal(|ui| {
+        openrig_core::widgets::choice_label(ui, "Position:");
+        let mut pos = tonex.v16_extras.looper_pos & 1;
+        let prev_pos = pos;
+        ui.add_enabled_ui(v16, |ui| {
+            let r0 = chip_value(ui, &mut pos, pod_midi::tonex::LOOPER_POS_POST, "Post-Chain", theme::CYAN);
+            let r1 = chip_value(ui, &mut pos, pod_midi::tonex::LOOPER_POS_PRE, "Pre-Chain", theme::CYAN);
+            if !v16 {
+                r0.on_disabled_hover_text(tip);
+                r1.on_disabled_hover_text(tip);
+            }
+        });
+        if pos != prev_pos {
+            out.push(Intent::Tonex(TonexIntent::SetV16LooperPos(pos)));
+        }
+    });
+    ui.add_space(4.0);
     let snap = LooperSnapshot {
         selected: tonex.looper_sel,
         mem_pct: tonex.looper_mem,
@@ -3002,7 +3425,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
             ui.add_space(6.0);
             let presets = tonex.presets();
             let slot_short = |s: u8| -> String {
-                let idx = (s as usize).min(NUM_SLOTS - 1);
+                let idx = (s as usize).min(presets.len().saturating_sub(1));
                 let n = &presets[idx].name;
                 if n.is_empty() { format!("{:02}", idx + 1) } else { format!("{:02}: {}", idx + 1, n) }
             };
@@ -3023,7 +3446,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                         let letter = (b'A' + step as u8) as char;
                         let target_slot = slots[step];
                         let is_cur = tonex.active_slot == target_slot;
-                        let slot_loaded = (tonex.valid_mask & (1u16 << target_slot)) != 0;
+                        let slot_loaded = tonex.slot_is_loaded(target_slot as usize);
                         let (mask, col) = ext_step_leds(step, led_mode, &bank_colors);
                         let border = if is_cur {
                             theme::OK
@@ -3074,7 +3497,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                                         .width(ui.available_width())
                                         .truncate()
                                         .show_ui(ui, |ui| {
-                                            for s in 0..NUM_SLOTS as u8 {
+                                            for s in 0..tonex.slot_count().min(tonex.presets().len()) as u8 {
                                                 if ui.selectable_label(slots[step] == s, slot_short(s)).clicked() {
                                                     slots[step] = s;
                                                     changed = true;
@@ -4038,13 +4461,24 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
         FX_DRIVE2 => match sub_m {
             1 => "Classic Fuzz Ge".into(),
             2 => "Classic Fuzz Si".into(),
+            pod_midi::tonex::FXDRV2_BITCRUSH => "Bitcrusher / SRR".into(),
+            pod_midi::tonex::FXDRV2_TAPE => "Tape Cassette".into(),
+            pod_midi::tonex::FXDRV2_SAG => "Voltage Sag".into(),
             _ => "Clean RC Boost".into(),
         },
         FX_FEEDBACK => {
             let h = ["Fundamental", "Octave", "Oct + 5th", "2 Octaves"][(sub_m & 3) as usize];
             if sub_m & FEEDBACK_HOLD != 0 { format!("{h} · Hold") } else { h.into() }
         }
-        FX_DYNEQ => "Dynamic EQ".into(),
+        FX_DYNEQ => match sub_m {
+            pod_midi::tonex::FXEXT_AW_GALACTIC => "Airwindows Galactic".into(),
+            pod_midi::tonex::FXEXT_AW_CYBERCITY => "Airwindows kCyberCity".into(),
+            pod_midi::tonex::FXEXT_LOFI_DELAY => "Lo-Fi / Glitch Delay".into(),
+            pod_midi::tonex::FXEXT_LOFI_REVERB => "Lo-Fi Reverb".into(),
+            pod_midi::tonex::FXEXT_RESONATOR => "String Resonator".into(),
+            pod_midi::tonex::FXEXT_FB_LOOPER => "FX Feedback Looper".into(),
+            _ => "Dynamic EQ".into(),
+        },
         FX_NAM1 => {
             if fb.model >= 1 {
                 amp_short_name(fb.model).to_string()
@@ -4140,8 +4574,10 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             5 => "12-Str Jumbo".into(),
             _ => "Dreadnought".into(),
         },
-        FX_FREEZE => match sub_m & 1 {
+        FX_FREEZE => match sub_m {
             1 => "Momentary Freeze".into(),
+            2 => "Auto Swell".into(),
+            3 => "Sample Grabber".into(),
             _ => "Latch Freeze".into(),
         },
         _ => name.to_string(),
@@ -4525,7 +4961,9 @@ fn block_inspector_card(
                             fx_slider(ui, blk, 0, "Drop Tuning", fb.p[0], drop_fmt, out);
                             let cur_drop = ((fb.p[0] as u32 * 12 + 63) / 127) as u8;
                             adaptive::row(ui, |ui| {
-                                ui.add_space(132.0);
+                                if ui.available_width() >= 430.0 {
+                                    ui.add_space(132.0);
+                                }
                                 if ui.small_button("Up (+1 st)").on_hover_text("Raise tuning by 1 semitone toward Standard").clicked() && cur_drop > 0 {
                                     let cc = (((cur_drop - 1) as u32 * 127 + 6) / 12) as u8;
                                     out.push(Intent::Tonex(TonexIntent::SetFxParam { block: blk, pidx: 0, value: cc }));
@@ -4584,12 +5022,17 @@ fn block_inspector_card(
                             fx_slider(ui, blk, 1, "Rise", fb.p[1], glide_ms, out);
                             fx_slider(ui, blk, 2, "Fall", fb.p[2], glide_ms, out);
                             fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
-                            ui.horizontal(|ui| {
-                                ui.add_space(132.0);
-                                ui.label(
-                                    RichText::new("Switch the block on to glide up, off to glide back down (a stomp or a MIDI switch).")
-                                        .size(11.0)
-                                        .color(theme::MUTED),
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.available_width() >= 430.0 {
+                                    ui.add_space(132.0);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Switch the block on to glide up, off to glide back down (a stomp or a MIDI switch).")
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    )
+                                    .wrap(),
                                 );
                             });
                         }
@@ -4640,70 +5083,137 @@ fn block_inspector_card(
                     fx_slider(ui, blk, 1, "Tone", fb.p[1], |v| if v < 64 { "Dark".into() } else if v > 64 { "Bright".into() } else { "Center".into() }, out);
                     fx_slider(ui, blk, 2, sparkle_lbl, fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Level", fb.p[3], centered_12db_fmt, out);
+                    v16_ext_p0_row(ui, tonex, blk, "Body Chamber", "AcuSim body chamber resonance size (#77)", pct_fmt, out);
                 }
                 FX_FREEZE => {
+                    let v16 = tonex.supports_v16();
+                    let frz_models = if v16 { &tm::FREEZE_MODELS[..] } else { &tm::FREEZE_MODELS[..2] };
+                    let shown_sub = if v16 { sub_m.min(3) } else { sub_m & 1 };
                     ui.horizontal_wrapped(|ui| {
                         model_picker(
                             ui,
                             blk,
                             eff_blk,
                             "Mode:",
-                            sub_m & 1,
-                            &tm::FREEZE_MODELS,
+                            shown_sub,
+                            frz_models,
                             out,
                         );
-                        ui.add_space(6.0);
-                        let is_mom = (sub_m & 1) == 1;
-                        let lbl = if tonex.freeze_active {
-                            if is_mom { "HOLDING FREEZE…" } else { "FROZEN (Click to Release)" }
-                        } else if is_mom {
-                            "Hold to Freeze"
-                        } else {
-                            "Freeze Chord"
-                        };
-                        let col = if tonex.freeze_active { Color32::from_rgb(100, 210, 255) } else { theme::TEXT };
-                        let frz_btn = ui
-                            .add(
-                                egui::Button::new(RichText::new(lbl).strong().color(col))
-                                    .sense(Sense::click_and_drag()),
-                            )
-                            .on_hover_text("Capture and endlessly sustain the current chord while soloing over it · right-click: Map Key or MIDI pedal");
-                        let id = egui::Id::new(("freeze-hold", blk));
-                        if is_mom {
-                            let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                            let held = frz_btn.is_pointer_button_down_on();
-                            if held != was {
-                                ui.ctx().data_mut(|d| d.insert_temp(id, held));
-                                out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(held)));
+                        let is_grabber_latch = sub_m == pod_midi::tonex::FXFRZ_GRABBER
+                            && tonex.v16_extras.fx_ext_p[blk][0] == 2;
+                        if sub_m <= 1 || is_grabber_latch {
+                            ui.add_space(6.0);
+                            let is_mom = sub_m == 1;
+                            let is_active = if is_grabber_latch {
+                                tonex.freeze_active && !tonex.trigger_owner().holds()
+                            } else {
+                                tonex.freeze_active
+                            };
+                            let lbl = if is_grabber_latch {
+                                if is_active { "Grabbed (Click to Release)" } else { "Latch Grab" }
+                            } else if is_active {
+                                if is_mom { "HOLDING FREEZE…" } else { "FROZEN (Click to Release)" }
+                            } else if is_mom {
+                                "Hold to Freeze"
+                            } else {
+                                "Freeze Chord"
+                            };
+                            let col = if is_active { Color32::from_rgb(100, 210, 255) } else { theme::TEXT };
+                            let hover = if is_grabber_latch {
+                                "Latch or release the current Sample Grabber buffer · right-click: Map Key or MIDI pedal"
+                            } else {
+                                "Capture and endlessly sustain the current chord while soloing over it · right-click: Map Key or MIDI pedal"
+                            };
+                            let frz_btn = ui
+                                .add(
+                                    egui::Button::new(RichText::new(lbl).strong().color(col))
+                                        .sense(Sense::click_and_drag()),
+                                )
+                                .on_hover_text(hover);
+                            let id = egui::Id::new(("freeze-hold", blk));
+                            if is_mom {
+                                let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                                let held = frz_btn.is_pointer_button_down_on();
+                                if held != was {
+                                    ui.ctx().data_mut(|d| d.insert_temp(id, held));
+                                    out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(held)));
+                                }
+                            } else {
+                                let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                                ui.ctx().data_mut(|d| d.remove::<bool>(id));
+                                if was {
+                                    out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(false)));
+                                }
+                                if frz_btn.clicked() {
+                                    // Latch mode toggles on press (`true`); `false` is release and ignored.
+                                    out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(true)));
+                                }
                             }
-                        } else {
-                            let was = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                            ui.ctx().data_mut(|d| d.remove::<bool>(id));
-                            if was {
-                                out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(false)));
-                            }
-                            if frz_btn.clicked() {
-                                // Latch mode toggles on press (`true`); `false` is release and ignored.
-                                out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(true)));
+                            midi_menu::attach(&frz_btn, Target::TonexFreezeTrigger, midi, out);
+                        }
+                    });
+                    match sub_m {
+                        pod_midi::tonex::FXFRZ_AUTO_SWELL => {
+                            fx_slider(ui, blk, 0, "Sensitivity", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Attack", fb.p[1], |v| {
+                                let ms = 20.0 * 2.0_f32.powf(v as f32 * (6.643856 / 127.0));
+                                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 2, "Tone", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Curve",
+                                "Auto swell envelope curve shape",
+                                &[(0, "Violin Exp"), (1, "Linear"), (2, "S-Curve")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXFRZ_GRABBER => {
+                            fx_slider(ui, blk, 0, "Length", fb.p[0], |v| {
+                                let ms = 15.0 * 2.0_f32.powf(v as f32 * (6.058894 / 127.0));
+                                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Clock / Pitch", fb.p[1], |v| {
+                                let st = -12.0 + v as f32 * (24.0 / 127.0);
+                                format!("{st:+.1} st")
+                            }, out);
+                            fx_slider(ui, blk, 2, "Scrub / Slip", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Grab Mode",
+                                "Sample grabber trigger behavior",
+                                &[(0, "Auto-Grab"), (1, "Continuous Slip"), (2, "Freeze Latch")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        _ => {
+                            fx_slider(ui, blk, 0, "Pad Level", fb.p[0], |v| format!("{}%", (v as u32 * 150) / 127), out);
+                            fx_slider(ui, blk, 1, "Rise (Fade-In)", fb.p[1], |v| {
+                                let ms = 5.0 * 2.0_f32.powf(v as f32 * (8.2288 / 127.0));
+                                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 2, "Fall (Fade-Out)", fb.p[2], |v| {
+                                let ms = 20.0 * 2.0_f32.powf(v as f32 * (7.2288 / 127.0));
+                                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 3, "Tone (Damping)", fb.p[3], pct_fmt, out);
+                            let mut tone = tonex.fx_tone;
+                            let saved_motion = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.frz_motion_pct());
+                            freeze_motion_row(ui, ("frz_motion", blk), &mut tone, saved_motion);
+                            if tone != tonex.fx_tone {
+                                out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                             }
                         }
-                        midi_menu::attach(&frz_btn, Target::TonexFreezeTrigger, midi, out);
-                    });
-                    fx_slider(ui, blk, 0, "Pad Level", fb.p[0], |v| format!("{}%", (v as u32 * 150) / 127), out);
-                    fx_slider(ui, blk, 1, "Rise (Fade-In)", fb.p[1], |v| {
-                        let ms = 5.0 * 2.0_f32.powf(v as f32 * (8.2288 / 127.0));
-                        if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
-                    }, out);
-                    fx_slider(ui, blk, 2, "Fall (Fade-Out)", fb.p[2], |v| {
-                        let ms = 20.0 * 2.0_f32.powf(v as f32 * (7.2288 / 127.0));
-                        if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
-                    }, out);
-                    fx_slider(ui, blk, 3, "Tone (Damping)", fb.p[3], pct_fmt, out);
-                    let mut tone = tonex.fx_tone;
-                    let saved_motion = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.frz_motion_pct());
-                    freeze_motion_row(ui, ("frz_motion", blk), &mut tone, saved_motion);
-                    if tone != tonex.fx_tone {
-                        out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                     }
                 }
                 FX_DRIVE => {
@@ -4720,27 +5230,106 @@ fn block_inspector_card(
                     fx_slider(ui, blk, 1, "Tone",        fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Level",       fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Clean Blend", fb.p[3], pct_fmt, out);
+                    v16_flag_toggle(
+                        ui,
+                        tonex,
+                        pod_midi::tonex::PRESET_V2_FLAG_UNITY_DRIVE,
+                        "Unity Output Scale",
+                        "Keep Drive/Drive2 output matched near unity gain (#84)",
+                        out,
+                    );
                 }
                 FX_DRIVE2 => {
+                    let v16 = tonex.supports_v16();
+                    let drv2_models = if v16 { &tm::DRIVE2_MODELS[..] } else { &tm::DRIVE2_MODELS[..3] };
+                    let shown_sub = if v16 { sub_m.min(5) } else { sub_m.min(2) };
                     model_picker(
                         ui,
                         blk,
                         eff_blk,
                         "Circuit:",
-                        sub_m.min(2),
-                        &tm::DRIVE2_MODELS,
+                        shown_sub,
+                        drv2_models,
                         out,
                     );
-                    if sub_m == 0 {
-                        fx_slider(ui, blk, 0, "Gain", fb.p[0], rc_gain_fmt, out);
-                        fx_slider(ui, blk, 3, "Bass", fb.p[3], centered_15db_fmt, out);
-                        fx_slider(ui, blk, 1, "Treble", fb.p[1], centered_15db_fmt, out);
-                        fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
-                    } else {
-                        fx_slider(ui, blk, 0, "Fuzz", fb.p[0], pct_fmt, out);
-                        fx_slider(ui, blk, 1, "Bias", fb.p[1], fuzz_bias_fmt, out);
-                        fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
-                        fx_slider(ui, blk, 3, "Input (Guitar Vol)", fb.p[3], pct_fmt, out);
+                    match sub_m {
+                        0 => {
+                            fx_slider(ui, blk, 0, "Gain", fb.p[0], rc_gain_fmt, out);
+                            fx_slider(ui, blk, 3, "Bass", fb.p[3], centered_15db_fmt, out);
+                            fx_slider(ui, blk, 1, "Treble", fb.p[1], centered_15db_fmt, out);
+                            fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
+                        }
+                        pod_midi::tonex::FXDRV2_BITCRUSH => {
+                            fx_slider(ui, blk, 0, "Bit Depth", fb.p[0], |v| {
+                                let bits = 16u32.saturating_sub((v as u32 * 14 + 63) / 127).max(2);
+                                format!("{bits}-bit")
+                            }, out);
+                            fx_slider(ui, blk, 1, "Sample Rate", fb.p[1], |v| {
+                                let hz = 48_000.0 * 2.0_f32.powf(v as f32 * (-6.321928 / 127.0));
+                                if hz >= 1000.0 { format!("{:.2} kHz", hz / 1000.0) } else { format!("{hz:.0} Hz") }
+                            }, out);
+                            fx_slider(ui, blk, 2, "Mix", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Filter", fb.p[3], |v| {
+                                let hz = 600.0 * 2.0_f32.powf(v as f32 * (4.736966 / 127.0));
+                                if hz >= 1000.0 { format!("{:.2} kHz", hz / 1000.0) } else { format!("{hz:.0} Hz") }
+                            }, out);
+                            v16_ext_p_slider(ui, tonex, blk, 0, "Clock Jitter", "Clock jitter / sample-hold grit (0..100%)", 0, pct_fmt, out);
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXDRV2_TAPE => {
+                            fx_slider(ui, blk, 0, "Drive", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Wow & Flutter", fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Head Tone", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_slider(ui, tonex, blk, 0, "Hiss / Crackle", "Tape hiss and crackle level (0..100%)", 0, pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                1,
+                                "Tape Mode",
+                                "Tape voicing character",
+                                &[(0, "Studio ToTape9"), (1, "Warm Cassette"), (2, "Worn VHS")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXDRV2_SAG => {
+                            fx_slider(ui, blk, 0, "Trigger", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Sag", fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Recovery", fb.p[2], |v| {
+                                let ms = 10.0 * 2.0_f32.powf(v as f32 * (6.321928 / 127.0));
+                                format!("{ms:.0} ms")
+                            }, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Sag Mode",
+                                "Dynamic sag response mode",
+                                &[(0, "Voltage Sag"), (1, "Env Filter"), (2, "Blowup Fuzz/Gate")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        _ => {
+                            fx_slider(ui, blk, 0, "Fuzz", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Bias", fb.p[1], fuzz_bias_fmt, out);
+                            fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Input (Guitar Vol)", fb.p[3], pct_fmt, out);
+                        }
+                    }
+                    if sub_m <= 2 {
+                        v16_flag_toggle(
+                            ui,
+                            tonex,
+                            pod_midi::tonex::PRESET_V2_FLAG_UNITY_DRIVE,
+                            "Unity Output Scale",
+                            "Keep Drive/Drive2 output matched near unity gain (#84)",
+                            out,
+                        );
                     }
                 }
                 FX_FEEDBACK => {
@@ -4816,20 +5405,160 @@ fn block_inspector_card(
                     );
                 }
                 FX_DYNEQ => {
-                    let db12_fmt = |v: u8| {
-                        let d = if v == 64 {
-                            0.0
-                        } else if v < 64 {
-                            (v as i32 - 64) as f32 * (12.0 / 64.0)
-                        } else {
-                            (v as i32 - 64) as f32 * (12.0 / 63.0)
-                        };
-                        if d.abs() < 0.05 { "0.0 dB".into() } else { format!("{d:+.1} dB") }
-                    };
-                    fx_slider(ui, blk, 0, "Amount", fb.p[0], pct_fmt, out);
-                    fx_slider(ui, blk, 1, "Level", fb.p[1], db12_fmt, out);
-                    fx_slider(ui, blk, 2, "Threshold", fb.p[2], db12_fmt, out);
-                    super::dyneq_editor::show(ui, tonex, blk, out);
+                    let v16 = tonex.supports_v16();
+                    let ext_models = if v16 { &tm::EXT_MODELS[..] } else { &tm::EXT_MODELS[..1] };
+                    let shown_sub = if v16 { sub_m.min(6) } else { 0 };
+                    model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
+                    match sub_m {
+                        pod_midi::tonex::FXEXT_AW_GALACTIC => {
+                            fx_slider(ui, blk, 0, "Replace / Decay", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Brightness", fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Detune", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_slider(ui, tonex, blk, 0, "Bigness / Size", "Galactic tank size (0 = default 64)", 64, pct_fmt, out);
+                            v16_flag_toggle(
+                                ui,
+                                tonex,
+                                pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                                "Log Mix Taper",
+                                "Use logarithmic wet/dry mix taper (#95)",
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_AW_CYBERCITY => {
+                            fx_slider(ui, blk, 0, "Regen / Decay", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Tone / Distance", fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Atmosphere", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Voicing",
+                                "kCyberCity / kRockstar voicing",
+                                &[(0, "kCyberCity Neon"), (1, "kRockstar Hall")],
+                                out,
+                            );
+                            v16_flag_toggle(
+                                ui,
+                                tonex,
+                                pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                                "Log Mix Taper",
+                                "Use logarithmic wet/dry mix taper (#95)",
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_LOFI_DELAY => {
+                            tempo_sync_row(ui, blk, sync, bpm, Some(1500.0), on_pedal, sixteenth, out);
+                            fx_slider(ui, blk, 0, "Time", fb.p[0], |v| {
+                                let ms = tempo::lofi_delay_ms(v);
+                                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Feedback", fb.p[1], |v| format!("{}%", (v as u32 * 95) / 127), out);
+                            fx_slider(ui, blk, 2, "Glitch / Mode", fb.p[2], |v| {
+                                if v <= 42 { "Crush".into() } else if v <= 84 { "Pitch".into() } else { "Stutter".into() }
+                            }, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_slider(ui, tonex, blk, 0, "Pitch Interval", "Glitch pitch shift interval (-12..+12 st, 64 = 0)", 64, |v| {
+                                if v == 0 {
+                                    "0 st (Default)".into()
+                                } else {
+                                    let st = ((v as i32 - 64) as f32 * (12.0 / 63.0)).round() as i32;
+                                    format!("{st:+} st")
+                                }
+                            }, out);
+                            v16_ext_p_slider(ui, tonex, blk, 1, "Degradation", "Tape flutter and bit degradation (0..100%)", 0, pct_fmt, out);
+                            v16_flag_toggle(
+                                ui,
+                                tonex,
+                                pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                                "Log Mix Taper",
+                                "Use logarithmic wet/dry mix taper (#95)",
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_LOFI_REVERB => {
+                            fx_slider(ui, blk, 0, "Decay", fb.p[0], |v| format!("{:.2} s", 0.4 + v as f32 * (9.6 / 127.0)), out);
+                            fx_slider(ui, blk, 1, "Warp / Flutter", fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Crush / Grit", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_slider(ui, tonex, blk, 0, "Pre-Delay", "Reverb pre-delay (0..120 ms)", 0, |v| {
+                                format!("{} ms", (v as u32 * 120) / 127)
+                            }, out);
+                            v16_flag_toggle(
+                                ui,
+                                tonex,
+                                pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                                "Log Mix Taper",
+                                "Use logarithmic wet/dry mix taper (#95)",
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_RESONATOR => {
+                            fx_slider(ui, blk, 0, "Decay", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Root Note", fb.p[1], |v| {
+                                const NOTES: [&str; 24] = [
+                                    "C2", "C#2", "D2", "D#2", "E2", "F2", "F#2", "G2", "G#2", "A2", "A#2", "B2",
+                                    "C3", "C#3", "D3", "D#3", "E3", "F3", "F#3", "G3", "G#3", "A3", "A#3", "B3",
+                                ];
+                                NOTES[((v as usize * 23 + 63) / 127).min(23)].into()
+                            }, out);
+                            fx_slider(ui, blk, 2, "Damping", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Chord Voicing",
+                                "Resonator harmonic chord voicing",
+                                &[(0, "5ths"), (1, "Major"), (2, "Minor"), (3, "Sus4"), (4, "Octaves"), (5, "Whole-Tone")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_FB_LOOPER => {
+                            fx_slider(ui, blk, 0, "Feedback", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Loop Time", fb.p[1], |v| {
+                                let ms = 2.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0));
+                                format!("{ms:.0} ms")
+                            }, out);
+                            fx_slider(ui, blk, 2, "Filter / Drive", fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            v16_ext_p_chips(
+                                ui,
+                                tonex,
+                                blk,
+                                0,
+                                "Polarity / Mode",
+                                "Feedback loop polarity and voicing",
+                                &[(0, "Warm Tape FB"), (1, "Inverted Hollow"), (2, "Resonant Chaos")],
+                                out,
+                            );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        _ => {
+                            let db12_fmt = |v: u8| {
+                                let d = if v == 64 {
+                                    0.0
+                                } else if v < 64 {
+                                    (v as i32 - 64) as f32 * (12.0 / 64.0)
+                                } else {
+                                    (v as i32 - 64) as f32 * (12.0 / 63.0)
+                                };
+                                if d.abs() < 0.05 { "0.0 dB".into() } else { format!("{d:+.1} dB") }
+                            };
+                            fx_slider(ui, blk, 0, "Amount", fb.p[0], pct_fmt, out);
+                            fx_slider(ui, blk, 1, "Level", fb.p[1], db12_fmt, out);
+                            fx_slider(ui, blk, 2, "Threshold", fb.p[2], db12_fmt, out);
+                            super::dyneq_editor::show(ui, tonex, blk, out);
+                        }
+                    }
                 }
                 FX_NAM1 | FX_NAM2 => {
                     let is_n1 = blk == FX_NAM1;
@@ -5370,23 +6099,57 @@ fn block_inspector_card(
                     fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
+                    v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_MOD2 => {
+                    let v16 = tonex.supports_v16();
+                    let mod2_models = if v16 { &tm::MOD2_MODELS[..] } else { &tm::MOD2_MODELS[..6] };
+                    let shown_sub = if v16 { sub_m.min(6) } else { sub_m.min(5) };
                     model_picker(
                         ui,
                         blk,
                         eff_blk,
                         "Type:",
-                        sub_m,
-                        &tm::MOD2_MODELS,
+                        shown_sub,
+                        mod2_models,
                         out,
                     );
                     tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
-                    fx_slider(ui, blk, 0, if sub_m == 5 { "Rotor Speed" } else { "Rate" }, fb.p[0], move |v| format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)), out);
-                    fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
-                    fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
-                    let p3_lbl = if sub_m <= 2 { "Feedback" } else { "Stereo Spread" };
-                    fx_slider(ui, blk, 3, p3_lbl,     fb.p[3], pct_fmt, out);
+                    if sub_m == pod_midi::tonex::FXMOD2_SLICER {
+                        fx_slider(ui, blk, 0, "Rate", fb.p[0], |v| format!("{:.2} Hz", 0.5 + v as f32 * (11.5 / 127.0)), out);
+                        fx_slider(ui, blk, 1, "Depth", fb.p[1], pct_fmt, out);
+                        fx_slider(ui, blk, 2, "Mix", fb.p[2], pct_fmt, out);
+                        fx_slider(ui, blk, 3, "Pattern", fb.p[3], |v| format!("P{}", ((v as u32 * 15 + 63) / 127).min(15) + 1), out);
+                        v16_ext_p_slider(
+                            ui,
+                            tonex,
+                            blk,
+                            0,
+                            "Attack / Duty",
+                            "Slicer gate attack and duty shape (0 = default 50%, 1..127 smooth to razor)",
+                            0,
+                            |v| if v == 0 { "50% (Def)".into() } else { pct_fmt(v) },
+                            out,
+                        );
+                    } else {
+                        fx_slider(ui, blk, 0, if sub_m == 5 { "Rotor Speed" } else { "Rate" }, fb.p[0], move |v| format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)), out);
+                        fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
+                        fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
+                        let p3_lbl = if sub_m <= 2 { "Feedback" } else { "Stereo Spread" };
+                        fx_slider(ui, blk, 3, p3_lbl,     fb.p[3], pct_fmt, out);
+                        if sub_m == 3 || sub_m == 4 {
+                            v16_ext_p0_row(
+                                ui,
+                                tonex,
+                                blk,
+                                "Shape",
+                                "Tremolo LFO waveform shape: Triangle - Sine - Square (#64)",
+                                |v| if v < 43 { "Triangle".into() } else if v < 85 { "Sine".into() } else { "Square".into() },
+                                out,
+                            );
+                        }
+                    }
+                    v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_DELAY => {
                     model_picker(
@@ -5434,7 +6197,9 @@ fn block_inspector_card(
                             )
                         };
                         adaptive::row(ui, |ui| {
-                            ui.add_space(132.0);
+                            if ui.available_width() >= 430.0 {
+                                ui.add_space(132.0);
+                            }
                             ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
                         });
                     }
@@ -5449,7 +6214,9 @@ fn block_inspector_card(
                     let mut tone = tonex.fx_tone;
                     let prev_tone = tone;
                     adaptive::row(ui, |ui| {
-                        ui.add_space(132.0);
+                        if ui.available_width() >= 430.0 {
+                            ui.add_space(132.0);
+                        }
                         let mut kd = tone.dly_kill_dry();
                         let saved_kd = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.dly_kill_dry()).filter(|&k| k != kd);
                         let kd_text = match saved_kd {
@@ -5473,6 +6240,14 @@ fn block_inspector_card(
                     if tone != prev_tone {
                         out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                     }
+                    v16_flag_toggle(
+                        ui,
+                        tonex,
+                        pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                        "Audio Log Mix Taper",
+                        "Use logarithmic audio taper for Delay/Reverb Mix (#95)",
+                        out,
+                    );
                 }
                 FX_REVERB => {
                     model_picker(
@@ -5507,6 +6282,15 @@ fn block_inspector_card(
                     if tone != prev_tone {
                         out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                     }
+                    v16_flag_toggle(
+                        ui,
+                        tonex,
+                        pod_midi::tonex::PRESET_V2_FLAG_LOG_MIX,
+                        "Audio Log Mix Taper",
+                        "Use logarithmic audio taper for Delay/Reverb Mix (#95)",
+                        out,
+                    );
+                    v16_out_vol_row(ui, tonex, blk, out);
                 }
                 _ => {}
             }
@@ -6000,27 +6784,55 @@ fn wet_cuts_row(ui: &mut egui::Ui, id: impl std::hash::Hash, lo_cc: &mut u8, hi_
     };
     ui.push_id(id, |ui| {
         let [saved_lo, saved_hi] = saved.map_or([None, None], |[l, h]| [Some(l), Some(h)]);
+        let narrow = ui.available_width() < 430.0;
         for (lbl, val, def, fmt, saved) in [
             ("Wet Low Cut", lo_cc, 0u8, &lo_fmt as &dyn Fn(u8) -> String, saved_lo),
             ("Wet High Cut", hi_cc, 127u8, &hi_fmt as &dyn Fn(u8) -> String, saved_hi),
         ] {
-            adaptive::row(ui, |ui| {
-                let saved = saved.filter(|&s| s != *val);
-                if saved.is_some() {
-                    rig::unsaved::setting_label(ui, 128.0, lbl, 12.0, saved.map(fmt).as_deref());
-                } else {
-                    left_label(ui, 128.0, RichText::new(lbl).size(12.0).color(theme::MUTED));
-                }
-                let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false));
-                if let Some(sv) = saved {
-                    rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
-                }
-                rig::reset_on_double_click(ui, &mut r, val, def);
-                apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
-                rig::typable_u8(ui, lbl, 64.0, val, 0..=127, fmt, |t: String| {
-                    RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+            let saved = saved.filter(|&s| s != *val);
+            if narrow {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let lbl_w = (ui.available_width() - 78.0).clamp(72.0, 128.0);
+                        if saved.is_some() {
+                            rig::unsaved::setting_label(ui, lbl_w, lbl, 12.0, saved.map(fmt).as_deref());
+                        } else {
+                            left_label(ui, lbl_w, RichText::new(lbl).size(12.0).color(theme::MUTED));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            rig::typable_u8(ui, lbl, 64.0, val, 0..=127, fmt, |t: String| {
+                                RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                            });
+                        });
+                    });
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                        let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false));
+                        if let Some(sv) = saved {
+                            rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+                        }
+                        rig::reset_on_double_click(ui, &mut r, val, def);
+                        apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
+                    });
                 });
-            });
+            } else {
+                adaptive::row(ui, |ui| {
+                    if saved.is_some() {
+                        rig::unsaved::setting_label(ui, 128.0, lbl, 12.0, saved.map(fmt).as_deref());
+                    } else {
+                        left_label(ui, 128.0, RichText::new(lbl).size(12.0).color(theme::MUTED));
+                    }
+                    let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false));
+                    if let Some(sv) = saved {
+                        rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+                    }
+                    rig::reset_on_double_click(ui, &mut r, val, def);
+                    apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
+                    rig::typable_u8(ui, lbl, 64.0, val, 0..=127, fmt, |t: String| {
+                        RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                    });
+                });
+            }
         }
     });
 }
@@ -6137,8 +6949,75 @@ fn fx_slider_limited(
     out: &mut Vec<Intent>,
 ) {
     let mut v = value;
+    let saved = unsaved::saved_param(ui.ctx(), block, pidx, value);
+    let def_v = pod_midi::tonex::default_fx_blocks()
+        .get(block)
+        .and_then(|b| b.p.get(pidx))
+        .copied()
+        .unwrap_or(64);
+    let fx_target = Target::TonexFxParam { block, pidx };
+    let narrow = ui.available_width() < 430.0;
+    if narrow {
+        ui.vertical(|ui| {
+            let mut typed = false;
+            let mut lbl_r_opt = None;
+            ui.horizontal(|ui| {
+                let lbl_w = (ui.available_width() - 80.0).clamp(72.0, 128.0);
+                lbl_r_opt = Some(rig::unsaved::setting_label(ui, lbl_w, label, 12.0, saved.map(&fmt).as_deref()));
+                knob_menu::badge(ui, block, pidx, label);
+                midi_menu::badge_published(ui, &fx_target);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    typed = rig::typable_u8(ui, ("fx", block, pidx), 64.0, &mut v, 0..=limit, &fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+                });
+            });
+            let mut r = ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                ui.add(rig::primary_slider(ui, &mut v, 0..=127).show_value(false))
+            }).inner;
+            if let Some(sv) = saved {
+                rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+            }
+            rig::reset_on_double_click(ui, &mut r, &mut v, def_v.min(limit));
+            apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, &fmt);
+            if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+                v = value;
+            }
+            if limit < 127 {
+                if r.changed() && v > limit {
+                    v = limit;
+                }
+                let rect = r.rect;
+                let hr = rect.height() / 2.5;
+                let x = egui::lerp((rect.left() + hr)..=(rect.right() - hr), limit as f32 / 127.0);
+                let p = ui.painter();
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x, rect.center().y - 3.0), egui::pos2(rect.right() - hr, rect.center().y + 3.0)),
+                    2.0,
+                    theme::BG.gamma_multiply(0.85),
+                );
+                p.line_segment([egui::pos2(x, rect.top() + 1.0), egui::pos2(x, rect.bottom() - 1.0)], egui::Stroke::new(2.0_f32, theme::WARN));
+                r = r.on_hover_text(format!("Stops at {}: the delay memory the other delay leaves free", fmt(limit)));
+            }
+            if typed {
+                r.mark_changed();
+            }
+            if typed || (v != value && rig::slider_change_is_primary(ui, &r)) {
+                out.push(Intent::Tonex(TonexIntent::SetFxParam { block, pidx, value: v }));
+            }
+            midi_menu::attach_with_published(&r, fx_target.clone(), out, |ui, out| {
+                knob_menu::menu_section(ui, block, pidx, label, out);
+                ui.separator();
+            });
+            if let Some(lbl_r) = lbl_r_opt {
+                midi_menu::attach_with_published(&lbl_r, fx_target.clone(), out, |ui, out| {
+                    knob_menu::menu_section(ui, block, pidx, label, out);
+                    ui.separator();
+                });
+            }
+        });
+        return;
+    }
     adaptive::row(ui, |ui| {
-        let saved = unsaved::saved_param(ui.ctx(), block, pidx, value);
         let lbl_r = rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved.map(&fmt).as_deref());
         // Right-click on either parameter name or slider opens Pedal knob menu — primary_slider
         // keeps the widget enabled while ignoring non-primary pointer buttons (#9).
@@ -6146,11 +7025,6 @@ fn fx_slider_limited(
         if let Some(sv) = saved {
             rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
         }
-        let def_v = pod_midi::tonex::default_fx_blocks()
-            .get(block)
-            .and_then(|b| b.p.get(pidx))
-            .copied()
-            .unwrap_or(64);
         rig::reset_on_double_click(ui, &mut r, &mut v, def_v.min(limit));
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, &fmt);
         if r.changed() && !rig::slider_change_is_primary(ui, &r) {
@@ -6179,7 +7053,6 @@ fn fx_slider_limited(
         if typed || (v != value && rig::slider_change_is_primary(ui, &r)) {
             out.push(Intent::Tonex(TonexIntent::SetFxParam { block, pidx, value: v }));
         }
-        let fx_target = Target::TonexFxParam { block, pidx };
         knob_menu::badge(ui, block, pidx, label);
         midi_menu::badge_published(ui, &fx_target);
         for resp in [&r, &lbl_r] {
@@ -6334,6 +7207,11 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             _ => pct_fmt(v),
         },
         FX_MOD if pidx == 0 => format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)),
+        FX_MOD2 if sub_m == pod_midi::tonex::FXMOD2_SLICER => match pidx {
+            0 => format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)),
+            3 => format!("P{}", ((v as u32 * 15 + 63) / 127).min(15) + 1),
+            _ => pct_fmt(v),
+        },
         FX_MOD2 if pidx == 0 => format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)),
         FX_DELAY => match pidx {
             0 => {
@@ -6381,13 +7259,22 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             3 => centered_12db_fmt(v),
             _ => pct_fmt(v),
         },
-        FX_FREEZE => match pidx {
-            0 => format!("{}%", (v as u32 * 150) / 127),
-            1 => {
+        FX_FREEZE => match (sub_m, pidx) {
+            (pod_midi::tonex::FXFRZ_AUTO_SWELL, 1) => {
+                let ms = 20.0 * 2.0_f32.powf(v as f32 * (6.643856 / 127.0));
+                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+            }
+            (pod_midi::tonex::FXFRZ_GRABBER, 0) => {
+                let ms = 15.0 * 2.0_f32.powf(v as f32 * (6.058894 / 127.0));
+                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+            }
+            (pod_midi::tonex::FXFRZ_GRABBER, 1) => format!("{:+.1} st", -12.0 + v as f32 * (24.0 / 127.0)),
+            (0 | 1, 0) => format!("{}%", (v as u32 * 150) / 127),
+            (0 | 1, 1) => {
                 let ms = 5.0 * 2.0_f32.powf(v as f32 * (8.2288 / 127.0));
                 if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
             }
-            2 => {
+            (0 | 1, 2) => {
                 let ms = 20.0 * 2.0_f32.powf(v as f32 * (7.2288 / 127.0));
                 if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
             }
@@ -6397,6 +7284,16 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             (0, 0) => rc_gain_fmt(v),
             (0, 1 | 3) => centered_15db_fmt(v),
             (1 | 2, 1) => fuzz_bias_fmt(v),
+            (pod_midi::tonex::FXDRV2_BITCRUSH, 0) => format!("{}-bit", 16u32.saturating_sub((v as u32 * 14 + 63) / 127).max(2)),
+            (pod_midi::tonex::FXDRV2_BITCRUSH, 1) => {
+                let hz = 48_000.0 * 2.0_f32.powf(v as f32 * (-6.321928 / 127.0));
+                if hz >= 1000.0 { format!("{:.2} kHz", hz / 1000.0) } else { format!("{hz:.0} Hz") }
+            }
+            (pod_midi::tonex::FXDRV2_BITCRUSH, 3) => {
+                let hz = 600.0 * 2.0_f32.powf(v as f32 * (4.736966 / 127.0));
+                if hz >= 1000.0 { format!("{:.2} kHz", hz / 1000.0) } else { format!("{hz:.0} Hz") }
+            }
+            (pod_midi::tonex::FXDRV2_SAG, 2) => format!("{:.0} ms", 10.0 * 2.0_f32.powf(v as f32 * (6.321928 / 127.0))),
             _ => pct_fmt(v),
         },
         FX_FEEDBACK => match pidx {
@@ -6405,7 +7302,27 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             2 => feedback_sens_fmt(v),
             _ => pct_fmt(v),
         },
-        FX_DYNEQ if pidx == 1 || pidx == 2 => centered_12db_fmt(v),
+        FX_DYNEQ => match (sub_m, pidx) {
+            (pod_midi::tonex::FXEXT_DYNEQ, 1 | 2) => centered_12db_fmt(v),
+            (pod_midi::tonex::FXEXT_LOFI_DELAY, 0) => {
+                let ms = tempo::lofi_delay_ms(v);
+                if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+            }
+            (pod_midi::tonex::FXEXT_LOFI_DELAY, 1) => format!("{}%", (v as u32 * 95) / 127),
+            (pod_midi::tonex::FXEXT_LOFI_DELAY, 2) => {
+                if v <= 42 { "Crush".into() } else if v <= 84 { "Pitch".into() } else { "Stutter".into() }
+            }
+            (pod_midi::tonex::FXEXT_LOFI_REVERB, 0) => format!("{:.2} s", 0.4 + v as f32 * (9.6 / 127.0)),
+            (pod_midi::tonex::FXEXT_RESONATOR, 1) => {
+                const NOTES: [&str; 24] = [
+                    "C2", "C#2", "D2", "D#2", "E2", "F2", "F#2", "G2", "G#2", "A2", "A#2", "B2",
+                    "C3", "C#3", "D3", "D#3", "E3", "F3", "F#3", "G3", "G#3", "A3", "A#3", "B3",
+                ];
+                NOTES[((v as usize * 23 + 63) / 127).min(23)].into()
+            }
+            (pod_midi::tonex::FXEXT_FB_LOOPER, 1) => format!("{:.0} ms", 2.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0))),
+            _ => pct_fmt(v),
+        },
         _ => pct_fmt(v),
     }
 }
@@ -6700,7 +7617,7 @@ fn show_nam_capture_banner(
         } else if is_n1 {
             inline_label(ui, RichText::new("Built-in Factory A2-Lite capture").size(11.0).color(theme::MUTED));
         } else {
-            inline_label(ui, RichText::new("Empty - load a .nam capture above OR pick any of the 16 built-in Amps!").size(11.0).color(theme::MUTED));
+            ui.add(egui::Label::new(RichText::new("Empty - load a .nam capture above OR pick any of the 16 built-in Amps!").size(11.0).color(theme::MUTED)).wrap());
         }
         if !meta_note.is_empty() {
             inline_label(ui, RichText::new(format!("· {meta_note}")).size(11.0).color(theme::OK));
@@ -7594,6 +8511,137 @@ mod tests {
         tonex.fx[frz_blk].model = fx_encode_model(frz_blk, FX_FREEZE, 0); // Latch Freeze now owns trigger
         let (latch_fb_out, _) = run(fb_blk, vec![], &mut tonex);
         assert_eq!(triggers(&latch_fb_out), vec![false], "Latch Freeze taking ownership must release feedback-hold");
+    }
+
+    #[test]
+    fn portrait_360dp_all_edit_panels_fit_viewport() {
+        let screen_w = 360.0_f32;
+        let screen_h = 780.0_f32;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_w, screen_h));
+        let max_allowed = screen_w + 0.5;
+
+        // Every Edit block category & sub-model required for #114 regression coverage.
+        let mut cases: Vec<(&str, usize, usize, u8)> = vec![
+            ("Gate", FX_GATE, FX_GATE, 0),
+            ("Comp", FX_COMP, FX_COMP, 0),
+            ("Drive", FX_DRIVE, FX_DRIVE, 0),
+            ("NAM1", FX_NAM1, FX_NAM1, 0),
+            ("NAM2", FX_NAM2, FX_NAM2, 0),
+            ("Cab1", FX_CAB1, FX_CAB1, 1),
+            ("Cab2", FX_CAB2, FX_CAB2, 1),
+            ("EQ ToneStack", FX_EQ, FX_EQ, 0),
+            ("EQ 3-Param", FX_EQ, FX_EQ, 4),
+            ("EQ 10-GEQ", FX_EQ, FX_EQ, 5),
+            ("EQ 10-Param", FX_EQ, FX_EQ, 6),
+            ("EQ 5-Mark", FX_EQ, FX_EQ, 7),
+            ("Mod1 Chorus", FX_MOD, FX_MOD, 0),
+            ("Mod2 Phaser", FX_MOD2, FX_MOD2, 0),
+            ("Mod2 Slicer", FX_MOD2, FX_MOD2, 6),
+            ("Delay Digital", FX_DELAY, FX_DELAY, 0),
+            ("Delay 4-Tap", FX_DELAY, FX_DELAY, 6),
+            ("Reverb", FX_REVERB, FX_REVERB, 0),
+            ("Reverb Shimmer Plate", FX_REVERB, FX_REVERB, 7),
+            ("Pitch", FX_MOD, FX_PITCH, 0),
+            ("Pitch Drop", FX_MOD, FX_PITCH, 5),
+            ("Pitch Glide", FX_MOD, FX_PITCH, 7),
+            ("Cab1 Custom IR", FX_CAB1, FX_CAB1, 0),
+            ("Mod2 Tremolo", FX_MOD2, FX_MOD2, 3),
+            ("Gate Expander", FX_GATE, FX_GATE, 2),
+            ("Filter", FX_MOD, FX_FILTER, 0),
+            ("Acoustic", FX_MOD, FX_ACOUSTIC, 0),
+            ("Feedbacker", FX_MOD, FX_FEEDBACK, 0),
+        ];
+        for sub in 0u8..=5 {
+            cases.push((
+                match sub {
+                    0 => "Drive2 sub 0",
+                    1 => "Drive2 sub 1",
+                    2 => "Drive2 sub 2",
+                    3 => "Drive2 sub 3",
+                    4 => "Drive2 sub 4",
+                    _ => "Drive2 sub 5",
+                },
+                FX_MOD,
+                FX_DRIVE2,
+                sub,
+            ));
+        }
+        for sub in 0u8..=3 {
+            cases.push((
+                match sub {
+                    0 => "Freeze Latch",
+                    1 => "Freeze Momentary",
+                    2 => "Freeze Auto Swell",
+                    _ => "Freeze Grabber",
+                },
+                FX_MOD2,
+                FX_FREEZE,
+                sub,
+            ));
+        }
+        for sub in 0u8..=6 {
+            cases.push((
+                match sub {
+                    0 => "Ext DynEQ",
+                    1 => "Ext sub 1",
+                    2 => "Ext sub 2",
+                    3 => "Ext sub 3",
+                    4 => "Ext sub 4",
+                    5 => "Ext sub 5",
+                    _ => "Ext sub 6",
+                },
+                FX_MOD2,
+                FX_DYNEQ,
+                sub,
+            ));
+        }
+
+        let mut overflows = Vec::new();
+        for (name, blk, eff_blk, sub) in cases {
+            let ctx = egui::Context::default();
+            openrig_core::theme::apply(&ctx);
+            openrig_core::theme::apply_touch(&ctx);
+            let lay = openrig_core::layout::Layout::classify(egui::vec2(screen_w, screen_h), true);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
+            let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
+            // Enable v1.4.1 feature gates so all v1.6/DynEQ/4-Tap controls render in full.
+            tonex.fw_ver = Some((1, 4, 1));
+            tonex.fx[blk].enabled = true;
+            if blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2 {
+                tonex.fx[blk].model = sub;
+            } else {
+                tonex.fx[blk].model = fx_encode_model(blk, eff_blk, sub);
+            }
+            let mut out = Vec::new();
+            let mut card_right = 0.0_f32;
+            let mut min_rect_right = 0.0_f32;
+            // Warm-up + measure pass so egui caches settle.
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let resp = ui.vertical(|ui| {
+                                    block_inspector_card(ui, &mut tonex, blk, 0, None, &mut out);
+                                });
+                                card_right = resp.response.rect.right();
+                                min_rect_right = ui.min_rect().right();
+                            });
+                        });
+                    },
+                );
+            }
+            let worst = card_right.max(min_rect_right);
+            if worst > max_allowed {
+                overflows.push(format!("{name}: width={worst:.1}px (card={card_right:.1}, min_rect={min_rect_right:.1})"));
+            }
+        }
+        assert!(
+            overflows.is_empty(),
+            "Edit panels overflowed {screen_w:.0}px portrait viewport:\n{}",
+            overflows.join("\n")
+        );
     }
 }
 

@@ -22,10 +22,10 @@ use openrig_core::views::eq_panel::{
 };
 use pod_midi::router::TonexAction;
 use pod_midi::tonex::{
-    default_fx_blocks, fx_effective_block, TonexCabMicCfg, TonexDynEqCfg, TonexFxToneCfg,
-    TonexSplitCfg, CC_BASS, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID, CC_PB_FOCUS, CC_TREBLE,
-    CC_TUNER, CC_VOLUME, DYNEQ_BANDS, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DYNEQ, FX_EQ,
-    FX_FREEZE, FX_MOD, FX_MOD2, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_REVERB,
+    default_fx_blocks, fx_effective_block, fx_is_dyneq, TonexCabMicCfg, TonexDynEqCfg,
+    TonexFxToneCfg, TonexSplitCfg, CC_BASS, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID,
+    CC_PB_FOCUS, CC_TREBLE, CC_TUNER, CC_VOLUME, DYNEQ_BANDS, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
+    FX_DYNEQ, FX_EQ, FX_FREEZE, FX_MOD, FX_MOD2, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_REVERB,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -741,7 +741,7 @@ pub fn entries_for_block(ctx: &egui::Context, tonex: &TonexManager, b: usize) ->
                 default_size: (3, 2),
             });
         }
-    } else if eff == FX_DYNEQ {
+    } else if eff == FX_DYNEQ && fx_is_dyneq(&tonex.fx, b) {
         let deq = tonex.dyneq.for_block(b);
         for band in 0..DYNEQ_BANDS {
             let db = deq.bands[band];

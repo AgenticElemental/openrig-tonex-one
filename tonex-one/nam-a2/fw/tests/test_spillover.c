@@ -4,7 +4,11 @@
  *   (a) Delay+Reverb preset -> preset with NO Delay/Reverb
  *   (b) Delay in slot X -> Delay in slot Y
  *   (c) 2 Delays -> 1 Delay
- *   (d) Trails OFF clears tails. */
+ *   (d) Trails OFF clears tails
+ *   (e) Studio Plate Reverb -> Hall Reverb hands off to inst 1
+ *   (f) Delay -> different model hands off to inst 1
+ *   (g) 2 Reverbs / 2 Delays still assign inst 0 and inst 1.
+ *   (h) Rapid A -> B -> C handoff evicts older A tail on inst 0 and keeps B on inst 1. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +16,7 @@
 
 #include "../fx.c"
 #include "../fx_plate.c"
+#include "../fx_spring.c"
 #include "../sw_keep.h"
 #include "../spillover.h"
 
@@ -36,6 +41,8 @@ typedef struct {
 static fx_block_t g_last_dly[FX_TIME_INSTANCES];
 static fx_block_t g_last_rev[FX_TIME_INSTANCES];
 static uint8_t    g_inst_map[FX_NUM_BLOCKS];
+static uint8_t    g_dly_pref;
+static uint8_t    g_rev_pref;
 
 static void setup_fx_mem(void) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
@@ -57,6 +64,8 @@ static void setup_fx_mem(void) {
         g_last_dly[k] = (fx_block_t){ 0, 2u, { 16u, 50u, 80u, 64u } };
         g_last_rev[k] = (fx_block_t){ 0, 0u, { 70u, 40u, 80u, 96u } };
     }
+    g_dly_pref = 0u;
+    g_rev_pref = 0u;
 }
 
 static void init_base_rig(rig_t *r) {
@@ -69,7 +78,8 @@ static void init_base_rig(rig_t *r) {
 }
 
 static void run_block(const rig_t *r, uint8_t trails_en, float l[48], float r_ch[48]) {
-    spillover_assign_time_fx(r->fx, &r->mtap, trails_en, g_last_dly, g_inst_map);
+    spillover_assign_time_fx(r->fx, &r->mtap, trails_en, g_last_dly,
+                             g_dly_pref, g_rev_pref, g_inst_map);
     uint8_t dly_ran_mask = 0u, rev_ran_mask = 0u;
     for (int step = 0; step < FX_NUM_BLOCKS; step++) {
         uint8_t blk = r->order[step];
@@ -105,7 +115,10 @@ static void run_block(const rig_t *r, uint8_t trails_en, float l[48], float r_ch
 
 static void switch_preset(const rig_t *next, uint8_t trails_en) {
     if (trails_en) {
-        spillover_assign_time_fx(next->fx, &next->mtap, trails_en, g_last_dly, g_inst_map);
+        spillover_update_prefs(next->fx, trails_en, g_last_dly, g_last_rev,
+                               &g_dly_pref, &g_rev_pref);
+        spillover_assign_time_fx(next->fx, &next->mtap, trails_en, g_last_dly,
+                                 g_dly_pref, g_rev_pref, g_inst_map);
         sw_keep_in_t in;
         memset(&in, 0, sizeof(in));
         for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
@@ -129,8 +142,11 @@ static void switch_preset(const rig_t *next, uint8_t trails_en) {
             g_rev[k].t = t;
         }
         dly_layout_reset();
+        g_dly_pref = 0u;
+        g_rev_pref = 0u;
         fx_reset_pre_time_state();
-        spillover_assign_time_fx(next->fx, &next->mtap, trails_en, g_last_dly, g_inst_map);
+        spillover_assign_time_fx(next->fx, &next->mtap, trails_en, g_last_dly,
+                                 g_dly_pref, g_rev_pref, g_inst_map);
     }
 }
 
@@ -261,11 +277,115 @@ static void test_d_trails_off_clears_tails(void) {
     CHECK(pk == 0.0f && e == 0.0, "silent output after Trails OFF switch (pk=%.6f)", pk);
 }
 
+static void test_e_reverb_model_handoff(void) {
+    printf("(e) Studio Plate Reverb -> Hall Reverb hands off to inst 1 (trails ON)\n");
+    setup_fx_mem();
+    rig_t a, b;
+    init_base_rig(&a);
+    a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 1u), { 100u, 40u, 100u, 96u } }; /* Plate */
+    init_base_rig(&b);
+    b.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 60u,  50u, 0u,   96u } }; /* Hall, mix=0 */
+
+    feed_burst(&a, 1u, 30);
+    CHECK(fx_reverb_has_tail(0) && !fx_reverb_has_tail(1), "Plate built tail on inst 0 only");
+
+    switch_preset(&b, 1u);
+    CHECK(g_rev_pref == 1u && g_inst_map[FX_REVERB] == 1u,
+          "Hall handed off to inst 1 (pref=%u, inst=%u)", g_rev_pref, g_inst_map[FX_REVERB]);
+    CHECK(fx_reverb_has_tail(0), "Plate tail on inst 0 preserved");
+
+    float pk = 0.0f;
+    double e = run_silence_energy(&b, 1u, 300, &pk);
+    printf("  orphaned Plate tail while Hall mix=0 on inst 1: peak=%.4f energy=%.4f\n", pk, e);
+    CHECK(pk > 0.01f && e > 0.01, "Plate tail drained cleanly via spillover_finish_tails");
+}
+
+static void test_f_delay_model_handoff(void) {
+    printf("(f) Delay -> different model hands off to inst 1 (trails ON)\n");
+    setup_fx_mem();
+    rig_t a, b;
+    init_base_rig(&a);
+    a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } }; /* Analog */
+    init_base_rig(&b);
+    b.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 0u), { 10u, 20u, 0u,   90u } }; /* Digital, mix=0 */
+
+    feed_burst(&a, 1u, 30);
+    CHECK(fx_delay_has_tail(0) && !fx_delay_has_tail(1), "Delay A built tail on inst 0 only");
+
+    switch_preset(&b, 1u);
+    CHECK(g_dly_pref == 1u && g_inst_map[FX_DELAY] == 1u,
+          "Delay B handed off to inst 1 (pref=%u, inst=%u)", g_dly_pref, g_inst_map[FX_DELAY]);
+    CHECK(fx_delay_has_tail(0) && g_dly[0].len >= DLY_MARGIN,
+          "Delay A buffer & tail on inst 0 preserved (%u)", g_dly[0].len);
+
+    float pk = 0.0f;
+    double e = run_silence_energy(&b, 1u, 300, &pk);
+    printf("  orphaned Delay A tail while Delay B mix=0 on inst 1: peak=%.4f energy=%.4f\n", pk, e);
+    CHECK(pk > 0.01f && e > 0.01, "Delay A tail drained cleanly via spillover_finish_tails");
+}
+
+static void test_g_dual_instances_assign_0_and_1(void) {
+    printf("(g) 2 Reverbs / 2 Delays still assign inst 0 and inst 1\n");
+    setup_fx_mem();
+    rig_t r;
+    init_base_rig(&r);
+    g_dly_pref = 1u;
+    g_rev_pref = 1u;
+    r.fx[FX_COMP]   = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 1u), { 10u, 50u, 50u, 64u } };
+    r.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 2u), { 20u, 50u, 50u, 64u } };
+    r.fx[FX_MOD]    = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 60u, 40u, 50u, 64u } };
+    r.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 1u), { 80u, 40u, 50u, 64u } };
+    spillover_assign_time_fx(r.fx, &r.mtap, 1u, g_last_dly, g_dly_pref, g_rev_pref, g_inst_map);
+    CHECK(g_inst_map[FX_COMP] == 0u && g_inst_map[FX_DELAY] == 1u, "2 Delays assigned 0 and 1");
+    CHECK(g_inst_map[FX_MOD] == 0u && g_inst_map[FX_REVERB] == 1u, "2 Reverbs assigned 0 and 1");
+}
+
+static void test_h_rapid_abc_handoff(void) {
+    printf("(h) Rapid A -> B -> C handoff keeps B on inst 1 and puts C on inst 0\n");
+    setup_fx_mem();
+    rig_t a, b, c;
+    init_base_rig(&a);
+    a.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 2u), { 14u, 70u, 100u, 90u } }; /* Analog */
+    a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 1u), { 100u, 40u, 100u, 96u } }; /* Plate */
+    init_base_rig(&b);
+    b.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 0u), { 10u, 70u, 100u, 90u } }; /* Digital */
+    b.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 90u, 40u, 100u, 96u } }; /* Hall */
+    init_base_rig(&c);
+    c.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 1u), { 12u, 20u, 0u,   90u } }; /* Tape, mix=0 */
+    c.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 2u), { 60u, 50u, 0u,   96u } }; /* Room, mix=0 */
+
+    feed_burst(&a, 1u, 30);
+    CHECK(fx_delay_has_tail(0) && fx_reverb_has_tail(0), "Preset A built tails on inst 0");
+
+    switch_preset(&b, 1u);
+    CHECK(g_dly_pref == 1u && g_inst_map[FX_DELAY] == 1u, "Preset B delay assigned inst 1");
+    CHECK(g_rev_pref == 1u && g_inst_map[FX_REVERB] == 1u, "Preset B reverb assigned inst 1");
+    feed_burst(&b, 1u, 30);
+    CHECK(fx_delay_has_tail(0) && fx_delay_has_tail(1), "both delay insts have tails before C");
+    CHECK(fx_reverb_has_tail(0) && fx_reverb_has_tail(1), "both reverb insts have tails before C");
+
+    switch_preset(&c, 1u);
+    CHECK(g_dly_pref == 0u && g_inst_map[FX_DELAY] == 0u,
+          "Preset C delay evicted older A on inst 0 (pref=%u, inst=%u)", g_dly_pref, g_inst_map[FX_DELAY]);
+    CHECK(g_rev_pref == 0u && g_inst_map[FX_REVERB] == 0u,
+          "Preset C reverb evicted older A on inst 0 (pref=%u, inst=%u)", g_rev_pref, g_inst_map[FX_REVERB]);
+    CHECK(fx_delay_has_tail(1) && fx_reverb_has_tail(1), "Preset B tails stayed on inst 1");
+
+    float pk = 0.0f;
+    double e = run_silence_energy(&c, 1u, 300, &pk);
+    printf("  Preset B tails on inst 1 while C mix=0 on inst 0: peak=%.4f energy=%.4f\n", pk, e);
+    CHECK(pk > 0.01f && e > 0.01, "Preset B tails drained cleanly on inst 1");
+}
+
 int main(void) {
     test_a_delay_reverb_to_dry_preset();
     test_b_delay_slot_x_to_slot_y();
     test_c_two_delays_to_one_delay();
     test_d_trails_off_clears_tails();
+    test_e_reverb_model_handoff();
+    test_f_delay_model_handoff();
+    test_g_dual_instances_assign_0_and_1();
+    test_h_rapid_abc_handoff();
     printf(g_failed ? "test_spillover: FAILED\n" : "test_spillover: all passed\n");
     return g_failed;
 }

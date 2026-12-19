@@ -134,7 +134,7 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             if c.mtap[b] {
                 out.push("Taps".to_string());
             }
-            if c.dyneq[b] && eff == FX_DYNEQ {
+            if c.dyneq[b] && eff == FX_DYNEQ && pod_midi::tonex::fx_sub_model(b, tonex.fx[b].model) == pod_midi::tonex::FXEXT_DYNEQ {
                 out.push("Dynamic EQ".to_string());
             }
             if c.tempo[b].is_some() {

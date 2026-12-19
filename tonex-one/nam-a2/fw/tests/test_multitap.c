@@ -12,6 +12,7 @@
 #define FX_MTAP_PREFETCH 1 /* also tests the per-block window path (on for the TONEX Pedal) */
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
+#include "../fx_spring.c"
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 

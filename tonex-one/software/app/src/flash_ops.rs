@@ -254,7 +254,7 @@ mod tests {
         let (fw, namb, cold) = (image.fw_bin, image.namb_bin, image.cold_bin);
         let fcb = [0u8; 512];
         let img = build_openrig_qspi_image(&fcb, &bundled_images(image)).expect("bundled firmware fits");
-        assert_eq!(img.len(), 0x4_8000);
+        assert_eq!(img.len(), 0x6_8000);
         let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
         assert_eq!(u32_at(0x2080), 0x4742_524F); // "ORBG"
         assert_eq!(u32_at(0x2084), 0x6000_3000); // firmware in flash

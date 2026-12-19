@@ -11,6 +11,7 @@
 
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
+#include "../fx_spring.c"
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
@@ -111,7 +112,7 @@ static void test_reset_job_clears_only_what_was_used(void) {
     play(0);
     play(1);
     /* the SDRAM part of the reset job: regions 3.. (the OCRAM ones sit at device addresses) */
-    fx_reset_job_t job = { 3u, 0u };
+    fx_reset_job_t job = { 3u, 0u, 0u, 0u };
     uint32_t bytes = 0u, steps = 0u;
     uint8_t *p;
     uint32_t n;
@@ -135,7 +136,7 @@ static void test_reset_job_skips_null_and_missing_sdram(void) {
         g_plate_sdram[k] = NULL;
     }
     g_dly_sdram_ok = 0u;
-    fx_reset_job_t job = { 3u, 0u };
+    fx_reset_job_t job = { 3u, 0u, 0u, 0u };
     uint32_t steps = 0u;
     while (fx_reset_clear_region_step(&job, 12288u)) steps++;
     CHECK(steps == 2u * FX_TIME_INSTANCES + FX_TIME_INSTANCES);
@@ -144,7 +145,7 @@ static void test_reset_job_skips_null_and_missing_sdram(void) {
     /* Non-NULL delay line with 0 dirty bytes and NULL plate buffers also skips cleanly. */
     setup();
     for (int k = 0; k < FX_TIME_INSTANCES; k++) g_plate_sdram[k] = NULL;
-    job = (fx_reset_job_t){ 3u, 0u };
+    job = (fx_reset_job_t){ 3u, 0u, 0u, 0u };
     steps = 0u;
     while (fx_reset_clear_region_step(&job, 12288u)) steps++;
     CHECK(steps == 2u * FX_TIME_INSTANCES + FX_TIME_INSTANCES);

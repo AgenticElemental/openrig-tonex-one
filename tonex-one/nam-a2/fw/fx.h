@@ -47,9 +47,28 @@ enum {
     FXCAT_EXT      = 15  /* Extended categories (v1.3.61): sub_model (bits 0..2) picks FXEXT_* */
 };
 
+/* Extended M3 FX sub-models (v1.6.0 / FW v1.4.0) */
+enum {
+    FXMOD2_SLICER = 6
+};
+enum {
+    FXDRV2_BITCRUSH = 3,
+    FXDRV2_TAPE     = 4,
+    FXDRV2_SAG      = 5
+};
+enum {
+    FXFRZ_AUTO_SWELL = 2,
+    FXFRZ_GRABBER    = 3
+};
 /* Extended categories (FXCAT_EXT): the block's sub_model says which. */
 enum {
-    FXEXT_DYNEQ = 0      /* Dynamic EQ (dyneq.h) */
+    FXEXT_DYNEQ        = 0, /* Dynamic EQ (dyneq.h) */
+    FXEXT_AW_GALACTIC  = 1, /* Airwindows Galactic-inspired reverb (MIT) */
+    FXEXT_AW_CYBERCITY = 2, /* Airwindows kCyberCity / kRockstar-inspired reverb (MIT) */
+    FXEXT_LOFI_DELAY   = 3, /* Lo-Fi / Glitch / Pitch Delay */
+    FXEXT_LOFI_REVERB  = 4, /* Lo-Fi Reverb */
+    FXEXT_RESONATOR    = 5, /* Sympathetic String Resonator */
+    FXEXT_FB_LOOPER    = 6  /* Internal FX Feedback Looper */
 };
 #define FX_MODEL_DYNEQ ((uint8_t)((FXCAT_EXT << 3) | FXEXT_DYNEQ))
 
@@ -68,9 +87,8 @@ enum {
 #define FX_ONOFF_STEP (1.0f / 240.0f) /* 5 ms at 48 kHz */
 
 /* 4-Tap Modulated reads each tap's window of the delay line once per block (fx.c), not per sample:
- * the same output for about 10 % of the block less on a TONEX Pedal. The TONEX Pedal only until it is
- * tried on a ToneX One, like FX_CLICKLESS_BLOCKS (nothing in it is board-specific). */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_MTAP_PREFETCH)
+ * the same output for about 10 % of the block less. Enabled for all boards in v1.6. */
+#ifndef FX_MTAP_PREFETCH
 #define FX_MTAP_PREFETCH 1
 #endif
 /* Pitch's SOLA splice search reads a copy of the searched span (fx.c), not the OCRAM ring: the same
@@ -133,9 +151,11 @@ typedef struct {
 #define MTAP_MAGIC       0x4Du  /* 'M' */
 #define MTAP_BLOCK_NONE  0x7Fu  /* unit not in use */
 #define MTAP_FLAG_FREE   0x01u  /* tap times in ms (Free) instead of shares of Time (Sync) */
+#define MTAP_FLAG_LOUD   0x02u  /* v1.6 (#90): MTAP_LEVEL_MAX_LOUD + normalized feedback */
 #define MTAP_SYNC_ONE    8192u  /* Sync: time14 / 8192 = share of Time (0 .. 2.0; 8192 = 100 %) */
 #define MTAP_FREE_MS_MAX 2000.0f /* Free: time14 * 2000 / 16383 ms */
-#define MTAP_LEVEL_MAX   0.6f    /* tap gain at level 127 (the original taps sit at 0.58 / 0.60) */
+#define MTAP_LEVEL_MAX      0.6f /* tap gain at level 127 (the original taps sit at 0.58 / 0.60) */
+#define MTAP_LEVEL_MAX_LOUD 2.0f /* tap gain at level 127 when MTAP_FLAG_LOUD is set */
 typedef struct {
     uint8_t time_hi, time_lo; /* 14-bit time (7 + 7 bits), see MTAP_SYNC_ONE / MTAP_FREE_MS_MAX */
     uint8_t fb_cc;            /* 0..127: share of the block's Feedback this tap sends back (127 = all) */
@@ -248,7 +268,7 @@ void fx_reset_state(void);
 /* fx_reset_state in steps, for preset switches: each call clears at most `max_bytes` (or, last,
  * resets the small state) and returns 1 once everything fx_reset_state does is done. Nothing may
  * run the time effects until it returns 1. Start with a zeroed job. */
-typedef struct { uint32_t region, off; } fx_reset_job_t;
+typedef struct { uint32_t region, off, v16_reg, v16_off; } fx_reset_job_t;
 int  fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes);
 /* Clears up to max_samples of SDRAM delay memory a delay no longer uses (turned off or shortened),
  * so a delay that starts later clears nothing inside an audio block. Returns 1 if it did some.
@@ -257,11 +277,11 @@ int  fx_background_step(uint32_t max_samples);
 void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
 /* The same, except the state slots in keep_slots and the pitch instances in keep_pitch (the
  * effects that carry the tails through a switch, sw_keep.h). */
-void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch);
+COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch);
 /* Clears the ring memory of Mod 1 / rotary / pitch (sw_keep.h SW_RING_* bits, kept when set in
  * `keep`), up to max_bytes a call; returns 1 when done. Start with a zeroed job. Only at 0.0, with
  * the effects that read a cleared ring reset too (fx_reset_pre_time_keep). */
-typedef struct { uint32_t ring, off; } fx_ring_job_t;
+typedef struct { uint32_t ring, off, v16_reg, v16_off; } fx_ring_job_t;
 int  fx_ring_clear_step(fx_ring_job_t *job, uint8_t keep, uint32_t max_bytes);
 void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
 
@@ -295,6 +315,8 @@ static inline uint8_t rev_ext_valid(uint8_t v) {
     return ((v & 0xF0u) == REV_EXT_MAGIC) ? v : (uint8_t)REV_EXT_DEFAULT;
 }
 void fx_set_rev_ext(uint8_t v);
+void fx_set_preset_flags(uint16_t flags);
+void fx_set_ext_p(int slot_idx, const uint8_t p[4]);
 COLD_TEXT void fx_set_tone_cfg(const fx_tone_cfg_t *cfg);
 /* Delay instance `inst` plays these taps when its block is 4-Tap Modulated (NULL = the original
  * fixed taps). Call before fx_delay_need for that instance. */
@@ -316,7 +338,7 @@ void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b
  * clears them. gain: what the compressor does to the level (out vs in) as 64 + 2 x dB (0.5 dB
  * steps, -32..+31.5 dB; the one furthest from 0 dB; 64 when silent or not a compressor).
  * in_pk / out_pk: peaks going in and coming out (0 when not a compressor). */
-void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
+COLD_TEXT void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
                          float out_pk[FX_ASSIGNABLE_SLOTS]);
 /* Pitch model 7 (Pitch Glide) glides to its interval while the block is on and back to unison
  * after it is switched off: call it for an Off Pitch Glide block too (at rest it only keeps its

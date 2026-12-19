@@ -186,8 +186,20 @@ impl RigModule for TonexOneRig {
         }
 
         if let Some(m) = self.midi.as_mut() {
+            let live_key = self
+                .tonex
+                .ble_pedal_port()
+                .and_then(|(link_id, _)| m.resolve_bluetooth_port_key(link_id));
+            m.set_claimed_pedal_port(live_key.clone());
+            self.tonex.set_ble_pedal_resolved_key(live_key.clone());
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
             let (actions, hold_due) = m.pump(led_state.as_ref());
+            if self.tonex.ble_pedal_port().is_some() {
+                let ready = live_key
+                    .as_deref()
+                    .is_some_and(|k| m.is_bluetooth_port_connected(k));
+                self.tonex.set_ble_pedal_link_ready(ready);
+            }
             for act in actions {
                 run_control_action(&mut self.tonex, act);
             }
@@ -588,8 +600,9 @@ impl RigModule for TonexOneRig {
                 .or(self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed())));
             let pedal = self.tonex.is_connected() && menu.as_ref().is_none_or(|c| c.pedal_map_shown);
             let mut from_section = Vec::new();
+            let ble_pedal_port = self.tonex.ble_pedal_port();
             let mut draw_section = |ui: &mut egui::Ui| match menu.as_ref() {
-                Some(c) => views::controllers_menu::section(ui, c, &mut from_section),
+                Some(c) => views::controllers_menu::section(ui, c, ble_pedal_port, &mut from_section),
                 None => false,
             };
             views::midi_menu::panel(
@@ -860,7 +873,7 @@ impl TonexOneRig {
     fn tone3000_loaded(&mut self, l: openrig_tone3000::Loaded) {
         let names: Vec<String> = self.tonex.presets().iter().map(|p| p.name.clone()).collect();
         if let Some(next) = self.ui.tone3000.loaded(&l, &crate::tone3000::target(self.tonex.pedal_name(), &names, [None, None], false)) {
-            self.tonex.apply(crate::tonex::TonexIntent::SelectSlot(next.min(15) as u8));
+            self.tonex.apply(crate::tonex::TonexIntent::SelectSlot(next.min(self.tonex.slot_count().saturating_sub(1)) as u8));
         }
         self.tone3000_loads.push(crate::tone3000::load_intent(&l));
     }
@@ -1011,9 +1024,21 @@ impl TonexOneRig {
                 }
             }
             Intent::Tonex(crate::tonex::TonexIntent::BrowseTone3000 { slot, nam_unit }) => {
-                let into = openrig_tone3000::Placement { slot: slot.min(15) as usize, unit: nam_unit & 1 };
+                let into = openrig_tone3000::Placement { slot: slot.min(self.tonex.slot_count().saturating_sub(1) as u8) as usize, unit: nam_unit & 1 };
                 self.ui.tone3000.open_for(openrig_tone3000::Format::Nam, into);
                 self.tone3000.rescan();
+            }
+            Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(port)) => {
+                let live_key = match (&self.midi, &port) {
+                    (Some(m), Some((link_id, _))) => m.resolve_bluetooth_port_key(link_id),
+                    _ => None,
+                };
+                if let Some(m) = self.midi.as_mut() {
+                    if !self.tonex.ble_switch_blocked() {
+                        m.set_claimed_pedal_port(live_key.clone());
+                    }
+                }
+                self.tonex.set_ble_pedal_port_with_key(port, live_key);
             }
             Intent::Tonex(ti) => self.tonex.apply(ti),
             Intent::ControlAction(a) => run_control_action(&mut self.tonex, a),
@@ -1025,6 +1050,13 @@ impl TonexOneRig {
                 self.fw_boot.open = true;
             }
             Intent::FirmwareBootRam => {
+                if self.tonex.is_ble_transport() {
+                    self.fw_boot.fail(
+                        "Connect directly over USB-C to load, back up, restore, or install firmware."
+                            .to_string(),
+                    );
+                    return;
+                }
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();

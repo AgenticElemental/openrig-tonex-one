@@ -81,7 +81,7 @@ pub fn neighbour_slot(tonex: &TonexManager, forward: bool) -> Option<u8> {
     let order: Vec<usize> = match footswitch(tonex) {
         Footswitch::AB => vec![tonex.ab_slot_a as usize, tonex.ab_slot_b as usize],
         Footswitch::Cycle => cycle_slots(tonex),
-        Footswitch::Stomp => (0..NUM_SLOTS).collect(),
+        Footswitch::Stomp => (0..tonex.slot_count()).collect(),
         Footswitch::Looper | Footswitch::Pedalboard => return None,
     };
     step_in(tonex, order, forward)
@@ -90,7 +90,7 @@ pub fn neighbour_slot(tonex: &TonexManager, forward: bool) -> Option<u8> {
 /// Previous / next preset for mapped keys or controllers.
 pub fn preset_step(tonex: &TonexManager, forward: bool) -> Option<u8> {
     neighbour_slot(tonex, forward).or_else(|| match footswitch(tonex) {
-        Footswitch::Looper | Footswitch::Pedalboard => step_in(tonex, (0..NUM_SLOTS).collect(), forward),
+        Footswitch::Looper | Footswitch::Pedalboard => step_in(tonex, (0..tonex.slot_count()).collect(), forward),
         _ => None,
     })
 }
@@ -108,7 +108,8 @@ fn step_in(tonex: &TonexManager, order: Vec<usize>, forward: bool) -> Option<u8>
     let cur = tonex.active_slot as usize;
     let connected = tonex.is_connected();
     let usable = |s: usize| slot_usable(tonex, connected, s);
-    let order: Vec<usize> = order.into_iter().map(|s| s.min(NUM_SLOTS - 1)).collect();
+    let max_idx = tonex.slot_count().saturating_sub(1);
+    let order: Vec<usize> = order.into_iter().map(|s| s.min(max_idx)).collect();
     let n = order.len();
     let start = order.iter().position(|&s| s == cur);
     let steps = (1..=n).map(|step| match (start, forward) {
@@ -122,7 +123,7 @@ fn step_in(tonex: &TonexManager, order: Vec<usize>, forward: bool) -> Option<u8>
 
 pub(super) fn slot_usable(tonex: &TonexManager, connected: bool, s: usize) -> bool {
     if connected {
-        s < NUM_SLOTS && (tonex.valid_mask & (1u16 << s)) != 0
+        s < tonex.slot_count() && tonex.slot_is_loaded(s)
     } else {
         shown_presets(tonex).get(s).is_some_and(|p| !p.name.trim().is_empty())
     }

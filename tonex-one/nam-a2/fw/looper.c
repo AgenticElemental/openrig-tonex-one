@@ -62,6 +62,15 @@ static uint8_t  g_clear_arm;
 static uint8_t  g_defer; /* 1 = unmute on a short release, 2 = restart on a short release */
 static uint32_t g_last_press;
 
+/* v1.6 Usability #2: Momentary Stutter Looper state (rolling SDRAM ring). */
+static int16_t *g_stut_buf;
+static uint32_t g_stut_wr;
+static uint32_t g_stut_start;
+static uint32_t g_stut_len;
+static uint32_t g_stut_pos;
+static uint8_t  g_stut_on;
+static float    g_stut_fade;
+
 /* A physical knob setting a stored level without a jump. Until it has caught the stored value,
  * each turn moves the value toward the end being turned to, scaled so knob and value reach that
  * end together (so a loop stored at 100% still turns down at once); once they meet, the knob
@@ -136,7 +145,16 @@ COLD_TEXT void looper_init(void) {
     g_cph = 0;
     g_restart = g_from = g_took_back = g_clear_arm = g_defer = 0;
     g_last_press = 0;
+    g_stut_buf = NULL;
+    g_stut_wr = g_stut_start = g_stut_pos = 0u;
+    g_stut_len = 12000u; /* 250 ms default */
+    g_stut_on = 0u;
+    g_stut_fade = 0.0f;
     if (!sdram_ok()) return;
+    if (sdram_bytes_free() >= (size_t)(LOOPER_STUTTER_MAX_FRAMES * 4u + 48000u * 4u + 0x10000u)) {
+        g_stut_buf = (int16_t *)sdram_alloc((size_t)(LOOPER_STUTTER_MAX_FRAMES * 4u));
+        if (g_stut_buf) memset(g_stut_buf, 0, (size_t)(LOOPER_STUTTER_MAX_FRAMES * 4u));
+    }
     size_t bytes = sdram_bytes_free() & ~(size_t)3u;
     if (bytes > 0x10000u) bytes -= 0x10000u;
     if (bytes < 48000u * 4u) return;
@@ -663,7 +681,7 @@ COLD_TEXT static void stop_one(int i) {
     }
 }
 
-void looper_stomp_press(uint32_t tick) {
+COLD_TEXT void looper_stomp_press(uint32_t tick) {
     if (!g_ready) return;
     if (g_restart) {
         /* A hold must not play the stopped loops. A short release restarts them. */
@@ -759,7 +777,7 @@ COLD_TEXT static void tap_loop(int i, uint32_t now) {
 /* Clearing the selected loop also drops a hold that was about to clear it. */
 COLD_TEXT static void clear_one(int i) {
     if (i < 0 || i > SEL_ALL) i = (int)g_sel;
-    if (i == (int)g_sel) g_defer = g_clear_arm = g_took_back = 0;
+    if (i == (int)g_sel || i == SEL_ALL) g_defer = g_clear_arm = g_took_back = 0;
     clear_loop(i);
 }
 
@@ -1027,6 +1045,84 @@ static int looper_is_active(void) {
 void looper_process_block(float *l, float *r, int n) {
     if (!looper_is_active() || !l || !r) return;
     for (int i = 0; i < n; i++) looper_sample(&l[i], &r[i]);
+}
+
+int looper_stutter_active(void) {
+    return (g_stut_on != 0u || g_stut_fade > 0.001f) ? 1 : 0;
+}
+
+COLD_TEXT void looper_stutter_set(int active, uint16_t bpm_x10) {
+    uint32_t pm = irq_save();
+    if (active && !g_stut_on && g_stut_buf) {
+        /* 1/2-beat slice synced to BPM (fallback 120 BPM = 250 ms), clamped to 100..500 ms. */
+        uint32_t bx10 = (bpm_x10 >= 400u && bpm_x10 <= 3000u) ? (uint32_t)bpm_x10 : 1200u;
+        uint32_t len = (48000u * 300u) / bx10; /* 0.5 beat = 30 / BPM seconds */
+        while (len > LOOPER_STUTTER_MAX_FRAMES) len >>= 1;
+        while (len < LOOPER_STUTTER_MIN_FRAMES) len <<= 1;
+        if (len > LOOPER_STUTTER_MAX_FRAMES) len = LOOPER_STUTTER_MAX_FRAMES;
+        if (len < LOOPER_STUTTER_MIN_FRAMES) len = LOOPER_STUTTER_MIN_FRAMES;
+        g_stut_len = len;
+        g_stut_start = (g_stut_wr + LOOPER_STUTTER_MAX_FRAMES - len) % LOOPER_STUTTER_MAX_FRAMES;
+        g_stut_pos = 0u;
+        g_stut_on = 1u;
+    } else if (!active && g_stut_on) {
+        g_stut_on = 0u;
+    }
+    irq_restore(pm);
+}
+
+void looper_stutter_process_block(float *l, float *r, int n) {
+    if (!g_stut_buf || !l || !r || n <= 0) return;
+    const float fade_step = 1.0f / 192.0f; /* ~4 ms smooth fade in/out */
+    const uint32_t cap = LOOPER_STUTTER_MAX_FRAMES;
+    const uint32_t xfade = 192u;
+    float f = g_stut_fade;
+    int on = g_stut_on;
+    uint32_t wr = g_stut_wr;
+    uint32_t len = g_stut_len;
+    if (len < LOOPER_STUTTER_MIN_FRAMES || len > cap) len = 12000u;
+    uint32_t pos = g_stut_pos;
+    uint32_t start = g_stut_start;
+
+    for (int i = 0; i < n; i++) {
+        float xl = l[i], xr = r[i];
+        if (!on && f == 0.0f) {
+            float cl = (xl > 1.0f) ? 1.0f : ((xl < -1.0f) ? -1.0f : xl);
+            float cr = (xr > 1.0f) ? 1.0f : ((xr < -1.0f) ? -1.0f : xr);
+            g_stut_buf[wr * 2u]      = (int16_t)(cl * 32767.0f);
+            g_stut_buf[wr * 2u + 1u] = (int16_t)(cr * 32767.0f);
+            wr++;
+            if (wr >= cap) wr = 0u;
+        }
+        if (on) {
+            f += fade_step;
+            if (f > 1.0f) f = 1.0f;
+        } else if (f > 0.0f) {
+            f -= fade_step;
+            if (f < 0.0f) f = 0.0f;
+        }
+        if (f > 0.0f) {
+            uint32_t idx = start + pos;
+            if (idx >= cap) idx -= cap;
+            float sl = (float)g_stut_buf[idx * 2u] * (1.0f / 32768.0f);
+            float sr = (float)g_stut_buf[idx * 2u + 1u] * (1.0f / 32768.0f);
+            /* Gentle wraparound window so slice repeat is clickless. */
+            if (pos < xfade) {
+                float w = (float)pos * (1.0f / (float)xfade);
+                sl *= w; sr *= w;
+            } else if (pos + xfade >= len) {
+                float w = (float)(len - pos) * (1.0f / (float)xfade);
+                sl *= w; sr *= w;
+            }
+            l[i] = xl * (1.0f - f) + sl * f;
+            r[i] = xr * (1.0f - f) + sr * f;
+            pos++;
+            if (pos >= len) pos = 0u;
+        }
+    }
+    g_stut_wr = wr;
+    g_stut_pos = pos;
+    g_stut_fade = f;
 }
 
 COLD_TEXT void looper_draw_leds(uint32_t tick) {

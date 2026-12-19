@@ -9,6 +9,7 @@
 #define FX_CURVES_H
 
 #include <stdint.h>
+#include "dsp_math.h"
 
 /* Delay sub-model 5 (Slapback): 35..150 ms, linear. */
 #define FX_DLY_SLAPBACK 5u
@@ -32,11 +33,22 @@ static inline float fx_curve_mod_hz(uint8_t mode, uint8_t p0) {
     return 0.12f + ((float)p0 * ((mode == 4u ? 8.5f : 5.5f) / 127.0f));
 }
 
+/* Lo-Fi / Glitch Delay Time: 20..1500 ms quadratic curve (exact inverse: t = sqrt((ms - 20) / 1480)). */
+static inline float fx_curve_lofi_delay_ms(uint8_t p0) {
+    float t = (float)p0 * (1.0f / 127.0f);
+    return 20.0f + 1480.0f * t * t;
+}
+
 /* Mod 2 sub-model 5 (Rotary): its Rate sets the horn; the drum turns at 0.72 x the horn. */
 #define FX_MOD2_ROTARY 5u
+/* Mod 2 sub-model 6 (Pattern Slicer): 0.5..12.0 Hz quarter-note rate (16 steps per 4 beats). */
+#define FX_MOD2_SLICER 6u
 
 /* Mod 2 LFO rate (every Mod 2 model but the Rotary). */
 static inline float fx_curve_mod2_lfo_hz(uint8_t mode, uint8_t p0) {
+    if (mode == FX_MOD2_SLICER) {
+        return 0.5f + ((float)p0 * (11.5f / 127.0f));
+    }
     return 0.15f + ((float)p0 * ((mode == 3u || mode == 4u ? 10.5f : 6.5f) / 127.0f));
 }
 
@@ -48,6 +60,76 @@ static inline float fx_curve_rotary_horn_hz(uint8_t p0) {
 /* Mod 2 Rate as the player hears it: the LFO, or the Rotary's horn. */
 static inline float fx_curve_mod2_hz(uint8_t mode, uint8_t p0) {
     return (mode == FX_MOD2_ROTARY) ? fx_curve_rotary_horn_hz(p0) : fx_curve_mod2_lfo_hz(mode, p0);
+}
+
+/* #95 Audio Log MIX taper for Delay / Reverb / Plate (v1.6, PRESET_V2_FLAG_LOG_MIX).
+ *   cc == 0        -> 0.0f
+ *   u <= 0.20      -> -90 dB .. -50 dB (smooth ramp from 0 below u=0.05)
+ *   0.20 < u <= .5 -> -50 dB .. -20 dB
+ *   0.50 < u <= 1  -> -20 dB ..   0 dB */
+static inline float fx_curve_time_mix_log(uint8_t cc) {
+    if (cc == 0u) return 0.0f;
+    float u = (float)cc * (1.0f / 127.0f);
+    float db;
+    if (u <= 0.20f) {
+        db = -90.0f + (u * (1.0f / 0.20f)) * 40.0f;
+        float g = db_to_lin_approx(db);
+        if (u < 0.05f) g *= u * (1.0f / 0.05f);
+        return g;
+    }
+    if (u <= 0.50f) {
+        db = -50.0f + ((u - 0.20f) * (1.0f / 0.30f)) * 30.0f;
+    } else {
+        db = -20.0f + ((u - 0.50f) * (1.0f / 0.50f)) * 20.0f;
+    }
+    return db_to_lin_approx(db);
+}
+
+/* #93 Per-block Output Volume / Makeup Gain (0 or 64 = 0 dB, 1..63 = -18..0 dB, 65..127 = 0..+12 dB). */
+static inline float fx_curve_out_vol(uint8_t vol_cc) {
+    vol_cc &= 0x7Fu;
+    if (vol_cc == 0u || vol_cc == 64u) return 1.0f;
+    if (vol_cc < 64u) {
+        float db = ((float)((int)vol_cc - 64) * (18.0f / 63.0f));
+        return db_to_lin_approx(db);
+    }
+    float db = ((float)((int)vol_cc - 64) * (12.0f / 63.0f));
+    return db_to_lin_approx(db);
+}
+
+/* #84 Drive unity calibration gain per model (cat: 0=FXCAT_DRIVE, 1=FXCAT_DRIVE2).
+ * Chosen so p[2] = 64 (50%) matches typical bypass guitar level (~0 dB unity). */
+static inline float fx_curve_drive_unity_cal(int is_drive2, uint8_t sub) {
+    if (is_drive2) {
+        switch (sub) {
+        case 0u: return 0.72f; /* RC Booster */
+        case 1u: return 0.85f; /* Fuzz Face Ge */
+        case 2u: return 0.80f; /* Fuzz Face Si */
+        default: return 0.80f;
+        }
+    }
+    switch (sub) {
+    case 0u: return 0.90f; /* TS808 */
+    case 1u: return 0.88f; /* Klon */
+    case 2u: return 0.78f; /* RAT */
+    case 3u: return 0.72f; /* Big Muff */
+    case 4u: return 0.95f; /* Bluesbreaker */
+    case 5u: return 0.85f; /* Treble Boost */
+    case 6u: return 0.82f; /* SD-1 */
+    default: return 0.88f;
+    }
+}
+
+/* #84 Audio-taper unity output scaling: 0 = silent, 64 = unity_gain (0 dB), 127 = +12 dB boost. */
+static inline float fx_curve_drive_unity_lvl(uint8_t lvl_cc, float unity_gain) {
+    lvl_cc &= 0x7Fu;
+    if (lvl_cc == 0u) return 0.0f;
+    if (lvl_cc <= 64u) {
+        float t = (float)lvl_cc * (1.0f / 64.0f);
+        return unity_gain * t * t;
+    }
+    float db = (float)(lvl_cc - 64u) * (12.0f / 63.0f);
+    return unity_gain * db_to_lin_approx(db);
 }
 
 #endif /* FX_CURVES_H */

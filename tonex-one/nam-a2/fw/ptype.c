@@ -17,7 +17,8 @@
 #define TT_RO COLD_RODATA
 #include "type_table.h"
 
-#define PT_MAGIC     0x31595450u /* "PTY1" */
+#define PT_MAGIC     0x31595450u /* "PTY1" (legacy v1) */
+#define PT_V2_MAGIC  0x32595450u /* "PTY2" (v2 16 KB region) */
 #define PT_REC_HDR   4u          /* <slot> <block> <key> <len> */
 #define PT_CAT_LIMIT 2u          /* Delay / Reverb / Pitch / Mod 1 per preset (pod-midi fx_category_limit) */
 #define PT_ROTARY_SUB   5u       /* Mod 2 Rotary Speaker */
@@ -29,12 +30,17 @@ typedef struct {
     uint16_t count;
     uint32_t crc32; /* over used, count and the records */
 } pt_hdr_t;         /* 12 B */
-#define PT_SECTOR_RECS (PT_SECTOR_BYTES - (uint32_t)sizeof(pt_hdr_t))
+#define PT_SECTOR_RECS (PT_V2_BYTES - (uint32_t)sizeof(pt_hdr_t))
+#define PT_LEGACY_RECS (PT_SECTOR_BYTES - (uint32_t)sizeof(pt_hdr_t))
 
 static uint8_t *g_pt;     /* PT_RAM_BYTES of records */
-static uint8_t *g_pt_img; /* a sector image (save) or a slot's records being copied */
-static uint8_t *g_pt_old; /* the sector as it is in flash (save with drafts) */
+static uint8_t *g_pt_img; /* v2 image (16 KB) or a slot's records being copied */
+static uint8_t *g_pt_old; /* existing v2 region in flash (save with drafts) */
 static uint32_t g_pt_used;
+static uint8_t  g_pt_boot_from_flash;
+static uint8_t  g_pt_install_finalize;
+
+COLD_TEXT void pt_set_install_finalize(int on) { g_pt_install_finalize = on ? 1u : 0u; }
 
 /* ---- type table ---- */
 
@@ -104,14 +110,15 @@ COLD_TEXT static int pt_payload_len(uint8_t mask) {
 COLD_TEXT void pt_init(void) {
     if (!g_pt) {
         uint8_t *a = (uint8_t *)sdram_alloc(PT_RAM_BYTES);
-        uint8_t *b = a ? (uint8_t *)sdram_alloc(PT_SECTOR_BYTES) : 0;
-        uint8_t *c = b ? (uint8_t *)sdram_alloc(PT_SECTOR_BYTES) : 0;
+        uint8_t *b = a ? (uint8_t *)sdram_alloc(PT_V2_BYTES) : 0;
+        uint8_t *c = b ? (uint8_t *)sdram_alloc(PT_V2_BYTES) : 0;
         if (!c) return; /* no SDRAM: nothing is remembered */
         g_pt = a;
         g_pt_img = b;
         g_pt_old = c;
     }
     g_pt_used = 0u;
+    g_pt_boot_from_flash = 0u;
 }
 
 COLD_TEXT static uint32_t pt_rec_len(uint32_t off) { return PT_REC_HDR + g_pt[off + 3u]; }
@@ -182,19 +189,19 @@ COLD_TEXT static void pt_copy_tag(uint8_t src, uint8_t dst) {
 }
 
 COLD_TEXT void pt_slot_load(int slot) {
-    if (slot >= 0 && slot < 16) pt_copy_tag((uint8_t)slot, PT_SLOT_LIVE);
+    if (slot >= 0 && slot < DSP_NUM_SLOTS) pt_copy_tag((uint8_t)slot, PT_SLOT_LIVE);
 }
 
 COLD_TEXT void pt_slot_save(int slot) {
-    if (slot >= 0 && slot < 16) pt_copy_tag(PT_SLOT_LIVE, (uint8_t)slot);
+    if (slot >= 0 && slot < DSP_NUM_SLOTS) pt_copy_tag(PT_SLOT_LIVE, (uint8_t)slot);
 }
 
 COLD_TEXT void pt_slot_clear(int slot) {
-    if (g_pt && slot >= 0 && slot < 16) pt_del_tag((uint8_t)slot);
+    if (g_pt && slot >= 0 && slot < DSP_NUM_SLOTS) pt_del_tag((uint8_t)slot);
 }
 
 COLD_TEXT void pt_slot_copy(int src, int dst) {
-    if (src >= 0 && src < 16 && dst >= 0 && dst < 16) pt_copy_tag((uint8_t)src, (uint8_t)dst);
+    if (src >= 0 && src < DSP_NUM_SLOTS && dst >= 0 && dst < DSP_NUM_SLOTS) pt_copy_tag((uint8_t)src, (uint8_t)dst);
 }
 
 /* ---- flash ---- */
@@ -210,29 +217,52 @@ COLD_TEXT static int pt_recs_valid(const uint8_t *recs, uint32_t used, uint32_t 
     while (off < used) {
         if (used - off < PT_REC_HDR) return 0;
         const uint8_t *r = recs + off;
-        if (r[0] >= 16u || r[1] >= FX_NUM_BLOCKS || r[3] > PT_PAYLOAD_MAX || used - off < PT_REC_HDR + r[3]) return 0;
+        if (r[0] >= (uint8_t)DSP_NUM_SLOTS || r[1] >= FX_NUM_BLOCKS || r[3] > PT_PAYLOAD_MAX || used - off < PT_REC_HDR + r[3]) return 0;
         off += PT_REC_HDR + r[3];
         n++;
     }
     return n == count;
 }
 
-/* The sector at PT_FLASH_OFF into `buf`: the record bytes, or 0 when it holds none. */
-COLD_TEXT static uint32_t pt_read_sector(uint8_t *buf, int from_flash) {
-    if (from_flash) memcpy(buf, (const void *)(0x60000000u + PT_FLASH_OFF), PT_SECTOR_BYTES);
-    else if (!qspi_ro_read(PT_FLASH_OFF, buf, PT_SECTOR_BYTES)) return 0u;
+static int pt_draft_get(const uint32_t draft_bits[5], uint8_t slot) {
+    if (!draft_bits || slot >= (uint8_t)DSP_NUM_SLOTS) return 0;
+    return (int)((draft_bits[(unsigned)slot >> 5] >> ((unsigned)slot & 31u)) & 1u);
+}
+
+/* Reads a ptype region (`flash_off`, `region_bytes`) into `buf`.
+ * Writes record bytes to `*used_out` (may be 0 for a valid empty header).
+ * Returns 1 if header+CRC+records are valid, 0 if absent/corrupt. */
+COLD_TEXT static int pt_read_region(uint8_t *buf, uint32_t flash_off, uint32_t region_bytes,
+                                  uint32_t expected_magic, int from_flash, uint32_t *used_out) {
+    if (used_out) *used_out = 0u;
+    if (from_flash) memcpy(buf, (const void *)(uintptr_t)(0x60000000u + flash_off), region_bytes);
+    else if (!qspi_ro_read(flash_off, buf, region_bytes)) return 0;
     pt_hdr_t h;
     memcpy(&h, buf, sizeof(h));
-    if (h.magic != PT_MAGIC || h.used > PT_SECTOR_RECS) return 0u;
+    uint32_t max_recs = region_bytes - (uint32_t)sizeof(pt_hdr_t);
+    if (h.magic != expected_magic || h.used > max_recs) return 0;
     const uint8_t *recs = buf + sizeof(h);
-    if (pt_crc(&h, recs) != h.crc32 || !pt_recs_valid(recs, h.used, h.count)) return 0u;
-    return h.used;
+    if (pt_crc(&h, recs) != h.crc32 || !pt_recs_valid(recs, h.used, h.count)) return 0;
+    if (used_out) *used_out = h.used;
+    return 1;
+}
+
+COLD_TEXT void pt_set_boot_from_flash(int from_flash) {
+    g_pt_boot_from_flash = from_flash ? 1u : 0u;
 }
 
 COLD_TEXT void pt_load_flash(int from_flash) {
+    g_pt_boot_from_flash = from_flash ? 1u : 0u;
     if (!g_pt) return;
     g_pt_used = 0u;
-    uint32_t used = pt_read_sector(g_pt_old, from_flash);
+    uint32_t used = 0u;
+    int valid = pt_read_region(g_pt_old, PT_V2_FLASH_OFF, PT_V2_BYTES, PT_V2_MAGIC, from_flash, &used);
+    if (!valid) {
+        /* Valid empty v2 header already exists? (We checked above; only fall back to legacy v1
+         * when v2 is absent or corrupt.) */
+        valid = pt_read_region(g_pt_old, PT_FLASH_OFF, PT_SECTOR_BYTES, PT_MAGIC, from_flash, &used);
+    }
+    if (!valid) return;
     const uint8_t *recs = g_pt_old + sizeof(pt_hdr_t);
     for (uint32_t off = 0u; off < used; off += PT_REC_HDR + recs[off + 3u]) {
         const uint8_t *r = recs + off;
@@ -249,37 +279,60 @@ COLD_TEXT static void pt_img_add(pt_hdr_t *h, const uint8_t *r) {
     h->count++;
 }
 
-COLD_TEXT int pt_save_flash(uint16_t draft_mask) {
+COLD_TEXT int pt_save_flash_bits(const uint32_t draft_bits[5]) {
     if (!g_pt) return 1;
-    pt_hdr_t h = { PT_MAGIC, 0u, 0u, 0u };
-    /* Slots with unsaved edits keep what flash holds for them (as the preset pool does). */
-    uint32_t old_used = draft_mask ? pt_read_sector(g_pt_old, 0) : 0u;
+    if ((!g_pt_boot_from_flash && !g_pt_install_finalize) || qspi_is_openrig_installed() != 1) return 0;
+    int any_draft = 0;
+    if (draft_bits) {
+        for (int i = 0; i < 5; i++) if (draft_bits[i]) any_draft = 1;
+    }
+    pt_hdr_t h = { PT_V2_MAGIC, 0u, 0u, 0u };
+    /* Slots with unsaved edits keep what flash holds for them (as the preset pool does).
+     * On first save before v2 exists, fall back to legacy v1 sector for draft slots so
+     * migrated draft slots never lose their committed per-type records. */
+    uint32_t old_used = 0u;
+    if (any_draft) {
+        if (!pt_read_region(g_pt_old, PT_V2_FLASH_OFF, PT_V2_BYTES, PT_V2_MAGIC, 0, &old_used)) {
+            (void)pt_read_region(g_pt_old, PT_FLASH_OFF, PT_SECTOR_BYTES, PT_MAGIC, 0, &old_used);
+        }
+    }
     const uint8_t *old = g_pt_old + sizeof(pt_hdr_t);
     /* Newest last everywhere: when it can't all fit, the oldest memory is what stays out. */
     uint32_t total = 0u;
     for (uint32_t off = 0u; off < g_pt_used; off += pt_rec_len(off)) {
         uint8_t s = g_pt[off];
-        if (s < 16u && !((draft_mask >> s) & 1u)) total += pt_rec_len(off);
+        if (s < (uint8_t)DSP_NUM_SLOTS && !pt_draft_get(draft_bits, s)) total += pt_rec_len(off);
     }
     for (uint32_t off = 0u; off < old_used; off += PT_REC_HDR + old[off + 3u]) {
-        if ((draft_mask >> old[off]) & 1u) total += PT_REC_HDR + old[off + 3u];
+        if (pt_draft_get(draft_bits, old[off])) total += PT_REC_HDR + old[off + 3u];
     }
     uint32_t skip = (total > PT_SECTOR_RECS) ? total - PT_SECTOR_RECS : 0u;
     for (uint32_t off = 0u; off < old_used; off += PT_REC_HDR + old[off + 3u]) {
         const uint8_t *r = old + off;
-        if (!((draft_mask >> r[0]) & 1u)) continue;
+        if (!pt_draft_get(draft_bits, r[0])) continue;
         if (skip > 0u) { skip = (skip > PT_REC_HDR + r[3]) ? skip - (PT_REC_HDR + r[3]) : 0u; continue; }
         pt_img_add(&h, r);
     }
     for (uint32_t off = 0u; off < g_pt_used; off += pt_rec_len(off)) {
         const uint8_t *r = g_pt + off;
-        if (r[0] >= 16u || ((draft_mask >> r[0]) & 1u)) continue;
+        if (r[0] >= (uint8_t)DSP_NUM_SLOTS || pt_draft_get(draft_bits, r[0])) continue;
         if (skip > 0u) { skip = (skip > pt_rec_len(off)) ? skip - pt_rec_len(off) : 0u; continue; }
         pt_img_add(&h, r);
     }
     h.crc32 = pt_crc(&h, g_pt_img + sizeof(h));
     memcpy(g_pt_img, &h, sizeof(h));
-    return qspi_write_sector_verified(PT_FLASH_OFF, g_pt_img, (uint32_t)sizeof(h) + h.used) != 0;
+    uint32_t total_bytes = (uint32_t)sizeof(h) + h.used;
+    for (uint32_t off = 0u; off < total_bytes; off += PT_SECTOR_BYTES) {
+        uint32_t chunk = total_bytes - off;
+        if (chunk > PT_SECTOR_BYTES) chunk = PT_SECTOR_BYTES;
+        if (!qspi_write_sector_verified(PT_V2_FLASH_OFF + off, g_pt_img + off, chunk)) return 0;
+    }
+    return 1;
+}
+
+COLD_TEXT int pt_save_flash(uint16_t draft_mask) {
+    uint32_t bits[5] = { (uint32_t)draft_mask, 0u, 0u, 0u, 0u };
+    return pt_save_flash_bits(bits);
 }
 
 /* ---- capture and apply ---- */

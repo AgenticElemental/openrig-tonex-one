@@ -21,13 +21,23 @@ typedef struct {
     uint8_t cols[4], slots[16];
 } ext_cfg_t;
 
-static inline ext_cfg_t ext_cfg_from_sysex(const uint8_t *p) {
+static inline ext_cfg_t ext_cfg_from_sysex_ex(const uint8_t *p, int plen) {
     ext_cfg_t c;
     c.count = p[0] & 0x7Fu;
     c.led_mode = p[1] & 0x7Fu;
     for (int i = 0; i < 4; i++) c.cols[i] = p[2 + i] & 7u;
-    for (int i = 0; i < 16; i++) c.slots[i] = p[6 + i] & 0x0Fu;
+    for (int i = 0; i < 16; i++) c.slots[i] = p[6 + i] & 0x7Fu;
+    if (plen >= EXT_CFG_PAYLOAD_LEN + 3) {
+        uint32_t hi = (uint32_t)(p[22] & 0x7Fu) | ((uint32_t)(p[23] & 0x7Fu) << 7) | ((uint32_t)(p[24] & 0x03u) << 14);
+        for (int i = 0; i < 16; i++) {
+            if ((hi >> i) & 1u) c.slots[i] |= 0x80u;
+        }
+    }
     return c;
+}
+
+static inline ext_cfg_t ext_cfg_from_sysex(const uint8_t *p) {
+    return ext_cfg_from_sysex_ex(p, EXT_CFG_PAYLOAD_LEN);
 }
 
 #endif

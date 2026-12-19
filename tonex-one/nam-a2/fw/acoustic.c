@@ -53,12 +53,14 @@ typedef struct {
 typedef struct {
     ac_bq_t  bq[ACOUSTIC_BANDS];
     float    z[2][ACOUSTIC_BANDS][2]; /* [ch][band][z1, z2] */
-    /* Pick-attack transient shaper state */
+    /* Pick-attack transient & body-bloom envelope shaper state */
     float    env_fast;
     float    env_slow;
+    float    bloom_env;
     float    snap_lp;
-    /* Wood micro-chamber filter state */
+    /* Wood micro-chamber filter state (6-tap damped body-box matrix) */
     float    wood_lp[3];
+    uint8_t  ext_depth_cc; /* v1.6 (#77): fx_ext_p[blk][0]; 0 = default 50%, 1..127 = 0..100% */
     /* 12-string low-course split & shimmer filter state */
     float    split_lp1;
     float    oct_lp;
@@ -266,10 +268,17 @@ static void acoustic_clear_shared(int slot_idx) {
 
 void acoustic_reset_slot(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
+    uint8_t saved_depth = g_ac[slot_idx].ext_depth_cc;
     memset(&g_ac[slot_idx], 0, sizeof(g_ac[slot_idx]));
+    g_ac[slot_idx].ext_depth_cc = saved_depth;
     if (!g_ac_sh.inited || g_ac_sh.owner_slot == (int8_t)slot_idx) {
         acoustic_clear_shared(-1);
     }
+}
+
+void acoustic_set_ext_p(int slot_idx, uint8_t depth_cc) {
+    if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
+    g_ac[slot_idx].ext_depth_cc = depth_cc & 0x7Fu;
 }
 
 static inline float tick(const ac_bq_t *b, float *z1, float *z2, float x) {
@@ -357,14 +366,19 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     float dry_g = dry * lvl;
 
     /* Pick-attack transient snap amount: crisper on steel/12-string, gentle on nylon. */
-    float snap_amt = is_nylon ? (0.12f + 0.14f * z) : (0.28f + 0.34f * z);
+    float snap_amt = is_nylon ? (0.14f + 0.16f * z) : (0.30f + 0.36f * z);
 
-    /* Wood micro-chamber tap delays (prime-spaced: 1.65 ms, 2.85 ms, 4.65 ms) & damping. */
+    /* 6-tap prime-spaced damped early-reflection body-box matrix (v1.6, #77).
+     * Scaled by fx_ext_p[blk][0]: 0 = default 50%, 1..127 = 0..100%. */
     const uint32_t d0 = is_nylon ? 83u : 79u;
     const uint32_t d1 = (voice == 1u || voice == 5u) ? 149u : ((voice == 2u) ? 113u : 137u);
     const uint32_t d2 = (voice == 1u || voice == 5u) ? 239u : ((voice == 2u) ? 181u : 223u);
-    const float wood_fb  = (voice == 1u || voice == 5u) ? 0.31f : (is_nylon ? 0.24f : 0.28f);
-    const float wood_mix = 0.16f;
+    const uint32_t d3 = is_nylon ? 53u : ((voice == 2u) ? 43u : 47u);
+    const uint32_t d4 = (voice == 1u || voice == 5u) ? 109u : ((voice == 2u) ? 89u : 97u);
+    const uint32_t d5 = (voice == 1u || voice == 5u) ? 199u : ((voice == 2u) ? 151u : 173u);
+    const float wood_fb  = (voice == 1u || voice == 5u) ? 0.32f : (is_nylon ? 0.25f : 0.29f);
+    const float box_depth = (s->ext_depth_cc == 0u) ? 0.50f : ((float)(s->ext_depth_cc - 1u) * (1.0f / 126.0f));
+    const float wood_mix = 0.06f + 0.22f * box_depth; /* 0.17 at default 50%, 0.06..0.28 full range */
     const float wood_lpc = is_nylon ? 0.16f : 0.22f; /* warm wood-wall absorption */
 
     /* 12-string shimmer blend (active immediately on voices 4 & 5, scaled by 12-String knob). */
@@ -375,6 +389,7 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     acoustic_shared_t *sh = &g_ac_sh;
     float env_f = s->env_fast;
     float env_s = s->env_slow;
+    float env_b = s->bloom_env;
     float snap_lp = s->snap_lp;
     float wl0 = s->wood_lp[0], wl1 = s->wood_lp[1], wl2 = s->wood_lp[2];
     float sp1 = s->split_lp1, olp = s->oct_lp;
@@ -386,18 +401,22 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
         float in_r = r[i];
         float mono = 0.5f * (in_l + in_r);
 
-        /* 1. Pick-attack transient shaper (>2.2 kHz acoustic string snap). */
+        /* 1. Velocity-sensitive pick-attack & body-bloom envelope shaper (>2.2 kHz snap + warm bloom). */
         float am = f_abs(mono);
-        env_f += ((am > env_f) ? 0.018f : 0.0018f) * (am - env_f);
+        env_f += ((am > env_f) ? 0.020f : 0.0018f) * (am - env_f);
         env_s += ((am > env_s) ? 0.0014f : 0.00035f) * (am - env_s);
+        env_b += ((am > env_b) ? 0.0009f : 0.00028f) * (am - env_b);
         snap_lp += 0.26f * (mono - snap_lp);
         float trans = (env_f - env_s) / (env_s + 0.015f);
         if (trans < 0.0f) trans = 0.0f;
         if (trans > 1.4f) trans = 1.4f;
-        float snap = (mono - snap_lp) * (trans * snap_amt);
+        float vel = (env_f * 3.0f);
+        if (vel > 1.0f) vel = 1.0f;
+        float snap = (mono - snap_lp) * (trans * snap_amt * (0.65f + 0.55f * vel));
+        float bloom = 1.0f + 0.10f * (env_b / (env_b + 0.12f));
 
-        float yl = in_l + snap;
-        float yr = in_r + snap;
+        float yl = in_l * bloom + snap;
+        float yr = in_r * bloom + snap;
 
         /* 2. 8-band De-Pickup + Modal Body EQ (stereo). */
         for (int n = 0; n < ACOUSTIC_BANDS; n++) {
@@ -405,12 +424,15 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
             yr = tick(&s->bq[n], &s->z[1][n][0], &s->z[1][n][1], yr);
         }
 
-        /* 3. 3-tap wooden body micro-chamber (stereo complementary reflections). */
+        /* 3. 6-tap wooden body-box early-reflection matrix (stereo complementary reflections). */
         uint32_t wwr = sh->wood_wr;
         float bm = 0.5f * (yl + yr);
         float r0 = sh->wood_buf[0][(wwr - d0) & WOOD_MASK];
         float r1 = sh->wood_buf[1][(wwr - d1) & WOOD_MASK];
         float r2 = sh->wood_buf[2][(wwr - d2) & WOOD_MASK];
+        float e3 = sh->wood_buf[0][(wwr - d3) & WOOD_MASK];
+        float e4 = sh->wood_buf[1][(wwr - d4) & WOOD_MASK];
+        float e5 = sh->wood_buf[2][(wwr - d5) & WOOD_MASK];
         wl0 += wood_lpc * (r0 - wl0);
         wl1 += wood_lpc * (r1 - wl1);
         wl2 += wood_lpc * (r2 - wl2);
@@ -419,8 +441,8 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
         sh->wood_buf[2][wwr & WOOD_MASK] = bm - wl2 * wood_fb;
         sh->wood_wr = wwr + 1u;
 
-        float body_l = yl + wood_mix * (wl0 - 0.85f * wl1 + 0.70f * wl2);
-        float body_r = yr + wood_mix * (-wl0 + 0.85f * wl1 + 0.70f * wl2);
+        float body_l = yl + wood_mix * (0.72f * wl0 - 0.58f * wl1 + 0.46f * wl2 + 0.34f * e3 - 0.28f * e4 + 0.22f * e5);
+        float body_r = yr + wood_mix * (-0.72f * wl0 + 0.58f * wl1 + 0.46f * wl2 - 0.34f * e3 + 0.28f * e4 - 0.22f * e5);
 
         /* 4. Band-split 12-String Acoustic courses (voices 4 & 5). */
         if (is_12str) {
@@ -471,6 +493,7 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
 
     s->env_fast   = env_f;
     s->env_slow   = env_s;
+    s->bloom_env  = env_b;
     s->snap_lp    = snap_lp;
     s->wood_lp[0] = wl0;
     s->wood_lp[1] = wl1;

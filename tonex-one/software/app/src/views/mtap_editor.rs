@@ -11,7 +11,7 @@ use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, pos2, vec2, Color32, RichText, Sense, Stroke};
 use openrig_core::rig;
 use openrig_core::widgets::{apply_wheel_f32, apply_wheel_u8_distinct};
-use pod_midi::tonex::{TonexMtapUnit, MTAP_FREE_MS_MAX, MTAP_LEVEL_MAX, MTAP_TAPS};
+use pod_midi::tonex::{TonexMtapUnit, MTAP_FREE_MS_MAX, MTAP_LEVEL_LOUD_MAX, MTAP_LEVEL_MAX, MTAP_TAPS};
 
 /// Longest echo the pedal can hold per delay (its SDRAM line).
 const MEMORY_MS: f32 = 2000.0;
@@ -38,16 +38,18 @@ pub fn pan_text(v: u8) -> String {
     }
 }
 
-fn level_text(v: u8) -> String {
-    let g = v as f32 / 127.0 * MTAP_LEVEL_MAX;
+fn level_text(v: u8, max_gain: f32) -> String {
+    let g = v as f32 / 127.0 * max_gain;
     if v == 0 { "Off".to_string() } else { format!("{:.1} dB", 20.0 * g.log10()) }
 }
 
 /// The 4-Tap section of the Delay editor. `time_ms` is the block's Time as it plays.
 pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, out: &mut Vec<Intent>) {
     if !tonex.mtap_supported() {
-        ui.horizontal(|ui| {
-            ui.add_space(LABEL_W + 4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.available_width() >= 430.0 {
+                ui.add_space(LABEL_W + 4.0);
+            }
             ui.label(RichText::new("Per-tap time, level, pan and feedback need firmware v1.3.46 or later.").size(11.0).color(theme::MUTED));
         });
         return;
@@ -55,7 +57,9 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
     let block = blk as u8;
     let own = tonex.mtap.for_block(block).copied();
     let mut unit = own.unwrap_or_else(|| TonexMtapUnit::original(block));
-    let before = unit;
+    let adopted_loud = tonex.supports_v16() && unit.adopt_loud();
+    let edit_base = unit;
+    let level_max = unit.level_max();
     let sel_id = egui::Id::new(("mtap_sel", blk));
     let mut sel: usize = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or(0);
 
@@ -98,13 +102,14 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
     timeline(ui, blk, &mut unit, &mut sel, time_ms);
 
     // Tap picker, then the picked tap's settings.
-    ui.horizontal(|ui| {
-        rig::unsaved::setting_label(ui, LABEL_W, "Edit tap", 12.0, None);
+    openrig_core::adaptive::row(ui, |ui| {
+        let lbl_w = if ui.available_width() < 430.0 { 64.0 } else { LABEL_W };
+        rig::unsaved::setting_label(ui, lbl_w, "Edit tap", 12.0, None);
         for i in 0..MTAP_TAPS {
             let t = unit.taps[i];
             let txt = RichText::new(format!(" {} ", i + 1)).strong().color(if sel == i { theme::BG } else { pan_colour(t.pan) });
             let b = egui::Button::new(txt).fill(if sel == i { pan_colour(t.pan) } else { theme::CARD }).min_size(vec2(28.0, 20.0));
-            if ui.add(b).on_hover_text(format!("Tap {}: {:.0} ms, {}, {}", i + 1, unit.tap_ms(i, time_ms), level_text(t.lvl), pan_text(t.pan))).clicked() {
+            if ui.add(b).on_hover_text(format!("Tap {}: {:.0} ms, {}, {}", i + 1, unit.tap_ms(i, time_ms), level_text(t.lvl, level_max), pan_text(t.pan))).clicked() {
                 sel = i;
             }
         }
@@ -112,12 +117,22 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
     let i = sel.min(MTAP_TAPS - 1);
     time_row(ui, blk, &mut unit, i, time_ms);
     let orig = TonexMtapUnit::original(block).taps[i];
-    u8_row(ui, ("mtap_lvl", blk, i), "Level", &mut unit.taps[i].lvl, orig.lvl, level_text);
+    let orig_lvl = if unit.is_loud() {
+        ((orig.lvl as f32) * (MTAP_LEVEL_MAX / MTAP_LEVEL_LOUD_MAX)).round().clamp(0.0, 127.0) as u8
+    } else {
+        orig.lvl
+    };
+    u8_row(ui, ("mtap_lvl", blk, i), "Level", &mut unit.taps[i].lvl, orig_lvl, |v| level_text(v, level_max));
     u8_row(ui, ("mtap_pan", blk, i), "Pan", &mut unit.taps[i].pan, orig.pan, pan_text);
     u8_row(ui, ("mtap_fb", blk, i), "Feedback", &mut unit.taps[i].fb, 127, |v| format!("{:.0}% of Feedback", v as f32 / 1.27));
 
     ui.ctx().data_mut(|d| d.insert_temp(sel_id, sel));
-    if unit != before {
+    if unit != edit_base {
+        if adopted_loud {
+            let mut flags = tonex.v16_extras.flags;
+            flags |= pod_midi::tonex::PRESET_V2_FLAG_MTAP_LOUD;
+            out.push(Intent::Tonex(TonexIntent::SetV16PresetFlags(flags)));
+        }
         out.push(Intent::Tonex(TonexIntent::SetMtap(with_unit(tonex, block, Some(unit)))));
     }
 }
@@ -149,12 +164,14 @@ fn timeline(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, sel: &mut u
     let dragging_tap: Option<usize> = ui.ctx().data(|d| d.get_temp(drag_id));
     let span = span_ms(ui, blk, unit, time_ms, dragging_tap.is_some());
 
-    // Under the sliders, as wide as a slider row (label column left free).
-    // A phone's column is narrower than the desktop minimum: there it shrinks to fit.
-    let min_w = if openrig_core::layout::get(ui.ctx()).compact() { 120.0 } else { 240.0 };
-    let w = (ui.available_width() - LABEL_W - 8.0).clamp(min_w, 440.0);
-    let (row, _) = ui.allocate_exact_size(vec2(LABEL_W + 4.0 + w, 82.0), Sense::hover());
-    let rect = egui::Rect::from_min_size(row.min + vec2(LABEL_W + 4.0, 2.0), vec2(w, 78.0));
+    // Under the sliders, as wide as a slider row (label column left free on desktop).
+    // On narrow portrait phones, use the full available width so the timeline stays spacious.
+    let narrow = ui.available_width() < 430.0;
+    let indent = if narrow { 0.0 } else { LABEL_W + 4.0 };
+    let min_w = if narrow { 120.0 } else { 240.0 };
+    let w = (ui.available_width() - indent - 4.0).clamp(min_w, 440.0);
+    let (row, _) = ui.allocate_exact_size(vec2(indent + w, 82.0), Sense::hover());
+    let rect = egui::Rect::from_min_size(row.min + vec2(indent, 2.0), vec2(w, 78.0));
     let resp = ui.interact(rect, egui::Id::new(("mtap_strip", blk)), Sense::click_and_drag());
     let p = ui.painter_at(rect.expand(2.0));
     p.rect_filled(rect, 6.0, theme::BG);
@@ -236,7 +253,7 @@ fn timeline(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, sel: &mut u
     }
     if resp.hovered() {
         let tip = match dragging_tap {
-            Some(i) => format!("Tap {}: {:.0} ms · {}", i + 1, unit.tap_ms(i, time_ms), level_text(unit.taps[i].lvl)),
+            Some(i) => format!("Tap {}: {:.0} ms · {}", i + 1, unit.tap_ms(i, time_ms), level_text(unit.taps[i].lvl, unit.level_max())),
             None => "Drag a tap: sideways for its time, up or down for its level".to_string(),
         };
         resp.on_hover_text_at_pointer(tip);
@@ -246,6 +263,63 @@ fn timeline(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, sel: &mut u
 /// The picked tap's time: share of Time (Sync) or milliseconds (Free).
 fn time_row(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, i: usize, time_ms: f32) {
     let free = unit.is_free();
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            let mut r = None;
+            if free {
+                let mut ms = unit.tap_ms(i, time_ms);
+                let before = ms;
+                ui.horizontal(|ui| {
+                    rig::unsaved::setting_label(ui, 64.0, "Time", 12.0, None);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        rig::typable_f32(ui, ("mtap_t", blk, i), 92.0, &mut ms, 0.0..=MTAP_FREE_MS_MAX, |v| format!("{v:.0} ms"), |n| n as f32, |t| {
+                            RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                        });
+                    });
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                    let mut resp = ui.add(rig::primary_slider(ui, &mut ms, 0.0..=MTAP_FREE_MS_MAX).show_value(false));
+                    let def = TonexMtapUnit::original(0).tap_ms(i, time_ms);
+                    rig::reset_on_double_click(ui, &mut resp, &mut ms, def);
+                    apply_wheel_f32(ui, &mut resp, &mut ms, 0.0..=MTAP_FREE_MS_MAX, 1.0);
+                    r = Some(resp);
+                });
+                if ms != before {
+                    unit.set_tap_ms(i, ms, time_ms);
+                }
+            } else {
+                let mut share = unit.tap_share(i, time_ms);
+                let before = share;
+                let fmt = move |v: f32| format!("{:.0}% · {:.0} ms", v * 100.0, (v * time_ms).min(MEMORY_MS));
+                ui.horizontal(|ui| {
+                    rig::unsaved::setting_label(ui, 64.0, "Time", 12.0, None);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        rig::typable_f32(ui, ("mtap_t", blk, i), 92.0, &mut share, 0.0..=2.0, fmt, |n| n as f32 / 100.0, |t| {
+                            RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                        });
+                    });
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                    let mut resp = ui.add(rig::primary_slider(ui, &mut share, 0.0..=2.0).show_value(false));
+                    let def = pod_midi::tonex::MTAP_ORIGINAL[i].0;
+                    rig::reset_on_double_click(ui, &mut resp, &mut share, def);
+                    apply_wheel_f32(ui, &mut resp, &mut share, 0.0..=2.0, 0.01);
+                    r = Some(resp);
+                });
+                if share != before {
+                    unit.set_tap_share(i, share, time_ms);
+                }
+            }
+            if let Some(resp) = r {
+                if unit.tap_ms(i, time_ms) > MEMORY_MS + 0.5 {
+                    resp.on_hover_text(format!("Plays at {MEMORY_MS:.0} ms: the longest echo the pedal holds"));
+                }
+            }
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         rig::unsaved::setting_label(ui, LABEL_W, "Time", 12.0, None);
         openrig_core::adaptive::fit_slider(ui, VALUE_W);
@@ -285,6 +359,27 @@ fn time_row(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, i: usize, t
 }
 
 fn u8_row(ui: &mut egui::Ui, id: impl std::hash::Hash + Copy, label: &str, v: &mut u8, default: u8, fmt: impl Fn(u8) -> String + Copy) {
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                rig::unsaved::setting_label(ui, 88.0, label, 12.0, None);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    rig::typable_u8(ui, id, 92.0, v, 0..=127, fmt, |t| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                let before = *v;
+                let mut r = ui.add(rig::primary_slider(ui, v, 0..=127).show_value(false));
+                rig::reset_on_double_click(ui, &mut r, v, default);
+                apply_wheel_u8_distinct(ui, &mut r, v, 0..=127, fmt);
+                if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+                    *v = before;
+                }
+            });
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         rig::unsaved::setting_label(ui, LABEL_W, label, 12.0, None);
         openrig_core::adaptive::fit_slider(ui, VALUE_W);
@@ -314,7 +409,8 @@ mod tests {
 
     #[test]
     fn level_reads_in_db() {
-        assert_eq!(level_text(0), "Off");
-        assert_eq!(level_text(127), format!("{:.1} dB", 20.0 * MTAP_LEVEL_MAX.log10()));
+        assert_eq!(level_text(0, MTAP_LEVEL_MAX), "Off");
+        assert_eq!(level_text(127, MTAP_LEVEL_MAX), format!("{:.1} dB", 20.0 * MTAP_LEVEL_MAX.log10()));
+        assert_eq!(level_text(127, MTAP_LEVEL_LOUD_MAX), format!("{:.1} dB", 20.0 * MTAP_LEVEL_LOUD_MAX.log10()));
     }
 }

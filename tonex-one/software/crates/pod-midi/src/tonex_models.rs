@@ -26,8 +26,8 @@ pub const DRIVE_MODELS: [&str; 7] =
 pub const FILTER_MODELS: [&str; 5] =
     ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter"];
 pub const MOD_MODELS: [&str; 5] = ["Stereo Chorus", "Tri-Chorus", "Classic Flanger", "Jet Thru-Zero Flanger", "Pitch Vibrato"];
-pub const MOD2_MODELS: [&str; 6] =
-    ["4-Stage Phaser", "8-Stage Phaser", "Optical Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker"];
+pub const MOD2_MODELS: [&str; 7] =
+    ["4-Stage Phaser", "8-Stage Phaser", "Optical Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker", "Pattern Slicer"];
 pub const PITCH_MODELS: [&str; 8] = [
     "Octave Down (-1)",
     "Octave Up (+1)",
@@ -43,9 +43,24 @@ pub const DELAY_MODELS: [&str; 8] =
 pub const REVERB_MODELS: [&str; 8] =
     ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
-pub const EXT_MODELS: [&str; 1] = ["Dynamic EQ"];
-pub const FREEZE_MODELS: [&str; 2] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)"];
-pub const DRIVE2_MODELS: [&str; 3] = ["Clean RC Boost", "Classic Fuzz (Germanium)", "Classic Fuzz (Silicon)"];
+pub const EXT_MODELS: [&str; 7] = [
+    "Dynamic EQ",
+    "Airwindows Galactic",
+    "Airwindows kCyberCity",
+    "Lo-Fi / Glitch Delay",
+    "Lo-Fi Reverb",
+    "String Resonator",
+    "FX Feedback Looper",
+];
+pub const FREEZE_MODELS: [&str; 4] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)", "Auto Swell", "Sample Grabber"];
+pub const DRIVE2_MODELS: [&str; 6] = [
+    "Clean RC Boost",
+    "Classic Fuzz (Germanium)",
+    "Classic Fuzz (Silicon)",
+    "Bitcrusher / SRR",
+    "Tape Cassette (ToTape9)",
+    "Dynamic Voltage Sag",
+];
 /// The EQ's voicings, grouped as its picker shows them: (heading, [(model byte, name)]).
 pub const EQ_VOICING_GROUPS: [(&str, &[(u8, &str)]); 2] = [
     ("Tone stacks", &[(0, "3-Band Amp Stack"), (1, "Modern Mid-Scoop"), (2, "Warm British"), (3, "Studio Tilt")]),
@@ -226,6 +241,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_MOD2, 3, "mod2.opto_trem"),
     (FXCAT_MOD2, 4, "mod2.harmonic_trem"),
     (FXCAT_MOD2, 5, "mod2.rotary"),
+    (FXCAT_MOD2, 6, "mod2.slicer"),
     (FXCAT_PITCH, 0, "pitch.octave_down"),
     (FXCAT_PITCH, 1, "pitch.octave_up"),
     (FXCAT_PITCH, 2, "pitch.organ"),
@@ -258,9 +274,14 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_ACOUSTIC, 5, "acoustic.jumbo12"),
     (FXCAT_FREEZE, 0, "freeze.latch"),
     (FXCAT_FREEZE, 1, "freeze.momentary"),
+    (FXCAT_FREEZE, 2, "freeze.auto_swell"),
+    (FXCAT_FREEZE, 3, "freeze.micro_looper"),
     (FXCAT_DRIVE2, 0, "drive2.rc_booster"),
     (FXCAT_DRIVE2, 1, "drive2.fuzz_ge"),
     (FXCAT_DRIVE2, 2, "drive2.fuzz_si"),
+    (FXCAT_DRIVE2, 3, "drive2.bitcrusher"),
+    (FXCAT_DRIVE2, 4, "drive2.tape_cassette"),
+    (FXCAT_DRIVE2, 5, "drive2.voltage_sag"),
     (FXCAT_FEEDBACK, 0, "feedback.fundamental"),
     (FXCAT_FEEDBACK, 1, "feedback.octave"),
     (FXCAT_FEEDBACK, 2, "feedback.octave_fifth"),
@@ -270,6 +291,12 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_FEEDBACK, 6, "feedback.hold_octave_fifth"),
     (FXCAT_FEEDBACK, 7, "feedback.hold_two_octaves"),
     (FXCAT_EXT, 0, "ext.dyneq"),
+    (FXCAT_EXT, 1, "ext.aw_galactic"),
+    (FXCAT_EXT, 2, "ext.aw_cybercity"),
+    (FXCAT_EXT, 3, "ext.lofi_delay"),
+    (FXCAT_EXT, 4, "ext.lofi_reverb"),
+    (FXCAT_EXT, 5, "ext.resonator"),
+    (FXCAT_EXT, 6, "ext.fb_looper"),
     (CAT_AMP, 0, "nam.capture"),
     (CAT_AMP, 1, "amp.twin"),
     (CAT_AMP, 2, "amp.bassman"),
@@ -328,7 +355,7 @@ pub fn category_name(category: u8) -> Option<&'static str> {
         FXCAT_FREEZE => "Audio Freeze",
         FXCAT_DRIVE2 => "Boost / Fuzz",
         FXCAT_FEEDBACK => "Feedbacker",
-        FXCAT_EXT => "Dynamic EQ",
+        FXCAT_EXT => "Extended FX",
         CAT_AMP => "Amp",
         CAT_CAB => "Cab",
         _ => return None,

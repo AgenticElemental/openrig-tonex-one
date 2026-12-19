@@ -26,6 +26,7 @@ typedef struct {
     void (*autosave_toggle_on_pedal)(void);
     void (*autosave_chase_draw)(void);
     void (*send_looper_state)(void); /* 0x5C while in Looper mode, 5 per second: main.c sends it to the editor only */
+    void (*tap_tempo)(void);         /* v1.6 Usability #2: hold action 4 (Tap Tempo) */
 } pedal_ui_host_t;
 
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);

@@ -4,6 +4,8 @@
 
 #include "eq_store.h"
 #include "cold.h"
+#include "dsp.h"
+#include "preset_store.h"
 #include "qspi_ro.h"
 #include "sdram.h"
 
@@ -65,15 +67,32 @@ COLD_TEXT static int eqs_same(const eq_ext_cfg_t *a, const eq_ext_cfg_t *b) {
     return memcmp(a, b, sizeof(*a)) == 0;
 }
 
-COLD_TEXT static int eqs_ok_slot(int slot) { return slot >= 0 && slot < (int)EQS_SLOTS; }
+COLD_TEXT static int eqs_ok_slot(int slot) {
+    return slot >= 0 && slot < (preset_store_ready() ? DSP_NUM_SLOTS : (int)EQS_SLOTS);
+}
 COLD_TEXT static int eqs_ok_block(int sidx) { return sidx >= 0 && sidx < (int)EQS_BLOCKS; }
-COLD_TEXT static eq_ext_cfg_t *eqs_rec(int slot, int sidx) { return &g_eqs_slot[slot * (int)EQS_BLOCKS + sidx]; }
+COLD_TEXT static eq_ext_cfg_t *eqs_rec(int slot, int sidx) {
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        return p ? &p->blk_eq[sidx] : 0;
+    }
+    return &g_eqs_slot[slot * (int)EQS_BLOCKS + sidx];
+}
 
 /* ---- the store ---- */
 
-COLD_TEXT int eqs_ready(void) { return g_eqs_img != 0; }
+COLD_TEXT int eqs_ready(void) { return g_eqs_live != 0; }
 
 COLD_TEXT void eqs_init(void) {
+    if (preset_store_ready()) {
+        if (!g_eqs_live) {
+            eq_ext_cfg_t *live = (eq_ext_cfg_t *)sdram_alloc(EQS_BLOCKS * sizeof(eq_ext_cfg_t));
+            if (!live) return;
+            g_eqs_live = live;
+        }
+        for (unsigned b = 0; b < EQS_BLOCKS; b++) fx_eq_ext_default(&g_eqs_live[b]);
+        return;
+    }
     if (!g_eqs_img) {
         eq_ext_cfg_t *live = (eq_ext_cfg_t *)sdram_alloc(EQS_BLOCKS * sizeof(eq_ext_cfg_t));
         eq_ext_cfg_t *slots = live ? (eq_ext_cfg_t *)sdram_alloc(EQS_SLOTS * EQS_BLOCKS * sizeof(eq_ext_cfg_t)) : 0;
@@ -90,20 +109,26 @@ COLD_TEXT void eqs_init(void) {
 }
 
 COLD_TEXT void eqs_slot_load(int slot, const eq_ext_cfg_t *legacy) {
-    if (!g_eqs_img || !eqs_ok_slot(slot)) return;
+    if (!g_eqs_live || !eqs_ok_slot(slot)) return;
     for (int b = 0; b < (int)EQS_BLOCKS; b++) {
-        const eq_ext_cfg_t *own = eqs_rec(slot, b);
-        eqs_clean(&g_eqs_live[b], ((own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+        if (preset_store_ready()) {
+            preset_v2_t *p = preset_store_slot(slot);
+            const eq_ext_cfg_t *own = (p && ((p->blk_eq_mask >> b) & 1u)) ? &p->blk_eq[b] : 0;
+            eqs_clean(&g_eqs_live[b], (own && (own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+        } else {
+            const eq_ext_cfg_t *own = eqs_rec(slot, b);
+            eqs_clean(&g_eqs_live[b], ((own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+        }
     }
 }
 
 COLD_TEXT void eqs_live_apply(void) {
-    if (!g_eqs_img) return;
+    if (!g_eqs_live) return;
     for (int b = 0; b < (int)EQS_BLOCKS; b++) fx_set_eq_ext_block(b, &g_eqs_live[b]);
 }
 
 COLD_TEXT void eqs_live_set(int sidx, const eq_ext_cfg_t *c) {
-    if (!g_eqs_img || !eqs_ok_block(sidx)) return;
+    if (!g_eqs_live || !eqs_ok_block(sidx)) return;
     eqs_clean(&g_eqs_live[sidx], c);
     fx_set_eq_ext_block(sidx, &g_eqs_live[sidx]);
 }
@@ -113,14 +138,30 @@ COLD_TEXT void eqs_live_set_all(const eq_ext_cfg_t *c) {
 }
 
 COLD_TEXT void eqs_live_get(int sidx, const eq_ext_cfg_t *legacy, eq_ext_cfg_t *out) {
-    if (g_eqs_img && eqs_ok_block(sidx)) *out = g_eqs_live[sidx];
+    if (g_eqs_live && eqs_ok_block(sidx)) *out = g_eqs_live[sidx];
     else eqs_clean(out, legacy);
 }
 
 COLD_TEXT void eqs_slot_save(int slot, const eq_ext_cfg_t *legacy) {
-    if (!g_eqs_img || !eqs_ok_slot(slot)) return;
+    if (!g_eqs_live || !eqs_ok_slot(slot)) return;
     eq_ext_cfg_t base;
     eqs_clean(&base, legacy);
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (!p) return;
+        uint16_t mask = 0u;
+        for (int b = 0; b < (int)EQS_BLOCKS; b++) {
+            if (eqs_same(&g_eqs_live[b], &base)) {
+                memset(&p->blk_eq[b], 0, sizeof(p->blk_eq[b]));
+            } else {
+                p->blk_eq[b] = g_eqs_live[b];
+                mask |= (uint16_t)(1u << b);
+            }
+        }
+        p->blk_eq_mask = mask;
+        preset_store_mark_slot_dirty(slot);
+        return;
+    }
     for (int b = 0; b < (int)EQS_BLOCKS; b++) {
         eq_ext_cfg_t *rec = eqs_rec(slot, b);
         if (eqs_same(&g_eqs_live[b], &base)) memset(rec, 0, sizeof(*rec)); /* follows the preset's */
@@ -129,28 +170,67 @@ COLD_TEXT void eqs_slot_save(int slot, const eq_ext_cfg_t *legacy) {
 }
 
 COLD_TEXT void eqs_slot_clear(int slot) {
-    if (g_eqs_img && eqs_ok_slot(slot)) memset(eqs_rec(slot, 0), 0, EQS_BLOCKS * sizeof(eq_ext_cfg_t));
+    if (!g_eqs_live || !eqs_ok_slot(slot)) return;
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (p) {
+            p->blk_eq_mask = 0u;
+            memset(p->blk_eq, 0, sizeof(p->blk_eq));
+            preset_store_mark_slot_dirty(slot);
+        }
+        return;
+    }
+    memset(eqs_rec(slot, 0), 0, EQS_BLOCKS * sizeof(eq_ext_cfg_t));
 }
 
 COLD_TEXT void eqs_slot_set_all(int slot) { eqs_slot_clear(slot); }
 
 COLD_TEXT void eqs_slot_copy(int src, int dst) {
-    if (g_eqs_img && eqs_ok_slot(src) && eqs_ok_slot(dst) && src != dst) {
-        memcpy(eqs_rec(dst, 0), eqs_rec(src, 0), EQS_BLOCKS * sizeof(eq_ext_cfg_t));
+    if (!g_eqs_live || !eqs_ok_slot(src) || !eqs_ok_slot(dst) || src == dst) return;
+    if (preset_store_ready()) {
+        preset_v2_t *ps = preset_store_slot(src);
+        preset_v2_t *pd = preset_store_slot(dst);
+        if (ps && pd) {
+            pd->blk_eq_mask = ps->blk_eq_mask;
+            memcpy(pd->blk_eq, ps->blk_eq, sizeof(pd->blk_eq));
+            preset_store_mark_slot_dirty(dst);
+        }
+        return;
     }
+    memcpy(eqs_rec(dst, 0), eqs_rec(src, 0), EQS_BLOCKS * sizeof(eq_ext_cfg_t));
 }
 
 COLD_TEXT void eqs_slot_get(int slot, int sidx, const eq_ext_cfg_t *legacy, eq_ext_cfg_t *out) {
-    const eq_ext_cfg_t *own = (g_eqs_img && eqs_ok_slot(slot) && eqs_ok_block(sidx)) ? eqs_rec(slot, sidx) : 0;
-    eqs_clean(out, (own && (own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+    if (g_eqs_live && eqs_ok_slot(slot) && eqs_ok_block(sidx)) {
+        if (preset_store_ready()) {
+            preset_v2_t *p = preset_store_slot(slot);
+            const eq_ext_cfg_t *own = (p && ((p->blk_eq_mask >> sidx) & 1u)) ? &p->blk_eq[sidx] : 0;
+            eqs_clean(out, (own && (own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+            return;
+        }
+        const eq_ext_cfg_t *own = eqs_rec(slot, sidx);
+        eqs_clean(out, (own && (own->flags & EQ_FLAG_VALID) != 0u) ? own : legacy);
+        return;
+    }
+    eqs_clean(out, legacy);
 }
 
 COLD_TEXT void eqs_slot_set(int slot, int sidx, const eq_ext_cfg_t *c) {
-    if (g_eqs_img && eqs_ok_slot(slot) && eqs_ok_block(sidx)) eqs_clean(eqs_rec(slot, sidx), c);
+    if (!g_eqs_live || !eqs_ok_slot(slot) || !eqs_ok_block(sidx)) return;
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (p) {
+            eqs_clean(&p->blk_eq[sidx], c);
+            p->blk_eq_mask |= (uint16_t)(1u << sidx);
+            preset_store_mark_slot_dirty(slot);
+        }
+        return;
+    }
+    eqs_clean(eqs_rec(slot, sidx), c);
 }
 
 COLD_TEXT int eqs_live_differs(int slot, const eq_ext_cfg_t *slot_legacy) {
-    if (!g_eqs_img || !eqs_ok_slot(slot)) return 0;
+    if (!g_eqs_live || !eqs_ok_slot(slot)) return 0;
     for (int b = 0; b < (int)EQS_BLOCKS; b++) {
         eq_ext_cfg_t saved;
         eqs_slot_get(slot, b, slot_legacy, &saved);
@@ -185,7 +265,7 @@ COLD_TEXT static uint32_t eqs_read_flash(uint8_t *buf, int from_flash) {
 }
 
 COLD_TEXT void eqs_load_flash(int from_flash) {
-    if (!g_eqs_img) return;
+    if (preset_store_ready() || !g_eqs_img) return;
     memset(g_eqs_slot, 0, EQS_SLOTS * EQS_BLOCKS * sizeof(eq_ext_cfg_t));
     uint32_t used = eqs_read_flash(g_eqs_old, from_flash);
     const uint8_t *recs = g_eqs_old + sizeof(eqs_hdr_t);
@@ -204,7 +284,7 @@ COLD_TEXT static void eqs_img_add(eqs_hdr_t *h, uint32_t slot, uint32_t sidx, co
 }
 
 COLD_TEXT int eqs_save_flash(uint16_t draft_mask) {
-    if (!g_eqs_img) return 1;
+    if (preset_store_ready() || !g_eqs_img) return 1;
     eqs_hdr_t h = { EQS_MAGIC, 0u, 0u, 0u };
     /* Slots with unsaved edits keep what flash holds for them (as the preset pool does). */
     uint32_t old_used = draft_mask ? eqs_read_flash(g_eqs_old, 0) : 0u;

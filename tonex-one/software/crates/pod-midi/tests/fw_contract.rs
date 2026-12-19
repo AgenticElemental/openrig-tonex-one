@@ -532,7 +532,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
     assert_eq!(c_u8(&env, "PROTO_WIRE_CONTROLLER"), tonex_proto::ROLE_CONTROLLER);
     assert_eq!(c_u8(&env, "PROTO_WIRE_EDITOR"), tonex_proto::ROLE_EDITOR);
     assert_eq!(c_usize(&env, "PROTO_NAME_MAX"), tonex_proto::PRESET_NAME_MAX);
-    assert_eq!(c_usize(&env, "PROTO_SLOTS"), tonex::NUM_SLOTS);
+    assert_eq!(c_usize(&env, "PROTO_SLOTS"), tonex::LEGACY_NUM_SLOTS);
     assert_eq!(c_usize(&env, "PROTO_BLOCKS"), tonex::FX_NUM_BLOCKS);
     assert_eq!(c_u8(&env, "PROTO_CAT_AMP"), CAT_AMP);
     assert_eq!(c_u8(&env, "PROTO_CAT_CAB"), CAT_CAB);
@@ -555,6 +555,8 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_CMD_BLOCK_SET_PARAM", tonex_proto::CMD_BLOCK_SET_PARAM),
         ("PROTO_CMD_BLOCK_SET_ENABLE", tonex_proto::CMD_BLOCK_SET_ENABLE),
         ("PROTO_CMD_CHAIN_GET", tonex_proto::CMD_CHAIN_GET),
+        ("PROTO_CMD_PRESETS_PAGE_GET", tonex_proto::CMD_PRESETS_PAGE_GET),
+        ("PROTO_CMD_SLOT_EXT", tonex_proto::CMD_SLOT_EXT),
     ];
     let c_cmds: BTreeSet<&str> = env
         .keys()
@@ -576,6 +578,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_MSG_HELLO", tonex_proto::REPLY_HELLO),
         ("PROTO_MSG_PRESETS", tonex_proto::REPLY_PRESETS),
         ("PROTO_MSG_NAME_ACK", tonex_proto::REPLY_PRESET_NAME_ACK),
+        ("PROTO_MSG_PRESETS_PAGE", tonex_proto::REPLY_PRESETS_PAGE),
         ("PROTO_MSG_BLOCKS", tonex_proto::REPLY_BLOCKS),
         ("PROTO_MSG_BLOCK", tonex_proto::REPLY_BLOCK),
         ("PROTO_MSG_PARAMS", tonex_proto::REPLY_PARAMS),
@@ -601,6 +604,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_NAMES", tonex_proto::FEATURE_PRESET_NAMES),
         ("PROTO_FEAT_BLOCKS", tonex_proto::FEATURE_BLOCKS),
         ("PROTO_FEAT_CHAIN", tonex_proto::FEATURE_CHAIN),
+        ("PROTO_FEAT_SLOTS_150", tonex_proto::FEATURE_SLOTS_150),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -706,15 +710,27 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FXCAT_FILTER", tonex::FXCAT_FILTER),
         ("FXCAT_MOD", tonex::FXCAT_MOD),
         ("FXCAT_MOD2", tonex::FXCAT_MOD2),
+        ("FXMOD2_SLICER", tonex::FXMOD2_SLICER),
         ("FXCAT_PITCH", tonex::FXCAT_PITCH),
         ("FXCAT_DELAY", tonex::FXCAT_DELAY),
         ("FXCAT_REVERB", tonex::FXCAT_REVERB),
         ("FXCAT_ACOUSTIC", tonex::FXCAT_ACOUSTIC),
         ("FXCAT_FREEZE", tonex::FXCAT_FREEZE),
+        ("FXFRZ_AUTO_SWELL", tonex::FXFRZ_AUTO_SWELL),
+        ("FXFRZ_GRABBER", tonex::FXFRZ_GRABBER),
         ("FXCAT_DRIVE2", tonex::FXCAT_DRIVE2),
+        ("FXDRV2_BITCRUSH", tonex::FXDRV2_BITCRUSH),
+        ("FXDRV2_TAPE", tonex::FXDRV2_TAPE),
+        ("FXDRV2_SAG", tonex::FXDRV2_SAG),
         ("FXCAT_FEEDBACK", tonex::FXCAT_FEEDBACK),
         ("FXCAT_EXT", tonex::FXCAT_EXT),
         ("FXEXT_DYNEQ", tonex::FXEXT_DYNEQ),
+        ("FXEXT_AW_GALACTIC", tonex::FXEXT_AW_GALACTIC),
+        ("FXEXT_AW_CYBERCITY", tonex::FXEXT_AW_CYBERCITY),
+        ("FXEXT_LOFI_DELAY", tonex::FXEXT_LOFI_DELAY),
+        ("FXEXT_LOFI_REVERB", tonex::FXEXT_LOFI_REVERB),
+        ("FXEXT_RESONATOR", tonex::FXEXT_RESONATOR),
+        ("FXEXT_FB_LOOPER", tonex::FXEXT_FB_LOOPER),
         ("FX_MODEL_DYNEQ", tonex::FX_MODEL_DYNEQ),
         ("LANE_PRE", tonex::LANE_PRE),
         ("LANE_A", tonex::LANE_A),
@@ -810,11 +826,14 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
     assert_eq!(c_usize(&env, "COLD_FLASH_OFFSET"), COLD_OFFSET);
     assert_eq!(c_usize(&env, "COLD_FLASH_MAX"), COLD_MAX_LEN);
     assert_eq!(env.get("COLD_PRELOAD_FLAG_ADDR").copied(), Some(0x2027_C020));
-    assert_eq!(env.get("COLD_STAGING_ADDR").copied(), Some(0x2026_0000));
+    assert_eq!(env.get("COLD_STAGING_ADDR").copied(), Some(0x2024_8000));
     assert_eq!(
         env.get("COLD_STAGING_MAX").copied(),
-        Some(0x2027_C020 - 0x2026_0000)
+        Some(0x2027_C020 - 0x2024_8000)
     );
+    if let Some(&slots) = env.get("DSP_NUM_SLOTS") {
+        assert_eq!(slots as usize, tonex::MAX_NUM_SLOTS);
+    }
     assert_eq!(env.get("QSPI_OPENRIG_MAGIC_OFF").copied(), Some(0x0000_2080));
     assert_eq!(env.get("QSPI_OPENRIG_MAGIC").copied(), Some(0x4742_524F));
     assert_eq!(env.get("QSPI_PERSIST_HDR_OFF").copied(), Some(0x0010_0000));
@@ -869,6 +888,23 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
             ];
             assert_eq!(cb, &r_bytes, "dyneq preset {idx} band {b} mismatch");
         }
+    }
+
+    // 7. Firmware v1.6 contract constants (preset_store.h, fx.h, param_sysex.h / controller_proto.h).
+    if fw.join("fw/preset_store.h").is_file() {
+        let v16_env = parse_headers(&fw, &["preset_store.h"]);
+        assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_LOG_MIX"), tonex::PRESET_V2_FLAG_LOG_MIX);
+        assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_UNITY_DRIVE"), tonex::PRESET_V2_FLAG_UNITY_DRIVE);
+        assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_MTAP_LOUD"), tonex::PRESET_V2_FLAG_MTAP_LOUD);
+    }
+    if let Some(&val) = env.get("MTAP_FLAG_LOUD") {
+        assert_eq!(val as u8, tonex::MTAP_FLAG_LOUD, "MTAP_FLAG_LOUD mismatch");
+    }
+    if let Some(&val) = env.get("SYSEX_V16_CMD") {
+        assert_eq!(val as u8, tonex::SYSEX_V16_CMD, "SYSEX_V16_CMD mismatch");
+    }
+    if let Some(&val) = env.get("SYSEX_V16_REP") {
+        assert_eq!(val as u8, tonex::SYSEX_V16_REP, "SYSEX_V16_REP mismatch");
     }
 }
 

@@ -16,7 +16,7 @@
 #define IK125_TX_RING_SIZE 2048u
 #define IK125_TX_RING_MASK (IK125_TX_RING_SIZE - 1u)
 
-#define IK125_NUM_BANKS    6u /* 16 slots = 5 banks of 3 + bank 6 (slot 16) */
+#define IK125_NUM_BANKS    50u /* 150 slots = 50 banks of 3 (A/B/C) */
 
 static ik125_panel_state_t g_panel __attribute__((section(".dtcm")));
 static ik125_parser_t      g_parser __attribute__((section(".dtcm")));
@@ -369,6 +369,17 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     case FXCAT_REVERB:   return "REV ";
     case FXCAT_ACOUSTIC: return "ACOU";
     case FXCAT_FREEZE:   return "FRZ ";
+    case FXCAT_EXT:
+        switch (fx_sub_model(st->fx[blk].model)) {
+        case FXEXT_DYNEQ:        return "DYNE";
+        case FXEXT_AW_GALACTIC:  return "GALC";
+        case FXEXT_AW_CYBERCITY: return "CYBR";
+        case FXEXT_LOFI_DELAY:   return "LFDL";
+        case FXEXT_LOFI_REVERB:  return "LFRV";
+        case FXEXT_RESONATOR:    return "RESO";
+        case FXEXT_FB_LOOPER:    return "FBLP";
+        default:                 return "EXT ";
+        }
     default:             return "FX  ";
     }
 }
@@ -465,9 +476,14 @@ COLD_TEXT static void fmt_block_param(const dsp_state_t *st, uint8_t blk, uint8_
 }
 
 COLD_TEXT static void fmt_bank_label(uint8_t bank, uint16_t ticks) {
+    uint8_t bnum = (uint8_t)(bank + 1u);
+    if (bnum > IK125_NUM_BANKS) bnum = (uint8_t)IK125_NUM_BANKS;
     char buf[9];
     buf[0] = 'B'; buf[1] = 'A'; buf[2] = 'N'; buf[3] = 'K';
-    buf[4] = ' '; buf[5] = '0'; buf[6] = (char)('1' + (bank % 9u)); buf[7] = ' ';
+    buf[4] = ' ';
+    buf[5] = (char)('0' + (bnum / 10u));
+    buf[6] = (char)('0' + (bnum % 10u));
+    buf[7] = ' ';
     buf[8] = '\0';
     set_overlay(buf, ticks);
 }
@@ -486,20 +502,19 @@ COLD_TEXT static int knob_moved_ik129(float cur, float *prev, uint8_t *active_ti
     return 0;
 }
 
-COLD_TEXT static int bank_has_valid_slot(uint8_t bank, uint16_t valid_mask) {
+COLD_TEXT static int bank_has_valid_slot(uint8_t bank) {
     for (uint8_t i = 0u; i < 3u; i++) {
-        uint8_t slot = (uint8_t)(bank * 3u + i);
-        if (slot < DSP_NUM_SLOTS && ((valid_mask >> slot) & 1u)) return 1;
+        int slot = (int)bank * 3 + (int)i;
+        if (slot < DSP_NUM_SLOTS && dsp_slot_is_valid(slot)) return 1;
     }
     return 0;
 }
 
 COLD_TEXT static void step_bank(int dir) {
-    uint16_t mask = dsp_valid_slot_mask();
     uint8_t cur = g_bank_preview ? g_bank : (uint8_t)(dsp_state()->active_slot / 3u);
     for (uint8_t s = 1u; s <= IK125_NUM_BANKS; s++) {
         uint8_t cand = (uint8_t)((cur + IK125_NUM_BANKS + (uint8_t)(dir > 0 ? s : (IK125_NUM_BANKS - s))) % IK125_NUM_BANKS);
-        if (bank_has_valid_slot(cand, mask)) {
+        if (bank_has_valid_slot(cand)) {
             g_bank = cand;
             g_bank_preview = 1u;
             g_bank_preview_t = 500u;
@@ -555,7 +570,6 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
     if (!g_panel.ready || g_diag_override) return;
 
     const tuner_state_t *ts = tuner_state();
-    uint16_t valid_mask = dsp_valid_slot_mask();
     uint8_t active_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
 
     if (!skip_leds) {
@@ -600,7 +614,7 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
             uint8_t blink = (uint8_t)(((tick_count / 18u) & 1u) != 0u);
             for (uint8_t i = 0u; i < 3u; i++) {
                 uint8_t slot = (uint8_t)(active_bank * 3u + i);
-                int valid = (slot < DSP_NUM_SLOTS) && (((valid_mask >> slot) & 1u) != 0u);
+                int valid = (slot < DSP_NUM_SLOTS) && dsp_slot_is_valid((int)slot);
                 if (!valid) {
                     ik125_set_led_blink_cold(i, 0u, 0u, 0u, 0u, 0u);
                 } else if (g_bank_preview) {
@@ -697,16 +711,23 @@ COLD_TEXT static void update_leds_and_display(dsp_state_t *st, uint32_t tick_cou
         char title[32];
         int num = (int)st->active_slot + 1;
         size_t pos = 0u;
-        title[pos++] = (char)('0' + (num / 10));
-        title[pos++] = (char)('0' + (num % 10));
+        if (num >= 100) {
+            title[pos++] = (char)('0' + (num / 100));
+            title[pos++] = (char)('0' + ((num / 10) % 10));
+            title[pos++] = (char)('0' + (num % 10));
+        } else {
+            title[pos++] = (char)('0' + (num / 10));
+            title[pos++] = (char)('0' + (num % 10));
+        }
         title[pos++] = ' ';
+        size_t name_start = pos;
         while (*nm == ' ') nm++;
         if (*nm == '\0') {
             const char *fb = "PRESET";
             while (*fb && pos < 28u) title[pos++] = *fb++;
         } else {
             while (*nm && pos < 28u) title[pos++] = *nm++;
-            while (pos > 3u && title[pos - 1u] == ' ') pos--;
+            while (pos > name_start && title[pos - 1u] == ' ') pos--;
         }
         title[pos] = '\0';
         ik125_set_display_cold(title, (pos > 8u) ? 3u : 0u, (pos > 8u) ? 0u : 3u);
@@ -1024,8 +1045,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                         uint8_t idx = (uint8_t)(i - IK125_BTN_FS_A);
                         uint8_t target_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
                         uint8_t slot = (uint8_t)(target_bank * 3u + idx);
-                        uint16_t mask = dsp_valid_slot_mask();
-                        if (slot < DSP_NUM_SLOTS && ((mask >> slot) & 1u)) {
+                        if (slot < DSP_NUM_SLOTS && dsp_slot_is_valid((int)slot)) {
                             if (!g_bank_preview && slot == st->active_slot) {
                                 toggle_bypass(st);
                             } else {

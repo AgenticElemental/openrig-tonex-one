@@ -9,8 +9,9 @@
 #include "amp_sim.h"
 #include "cab_ir.h"
 
-#define DSP_NUM_SLOTS       16
-#define DSP_CAP_POOL_SIZE   22
+#define DSP_NUM_SLOTS       150
+#define DSP_CAP_POOL_SIZE   160
+#define DSP_SLOT_MASK_WORDS 5u
 #define DSP_A2LITE_WEIGHTS  1871
 #define DSP_BLOCK_SIZE      48
 #define DSP_CAP_NONE        0xFFu
@@ -210,9 +211,60 @@ typedef struct {
     uint32_t   usb_rx_peak16;
     uint8_t    pedal_lock;      /* v1.3.74: 1 = the 4 knobs do nothing (param 44, hold ALT 3 s; persisted) */
     uint8_t    rev_ext;         /* v1.3.71: active preset's reverb extras (REV_EXT_*: Shimmer Plate interval) */
+    uint16_t   preset_flags;    /* v1.6: active preset's PRESET_V2_FLAG_* */
+    uint8_t    looper_pos;      /* v1.6 Usability #3: 0 = Post-Chain (default), 1 = Pre-Chain */
+    uint8_t    fx_out_vol[FX_NUM_BLOCKS];    /* v1.6 #93: 0/64=0dB, 1..63=-18..0dB, 65..127=0..+12dB */
+    uint8_t    fx_ext_p[FX_NUM_BLOCKS][4];   /* v1.6 #64/#77: per-block extended params */
+    uint8_t    fs_mode_mask;    /* v1.6 Usability #1: bits 0..4 enabled footswitch modes (default 0x1F) */
+    uint8_t    fs_mode_order[5];/* v1.6 Usability #1: permutation of 0..4 (default {0,1,2,3,4}) */
+    uint8_t    stomp_hold_arg;  /* v1.6 Usability #2: arg for hold action (e.g. block 0..13 for action 5) */
 } dsp_state_t;
 
+/* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */
+static inline uint8_t fs_mode_mask_sanitize(uint8_t mask) {
+    mask &= 0x1Fu;
+    return mask ? mask : 0x1Fu;
+}
+
+/* v1.6 Usability #1: validate permutation of 0..4; fall back to {0,1,2,3,4} if invalid. */
+static inline void fs_mode_order_sanitize(uint8_t out[5], const uint8_t in[5]) {
+    uint8_t seen = 0u;
+    int ok = 1;
+    if (!in) ok = 0;
+    else {
+        for (int i = 0; i < 5; i++) {
+            if (in[i] >= 5u || (seen & (uint8_t)(1u << in[i]))) { ok = 0; break; }
+            seen |= (uint8_t)(1u << in[i]);
+        }
+    }
+    if (ok && seen == 0x1Fu) {
+        for (int i = 0; i < 5; i++) out[i] = in[i];
+    } else {
+        for (int i = 0; i < 5; i++) out[i] = (uint8_t)i;
+    }
+}
+
+/* v1.6 Usability #1: return next enabled mode after cur_mode following order[0..4]. */
+static inline uint8_t fs_mode_next(uint8_t cur_mode, uint8_t mask, const uint8_t order[5]) {
+    uint8_t m = fs_mode_mask_sanitize(mask);
+    uint8_t ord[5];
+    fs_mode_order_sanitize(ord, order);
+    int pos = -1;
+    for (int i = 0; i < 5; i++) {
+        if (ord[i] == cur_mode) { pos = i; break; }
+    }
+    for (int step = 1; step <= 5; step++) {
+        int idx = (pos + step) % 5;
+        uint8_t cand = ord[idx];
+        if (m & (uint8_t)(1u << cand)) return cand;
+    }
+    return 0u;
+}
+
 void dsp_init(void);
+/* Refresh cached preset_store SDRAM pointers after preset_store_load_or_migrate(). */
+void dsp_sync_store_ptrs(void);
+void dsp_set_draft_bits(const uint32_t bits[DSP_SLOT_MASK_WORDS]);
 void dsp_usb_out_events(uint32_t *dry, uint32_t *drop);
 void dsp_usb_out_events_clear(void);
 
@@ -325,8 +377,8 @@ void knob_map_default(knob_map_t *m);
 knob_target_t knob_map_get(const knob_map_t *m, uint8_t layer, uint8_t knob);
 void knob_map_validate(knob_map_t *dst, const knob_map_t *src);
 void knob_map_from_wire(knob_map_t *m, const uint8_t *wire, int len);
-void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]);
-void knob_map_main_to_wire(const knob_map_t *m, uint8_t wire[4]);
+COLD_TEXT void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]);
+COLD_TEXT void knob_map_main_to_wire(const knob_map_t *m, uint8_t wire[4]);
 /* Set a slot's (0..15) or the live preset's (0x7F) knob assignments. */
 void dsp_set_knob_map(int slot_or_live, const knob_map_t *m);
 
@@ -360,8 +412,12 @@ void dsp_sync_legacy_knobs_to_fx(void);
  * Splits gain cleanly between AK4619VN analog preamp (-6..+9 dB in 3 dB steps) & float32 fine trim! */
 void dsp_set_input_trim_cc(uint8_t cc_val);
 
-/* Get valid-slot bitmask (bit i = slot i has valid preset) */
+/* Get valid-slot bitmask (bit i = slot i has valid preset; legacy slots 0..15) */
 uint16_t dsp_valid_slot_mask(void);
+/* Check whether any slot (0..DSP_NUM_SLOTS-1) has a valid preset. */
+int  dsp_slot_is_valid(int slot);
+/* Fill 150-bit valid-slot bitmask (5 x uint32_t). */
+void dsp_valid_slot_bits(uint32_t out[DSP_SLOT_MASK_WORDS]);
 
 /* Live state pointer */
 dsp_state_t *dsp_state(void);
@@ -392,6 +448,18 @@ COLD_TEXT void dsp_set_eq_cut_block(int slot_or_live, uint8_t blk, uint8_t lo_cc
 COLD_TEXT void dsp_get_eq_cut_ext(int slot_or_live, eq_cut_ext_t *out);
 /* Reverb extras (v1.3.71): `bits` = REV_EXT_* bits (0..15) for a slot, or the live preset (-1). */
 COLD_TEXT void dsp_set_rev_ext(int slot_or_live, uint8_t bits);
+
+/* v1.6 preset extras & global footswitch config (slot_or_live: 0..DSP_NUM_SLOTS-1 or <0 / 0x7F = live). */
+COLD_TEXT void dsp_set_preset_flags(int slot_or_live, uint16_t flags);
+COLD_TEXT uint16_t dsp_get_preset_flags(int slot_or_live);
+COLD_TEXT void dsp_set_fx_out_vol(int slot_or_live, int blk, uint8_t vol_cc);
+COLD_TEXT void dsp_get_fx_out_vol(int slot_or_live, uint8_t out[FX_NUM_BLOCKS]);
+COLD_TEXT void dsp_set_fx_ext_p(int slot_or_live, uint8_t blk, const uint8_t p[4]);
+COLD_TEXT void dsp_get_fx_ext_p(int slot_or_live, uint8_t blk, uint8_t out[4]);
+COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
+COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);
+COLD_TEXT void dsp_set_fs_mode_cfg(uint8_t mask, const uint8_t order[5]);
+COLD_TEXT void dsp_set_stomp_hold_cfg(uint8_t action, uint8_t arg);
 
 /* Per-slot asset readback (v1.3.60, #45): kind 0=NAM1, 1=NAM2, 2=CAB1 IR, 3=CAB2 IR. */
 COLD_TEXT int dsp_get_slot_asset_info(int slot, uint8_t kind, uint8_t *flags_out,

@@ -34,7 +34,7 @@ pub fn dirs() -> openrig_tone3000::Dirs {
 /// (0 = NAM 1, 1 = NAM 2) and credits the tone in the preset's notes; an IR goes into cab `unit`
 /// (#30: an IR used to open a file dialog, or be sent to a NAM block as a capture).
 pub fn load_intent(l: &Loaded) -> TonexIntent {
-    let slot = l.into.slot.min(15) as u8;
+    let slot = l.into.slot.min(pod_midi::tonex::MAX_NUM_SLOTS - 1) as u8;
     let unit = l.into.unit & 1;
     let path = l.path.to_string_lossy().into_owned();
     match l.kind {
@@ -84,8 +84,9 @@ mod tests {
         let nam = load_intent(&loaded("a/crunch.nam", FileKind::Nam, 4, 0));
         assert!(matches!(nam, TonexIntent::LoadCaptureWithCredit { slot: 4, nam_unit: 0, ref path, ref credit }
             if path == "a/crunch.nam" && credit == "TONE3000: Plexi by tester (cc-by) https://www.tone3000.com/tones/7"));
-        // Only units 0 and 1 and slots 0..15 exist.
-        assert!(matches!(load_intent(&loaded("", FileKind::Ir, 40, 3)), TonexIntent::LoadIrFile { slot: 15, cab_unit: 1, .. }));
+        // Only units 0 and 1 and slots 0..MAX_NUM_SLOTS - 1 exist.
+        assert!(matches!(load_intent(&loaded("", FileKind::Ir, 40, 3)), TonexIntent::LoadIrFile { slot: 40, cab_unit: 1, .. }));
+        assert!(matches!(load_intent(&loaded("", FileKind::Ir, 999, 3)), TonexIntent::LoadIrFile { slot: 149, cab_unit: 1, .. }));
     }
 
     /// #30: a download finishing while a cab-IR question is open waits for the answer, and

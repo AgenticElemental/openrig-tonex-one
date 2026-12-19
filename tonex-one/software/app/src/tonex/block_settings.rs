@@ -79,7 +79,9 @@ impl TonexManager {
                 x.eq = Some(self.eq_ext.for_block(block));
                 x.cut = Some(self.eq_cut_for_block(block));
             }
-            FX_DYNEQ => x.dyneq = Some(self.dyneq.for_block(block)),
+            FX_DYNEQ if fx_sub_model(block, self.fx[block].model) == pod_midi::tonex::FXEXT_DYNEQ => {
+                x.dyneq = Some(self.dyneq.for_block(block));
+            }
             FX_CAB1 | FX_CAB2 => x.cab_mic = Some(self.cab_mics[usize::from(block == FX_CAB2)]),
             _ => {}
         }

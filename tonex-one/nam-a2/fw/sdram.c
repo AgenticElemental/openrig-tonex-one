@@ -10,7 +10,7 @@
  * The default map marks 0x80000000 execute-never. After SEMC bring-up, the MPU
  * configures four regions before enabling L1 D-cache:
  *   0: 0x80000000  16/32 MB SDRAM data pool (WBWA cacheable, XN; 32 MB on ik129)
- *   1: 0x80000000 128 KB  .text.cold window (non-cacheable, executable; overrides region 0)
+ *   1: 0x80000000 256 KB  .text.cold window (WBWA cacheable, executable; overrides region 0)
  *   2: 0x20242000  24 KB  USBDMA via 32 KB base 0x20240000 + SRD=0x03 (non-cacheable, XN)
  *   3: 0x60000000  16 MB  FlexSPI QSPI flash AHB window (non-cacheable, XN)
  * USB Host EHCI descriptors/buffers live in DTCM (hardware D-cache bypass). */
@@ -133,8 +133,8 @@ static int sdram_ip_init(void) {
 }
 
 /* Region 0: External SDRAM data pool (16 MB SIZE=23, or 32 MB SIZE=24 on ik129) — Normal WBWA cacheable, XN.
- * Region 1: First 128 KB cold-code window (SIZE=16, higher priority overrides Region 0) —
- *           Normal non-cacheable, executable (identical to prior COLD_RASR).
+ * Region 1: First 256 KB cold-code window (SIZE=17, higher priority overrides Region 0) -
+ *           Normal WBWA cacheable, executable.
  * Region 2: 0x20240000 32 KB with SRD=0x03 (disables 0x20240000..0x20241FFF) ->
  *           covers exact 24 KB USBDMA (0x20242000..0x20247FFF) as Normal non-cacheable.
  * Region 3: 0x60000000 16 MB FlexSPI QSPI flash AHB window — Normal non-cacheable. */
@@ -146,8 +146,8 @@ static int sdram_ip_init(void) {
 #define SDRAM_DATA_RASR (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
                          SCB_MPU_RASR_C | SCB_MPU_RASR_B | SDRAM_DATA_SIZE | \
                          SCB_MPU_RASR_ENABLE)
-#define COLD_RASR       (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_SIZE(16) | \
-                         SCB_MPU_RASR_ENABLE)
+#define COLD_RASR       (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_C | \
+                         SCB_MPU_RASR_B | SCB_MPU_RASR_SIZE(17) | SCB_MPU_RASR_ENABLE)
 #define USBDMA_RASR     (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
                          SCB_MPU_RASR_SRD(0x03u) | SCB_MPU_RASR_SIZE(14) | SCB_MPU_RASR_ENABLE)
 #define QSPI_AHB_RASR   (SCB_MPU_RASR_XN | SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | \
@@ -322,6 +322,8 @@ int sdram_init(void) {
                     cold_arm_mpu();
                     g_cold = 1;
                     g_ext_itcm = ext_itcm_load(src, src_words);
+                    SCB_CACHE_ICIALLU = 0;
+                    __asm__ volatile("dsb\nisb" ::: "memory");
                 }
             }
         }
@@ -375,8 +377,12 @@ uint32_t sdram_march(uint32_t offset, uint32_t nbytes) {
     offset &= ~3u;
     nbytes &= ~3u;
     if (nbytes == 0u || offset >= SDRAM_SIZE || nbytes > (SDRAM_SIZE - offset)) return 0xFFFFFFFFu;
-    /* The first SDRAM_COLD_RESERVE bytes hold .text.cold. A march there would wipe executable code. */
-    if (offset < SDRAM_COLD_RESERVE) return 0xFFFFFFFFu;
+    /* Refuse to march over .text.cold or ANY allocated SDRAM pool (preset store, looper, delay, etc.). */
+    uint32_t alloc_off = (g_bump && (uintptr_t)g_bump > (uintptr_t)SDRAM_BASE)
+        ? (uint32_t)((uintptr_t)g_bump - (uintptr_t)SDRAM_BASE)
+        : SDRAM_COLD_RESERVE;
+    if (alloc_off < SDRAM_COLD_RESERVE) alloc_off = SDRAM_COLD_RESERVE;
+    if (offset < alloc_off) return 0xFFFFFFFFu;
     /* Cap so a MIDI round-trip stays responsive (~a few MB max). */
     if (nbytes > 0x200000u) nbytes = 0x200000u;
 

@@ -22,6 +22,7 @@
 
 /* At boot. `writable` = 1 only for firmware started from flash (a RAM test never writes). */
 void     autosave_init(int writable, int enabled, uint16_t saved_mask);
+void     autosave_init_bits(int writable, int enabled, const uint32_t saved_bits[5]);
 
 int      autosave_enabled(void);
 void     autosave_set_enabled(int enabled);
@@ -29,6 +30,9 @@ void     autosave_set_enabled(int enabled);
 /* Presets auto-saved since OpenRig last took them in (bit n = slot n). */
 uint16_t autosave_saved_mask(void);
 void     autosave_clear_saved(uint16_t mask);
+void     autosave_saved_bits(uint32_t out[5]);
+void     autosave_set_saved_bits(const uint32_t bits[5]);
+void     autosave_clear_saved_bits(const uint32_t bits[5]);
 
 /* The active preset `slot` was edited on the pedal (knob, or a controller plugged into it). */
 void     autosave_note_edit(uint8_t slot);
@@ -54,6 +58,7 @@ void     autosave_abort_hold(void);
 /* Puts the live edits into their slot and returns the slots this write saves (already counted in
  * autosave_saved_mask(), so the header written with them carries it). */
 uint16_t autosave_commit_begin(void);
+void     autosave_commit_begin_bits(uint32_t out[5]);
 /* After the write: fades the output back in; on failure the edits stay pending and are retried. */
 void     autosave_commit_end(int ok);
 

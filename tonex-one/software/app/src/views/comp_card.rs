@@ -38,7 +38,9 @@ pub fn show(
     }
     ui.add_space(2.0);
     adaptive::row(ui, |ui| {
-        ui.add_space(132.0);
+        if ui.available_width() >= 430.0 {
+            ui.add_space(132.0);
+        }
         let mut hg = fx_tone.comp_hiss_guard();
         let saved_hg = unsaved::saved_fx_tone(ui.ctx())
             .map(|t| t.comp_hiss_guard())

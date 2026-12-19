@@ -17,8 +17,13 @@ static dsp_state_t g_st;
 static eq_ext_cfg_t g_eq_blk[FX_ASSIGNABLE_SLOTS];
 static int g_eqs_ready = 1;
 static int g_freeze_on, g_freeze_releases, g_tempo_applies;
-static uint8_t g_flash[PT_SECTOR_BYTES];
+static uint8_t g_flash[PT_V2_BYTES];
+static uint8_t g_legacy_flash[PT_SECTOR_BYTES];
 static int g_flash_writes;
+static int g_legacy_writes;
+static int g_installed = 1;
+
+int qspi_is_openrig_installed(void) { return g_installed; }
 
 dsp_state_t *dsp_state(void) { return &g_st; }
 void dsp_set_fx_model(uint8_t block, uint8_t model) { g_st.fx[block].model = model & 0x7Fu; }
@@ -57,14 +62,22 @@ int freeze_is_active(void) { return g_freeze_on; }
 void freeze_set_trigger(int pressed) { if (!pressed) { g_freeze_releases++; g_freeze_on = 0; } }
 void *sdram_alloc(size_t bytes) { return calloc(1, bytes); }
 int qspi_ro_read(uint32_t off, uint8_t *dst, uint32_t len) {
-    if (off != PT_FLASH_OFF || len > PT_SECTOR_BYTES) return 0;
-    memcpy(dst, g_flash, len);
-    return 1;
+    if (off >= PT_V2_FLASH_OFF && off + len <= PT_V2_FLASH_OFF + PT_V2_BYTES) {
+        memcpy(dst, g_flash + (off - PT_V2_FLASH_OFF), len);
+        return 1;
+    }
+    if (off == PT_FLASH_OFF && len <= PT_SECTOR_BYTES) {
+        memcpy(dst, g_legacy_flash, len);
+        return 1;
+    }
+    return 0;
 }
 int qspi_write_sector_verified(uint32_t off, const uint8_t *data, uint32_t len) {
-    if (off != PT_FLASH_OFF || len > PT_SECTOR_BYTES) return 0;
-    memset(g_flash, 0xFF, sizeof(g_flash));
-    memcpy(g_flash, data, len);
+    if (off == PT_FLASH_OFF) { g_legacy_writes++; return 0; }
+    if (off < PT_V2_FLASH_OFF || off + len > PT_V2_FLASH_OFF + PT_V2_BYTES || len > PT_SECTOR_BYTES) return 0;
+    uint32_t rel = off - PT_V2_FLASH_OFF;
+    memset(g_flash + rel, 0xFF, PT_SECTOR_BYTES);
+    memcpy(g_flash + rel, data, len);
     g_flash_writes++;
     return 1;
 }
@@ -275,19 +288,28 @@ static void cabs_amps_freeze_and_the_tempo(void) {
 static void the_memory_goes_with_the_preset_save_load_copy_clear(void) {
     fresh();
     memset(g_flash, 0xFF, sizeof(g_flash));
+    memset(g_legacy_flash, 0xFF, sizeof(g_legacy_flash));
+    g_flash_writes = 0;
+    g_legacy_writes = 0;
+    g_pt_boot_from_flash = 0u;
+    CHECK(pt_save_flash(0u) == 0 && g_flash_writes == 0, "RAM boot refuses ptype flash write");
+    g_pt_boot_from_flash = 1u;
     knobs(FX_REVERB, 1, 2, 3, 4);
     CHECK(pt_switch_type(FX_REVERB, 2u, 0u, 0) == PT_OK, "live: Spring, Hall remembered");
     pt_slot_save(3);
-    CHECK(pt_count(3) == 1, "saving slot 3 keeps it");
+    pt_slot_save(149); /* high slot > 15 */
+    CHECK(pt_count(3) == 1 && pt_count(149) == 1, "saving slot 3 and 149 keeps them");
     pt_slot_copy(3, 7);
     CHECK(pt_count(7) == 1, "a copied preset has it");
     pt_slot_clear(7);
     CHECK(pt_count(7) == 0, "a cleared one doesn't");
-    CHECK(pt_save_flash(0u) && g_flash_writes == 1, "written to its sector");
+    CHECK(pt_save_flash(0u) && g_flash_writes >= 1 && g_legacy_writes == 0, "written to v2 region only");
     pt_init();
-    CHECK(pt_count(3) == 0, "a fresh store is empty");
+    CHECK(pt_count(3) == 0 && pt_count(149) == 0, "a fresh store is empty");
     pt_load_flash(0);
-    CHECK(pt_count(3) == 1, "the saved memory comes back from flash");
+    CHECK(pt_count(3) == 1 && pt_count(149) == 1, "slot 3 and 149 memory come back from v2 flash");
+    CHECK(pt_save_flash(0u) == 0, "pt_load_flash(0) stays RAM-only and refuses write");
+    g_pt_boot_from_flash = 1u; /* simulate flash boot for remaining save tests */
     pt_slot_load(3);
     g_st.fx[FX_REVERB].model = 2u;
     CHECK(pt_switch_type(FX_REVERB, 0u, 0u, 0) == PT_OK, "and the preset brings it in");
@@ -342,10 +364,58 @@ static void a_full_store_forgets_the_oldest_saved_memory_first(void) {
     pt_wire_put(PT_SLOT_LIVE, 1, rec, (int)sizeof(rec));
     for (int i = 0; i < 1000; i++) { rec[1] = (uint8_t)(i & 0x7F); pt_wire_put((uint8_t)(i % 16), 0, rec, (int)sizeof(rec)); }
     CHECK(pt_count(PT_SLOT_LIVE) == 1, "the live preset's memory stays");
+    g_pt_boot_from_flash = 1u;
     CHECK(pt_save_flash(0u), "a full store still saves");
     pt_hdr_t h;
     memcpy(&h, g_flash, sizeof(h));
-    CHECK(h.magic == PT_MAGIC && h.used <= PT_SECTOR_RECS, "what fits in the sector");
+    CHECK(h.magic == PT_V2_MAGIC && h.used <= PT_SECTOR_RECS, "what fits in the sector");
+}
+
+static void empty_valid_v2_does_not_resurrect_legacy_v1(void) {
+    fresh();
+    /* Write a valid legacy v1 record for slot 2 into g_legacy_flash. */
+    uint8_t rec[PT_REC_HDR + 6] = { 2u, FX_GATE, 8u, 6u, 0u, 5, 5, 5, 5, 0 };
+    pt_hdr_t lh = { PT_MAGIC, (uint16_t)sizeof(rec), 1u, 0u };
+    lh.crc32 = pt_crc(&lh, rec);
+    memset(g_legacy_flash, 0xFF, sizeof(g_legacy_flash));
+    memcpy(g_legacy_flash, &lh, sizeof(lh));
+    memcpy(g_legacy_flash + sizeof(lh), rec, sizeof(rec));
+
+    /* Clear v2 flash and confirm migration reads legacy v1 record. */
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    pt_load_flash(0);
+    CHECK(pt_count(2) == 1, "migrates legacy v1 when v2 is absent");
+
+    /* Clear RAM and save an EMPTY valid v2 store (PTV2 with 0 records). */
+    pt_slot_clear(2);
+    g_pt_boot_from_flash = 1u;
+    CHECK(pt_save_flash(0u), "saves empty valid v2 header");
+
+    /* Reload: MUST NOT resurrect legacy v1 record! */
+    pt_init();
+    pt_load_flash(0);
+    CHECK(pt_count(2) == 0, "empty valid v2 does not resurrect legacy v1");
+}
+
+static void boot_auth_independent_of_preset_load(void) {
+    fresh();
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    g_flash_writes = 0;
+    g_installed = 1;
+
+    /* Without calling pt_load_flash(), pt_set_boot_from_flash(1) authorizes saving ptype. */
+    pt_set_boot_from_flash(1);
+    knobs(FX_REVERB, 12, 23, 34, 45);
+    uint8_t now = 0;
+    CHECK(pt_switch_type(FX_REVERB, model_of(fx_effective_cat(FX_REVERB, g_st.fx[FX_REVERB].model), 1), 0, &now) == PT_OK,
+          "switch type ok");
+    pt_slot_save(0);
+    CHECK(pt_save_flash_bits(NULL) == 1, "ptype save allowed when flash-boot auth set directly");
+    CHECK(g_flash_writes > 0, "ptype actually wrote v2 flash");
+
+    /* Turning boot auth off must refuse writes. */
+    pt_set_boot_from_flash(0);
+    CHECK(pt_save_flash_bits(NULL) == 0, "ptype save refused when flash-boot auth cleared");
 }
 
 int main(void) {
@@ -360,6 +430,8 @@ int main(void) {
     the_memory_goes_with_the_preset_save_load_copy_clear();
     the_wire_round_trips_and_refuses_bad_records();
     a_full_store_forgets_the_oldest_saved_memory_first();
+    empty_valid_v2_does_not_resurrect_legacy_v1();
+    boot_auth_independent_of_preset_load();
     if (!g_fail) printf("test_ptype: all passed\n");
     return g_fail;
 }

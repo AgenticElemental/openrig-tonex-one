@@ -12,7 +12,7 @@
  *                     Cap-to-Edge position, Straight/45/90 deg angle, Close-to-Room distance & Blend! */
 #define CAB_IR_SAMPLES   1024u
 #define CAB_NUM_UNITS    2u
-#define CAB_IR_POOL_SIZE 20u
+#define CAB_IR_POOL_SIZE 160u
 #define CAB_IR_NONE      0xFFu
 
 /* 16 Iconic Speaker Cabinets (0 = Custom .wav IR, 1..16 = Built-in Cabinets) */

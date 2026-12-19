@@ -1460,6 +1460,38 @@
               "used": false
             }
           ]
+        },
+        {
+          "model": 6,
+          "id": "mod2.slicer",
+          "name": "Pattern Slicer",
+          "short": "Pattern Slicer",
+          "params": [
+            {
+              "label": "Rate",
+              "short": "Rate",
+              "default": 44,
+              "used": true
+            },
+            {
+              "label": "Depth",
+              "short": "Depth",
+              "default": 100,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 127,
+              "used": true
+            },
+            {
+              "label": "Pattern",
+              "short": "Pat",
+              "default": 0,
+              "used": true
+            }
+          ]
         }
       ]
     },
@@ -2514,6 +2546,70 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 2,
+          "id": "freeze.auto_swell",
+          "name": "Auto Swell",
+          "short": "Auto Swell",
+          "params": [
+            {
+              "label": "Sensitivity",
+              "short": "Sens",
+              "default": 56,
+              "used": true
+            },
+            {
+              "label": "Attack",
+              "short": "Attack",
+              "default": 52,
+              "used": true
+            },
+            {
+              "label": "Tone",
+              "short": "Tone",
+              "default": 96,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 127,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 3,
+          "id": "freeze.micro_looper",
+          "name": "Sample Grabber",
+          "short": "Sample Grab",
+          "params": [
+            {
+              "label": "Length",
+              "short": "Len",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Clock / Pitch",
+              "short": "Pitch",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Scrub / Slip",
+              "short": "Scrub",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 72,
+              "used": true
+            }
+          ]
         }
       ]
     },
@@ -2612,6 +2708,102 @@
             {
               "label": "Input",
               "short": "Input",
+              "default": 127,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 3,
+          "id": "drive2.bitcrusher",
+          "name": "Bitcrusher / SRR",
+          "short": "Bitcrusher",
+          "params": [
+            {
+              "label": "Bit Depth",
+              "short": "Bits",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Sample Rate",
+              "short": "Rate",
+              "default": 36,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 100,
+              "used": true
+            },
+            {
+              "label": "Filter",
+              "short": "Filter",
+              "default": 96,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 4,
+          "id": "drive2.tape_cassette",
+          "name": "Tape Cassette (ToTape9)",
+          "short": "Tape Cassette",
+          "params": [
+            {
+              "label": "Drive",
+              "short": "Drive",
+              "default": 56,
+              "used": true
+            },
+            {
+              "label": "Wow & Flutter",
+              "short": "Wow",
+              "default": 32,
+              "used": true
+            },
+            {
+              "label": "Head Tone",
+              "short": "Tone",
+              "default": 72,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 127,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 5,
+          "id": "drive2.voltage_sag",
+          "name": "Dynamic Voltage Sag",
+          "short": "Voltage Sag",
+          "params": [
+            {
+              "label": "Trigger",
+              "short": "Trig",
+              "default": 56,
+              "used": true
+            },
+            {
+              "label": "Sag",
+              "short": "Sag",
+              "default": 72,
+              "used": true
+            },
+            {
+              "label": "Recovery",
+              "short": "Recov",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
               "default": 127,
               "used": true
             }
@@ -2883,7 +3075,7 @@
     },
     {
       "category": 15,
-      "name": "Dynamic EQ",
+      "name": "Extended FX",
       "models": [
         {
           "model": 0,
@@ -2914,6 +3106,198 @@
               "short": "-",
               "default": 0,
               "used": false
+            }
+          ]
+        },
+        {
+          "model": 1,
+          "id": "ext.aw_galactic",
+          "name": "Airwindows Galactic",
+          "short": "Galactic",
+          "params": [
+            {
+              "label": "Replace",
+              "short": "Decay",
+              "default": 76,
+              "used": true
+            },
+            {
+              "label": "Brightness",
+              "short": "Bright",
+              "default": 82,
+              "used": true
+            },
+            {
+              "label": "Detune",
+              "short": "Detune",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 56,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 2,
+          "id": "ext.aw_cybercity",
+          "name": "Airwindows kCyberCity",
+          "short": "kCyberCity",
+          "params": [
+            {
+              "label": "Regen",
+              "short": "Regen",
+              "default": 72,
+              "used": true
+            },
+            {
+              "label": "Tone",
+              "short": "Tone",
+              "default": 76,
+              "used": true
+            },
+            {
+              "label": "Atmosphere",
+              "short": "Air",
+              "default": 44,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 52,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 3,
+          "id": "ext.lofi_delay",
+          "name": "Lo-Fi / Glitch Delay",
+          "short": "Lo-Fi Delay",
+          "params": [
+            {
+              "label": "Time",
+              "short": "Time",
+              "default": 54,
+              "used": true
+            },
+            {
+              "label": "Feedback",
+              "short": "Fdbk",
+              "default": 58,
+              "used": true
+            },
+            {
+              "label": "Glitch Mode",
+              "short": "Glitch",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 52,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 4,
+          "id": "ext.lofi_reverb",
+          "name": "Lo-Fi Reverb",
+          "short": "Lo-Fi Reverb",
+          "params": [
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 72,
+              "used": true
+            },
+            {
+              "label": "Warp",
+              "short": "Warp",
+              "default": 52,
+              "used": true
+            },
+            {
+              "label": "Crush",
+              "short": "Crush",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 56,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 5,
+          "id": "ext.resonator",
+          "name": "String Resonator",
+          "short": "Resonator",
+          "params": [
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 80,
+              "used": true
+            },
+            {
+              "label": "Root Note",
+              "short": "Root",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Damping",
+              "short": "Damp",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 56,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 6,
+          "id": "ext.fb_looper",
+          "name": "FX Feedback Looper",
+          "short": "FB Looper",
+          "params": [
+            {
+              "label": "Feedback",
+              "short": "Fdbk",
+              "default": 76,
+              "used": true
+            },
+            {
+              "label": "Loop Time",
+              "short": "Time",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Filter / Drive",
+              "short": "Drive",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 52,
+              "used": true
             }
           ]
         }

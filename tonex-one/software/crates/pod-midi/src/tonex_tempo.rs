@@ -11,7 +11,10 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::tonex::{fx_effective_block, fx_sub_model, FX_DELAY, FX_MOD, FX_MOD2, FX_NUM_BLOCKS};
+use crate::tonex::{
+    fx_effective_block, fx_sub_model, FXEXT_LOFI_DELAY, FXMOD2_SLICER, FX_DELAY, FX_DYNEQ, FX_MOD,
+    FX_MOD2, FX_NUM_BLOCKS,
+};
 
 /// First firmware that keeps the tempo and counts taps itself.
 pub const TEMPO_FW: (u8, u8, u8) = (1, 3, 52);
@@ -194,12 +197,27 @@ pub fn msg_tap() -> [u8; 7] {
     [0xF0, 0x7D, 0x4E, 0x32, 0x4F, 0x01, 0xF7]
 }
 
-/// Every block's division of a slot (`0..=15`) or the live preset (`0x7F`).
+/// Every block's division of `Some(slot)` (`0..=149`) or the live preset (`None`).
+/// `Some(127)` wraps in `0x6A` so it never collides with the legacy `0x7F` live sentinel.
+pub fn msg_set_all_opt(slot: Option<u8>, cfg: &TonexTempoCfg) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(2 + FX_NUM_BLOCKS);
+    payload.push(0x03);
+    payload.push(slot.map_or(0x7F, |s| s & 0x7F));
+    payload.extend_from_slice(&cfg.to_wire());
+    if let Some(s) = slot.filter(|&s| s >= 127) {
+        crate::tonex_proto::wrap_slot_ext(s as usize, 0x4F, &payload)
+    } else {
+        let mut m = Vec::with_capacity(6 + payload.len());
+        m.extend_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x4F]);
+        m.extend_from_slice(&payload);
+        m.push(0xF7);
+        m
+    }
+}
+
+/// Every block's division of a slot (`0..=149`) or the live preset (`0x7F`).
 pub fn msg_set_all(slot_or_live: u8, cfg: &TonexTempoCfg) -> Vec<u8> {
-    let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x4F, 0x03, slot_or_live & 0x7F];
-    m.extend_from_slice(&cfg.to_wire());
-    m.push(0xF7);
-    m
+    msg_set_all_opt((slot_or_live != 0x7F).then_some(slot_or_live), cfg)
 }
 
 /// The tap rule (the firmware's, and the app's before v1.4.84): the last 5 taps; a gap over 2 s
@@ -237,19 +255,23 @@ pub enum TempoKind {
     Delay,
     /// Mod Rate, in Hz.
     Mod,
-    /// Mod 2 Rate (the Rotary's horn), in Hz.
+    /// Mod 2 Rate (the Rotary's horn, or Pattern Slicer), in Hz.
     Mod2,
+    /// Lo-Fi / Glitch Delay Time, in ms (quadratic 20..1500 ms).
+    LofiDelay,
 }
 
 /// Block `blk` with model `raw_model`: what it can sync, and its sub-model.
 pub fn tempo_kind(blk: usize, raw_model: u8) -> Option<(TempoKind, u8)> {
+    let sub = fx_sub_model(blk, raw_model);
     let kind = match fx_effective_block(blk, raw_model) {
         FX_DELAY => TempoKind::Delay,
         FX_MOD => TempoKind::Mod,
         FX_MOD2 => TempoKind::Mod2,
+        FX_DYNEQ if sub == FXEXT_LOFI_DELAY => TempoKind::LofiDelay,
         _ => return None,
     };
-    Some((kind, fx_sub_model(blk, raw_model)))
+    Some((kind, sub))
 }
 
 /// Mod Rate in Hz at `p0` (`fx_curve_mod_hz`: Pitch Vibrato, mode 4, reaches higher).
@@ -257,13 +279,22 @@ pub fn mod_rate_hz(sub: u8, p0: u8) -> f32 {
     0.12 + p0 as f32 * (if sub == 4 { 8.5 } else { 5.5 } / 127.0)
 }
 
-/// Mod 2 Rate in Hz at `p0` (`fx_curve_mod2_hz`: the Rotary's Rate is its horn, 0.8..8 Hz).
+/// Mod 2 Rate in Hz at `p0` (`fx_curve_mod2_hz`: the Rotary's Rate is its horn, 0.8..8 Hz;
+/// Pattern Slicer runs 0.5..12 Hz).
 pub fn mod2_rate_hz(sub: u8, p0: u8) -> f32 {
-    if sub == 5 {
+    if sub == FXMOD2_SLICER {
+        0.5 + p0 as f32 * (11.5 / 127.0)
+    } else if sub == 5 {
         0.8 + p0 as f32 * (7.2 / 127.0)
     } else {
         0.15 + p0 as f32 * (if sub == 3 || sub == 4 { 10.5 } else { 6.5 } / 127.0)
     }
+}
+
+/// Lo-Fi / Glitch Delay Time in ms at `p0` (quadratic 20..1500 ms).
+pub fn lofi_delay_ms(p0: u8) -> f32 {
+    let t = p0 as f32 / 127.0;
+    20.0 + 1480.0 * t * t
 }
 
 /// The block's Time (ms) or Rate (Hz) at `p0`. `sdram`: the pedal runs the 2-second delays.
@@ -273,6 +304,7 @@ pub fn curve(kind: TempoKind, sub: u8, sdram: bool, p0: u8) -> f32 {
         TempoKind::Delay => crate::tonex::delay_time_ms(sub, p0),
         TempoKind::Mod => mod_rate_hz(sub, p0),
         TempoKind::Mod2 => mod2_rate_hz(sub, p0),
+        TempoKind::LofiDelay => lofi_delay_ms(p0),
     }
 }
 
@@ -302,7 +334,7 @@ pub fn block_p0(blk: usize, raw_model: u8, div: TempoSubdiv, bpm: f32, sdram: bo
     }
     let (kind, sub) = tempo_kind(blk, raw_model)?;
     let target = match kind {
-        TempoKind::Delay => div.delay_ms(bpm),
+        TempoKind::Delay | TempoKind::LofiDelay => div.delay_ms(bpm),
         TempoKind::Mod | TempoKind::Mod2 => div.lfo_hz(bpm),
     };
     Some(p0_for(kind, sub, sdram, target))
@@ -312,7 +344,9 @@ pub fn block_p0(blk: usize, raw_model: u8, div: TempoSubdiv, bpm: f32, sdram: bo
 /// knob stays free to turn afterwards; a Mod on Free keeps its own Rate. The firmware's
 /// `dsp_tempo_tap_free` (v1.3.52).
 pub fn tap_free_p0(blk: usize, raw_model: u8, div: TempoSubdiv, bpm: f32, sdram: bool) -> Option<u8> {
-    if div != TempoSubdiv::Free || tempo_kind(blk, raw_model)?.0 != TempoKind::Delay {
+    if div != TempoSubdiv::Free
+        || !matches!(tempo_kind(blk, raw_model)?.0, TempoKind::Delay | TempoKind::LofiDelay)
+    {
         return None;
     }
     block_p0(blk, raw_model, TempoSubdiv::Quarter, bpm, sdram)
@@ -427,12 +461,13 @@ mod tests {
     /// The firmware's curves (fx_curves.h) and its p0 search, value for value.
     #[test]
     fn p0_is_the_nearest_on_every_curve() {
-        for kind in [TempoKind::Delay, TempoKind::Mod, TempoKind::Mod2] {
+        for kind in [TempoKind::Delay, TempoKind::Mod, TempoKind::Mod2, TempoKind::LofiDelay] {
             for sub in 0..=6u8 {
                 for sdram in [false, true] {
-                    let mut target = if kind == TempoKind::Delay { 10.0 } else { 0.05 };
-                    let step = if kind == TempoKind::Delay { 7.3 } else { 0.037 };
-                    while target < if kind == TempoKind::Delay { 2100.0 } else { 12.0 } {
+                    let is_delay = matches!(kind, TempoKind::Delay | TempoKind::LofiDelay);
+                    let mut target = if is_delay { 10.0 } else { 0.05 };
+                    let step = if is_delay { 7.3 } else { 0.037 };
+                    while target < if is_delay { 2100.0 } else { 12.0 } {
                         let p = p0_for(kind, sub, sdram, target);
                         let best = (curve(kind, sub, sdram, p) - target).abs();
                         assert!((0..128u8).all(|q| best <= (curve(kind, sub, sdram, q) - target).abs() + 1e-4));
@@ -442,7 +477,14 @@ mod tests {
             }
         }
         assert!((mod2_rate_hz(5, 127) - 8.0).abs() < 1e-4, "Rotary horn tops out at 8 Hz");
+        assert!((mod2_rate_hz(FXMOD2_SLICER, 0) - 0.5).abs() < 1e-4, "Slicer starts at 0.5 Hz");
+        assert!((mod2_rate_hz(FXMOD2_SLICER, 127) - 12.0).abs() < 1e-4, "Slicer tops out at 12 Hz");
+        assert!((lofi_delay_ms(0) - 20.0).abs() < 1e-4, "Lo-Fi Delay starts at 20 ms");
+        assert!((lofi_delay_ms(127) - 1500.0).abs() < 1e-4, "Lo-Fi Delay tops out at 1500 ms");
         assert!((mod_rate_hz(4, 127) - 8.62).abs() < 1e-4, "Pitch Vibrato tops out at 8.62 Hz");
+        let lofi_raw = crate::tonex::fx_encode_model(FX_DELAY, FX_DYNEQ, FXEXT_LOFI_DELAY);
+        assert_eq!(tempo_kind(FX_DELAY, lofi_raw), Some((TempoKind::LofiDelay, FXEXT_LOFI_DELAY)));
+        assert!(block_p0(FX_DELAY, lofi_raw, TempoSubdiv::Quarter, 120.0, true).is_some());
     }
 
     #[test]

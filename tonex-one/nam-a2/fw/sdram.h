@@ -13,7 +13,7 @@
 #else
 #define SDRAM_SIZE      0x01000000u /* 16 MB */
 #endif
-#define SDRAM_COLD_RESERVE 0x20000u  /* first 128 KB (v1.3.55, was 64 KB): .text.cold window (see link_fw.ld) */
+#define SDRAM_COLD_RESERVE 0x40000u  /* first 256 KB (v1.4.0, was 128 KB): .text.cold window (see link_fw.ld) */
 
 /* Bring up SEMC + pins (stock DCD values, BR0 forced to 16 MB), run a short
  * pattern check. Returns 1 on success, 0 if the chip fails — caller must not

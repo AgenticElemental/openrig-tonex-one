@@ -34,6 +34,9 @@ uint32_t qspi_crc32_update(uint32_t c, const uint8_t *d, uint32_t n) {
     }
     return c;
 }
+int preset_store_ready(void) { return 0; }
+preset_v2_t *preset_store_slot(int slot) { (void)slot; return 0; }
+void preset_store_mark_slot_dirty(int slot) { (void)slot; }
 
 static dyneq_cfg_t cfg_with(uint8_t freq) {
     dyneq_cfg_t c;

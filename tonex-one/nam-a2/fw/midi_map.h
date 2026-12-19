@@ -24,7 +24,7 @@ enum {
     MM_TYPE_MMC  = 4  /* MIDI Machine Control command (v1.3.47): number = command, channel = MM_CHANNEL_ANY */
 };
 enum {
-    MM_ACT_SELECT_SLOT   = 1, /* arg0 = slot 0..15 */
+    MM_ACT_SELECT_SLOT   = 1, /* arg0 = slot lo7, arg1 bit0 = slot hi1 (0..149) */
     MM_ACT_TOGGLE_BYPASS = 2,
     MM_ACT_TOGGLE_TUNER  = 3,
     MM_ACT_TOGGLE_TRAILS = 4,
@@ -60,6 +60,32 @@ typedef struct {
     uint8_t arg0;
     uint8_t arg1;
 } midi_map_entry_t;
+
+/* Decodes the 0..149 target slot from an MM_ACT_SELECT_SLOT entry (arg1 == 0 for legacy 0..127). */
+static inline uint16_t midi_map_slot_arg(const midi_map_entry_t *e) {
+    return (uint16_t)((((uint16_t)(e->arg1 & 0x01u)) << 7) | (e->arg0 & 0x7Fu));
+}
+
+/* Tracks per-channel MIDI Bank Select (CC 0 MSB, CC 32 LSB) for Program Change slot addressing. */
+typedef struct {
+    uint8_t msb[16];
+    uint8_t lsb[16];
+} midi_bank_state_t;
+
+static inline void midi_bank_reset(midi_bank_state_t *b) {
+    for (int i = 0; i < 16; i++) { b->msb[i] = 0u; b->lsb[i] = 0u; }
+}
+
+static inline void midi_bank_on_cc(midi_bank_state_t *b, uint8_t ch, uint8_t cc, uint8_t val) {
+    ch &= 0x0Fu;
+    if (cc == 0u) b->msb[ch] = val & 0x7Fu;
+    else if (cc == 32u) b->lsb[ch] = val & 0x7Fu;
+}
+
+static inline uint16_t midi_bank_pc_slot(const midi_bank_state_t *b, uint8_t ch, uint8_t pc) {
+    ch &= 0x0Fu;
+    return (uint16_t)(((uint16_t)b->lsb[ch] << 7) | (pc & 0x7Fu));
+}
 
 /* One incoming channel message, as the map sees it. */
 typedef struct {
@@ -227,7 +253,7 @@ static inline uint8_t midi_map_press_mode(const midi_map_entry_t *e) {
         || e->action == MM_ACT_FREEZE_TRIGGER) {
         return MM_PRESS_ANY;
     }
-    if (e->arg1 & MM_ARG1_BY_VALUE) return MM_PRESS_ANY;
+    if (e->action != MM_ACT_SELECT_SLOT && (e->arg1 & MM_ARG1_BY_VALUE)) return MM_PRESS_ANY;
     uint8_t p = (uint8_t)((e->arg1 & MM_ARG1_PRESS_MASK) >> MM_ARG1_PRESS_SHIFT);
     return p <= MM_PRESS_HOLD ? p : MM_PRESS_ANY;
 }
@@ -332,15 +358,15 @@ static inline int midi_map_learn_slot(midi_map_entry_t *map, uint8_t *count, uin
         midi_map_entry_t *e = &map[i];
         if (e->msg_type == type && e->number == num && (e->channel == ch || e->channel == MM_CHANNEL_ANY)
             && e->action == MM_ACT_SELECT_SLOT) {
-            e->arg0 = slot & 0x0Fu;
-            e->arg1 &= MM_ARG1_PRESS_MASK; /* a tap or hold preset button stays tap or hold */
+            e->arg0 = slot & 0x7Fu;
+            e->arg1 = (uint8_t)((e->arg1 & MM_ARG1_PRESS_MASK) | ((slot >> 7) & 0x01u)); /* a tap or hold preset button stays tap or hold */
             return (int)i;
         }
     }
     if (*count >= max) return -1;
     midi_map_entry_t *e = &map[*count];
     e->msg_type = type; e->channel = (type == MM_TYPE_MMC) ? MM_CHANNEL_ANY : (uint8_t)(ch & 0x0Fu); e->number = num & 0x7Fu;
-    e->action = MM_ACT_SELECT_SLOT; e->arg0 = slot & 0x0Fu; e->arg1 = 0u;
+    e->action = MM_ACT_SELECT_SLOT; e->arg0 = slot & 0x7Fu; e->arg1 = (uint8_t)((slot >> 7) & 0x01u);
     *added = 1;
     return (int)(*count)++;
 }

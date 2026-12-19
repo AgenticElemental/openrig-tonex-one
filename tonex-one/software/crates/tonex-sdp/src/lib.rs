@@ -29,15 +29,15 @@ pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
 /// Where a RAM boot parks the cold blob, and the word after it that tells the firmware it's there.
 const COLD_PRELOAD_FLAG_ADDR: u32 = 0x2027_C020;
-/// The cold blob's 128 KB flash slot (fw/cold.h COLD_FLASH_MAX): the firmware never copies more.
-const COLD_FLASH_MAX: usize = 0x2_0000;
+/// The cold blob's 256 KB flash slot (fw/cold.h COLD_FLASH_MAX): the firmware never copies more.
+const COLD_FLASH_MAX: usize = 0x4_0000;
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 83);
-pub const BUNDLED_FW_VERSION: &str = "v1.3.83";
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 1);
+pub const BUNDLED_FW_VERSION: &str = "v1.4.1";
 /// Both images' own label: a test build's carries its board build (`fw_version.h` FW_BOARD_BUILD).
-const BUNDLED_IMAGE_VERSION: &str = "v1.3.83";
+const BUNDLED_IMAGE_VERSION: &str = "v1.4.1";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../../assets/firmware/tonex_nam_a2.bin");
@@ -88,7 +88,7 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
     fw_bin: BUNDLED_FW_BIN,
     cold_bin: BUNDLED_COLD_BIN,
     namb_bin: BUNDLED_NAMB_BIN,
-    cold_staging: 0x2026_0000,
+    cold_staging: 0x2024_8000,
 };
 
 /// The full-size TONEX Pedal's firmware (`nam-a2/fw/build_ik129/ik129.bin`), the image Step 3
@@ -103,8 +103,8 @@ pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
-    // The capture pool's start (pedal.6): room for the whole cold slot.
-    cold_staging: 0x2024_9000,
+    // Shared cold staging start for v1.4.0+: room for the expanded cold slot.
+    cold_staging: 0x2024_8000,
 };
 
 /// How long a RAM boot waits for the user to answer the OS's USB permission prompt (Android: the

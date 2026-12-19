@@ -96,8 +96,9 @@ static inline uint8_t param_stomp_mode_value(uint8_t mode) {
 static inline uint8_t param_route_from_value(uint8_t v) { return (v < 32u) ? 0u : ((v < 96u) ? 1u : 2u); }
 static inline uint8_t param_route_value(uint8_t route) { return (route == 0u) ? 0u : ((route == 1u) ? 64u : 127u); }
 
-#define PARAM_REPORT_LEN 8u
-#define SLOT_REPORT_LEN  7u
+#define PARAM_REPORT_LEN    8u
+#define SLOT_REPORT_LEN     7u
+#define SLOT_REPORT_MAX_LEN 8u
 
 /* The pedal's report of one parameter (8 bytes into `out`). */
 static inline void param_report_sysex(uint8_t out[PARAM_REPORT_LEN], uint8_t param, uint8_t value) {
@@ -105,10 +106,24 @@ static inline void param_report_sysex(uint8_t out[PARAM_REPORT_LEN], uint8_t par
     out[4] = SYSEX_REPORT_PARAM; out[5] = param & 0x7Fu; out[6] = value & 0x7Fu; out[7] = 0xF7u;
 }
 
-/* The pedal's report of the selected preset (7 bytes into `out`). */
+/* The pedal's report of the selected preset (7 bytes for slot 0..127, 8 bytes for slot >= 128). */
+static inline int slot_report_sysex_ext(uint8_t out[SLOT_REPORT_MAX_LEN], uint16_t slot) {
+    out[0] = 0xF0u; out[1] = 0x7Du; out[2] = 0x4Eu; out[3] = 0x32u;
+    out[4] = SYSEX_REPORT_SLOT;
+    out[5] = (uint8_t)(slot & 0x7Fu);
+    if (slot >= 128u) {
+        out[6] = (uint8_t)((slot >> 7) & 0x7Fu);
+        out[7] = 0xF7u;
+        return 8;
+    }
+    out[6] = 0xF7u;
+    return 7;
+}
+
+/* Legacy 7-byte helper for callers passing slot 0..127. */
 static inline void slot_report_sysex(uint8_t out[SLOT_REPORT_LEN], uint8_t slot) {
     out[0] = 0xF0u; out[1] = 0x7Du; out[2] = 0x4Eu; out[3] = 0x32u;
-    out[4] = SYSEX_REPORT_SLOT; out[5] = slot & 0x0Fu; out[6] = 0xF7u;
+    out[4] = SYSEX_REPORT_SLOT; out[5] = slot & 0x7Fu; out[6] = 0xF7u;
 }
 
 #endif

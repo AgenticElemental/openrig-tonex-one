@@ -21,8 +21,8 @@ pub const FW_MAX_LEN: usize = FW_SLOT_SIZE - 0x40; // slot minus 64-byte IVT gap
 pub const NAMB_OFFSET: usize = FW_SLOT_OFFSET + FW_SLOT_SIZE; // 0x2_5000
 pub const NAMB_MAX_LEN: usize = 12 * 1024;
 pub const COLD_OFFSET: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 0x2_8000
-pub const COLD_MAX_LEN: usize = 128 * 1024;
-pub const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 288 KB (72 x 4 KB sectors)
+pub const COLD_MAX_LEN: usize = 256 * 1024;
+pub const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 416 KB (104 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
 const FLASH_CANCEL_MSG: &str = "Cancelled - sectors already committed stay on flash. If the pedal no \
@@ -762,7 +762,7 @@ fn fetch_fcb_512(
     Ok(fcb)
 }
 
-/// Builds the 288 KB bootable i.MX RT1061 QSPI image from a verified 512-byte FCB and bundled blobs.
+/// Builds the 416 KB bootable i.MX RT1061 QSPI image from a verified 512-byte FCB and bundled blobs.
 pub fn build_openrig_qspi_image(
     fcb: &[u8; 512],
     imgs: &BundledImages<'_>,
@@ -787,7 +787,7 @@ pub fn build_openrig_qspi_image(
     }
     if imgs.cold_bin.len() > COLD_MAX_LEN {
         return Err(format!(
-            "Bundled SDRAM cold blob too large ({} B > 128 KB).",
+            "Bundled SDRAM cold blob too large ({} B > 256 KB).",
             imgs.cold_bin.len()
         ));
     }
@@ -1069,7 +1069,7 @@ pub fn run_install(
         on_progress(FlashProgress {
             fraction: 0.08,
             stage: &format!("Building OpenRig {} boot image...", imgs.fw_version),
-            detail: "288 KB (FCB + IVT + Boot Stub + FW + Default NAM + Cold Blob)",
+            detail: "416 KB (FCB + IVT + Boot Stub + FW + Default NAM + Cold Blob)",
             bytes_done: None,
             bytes_total: Some(OPENRIG_IMAGE_SIZE as u64),
         });
@@ -1453,8 +1453,9 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..4096).collect::<Vec<_>>(), "every sector once");
-        assert_eq!(&order[..2], &[72, 73]);
-        assert_eq!(order[4096 - 70 - 2], 71, "then the image from its end");
+        let image_end = OPENRIG_IMAGE_SIZE / SECTOR_SIZE;
+        assert_eq!(&order[..2], &[image_end, image_end + 1]);
+        assert_eq!(order[4096 - (image_end - 2) - 2], image_end - 1, "then the image from its end");
         assert_eq!(&order[4096 - 3..], &[2, 1, 0]);
     }
 

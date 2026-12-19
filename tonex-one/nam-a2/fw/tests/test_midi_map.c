@@ -119,8 +119,18 @@ static void the_app_messages_carry_the_old_numbers(void) {
     slot_report_sysex(s, 9u);
     const uint8_t want_s[SLOT_REPORT_LEN] = { 0xF0, 0x7D, 0x4E, 0x32, 0x5E, 9, 0xF7 };
     CHECK(memcmp(s, want_s, sizeof(s)) == 0, "preset 10 selected on the pedal, reported as SysEx 0x5E");
-    slot_report_sysex(s, 0x13u);
-    CHECK(s[5] == 3u, "slot report keeps 0..15");
+    slot_report_sysex(s, 0x7Fu);
+    CHECK(s[5] == 0x7Fu, "legacy slot report stays 7-bit clean");
+
+    uint8_t se[SLOT_REPORT_MAX_LEN];
+    int l0 = slot_report_sysex_ext(se, 0u);
+    CHECK(l0 == 7 && se[5] == 0u && se[6] == 0xF7u, "slot 0 uses 7-byte 0x5E");
+    int l127 = slot_report_sysex_ext(se, 127u);
+    CHECK(l127 == 7 && se[5] == 127u && se[6] == 0xF7u, "slot 127 uses 7-byte 0x5E");
+    int l128 = slot_report_sysex_ext(se, 128u);
+    CHECK(l128 == 8 && se[5] == 0u && se[6] == 1u && se[7] == 0xF7u, "slot 128 uses 8-byte 0x5E");
+    int l149 = slot_report_sysex_ext(se, 149u);
+    CHECK(l149 == 8 && se[5] == 21u && se[6] == 1u && se[7] == 0xF7u, "slot 149 uses 8-byte 0x5E");
 }
 
 static void one_control_holds_several_functions(void) {
@@ -480,7 +490,73 @@ static void freeze_trigger_handles_pc_mmc_and_cc_note(void) {
     CHECK(g_frz_pressed == 0u && g_frz_edge == 0u, "Note Off releases trigger");
 }
 
+static void slot_150_midi_select_and_bank_select(void) {
+    midi_map_entry_t e = { MM_TYPE_PC, 0u, 0u, MM_ACT_SELECT_SLOT, 0u, 0u };
+    CHECK(midi_map_slot_arg(&e) == 0u, "slot 0");
+    e.arg0 = 127u; e.arg1 = 0u;
+    CHECK(midi_map_slot_arg(&e) == 127u, "slot 127");
+    e.arg0 = 0u; e.arg1 = 1u;
+    CHECK(midi_map_slot_arg(&e) == 128u, "slot 128");
+    e.arg0 = 21u; e.arg1 = 1u;
+    CHECK(midi_map_slot_arg(&e) == 149u, "slot 149");
+
+    midi_map_entry_t map[2];
+    uint8_t n = 0u;
+    int added = 0;
+    CHECK(midi_map_learn_slot(map, &n, 2u, MM_TYPE_CC, 0u, 10u, 149u, &added) == 0 && added == 1,
+          "learn stores slot 149");
+    CHECK(midi_map_slot_arg(&map[0]) == 149u, "learned slot 149 round-trips");
+
+    midi_bank_state_t bs;
+    midi_bank_reset(&bs);
+    CHECK(midi_bank_pc_slot(&bs, 0u, 0u) == 0u, "bank 0 pc 0 -> slot 0");
+    CHECK(midi_bank_pc_slot(&bs, 0u, 127u) == 127u, "bank 0 pc 127 -> slot 127");
+    midi_bank_on_cc(&bs, 0u, 0u, 0u);
+    midi_bank_on_cc(&bs, 0u, 32u, 1u);
+    CHECK(midi_bank_pc_slot(&bs, 0u, 0u) == 128u, "bank 1 pc 0 -> slot 128");
+    CHECK(midi_bank_pc_slot(&bs, 0u, 21u) == 149u, "bank 1 pc 21 -> slot 149");
+    CHECK(midi_bank_pc_slot(&bs, 1u, 5u) == 5u, "bank state is per-channel");
+
+    /* Slot 128..149 uses arg1 bit 0 for bit 7 of the slot, NOT MM_ARG1_BY_VALUE. */
+    midi_map_entry_t tap_hi = { MM_TYPE_CC, 0u, 12u, MM_ACT_SELECT_SLOT, 0u, (uint8_t)((MM_PRESS_TAP << MM_ARG1_PRESS_SHIFT) | 1u) };
+    CHECK(midi_map_slot_arg(&tap_hi) == 128u, "slot arg decodes 128");
+    CHECK(midi_map_press_mode(&tap_hi) == MM_PRESS_TAP, "MM_ACT_SELECT_SLOT bit 0 is NOT MM_ARG1_BY_VALUE");
+    midi_map_entry_t hold_hi = { MM_TYPE_CC, 0u, 12u, MM_ACT_SELECT_SLOT, 21u, (uint8_t)((MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT) | 1u) };
+    CHECK(midi_map_slot_arg(&hold_hi) == 149u, "slot arg decodes 149");
+    CHECK(midi_map_press_mode(&hold_hi) == MM_PRESS_HOLD, "hold mode preserved for slot 149");
+}
+
+static void log_skip_select(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {
+    if (e->action == MM_ACT_SELECT_SLOT) return;
+    log_run(e, val, pressed, origin, ctx);
+}
+
+static void bank_select_still_fires_other_pc_mappings(void) {
+    /* Mimic main.c dispatch_midi_map: banked MM_ACT_SELECT_SLOT runs first, then midi_map_dispatch
+     * skips only MM_ACT_SELECT_SLOT so any other mapping bound to the same PC still executes. */
+    const midi_map_entry_t map[] = {
+        { MM_TYPE_PC, 0u, 5u, MM_ACT_SELECT_SLOT, 5u, 0u },
+        { MM_TYPE_PC, 0u, 5u, MM_ACT_TOGGLE_TUNER, 0u, 0u },
+        { MM_TYPE_PC, MM_CHANNEL_ANY, 5u, MM_ACT_TOGGLE_BYPASS, 0u, 0u },
+    };
+    midi_bank_state_t bs;
+    midi_bank_reset(&bs);
+    midi_bank_on_cc(&bs, 0u, 32u, 1u);
+    midi_map_msg_t m = { MM_TYPE_PC, 0u, 5u, 127u, 1 };
+    CHECK(midi_bank_pc_slot(&bs, 0u, m.number) == 133u, "bank 1 pc 5 -> slot 133");
+
+    runlog_t log;
+    memset(&log, 0, sizeof(log));
+    midi_press_t presses[MIDI_PRESS_MAX];
+    memset(presses, 0, sizeof(presses));
+    midi_map_dispatch(map, 3u, presses, &m, 100u, 1u, log_skip_select, &log);
+    CHECK(log.n == 2 && log.action[0] == MM_ACT_TOGGLE_TUNER && log.action[1] == MM_ACT_TOGGLE_BYPASS,
+          "non-select mappings on the same PC still fire after bank select");
+}
+
 int main(void) {
+    slot_150_midi_select_and_bank_select();
+    bank_select_still_fires_other_pc_mappings();
     mmc_transport_buttons_reach_the_map();
     only_openrigs_sdp_reboot_reboots();
     tap_and_hold_on_one_button();

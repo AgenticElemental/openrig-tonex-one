@@ -1,6 +1,7 @@
 #include "pedal_ui.h"
 #include "param_sysex.h"
 #include "looper.h"
+#include "freeze.h"
 #include "tuner.h"
 #include "usb_host.h"
 
@@ -21,6 +22,7 @@ static int              g_prev_stomp;
 static uint32_t         g_stomp_hold_ticks;
 static int              g_stomp_mode_press;
 static uint8_t          g_stomp_cue;
+static uint8_t          g_hold_fast_fired; /* v1.6 Usability #2: >=250 ms hold action active/fired */
 
 static int              g_prev_alt;
 static uint32_t         g_alt_hold_ticks;
@@ -138,6 +140,7 @@ void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_
     g_stomp_hold_ticks = 0u;
     g_stomp_mode_press = 0;
     g_stomp_cue = STOMP_CUE_NONE;
+    g_hold_fast_fired = 0u;
 
     g_prev_alt = initial_ctrl->alt_pressed;
     g_alt_hold_ticks = 0u;
@@ -215,11 +218,20 @@ static uint8_t pb_chain_pos(const dsp_state_t *st, uint8_t blk) {
 }
 
 static void run_3s_hold_action(dsp_state_t *st, int from_looper) {
-    if (st->stomp_hold_action == 1u) {
+    uint8_t act = st->stomp_hold_action;
+    if (act == 1u) {
         /* 3s Hold -> Bypass (#4) */
         st->bypass ^= 1u;
         g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
-    } else {
+    } else if (act == 2u) {
+        /* 3s Hold -> Clear Looper (v1.6 Usability #2) */
+        looper_cmd(10u, 3u, 0u, 0u);
+        g_flash_ticks[LED_BASS] = 14u;
+        g_flash_ticks[LED_MID]  = 14u;
+        g_flash_ticks[LED_TREB] = 14u;
+    } else if (act == 7u) {
+        /* Off: do nothing */
+    } else if (act == 0u) {
         /* 3s Hold -> Tuner (default) */
         if (from_looper) looper_stomp_to_tuner();
         tuner_set_active(1);
@@ -534,24 +546,49 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
         if (!g_prev_stomp) {
             g_stomp_hold_ticks = 0u;
             g_stomp_mode_press = 0;
+            g_hold_fast_fired = 0u;
             if (!cur->alt_pressed && st->stomp_mode == 3u && !tuner_state()->active) {
                 looper_stomp_press(tick_count);
             }
             if (cur->alt_pressed) {
                 g_stomp_mode_press = 1;
-                st->stomp_mode = (uint8_t)((st->stomp_mode + 1u) % 5u);
+                st->stomp_mode = fs_mode_next(st->stomp_mode, st->fs_mode_mask, st->fs_mode_order);
                 g_host.send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
                 g_alt_mode_changed = 1u;
             }
         } else if (!g_stomp_mode_press && g_stomp_hold_ticks < 0xFFFFu) {
             g_stomp_hold_ticks++;
             if (st->stomp_mode == 3u && !tuner_state()->active) looper_stomp_hold(g_stomp_hold_ticks);
+            /* v1.6 Usability #2: fast hold actions (>=250 ms) for Freeze(3), Tap(4), ToggleBlk(5), Stutter(6).
+             * Gated off in Looper mode (stomp_mode == 3) so hold actions never conflict with looper clear/undo. */
+            if (st->stomp_mode != 3u && st->tuner_hold_en && !tuner_state()->active && !g_hold_fast_fired && g_stomp_hold_ticks == 25u) {
+                uint8_t act = st->stomp_hold_action;
+                if (act == 3u) {
+                    freeze_set_trigger(1);
+                    g_hold_fast_fired = (uint8_t)act;
+                    g_flash_ticks[LED_ALT] = 8u;
+                } else if (act == 4u) {
+                    if (g_host.tap_tempo) g_host.tap_tempo();
+                    g_hold_fast_fired = (uint8_t)act;
+                    g_flash_ticks[LED_ALT] = 8u;
+                } else if (act == 5u) {
+                    uint8_t blk = (st->stomp_hold_arg < FX_NUM_BLOCKS) ? st->stomp_hold_arg : FX_DRIVE;
+                    dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
+                    if (g_host.send_fx_state_reply) g_host.send_fx_state_reply();
+                    g_hold_fast_fired = (uint8_t)act;
+                    g_flash_ticks[LED_MID] = 10u;
+                } else if (act == 6u) {
+                    looper_stutter_set(1, st->bpm_x10);
+                    g_hold_fast_fired = (uint8_t)act;
+                    g_flash_ticks[LED_ALT] = 8u;
+                }
+            }
         }
         g_stomp_cue = STOMP_CUE_NONE;
         if (!g_stomp_mode_press && !tuner_state()->active && st->stomp_mode != 3u) {
-            if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u) {
+            if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u && st->stomp_hold_action <= 2u) {
                 g_stomp_cue = (st->stomp_hold_action == 1u) ? STOMP_CUE_BYPASS : STOMP_CUE_TUNER;
-            } else if (g_stomp_hold_ticks >= 60u) {
+            } else if (!g_hold_fast_fired && g_stomp_hold_ticks >= 60u) {
                 g_stomp_cue = (st->stomp_mode == 1u)
                     ? (st->alt_layer ? STOMP_CUE_PREV : STOMP_CUE_NEXT)
                     : STOMP_CUE_BYPASS;
@@ -559,19 +596,24 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
         }
     } else if (g_prev_stomp) {
         g_stomp_cue = STOMP_CUE_NONE;
-        if (g_stomp_mode_press) {
+        if (g_hold_fast_fired) {
+            uint8_t act = g_hold_fast_fired;
+            if (act == 3u) freeze_set_trigger(0);
+            else if (act == 6u) looper_stutter_set(0, st->bpm_x10);
+            g_hold_fast_fired = 0u;
+        } else if (g_stomp_mode_press) {
             /* mode switched during ALT+stomp */
         } else if (tuner_state()->active) {
             tuner_set_active(0);
             g_host.send_param_report(PARAM_TUNER, 0u);
             g_host.send_tuner_sysex();
         } else if (st->stomp_mode == 3u) {
-            if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u) {
+            if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u && st->stomp_hold_action <= 2u) {
                 run_3s_hold_action(st, 1);
             } else {
                 looper_stomp_release(g_stomp_hold_ticks);
             }
-        } else if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u) {
+        } else if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u && st->stomp_hold_action <= 2u) {
             run_3s_hold_action(st, 0);
         } else if (g_stomp_hold_ticks >= 60u) {
             if (st->stomp_mode == 1u) {
@@ -610,13 +652,12 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
                     st->bypass = 0u;
                     g_host.send_param_report(PARAM_BYPASS, 0u);
                 } else {
-                    uint16_t mask = dsp_valid_slot_mask();
                     uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
                     int switched = 0;
                     for (uint8_t step = 1u; step <= cnt; step++) {
                         uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
-                        uint8_t cand = st->ext_slots[idx] & 0x0Fu;
-                        if (mask & (1u << cand)) {
+                        uint8_t cand = st->ext_slots[idx];
+                        if (cand < DSP_NUM_SLOTS && dsp_slot_is_valid((int)cand)) {
                             st->ext_step = idx;
                             g_host.select_slot_and_notify((int)cand);
                             switched = 1;
@@ -630,9 +671,8 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
                     st->bypass = 0u;
                     g_host.send_param_report(PARAM_BYPASS, 0u);
                 } else {
-                    uint16_t mask = dsp_valid_slot_mask();
                     uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
-                    if (mask & (1u << target)) g_host.select_slot_and_notify((int)target);
+                    if (target < DSP_NUM_SLOTS && dsp_slot_is_valid((int)target)) g_host.select_slot_and_notify((int)target);
                     else g_host.select_next_valid_slot();
                 }
             }

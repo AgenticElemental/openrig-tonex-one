@@ -56,6 +56,7 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x4F] = PRIV(1),  /* TEMPO (v1.3.52): BPM, tap, tempo sync */
     [0x50] = PUB(0),   /* CHAIN_GET */
     [0x51] = PRIV(0),  /* USB_AUDIO (v1.3.53): mode get / set, stream stats */
+    [0x52] = PUB(3),   /* PRESETS_PAGE_GET (v1.4.0): <start_lo7> <start_hi7> <count> */
     [0x53] = PRIV(1),  /* SPECTRUM (v1.3.54): live spectrum of one block for the EQ graph */
     [0x54] = PRIV(0),  /* FLUSH_PERSIST (v1.3.60): write RAM preset bank to QSPI flash once */
     [0x55] = PRIV(1),  /* SLOT_ASSET_INFO (v1.3.60): names, lengths & scales of slot NAM1/2 & CAB1/2 */
@@ -66,6 +67,8 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x5A] = PRIV(1),  /* NAM_CAL_GET (v1.3.62): <slot|0x7F>; reply 0x4D */
     [0x5B] = PRIV(5),  /* EQ_CUT_BLK_SET (v1.3.62): <slot|0x7F> <blk> <lo_cc> <hi_cc> <slopes>; reply 0x4E */
     [0x5C] = PRIV(1),  /* EQ_CUT_BLK_GET (v1.3.62): <slot|0x7F>; reply 0x4E */
+    [0x6A] = PRIV(3),  /* SLOT_EXT (v1.4.0): <slot_lo7> <slot_hi7> <inner_cmd> <inner_payload...> */
+    [0x6B] = PUB(2),   /* SYSEX_V16_CMD (v1.6): multiplexed v1.6 GET (public) / SET (editor-checked in main.c) */
     [0x7F] = PRIV(3),  /* "SDP" / "RUN" */
 };
 
@@ -147,7 +150,7 @@ COLD_TEXT int proto_hello_reply_msg(uint8_t out[PROTO_HELLO_REPLY_LEN], const pr
     out[n++] = h->fw_minor & 0x7Fu;
     out[n++] = h->fw_patch & 0x7Fu;
     out[n++] = PROTO_SLOTS;
-    out[n++] = h->active_slot & 0x0Fu;
+    out[n++] = h->active_slot & 0x7Fu;
     out[n++] = PROTO_BLOCKS;
     out[n++] = (uint8_t)(h->features & 0x7Fu);
     out[n++] = (uint8_t)((h->features >> 7) & 0x7Fu);
@@ -198,7 +201,7 @@ COLD_TEXT int proto_blocks_msg(uint8_t out[PROTO_BLOCKS_LEN], uint8_t active_slo
                                const uint8_t recs[PROTO_BLOCKS][PROTO_BLOCK_REC_LEN],
                                const uint8_t order[PROTO_BLOCKS]) {
     int n = msg_head(out, PROTO_MSG_BLOCKS);
-    out[n++] = active_slot & 0x0Fu;
+    out[n++] = active_slot & 0x7Fu;
     out[n++] = PROTO_BLOCKS;
     for (uint32_t i = 0; i < PROTO_BLOCKS; i++) {
         uint8_t id = order[i];
@@ -214,7 +217,7 @@ COLD_TEXT int proto_chain_msg(uint8_t out[PROTO_CHAIN_LEN], uint8_t active_slot,
                               const uint8_t lanes[PROTO_BLOCKS],
                               const proto_split_t *split) {
     int n = msg_head(out, PROTO_MSG_CHAIN);
-    out[n++] = active_slot & 0x0Fu;
+    out[n++] = active_slot & 0x7Fu;
     out[n++] = PROTO_BLOCKS;
     for (uint32_t i = 0; i < PROTO_BLOCKS; i++) {
         uint8_t id = order ? order[i] : (uint8_t)i;
@@ -264,6 +267,35 @@ COLD_TEXT int proto_presets_msg(uint8_t out[PROTO_PRESETS_MAX], uint8_t active_s
     return n;
 }
 
+COLD_TEXT int proto_presets_page_msg(uint8_t out[PROTO_PRESETS_PAGE_MAX],
+                                     uint16_t active_slot, uint16_t total_slots,
+                                     uint16_t start, uint8_t count,
+                                     const proto_preset_t *presets) {
+    if (count > PROTO_PAGE_MAX) count = (uint8_t)PROTO_PAGE_MAX;
+    int n = msg_head(out, PROTO_MSG_PRESETS_PAGE);
+    out[n++] = (uint8_t)(active_slot & 0x7Fu);
+    out[n++] = (uint8_t)((active_slot >> 7) & 0x7Fu);
+    out[n++] = (uint8_t)(total_slots & 0x7Fu);
+    out[n++] = (uint8_t)((total_slots >> 7) & 0x7Fu);
+    out[n++] = (uint8_t)(start & 0x7Fu);
+    out[n++] = (uint8_t)((start >> 7) & 0x7Fu);
+    out[n++] = count & 0x7Fu;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t flags = presets[i].flags & (PROTO_PRESET_FILLED | PROTO_PRESET_EDITED);
+        const char *name = (flags & PROTO_PRESET_FILLED) ? presets[i].name : (const char *)0;
+        out[n++] = flags;
+        int len_at = n++;
+        uint8_t len = 0u;
+        while (name && len < PROTO_NAME_MAX && name[len] != '\0') {
+            out[n++] = name_char((uint8_t)name[len]);
+            len++;
+        }
+        out[len_at] = len;
+    }
+    out[n++] = 0xF7u;
+    return n;
+}
+
 COLD_TEXT int proto_parse_set_name(const uint8_t *p, int plen, uint8_t *slot, char name[PROTO_NAME_MAX + 1u]) {
     uint32_t want = p[1] & 0x7Fu;
     if ((int)(2u + want) > plen) return -1;
@@ -277,6 +309,15 @@ COLD_TEXT int proto_name_ack_msg(uint8_t out[PROTO_NAME_ACK_LEN], uint8_t slot, 
     int n = msg_head(out, PROTO_MSG_NAME_ACK);
     out[n++] = slot & 0x7Fu;
     out[n++] = status & 0x7Fu;
+    out[n++] = 0xF7u;
+    return n;
+}
+
+COLD_TEXT int proto_name_ack_msg_ext(uint8_t out[PROTO_NAME_ACK_MAX_LEN], uint16_t slot, uint8_t status) {
+    int n = msg_head(out, PROTO_MSG_NAME_ACK);
+    out[n++] = (uint8_t)(slot & 0x7Fu);
+    out[n++] = status & 0x7Fu;
+    if (slot >= 128u) out[n++] = (uint8_t)((slot >> 7) & 0x7Fu);
     out[n++] = 0xF7u;
     return n;
 }

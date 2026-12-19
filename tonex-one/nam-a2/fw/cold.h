@@ -14,17 +14,11 @@
 /* OCRAM word the host sets, after every other SDP write. Not at the top of
  * OCRAM: the ROM's stack lives there and was wiping the flag before the jump. */
 #define COLD_PRELOAD_FLAG_ADDR 0x2027C020u
-/* Boot-only parking spot inside the capture pool. Copied to SDRAM before
- * dsp_init fills that pool. Must stay below the preload flag. The ToneX One keeps 0x20260000, the
- * address its hosts park v1.3.55..v1.3.73 at. The TONEX Pedal (from v1.3.74-pedal.6) parks at the
- * capture pool's start, so a RAM boot holds the whole 128 KB flash slot (COLD_FLASH_MAX). Each
- * host takes the address from the image it boots (the app's FirmwareImage::cold_staging). */
+/* Boot-only parking spot reclaiming OCRAM2 preset pools (0x20248000..0x2027BFFF).
+ * Copied to SDRAM before preset_store_init() runs. Must stay below the preload flag.
+ * Both ToneX One and TONEX Pedal (ik129) share 0x20248000 in v1.4.0+. */
 #ifndef COLD_STAGING_ADDR
-#ifdef TONEX_PEDAL_IK129
-#define COLD_STAGING_ADDR      0x20249000u
-#else
-#define COLD_STAGING_ADDR      0x20260000u
-#endif
+#define COLD_STAGING_ADDR      0x20248000u
 #endif
 /* Ends at the preload flag, which sits inside the pool: a longer blob would have its own word at
  * the flag overwritten by COLD_MAGIC, then zeroed (#32). Every host that RAM-boots checks this. */
@@ -40,9 +34,15 @@
 /* Not `.text*` / `.rodata*`: the OCRAM catch-all in link_fw.ld would grab those
  * before the SDRAM output section. long_call: a Thumb BL cannot reach SDRAM
  * from OCRAM. Callers that see this use movw/movt/blx. */
+#if defined(__arm__)
 #define COLD_TEXT   __attribute__((section(".coldtext"), noinline, long_call))
 #define COLD_RODATA __attribute__((section(".coldrodata")))
 #define COLD_CALL   __attribute__((long_call))
+#else
+#define COLD_TEXT
+#define COLD_RODATA
+#define COLD_CALL
+#endif
 
 /* Linker symbols. __cold_start / __cold_end are the SDRAM VMA. __cold_lma is
  * the OCRAM load address of the same bytes. */
@@ -62,11 +62,10 @@ int cold_code_ready(void);
 #define EXT_ITCM       __attribute__((section(".extitcm"), noinline))
 #define EXT_ITCM_RO    __attribute__((section(".extitcm.ro"))) /* its constant tables */
 #define EXT_ITCM_MAGIC 0x58544349u /* "ICTX" little-endian, the first word of .ext_itcm */
-/* The cold blob's flash slot (COLD_FLASH_OFFSET, 128 KB since v1.3.53, was 64 KB): the SDRAM part
- * (at most the 64 KB SDRAM window) and the ITCM part together must fit. Must match COLD_MAX_LEN in
- * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (ToneX One 112 KB, TONEX
- * Pedal more than this slot). */
-#define COLD_FLASH_MAX 0x20000u
+/* The cold blob's flash slot (COLD_FLASH_OFFSET, 256 KB since v1.4.0, was 128 KB): the SDRAM part
+ * and the ITCM part together must fit. Must match COLD_MAX_LEN in the app's flash_ops.rs.
+ * A RAM boot parks the blob in COLD_STAGING_MAX (213,024 B up to COLD_PRELOAD_FLAG_ADDR). */
+#define COLD_FLASH_MAX 0x40000u
 extern uint32_t __ext_itcm_start;
 extern uint32_t __ext_itcm_end;
 extern uint32_t __ext_itcm_lma;

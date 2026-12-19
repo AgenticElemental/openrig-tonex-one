@@ -92,6 +92,19 @@ fn desktop_bar(
                             if let Some(temp_c) = tonex.temp_c {
                                 openrig_core::status_widgets::show_die_temp(ui, temp_c, 12.0, Color32::from_rgb(75, 200, 225));
                             }
+                            if tonex.is_ble_transport() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("BLE-MIDI")
+                                            .monospace()
+                                            .size(10.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(75, 215, 235)),
+                                    )
+                                    .sense(egui::Sense::hover()),
+                                )
+                                .on_hover_text("Connected to pedal over Bluetooth LE MIDI adapter (Beta)");
+                            }
                         } else {
                             // No pedal to measure it: the same number worked out from the chain (r/tonex #114)
                             let est = tonex.cpu_estimate();
@@ -446,7 +459,11 @@ fn paint_preset_title(ui: &egui::Ui, rect: egui::Rect, tonex: &TonexManager, dir
     let connected = tonex.is_connected();
     let setlist = tonex.setlists.get(tonex.active_setlist).map(|s| s.name.as_str()).unwrap_or("");
     let (sub, sub_col) = if connected {
-        (format!("{setlist} · {}% CPU", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
+        if tonex.is_ble_transport() {
+            (format!("{setlist} · {}% CPU · BLE-MIDI", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
+        } else {
+            (format!("{setlist} · {}% CPU", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
+        }
     } else {
         (format!("{setlist} · Offline"), theme::MUTED)
     };

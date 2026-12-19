@@ -1,0 +1,1767 @@
+/* fx_v16.c - Milestone 3 Extended FX DSP Engines (v1.6.0 / FW v1.4.0)
+ *
+ * MIT License Attribution:
+ * The Airwindows-inspired DSP topologies in this file (Tape saturation /
+ * ToTape9-inspired head bump + slew limiting, Galactic-inspired 4x4
+ * Householder modulated reverb, and kCyberCity / kRockstar-inspired 3x3 early
+ * reflection + 6x6 feedback matrix reverb) are clean-room MIT-licensed
+ * implementations inspired by Chris Johnson's MIT-licensed Airwindows DSP
+ * concepts (https://github.com/airwindows/airwindows).
+ *
+ * Memory contract:
+ *   - Every function is placed in .coldtext (SDRAM, L1 I-cacheable).
+ *   - Every static const lookup table is placed in .coldrodata (SDRAM).
+ *   - All mutable state and delay buffers are allocated from external SDRAM
+ *     via sdram_alloc() inside fx_v16_init(). Only a single 4-byte pointer
+ *     (g_v16) resides in DTCM .bss.
+ *   - Total SDRAM budget: ~1.65 MB (strictly <= 2.2 MB).
+ */
+
+#include "fx_v16.h"
+#include "fx_curves.h"
+#include "dsp_math.h"
+#include "sdram.h"
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
+
+#if defined(__GNUC__) || defined(__clang__)
+#define V16_INLINE static inline __attribute__((always_inline))
+#else
+#define V16_INLINE static inline
+#endif
+
+#define V16_SR          48000.0f
+#define V16_INV_SR      (1.0f / 48000.0f)
+#define V16_TWO_PI      6.2831853f
+#define V16_LOG_MIX_BIT 0x01u /* PRESET_V2_FLAG_LOG_MIX */
+
+/* Buffer-backed pool IDs */
+enum {
+    V16_POOL_GRABBER   = 0,
+    V16_POOL_GALACTIC  = 1,
+    V16_POOL_CYBERCITY = 2,
+    V16_POOL_LOFI_DLY  = 3,
+    V16_POOL_LOFI_REV  = 4,
+    V16_POOL_RESONATOR = 5,
+    V16_POOL_FB_LOOPER = 6,
+    V16_POOL_COUNT     = 7
+};
+
+/* Dirty-mask region IDs (bits 0..4: per-slot FX pools, bits 5..18: pooled instances) */
+#define V16_REG_SLICER      0u
+#define V16_REG_BITCRUSH    1u
+#define V16_REG_TAPE        2u
+#define V16_REG_SAG         3u
+#define V16_REG_SWELL       4u
+#define V16_REG_POOL_BASE   5u
+#define V16_REG_COUNT       (V16_REG_POOL_BASE + V16_POOL_COUNT * FX_V16_INSTANCES)
+#define V16_DIRTY_SLOT(r)   (1u << (r))
+#define V16_DIRTY_INST(p,k) (1u << (V16_REG_POOL_BASE + (uint32_t)(p) * FX_V16_INSTANCES + (uint32_t)(k)))
+
+/* Buffer lengths (int16_t Q15 storage keeps SDRAM <= 2.2 MB) */
+#define V16_TAPE_LEN     512u
+#define V16_TAPE_MASK    (V16_TAPE_LEN - 1u)
+
+#define V16_GRAB_LEN     48000u /* 1.0 s @ 48 kHz */
+
+#define V16_GAL_AP0      223u
+#define V16_GAL_AP1      347u
+#define V16_GAL_AP2      491u
+#define V16_GAL_AP3      619u
+#define V16_GAL_D0       2393u
+#define V16_GAL_D1       2909u
+#define V16_GAL_D2       3671u
+#define V16_GAL_D3       4447u
+#define V16_GAL_R_OFF    31u
+#define V16_GAL_VIB_LEN  256u
+#define V16_GAL_VIB_MASK (V16_GAL_VIB_LEN - 1u)
+
+#define V16_CYB_ER_LEN   1536u
+#define V16_CYB_D0       1187u
+#define V16_CYB_D1       1511u
+#define V16_CYB_D2       1933u
+#define V16_CYB_D3       2411u
+#define V16_CYB_D4       3001u
+#define V16_CYB_D5       3697u
+#define V16_CYB_R_OFF    37u
+
+#define V16_LFD_LEN      72000u /* 1.5 s @ 48 kHz */
+
+#define V16_LFR_PD_LEN   5760u  /* 120 ms pre-delay */
+#define V16_LFR_AP0      251u
+#define V16_LFR_AP1      389u
+#define V16_LFR_D0       1877u
+#define V16_LFR_D1       2383u
+#define V16_LFR_D2       2969u
+#define V16_LFR_D3       3557u
+#define V16_LFR_R_OFF    31u
+
+#define V16_RES_STRINGS  6
+#define V16_RES_MAX_LEN  1024u  /* C2 (~65.4 Hz) = ~734 samples */
+#define V16_RES_MASK     (V16_RES_MAX_LEN - 1u)
+
+#define V16_FBL_LEN      24000u /* 500 ms @ 48 kHz */
+
+/* -------------------------------------------------------------------------
+ * Lookup tables (.coldrodata)
+ * ------------------------------------------------------------------------- */
+
+COLD_RODATA static const uint8_t k_slicer_pat_l[16][16] = {
+    { 100,0,100,0, 100,0,100,0, 100,0,100,0, 100,0,100,0 }, /* 0: 8th chop */
+    { 100,0,0,0,   100,0,0,0,   100,0,0,0,   100,0,0,0   }, /* 1: Quarter gate */
+    { 100,100,0,0, 100,100,0,0, 100,100,0,0, 100,100,0,0 }, /* 2: 8th square */
+    { 100,0,100,0, 0,0,100,0,   100,0,100,0, 0,0,100,100 }, /* 3: Syncopated */
+    { 100,0,0,100, 0,0,100,0,   100,0,0,100, 0,0,100,0   }, /* 4: Tresillo 3-3-2 */
+    { 100,60,30,0, 100,60,30,0, 100,60,30,0, 100,60,30,0 }, /* 5: Saw down */
+    { 0,30,60,100, 0,30,60,100, 0,30,60,100, 0,30,60,100 }, /* 6: Saw up */
+    { 100,0,60,0,  100,0,100,0, 40,0,100,0,  60,0,100,0  }, /* 7: Accented 16ths */
+    { 100,0,100,0, 0,100,0,100, 100,0,100,0, 0,100,0,100 }, /* 8: Ping-pong Alt */
+    { 100,100,100,0, 0,0,0,0,   100,100,100,0, 0,0,0,0   }, /* 9: Burst */
+    { 100,0,0,100, 0,100,100,0, 100,0,0,100, 0,100,100,0 }, /* 10: Breakbeat */
+    { 100,50,100,50, 100,50,100,50, 50,100,50,100, 50,100,50,100 }, /* 11: Pulse */
+    { 100,0,0,0,   0,100,0,0,   0,0,100,0,   0,0,0,100   }, /* 12: Sparse walk */
+    { 100,80,60,40, 20,0,20,40, 60,80,100,80, 60,40,20,0 }, /* 13: Triangle */
+    { 100,0,100,100, 0,100,0,0, 100,0,100,100, 0,100,0,100 }, /* 14: Funk */
+    { 100,0,100,0, 100,0,0,100, 0,100,0,100, 0,0,100,0   }, /* 15: Trance gate */
+};
+
+COLD_RODATA static const uint8_t k_slicer_pat_r[16][16] = {
+    { 0,100,0,100, 0,100,0,100, 0,100,0,100, 0,100,0,100 },
+    { 0,0,100,0,   0,0,100,0,   0,0,100,0,   0,0,100,0   },
+    { 0,0,100,100, 0,0,100,100, 0,0,100,100, 0,0,100,100 },
+    { 0,100,0,100, 100,0,0,100, 0,100,0,100, 100,0,0,0   },
+    { 0,100,0,0,   100,0,0,100, 0,100,0,0,   100,0,0,100 },
+    { 0,30,60,100, 0,30,60,100, 0,30,60,100, 0,30,60,100 },
+    { 100,60,30,0, 100,60,30,0, 100,60,30,0, 100,60,30,0 },
+    { 0,100,0,60,  0,100,0,100, 0,40,0,100,  0,60,0,100  },
+    { 0,100,0,100, 100,0,100,0, 0,100,0,100, 100,0,100,0 },
+    { 0,0,0,0,     100,100,100,0, 0,0,0,0,   100,100,100,0 },
+    { 0,100,100,0, 100,0,0,100, 0,100,100,0, 100,0,0,100 },
+    { 50,100,50,100, 50,100,50,100, 100,50,100,50, 100,50,100,50 },
+    { 0,0,0,100,   0,0,100,0,   0,100,0,0,   100,0,0,0   },
+    { 0,20,40,60,  80,100,80,60, 40,20,0,20, 40,60,80,100 },
+    { 0,100,0,0,   100,0,100,100, 0,100,0,0, 100,0,100,0 },
+    { 0,100,0,100, 0,0,100,0,   100,0,100,0, 100,100,0,100 },
+};
+
+COLD_RODATA static const int8_t k_res_chords[6][V16_RES_STRINGS] = {
+    { 0, 7, 12, 19, 24, 31 }, /* 0: 5ths */
+    { 0, 4,  7, 12, 16, 19 }, /* 1: Major */
+    { 0, 3,  7, 12, 15, 19 }, /* 2: Minor */
+    { 0, 5,  7, 12, 17, 19 }, /* 3: Sus4 */
+    { 0, 12, 24, 0, 12, 24 }, /* 4: Octaves */
+    { 0, 2,  4,  6,  8, 10 }, /* 5: Whole-Tone */
+};
+
+COLD_RODATA static const float k_res_root_hz[24] = {
+    65.406f, 69.296f, 73.416f, 77.782f, 82.407f, 87.307f,
+    92.499f, 97.999f, 103.826f, 110.000f, 116.541f, 123.471f,
+    130.813f, 138.591f, 146.832f, 155.563f, 164.814f, 174.614f,
+    184.997f, 195.998f, 207.652f, 220.000f, 233.082f, 246.942f
+};
+
+COLD_RODATA static const uint32_t k_gal_dlen_l[4] = {
+    V16_GAL_D0, V16_GAL_D1, V16_GAL_D2, V16_GAL_D3
+};
+
+COLD_RODATA static const uint32_t k_cyb_dlen_l[6] = {
+    V16_CYB_D0, V16_CYB_D1, V16_CYB_D2, V16_CYB_D3, V16_CYB_D4, V16_CYB_D5
+};
+
+COLD_RODATA static const uint32_t k_cyb_er_taps[3] = { 311u, 743u, 1193u };
+
+COLD_RODATA static const uint32_t k_lfr_dlen_l[4] = {
+    V16_LFR_D0, V16_LFR_D1, V16_LFR_D2, V16_LFR_D3
+};
+
+/* -------------------------------------------------------------------------
+ * State structs (allocated in SDRAM)
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    float    phase;
+    float    env_l;
+    float    env_r;
+} v16_slicer_st_t;
+
+typedef struct {
+    float    hold_l;
+    float    hold_r;
+    float    phase;
+    float    lp1_l, lp2_l;
+    float    lp1_r, lp2_r;
+    uint32_t rng;
+} v16_bitcrush_st_t;
+
+typedef struct {
+    float    hb_z1_l, hb_z2_l;
+    float    hb_z1_r, hb_z2_r;
+    float    slew_l, slew_r;
+    float    hf_l, hf_r;
+    float    wow_ph, flt_ph;
+    float    gate_env;
+    uint32_t wr;
+    uint32_t rng;
+    int16_t  buf_l[V16_TAPE_LEN];
+    int16_t  buf_r[V16_TAPE_LEN];
+} v16_tape_st_t;
+
+typedef struct {
+    float    env;
+    float    v_rail;
+    float    svf_lp_l, svf_bp_l;
+    float    svf_lp_r, svf_bp_r;
+    float    dc_x_l, dc_y_l;
+    float    dc_x_r, dc_y_r;
+} v16_sag_st_t;
+
+typedef struct {
+    float    fast_env;
+    float    swell_env;
+    float    prev_env;
+    float    lp_l, lp_r;
+    uint8_t  triggered;
+} v16_swell_st_t;
+
+typedef struct {
+    uint32_t wr;
+    float    d1;       /* explicit delay behind wr in [0, loop_len) */
+    float    env;
+    float    prev_env;
+    uint32_t hold_cnt;
+    uint32_t loop_len;
+    float    dir;
+    uint8_t  latched;
+    uint8_t  prev_trig;
+    uint32_t rng;
+    int16_t  buf_l[V16_GRAB_LEN];
+    int16_t  buf_r[V16_GRAB_LEN];
+} v16_grab_st_t;
+
+typedef struct {
+    uint32_t ap_pl[4], ap_pr[4];
+    uint32_t d_pl[4], d_pr[4];
+    uint32_t vib_p;
+    float    damp_l[4], damp_r[4];
+    float    dc_xl, dc_yl, dc_xr, dc_yr;
+    float    lfo_ph;
+    int16_t  ap0_l[V16_GAL_AP0], ap0_r[V16_GAL_AP0];
+    int16_t  ap1_l[V16_GAL_AP1], ap1_r[V16_GAL_AP1];
+    int16_t  ap2_l[V16_GAL_AP2], ap2_r[V16_GAL_AP2];
+    int16_t  ap3_l[V16_GAL_AP3], ap3_r[V16_GAL_AP3];
+    int16_t  d0_l[V16_GAL_D0],   d0_r[V16_GAL_D0 + V16_GAL_R_OFF];
+    int16_t  d1_l[V16_GAL_D1],   d1_r[V16_GAL_D1 + V16_GAL_R_OFF];
+    int16_t  d2_l[V16_GAL_D2],   d2_r[V16_GAL_D2 + V16_GAL_R_OFF];
+    int16_t  d3_l[V16_GAL_D3],   d3_r[V16_GAL_D3 + V16_GAL_R_OFF];
+    int16_t  vib_l[V16_GAL_VIB_LEN], vib_r[V16_GAL_VIB_LEN];
+} v16_gal_st_t;
+
+typedef struct {
+    uint32_t er_p;
+    uint32_t d_pl[6], d_pr[6];
+    float    lp_l[6], lp_r[6];
+    float    dc_xl, dc_yl, dc_xr, dc_yr;
+    float    lfo_ph;
+    float    gate_env;
+    uint32_t rng;
+    int16_t  er_l[V16_CYB_ER_LEN], er_r[V16_CYB_ER_LEN];
+    int16_t  d0_l[V16_CYB_D0], d0_r[V16_CYB_D0 + V16_CYB_R_OFF];
+    int16_t  d1_l[V16_CYB_D1], d1_r[V16_CYB_D1 + V16_CYB_R_OFF];
+    int16_t  d2_l[V16_CYB_D2], d2_r[V16_CYB_D2 + V16_CYB_R_OFF];
+    int16_t  d3_l[V16_CYB_D3], d3_r[V16_CYB_D3 + V16_CYB_R_OFF];
+    int16_t  d4_l[V16_CYB_D4], d4_r[V16_CYB_D4 + V16_CYB_R_OFF];
+    int16_t  d5_l[V16_CYB_D5], d5_r[V16_CYB_D5 + V16_CYB_R_OFF];
+} v16_cyb_st_t;
+
+typedef struct {
+    uint32_t wr;
+    float    smooth_dly;
+    float    fb_lp_l, fb_lp_r;
+    float    dc_xl, dc_yl, dc_xr, dc_yr;
+    float    hold_l, hold_r;
+    float    sr_ph;
+    float    lfo_ph;
+    float    p_ph;
+    uint32_t glitch_cnt;
+    uint32_t glitch_half;
+    uint32_t glitch_pos;
+    uint32_t glitch_base;
+    uint32_t rng;
+    int16_t  buf_l[V16_LFD_LEN];
+    int16_t  buf_r[V16_LFD_LEN];
+} v16_lfd_st_t;
+
+typedef struct {
+    uint32_t pd_p;
+    uint32_t ap_pl[2], ap_pr[2];
+    uint32_t d_pl[4], d_pr[4];
+    float    damp_l[4], damp_r[4];
+    float    dc_xl, dc_yl, dc_xr, dc_yr;
+    float    lfo_ph;
+    float    sr_ph;
+    float    hold_l, hold_r;
+    int16_t  pd_l[V16_LFR_PD_LEN], pd_r[V16_LFR_PD_LEN];
+    int16_t  ap0_l[V16_LFR_AP0],   ap0_r[V16_LFR_AP0];
+    int16_t  ap1_l[V16_LFR_AP1],   ap1_r[V16_LFR_AP1];
+    int16_t  d0_l[V16_LFR_D0],     d0_r[V16_LFR_D0 + V16_LFR_R_OFF];
+    int16_t  d1_l[V16_LFR_D1],     d1_r[V16_LFR_D1 + V16_LFR_R_OFF];
+    int16_t  d2_l[V16_LFR_D2],     d2_r[V16_LFR_D2 + V16_LFR_R_OFF];
+    int16_t  d3_l[V16_LFR_D3],     d3_r[V16_LFR_D3 + V16_LFR_R_OFF];
+} v16_lfr_st_t;
+
+typedef struct {
+    uint32_t wr[V16_RES_STRINGS];
+    float    lp_l[V16_RES_STRINGS];
+    float    lp_r[V16_RES_STRINGS];
+    float    dc_xl, dc_yl, dc_xr, dc_yr;
+    int16_t  buf_l[V16_RES_STRINGS][V16_RES_MAX_LEN];
+    int16_t  buf_r[V16_RES_STRINGS][V16_RES_MAX_LEN];
+} v16_res_st_t;
+
+typedef struct {
+    uint32_t wr;
+    float    smooth_len;
+    float    svf_lp_l, svf_bp_l;
+    float    svf_lp_r, svf_bp_r;
+    float    dc_in_xl, dc_in_yl, dc_in_xr, dc_in_yr;
+    float    dc_out_xl, dc_out_yl, dc_out_xr, dc_out_yr;
+    int16_t  buf_l[V16_FBL_LEN];
+    int16_t  buf_r[V16_FBL_LEN];
+} v16_fbl_st_t;
+
+typedef struct {
+    /* Config & bookkeeping at TOP: NEVER wiped by fx_v16_reset_all() or stepped clear */
+    uint16_t          preset_flags;
+    uint8_t           ext_p[FX_ASSIGNABLE_SLOTS][4];
+    int8_t            slot_inst[V16_POOL_COUNT][FX_ASSIGNABLE_SLOTS];
+    uint32_t          used_this_block[V16_POOL_COUNT];
+    uint32_t          used_last_block[V16_POOL_COUNT];
+    uint32_t          dirty_mask;
+
+    /* Mutable DSP state & delay buffers (cleared per-region when dirty) */
+    v16_slicer_st_t   slicer[FX_ASSIGNABLE_SLOTS];
+    v16_bitcrush_st_t bitcrush[FX_ASSIGNABLE_SLOTS];
+    v16_tape_st_t     tape[FX_ASSIGNABLE_SLOTS];
+    v16_sag_st_t      sag[FX_ASSIGNABLE_SLOTS];
+    v16_swell_st_t    swell[FX_ASSIGNABLE_SLOTS];
+    v16_grab_st_t     grab[FX_V16_INSTANCES];
+    v16_gal_st_t      gal[FX_V16_INSTANCES];
+    v16_cyb_st_t      cyb[FX_V16_INSTANCES];
+    v16_lfd_st_t      lfd[FX_V16_INSTANCES];
+    v16_lfr_st_t      lfr[FX_V16_INSTANCES];
+    v16_res_st_t      res[FX_V16_INSTANCES];
+    v16_fbl_st_t      fbl[FX_V16_INSTANCES];
+} v16_mem_t;
+
+/* Single 4-byte DTCM pointer to all SDRAM state & buffers */
+static v16_mem_t *g_v16;
+
+/* -------------------------------------------------------------------------
+ * Forced-inline helpers (zero OCRAM leak)
+ * ------------------------------------------------------------------------- */
+
+V16_INLINE float v16_abs(float x) {
+    return (x < 0.0f) ? -x : x;
+}
+
+V16_INLINE float v16_clamp(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+V16_INLINE float v16_san(float x) {
+    union { float f; uint32_t u; } v = { x };
+    uint32_t exp = v.u & 0x7F800000u;
+    if (exp == 0x7F800000u || exp == 0u) return 0.0f;
+    if (x > 32.0f) return 32.0f;
+    if (x < -32.0f) return -32.0f;
+    return x;
+}
+
+V16_INLINE float v16_tanh(float x) {
+    if (x > 2.5f) return 1.0f;
+    if (x < -2.5f) return -1.0f;
+    float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+V16_INLINE float v16_exp2(float p) {
+    int ip = (int)p;
+    if (p < (float)ip) ip--;
+    float fp = p - (float)ip;
+    float m = 1.0f + fp * (0.69314718f + fp * (0.24022651f + fp * (0.05550411f + fp * 0.00961813f)));
+    int exp = ip + 127;
+    if (exp < 1) return 0.0f;
+    if (exp > 250) exp = 250;
+    union { uint32_t u; float f; } scale = { (uint32_t)exp << 23 };
+    return m * scale.f;
+}
+
+V16_INLINE float v16_coef_ms(float ms) {
+    return 1.0f / (1.0f + ms * 48.0f);
+}
+
+V16_INLINE int16_t v16_f2q15(float x) {
+    x = v16_san(x);
+    if (x > 0.999f) x = 0.999f;
+    if (x < -0.999f) x = -0.999f;
+    return (int16_t)(x * 32760.0f);
+}
+
+V16_INLINE float v16_q152f(int16_t s) {
+    return (float)s * (1.0f / 32760.0f);
+}
+
+/* Smooth sine approximation on phase in [0, 1): sin(0)=0, sin(0.25)=+1, sin(0.5)=0, sin(0.75)=-1 */
+V16_INLINE float v16_sin01(float ph) {
+    ph -= (float)(int)ph;
+    if (ph < 0.0f) ph += 1.0f;
+    float x = ph * 2.0f - 1.0f;
+    float y = -4.0f * x * (1.0f - v16_abs(x));
+    return 0.225f * (y * v16_abs(y) - y) + y;
+}
+
+V16_INLINE float v16_noise(uint32_t *rng) {
+    uint32_t s = *rng;
+    if (s == 0u) s = 0x12345678u;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    *rng = s;
+    return ((float)(int32_t)s) * (1.0f / 2147483648.0f);
+}
+
+V16_INLINE float v16_dc(float x, float *zx, float *zy) {
+    float y = x - *zx + 0.995f * (*zy);
+    y = v16_san(y);
+    *zx = v16_san(x);
+    *zy = y;
+    return y;
+}
+
+V16_INLINE float v16_mix_gain(uint8_t cc, uint16_t flags) {
+    if (flags & V16_LOG_MIX_BIT) return fx_curve_time_mix_log(cc);
+    return (float)(cc & 0x7Fu) * (1.0f / 127.0f);
+}
+
+/* Conditional-wrap linear ring read (no integer division / modulo). */
+V16_INLINE float v16_read_ring_lin(const int16_t *buf, uint32_t len, uint32_t wr, float delay) {
+    if (delay < 0.0f) delay = 0.0f;
+    float max_d = (float)(len - 2u);
+    if (delay > max_d) delay = max_d;
+    uint32_t id = (uint32_t)delay;
+    float frac = delay - (float)id;
+    int32_t i0 = (int32_t)wr - 1 - (int32_t)id;
+    if (i0 < 0) i0 += (int32_t)len;
+    int32_t i1 = (i0 == 0) ? ((int32_t)len - 1) : (i0 - 1);
+    float s0 = v16_q152f(buf[i0]);
+    float s1 = v16_q152f(buf[i1]);
+    return s0 + (s1 - s0) * frac;
+}
+
+/* Power-of-2 bitmask linear ring read. */
+V16_INLINE float v16_read_ring_pow2_lin(const int16_t *buf, uint32_t mask, uint32_t wr, float delay) {
+    if (delay < 0.0f) delay = 0.0f;
+    float max_d = (float)(mask - 1u);
+    if (delay > max_d) delay = max_d;
+    uint32_t id = (uint32_t)delay;
+    float frac = delay - (float)id;
+    uint32_t i0 = (wr - 1u - id) & mask;
+    uint32_t i1 = (i0 - 1u) & mask;
+    float s0 = v16_q152f(buf[i0]);
+    float s1 = v16_q152f(buf[i1]);
+    return s0 + (s1 - s0) * frac;
+}
+
+V16_INLINE float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, float x, float g) {
+    uint32_t p = *pos;
+    float d = v16_q152f(buf[p]);
+    float y = -x * g + d;
+    float w = v16_san(x + d * g);
+    buf[p] = v16_f2q15(v16_tanh(w));
+    p++;
+    if (p >= len) p = 0u;
+    *pos = p;
+    return v16_san(y);
+}
+
+V16_INLINE int v16_slot_ok(int sidx) {
+    return (sidx >= 0 && sidx < FX_ASSIGNABLE_SLOTS);
+}
+
+/* Sticky instance allocation: keeps a slot's owned instance across blocks;
+ * a new slot only claims an unowned instance or one not used on the prior block. */
+COLD_TEXT static int v16_pick_inst(int pool, int sidx) {
+    if (!g_v16 || !v16_slot_ok(sidx)) return -1;
+    int8_t inst = g_v16->slot_inst[pool][sidx];
+    if (inst >= 0 && inst < FX_V16_INSTANCES) {
+        g_v16->used_this_block[pool] |= (1u << (uint32_t)inst);
+        g_v16->dirty_mask |= V16_DIRTY_INST(pool, inst);
+        return (int)inst;
+    }
+    /* Pass 1: find an unowned instance */
+    uint32_t owned = 0u;
+    for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+        int8_t o = g_v16->slot_inst[pool][s];
+        if (o >= 0 && o < FX_V16_INSTANCES) owned |= (1u << (uint32_t)o);
+    }
+    for (int k = 0; k < FX_V16_INSTANCES; k++) {
+        uint32_t bit = 1u << (uint32_t)k;
+        if ((owned & bit) == 0u && (g_v16->used_this_block[pool] & bit) == 0u) {
+            g_v16->slot_inst[pool][sidx] = (int8_t)k;
+            g_v16->used_this_block[pool] |= bit;
+            g_v16->dirty_mask |= V16_DIRTY_INST(pool, k);
+            return k;
+        }
+    }
+    /* Pass 2: steal an instance not used on the previous or current block */
+    uint32_t busy = g_v16->used_this_block[pool] | g_v16->used_last_block[pool];
+    for (int k = 0; k < FX_V16_INSTANCES; k++) {
+        uint32_t bit = 1u << (uint32_t)k;
+        if ((busy & bit) == 0u) {
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                if (g_v16->slot_inst[pool][s] == (int8_t)k) {
+                    g_v16->slot_inst[pool][s] = -1;
+                }
+            }
+            g_v16->slot_inst[pool][sidx] = (int8_t)k;
+            g_v16->used_this_block[pool] |= bit;
+            g_v16->dirty_mask |= V16_DIRTY_INST(pool, k);
+            return k;
+        }
+    }
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Region table & default restoration (for stepped dirty clear)
+ * ------------------------------------------------------------------------- */
+
+COLD_TEXT static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size) {
+    if (!g_v16 || r >= V16_REG_COUNT) return 0;
+    if (r < V16_REG_POOL_BASE) {
+        switch (r) {
+        case V16_REG_SLICER:   *ptr = (uint8_t *)g_v16->slicer;   *size = sizeof(g_v16->slicer);   return 1;
+        case V16_REG_BITCRUSH: *ptr = (uint8_t *)g_v16->bitcrush; *size = sizeof(g_v16->bitcrush); return 1;
+        case V16_REG_TAPE:     *ptr = (uint8_t *)g_v16->tape;     *size = sizeof(g_v16->tape);     return 1;
+        case V16_REG_SAG:      *ptr = (uint8_t *)g_v16->sag;      *size = sizeof(g_v16->sag);      return 1;
+        case V16_REG_SWELL:    *ptr = (uint8_t *)g_v16->swell;    *size = sizeof(g_v16->swell);    return 1;
+        default: return 0;
+        }
+    }
+    uint32_t idx  = r - V16_REG_POOL_BASE;
+    uint32_t pool = idx / FX_V16_INSTANCES;
+    uint32_t k    = idx % FX_V16_INSTANCES;
+    switch (pool) {
+    case V16_POOL_GRABBER:   *ptr = (uint8_t *)&g_v16->grab[k]; *size = sizeof(v16_grab_st_t); return 1;
+    case V16_POOL_GALACTIC:  *ptr = (uint8_t *)&g_v16->gal[k];  *size = sizeof(v16_gal_st_t);  return 1;
+    case V16_POOL_CYBERCITY: *ptr = (uint8_t *)&g_v16->cyb[k];  *size = sizeof(v16_cyb_st_t);  return 1;
+    case V16_POOL_LOFI_DLY:  *ptr = (uint8_t *)&g_v16->lfd[k];  *size = sizeof(v16_lfd_st_t);  return 1;
+    case V16_POOL_LOFI_REV:  *ptr = (uint8_t *)&g_v16->lfr[k];  *size = sizeof(v16_lfr_st_t);  return 1;
+    case V16_POOL_RESONATOR: *ptr = (uint8_t *)&g_v16->res[k];  *size = sizeof(v16_res_st_t);  return 1;
+    case V16_POOL_FB_LOOPER: *ptr = (uint8_t *)&g_v16->fbl[k];  *size = sizeof(v16_fbl_st_t);  return 1;
+    default: return 0;
+    }
+}
+
+COLD_TEXT static void v16_restore_region_defaults(uint32_t r) {
+    if (!g_v16) return;
+    if (r < V16_REG_POOL_BASE) {
+        switch (r) {
+        case V16_REG_SLICER:
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                g_v16->slicer[s].env_l = 1.0f;
+                g_v16->slicer[s].env_r = 1.0f;
+            }
+            break;
+        case V16_REG_BITCRUSH:
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                g_v16->bitcrush[s].rng = 0x13579BDFu + (uint32_t)s * 97u;
+            }
+            break;
+        case V16_REG_TAPE:
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                g_v16->tape[s].rng = 0x2468ACE1u + (uint32_t)s * 131u;
+            }
+            break;
+        case V16_REG_SAG:
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                g_v16->sag[s].v_rail = 1.0f;
+            }
+            break;
+        case V16_REG_SWELL:
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                g_v16->swell[s].swell_env = 1.0f;
+            }
+            break;
+        default: break;
+        }
+        return;
+    }
+    uint32_t idx  = r - V16_REG_POOL_BASE;
+    uint32_t pool = idx / FX_V16_INSTANCES;
+    uint32_t k    = idx % FX_V16_INSTANCES;
+    switch (pool) {
+    case V16_POOL_GRABBER:
+        g_v16->grab[k].dir      = 1.0f;
+        g_v16->grab[k].loop_len = 12000u;
+        g_v16->grab[k].rng      = 0xCAFEBABEu + k * 257u;
+        break;
+    case V16_POOL_CYBERCITY:
+        g_v16->cyb[k].rng = 0x9E3779B9u + k * 313u;
+        break;
+    case V16_POOL_LOFI_DLY:
+        g_v16->lfd[k].rng        = 0x85EBCA6Bu + k * 199u;
+        g_v16->lfd[k].smooth_dly = 12000.0f;
+        break;
+    case V16_POOL_FB_LOOPER:
+        g_v16->fbl[k].smooth_len = 4800.0f;
+        break;
+    default: break;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Lifecycle
+ * ------------------------------------------------------------------------- */
+
+COLD_TEXT int fx_v16_init(void) {
+    if (g_v16) return 1;
+    if (!sdram_ok()) return 0;
+    size_t sz = sizeof(v16_mem_t);
+    v16_mem_t *m = (v16_mem_t *)sdram_alloc(sz);
+    if (!m) return 0;
+    g_v16 = m;
+    /* Zero config fields ONLY here on initial cold allocation */
+    memset(g_v16, 0, sizeof(v16_mem_t));
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+            g_v16->slot_inst[p][s] = -1;
+        }
+    }
+    for (uint32_t r = 0u; r < V16_REG_COUNT; r++) {
+        v16_restore_region_defaults(r);
+    }
+    return 1;
+}
+
+COLD_TEXT size_t fx_v16_sdram_bytes(void) {
+    return g_v16 ? sizeof(v16_mem_t) : 0u;
+}
+
+COLD_TEXT void fx_v16_begin_block(void) {
+    if (!g_v16) return;
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        g_v16->used_last_block[p] = g_v16->used_this_block[p];
+        g_v16->used_this_block[p] = 0u;
+    }
+}
+
+/* Full synchronous reset of mutable DSP state & buffers.
+ * NEVER zeroes preset_flags or ext_p (those are only zeroed in fx_v16_init). */
+COLD_TEXT void fx_v16_reset_all(void) {
+    if (!g_v16) return;
+    const size_t state_off = offsetof(v16_mem_t, slicer);
+    memset((uint8_t *)g_v16 + state_off, 0, sizeof(v16_mem_t) - state_off);
+    g_v16->dirty_mask = 0u;
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        g_v16->used_this_block[p] = 0u;
+        g_v16->used_last_block[p] = 0u;
+        for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+            g_v16->slot_inst[p][s] = -1;
+        }
+    }
+    for (uint32_t r = 0u; r < V16_REG_COUNT; r++) {
+        v16_restore_region_defaults(r);
+    }
+}
+
+/* Stepped clear of ONLY dirty v16 FX state/buffers in chunks of <= max_bytes.
+ * Returns 1 when all dirty regions are cleared (0 bytes cleared if none dirty).
+ * NEVER touches preset_flags or ext_p. */
+COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t max_bytes) {
+    if (!g_v16 || !region || !off) return 1;
+    if (g_v16->dirty_mask == 0u) {
+        for (int p = 0; p < V16_POOL_COUNT; p++) {
+            g_v16->used_this_block[p] = 0u;
+            g_v16->used_last_block[p] = 0u;
+        }
+        return 1;
+    }
+    if (max_bytes == 0u) return 0;
+
+    while (*region < V16_REG_COUNT) {
+        uint32_t r = *region;
+        if (((g_v16->dirty_mask >> r) & 1u) == 0u) {
+            (*region)++;
+            *off = 0u;
+            continue;
+        }
+        uint8_t *p = NULL;
+        uint32_t n = 0u;
+        if (!v16_region_info(r, &p, &n) || !p || n == 0u) {
+            g_v16->dirty_mask &= ~(1u << r);
+            (*region)++;
+            *off = 0u;
+            continue;
+        }
+        uint32_t c = n - *off;
+        if (c > max_bytes) c = max_bytes;
+        memset(p + *off, 0, c);
+        *off += c;
+        if (*off >= n) {
+            v16_restore_region_defaults(r);
+            g_v16->dirty_mask &= ~(1u << r);
+            if (r >= V16_REG_POOL_BASE) {
+                uint32_t idx  = r - V16_REG_POOL_BASE;
+                uint32_t pool = idx / FX_V16_INSTANCES;
+                uint32_t k    = idx % FX_V16_INSTANCES;
+                for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                    if (g_v16->slot_inst[pool][s] == (int8_t)k) {
+                        g_v16->slot_inst[pool][s] = -1;
+                    }
+                }
+                g_v16->used_this_block[pool] &= ~(1u << k);
+                g_v16->used_last_block[pool] &= ~(1u << k);
+            }
+            (*region)++;
+            *off = 0u;
+        }
+        return 0;
+    }
+
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        g_v16->used_this_block[p] = 0u;
+        g_v16->used_last_block[p] = 0u;
+    }
+    return 1;
+}
+
+COLD_TEXT void fx_v16_reset_slot(int sidx) {
+    if (!g_v16 || !v16_slot_ok(sidx)) return;
+    memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
+    g_v16->slicer[sidx].env_l = 1.0f;
+    g_v16->slicer[sidx].env_r = 1.0f;
+    memset(&g_v16->bitcrush[sidx], 0, sizeof(v16_bitcrush_st_t));
+    g_v16->bitcrush[sidx].rng = 0x13579BDFu + (uint32_t)sidx * 97u;
+    memset(&g_v16->tape[sidx], 0, sizeof(v16_tape_st_t));
+    g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
+    memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
+    g_v16->sag[sidx].v_rail = 1.0f;
+    memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
+    g_v16->swell[sidx].swell_env = 1.0f;
+
+    /* Clear and release any pooled instance owned by this slot */
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        int8_t inst = g_v16->slot_inst[p][sidx];
+        if (inst >= 0 && inst < FX_V16_INSTANCES) {
+            uint32_t r = V16_REG_POOL_BASE + (uint32_t)p * FX_V16_INSTANCES + (uint32_t)inst;
+            uint8_t *ptr = NULL;
+            uint32_t sz  = 0u;
+            if (v16_region_info(r, &ptr, &sz) && ptr && sz > 0u) {
+                memset(ptr, 0, sz);
+                v16_restore_region_defaults(r);
+            }
+            g_v16->dirty_mask &= ~(1u << r);
+            g_v16->used_this_block[p] &= ~(1u << (uint32_t)inst);
+            g_v16->used_last_block[p] &= ~(1u << (uint32_t)inst);
+            g_v16->slot_inst[p][sidx] = -1;
+        }
+    }
+}
+
+COLD_TEXT void fx_v16_set_ext_p(int sidx, const uint8_t p[4]) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !p) return;
+    for (int k = 0; k < 4; k++) g_v16->ext_p[sidx][k] = p[k] & 0x7Fu;
+}
+
+COLD_TEXT void fx_v16_set_preset_flags(uint16_t flags) {
+    if (!g_v16) return;
+    g_v16->preset_flags = flags;
+}
+
+/* -------------------------------------------------------------------------
+ * 1. Slicer (FXCAT_MOD2, sub 6)
+ *    p0=Rate (0.5..12.0 Hz quarter-note), p1=Depth, p2=Mix,
+ *    p3=Pattern(0..15), ext[0]=Attack/Duty Shape
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_slicer(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SLICER);
+    v16_slicer_st_t *st = &g_v16->slicer[sidx];
+    float hz = fx_curve_mod2_hz(FX_MOD2_SLICER, b->p[0]); /* 0.5..12.0 Hz */
+    float depth = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float mix   = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t pat = (uint8_t)(((uint32_t)(b->p[3] & 0x7Fu) * 15u + 63u) / 127u);
+    if (pat > 15u) pat = 15u;
+    uint8_t shape_cc = g_v16->ext_p[sidx][0];
+    float shape = (shape_cc == 0u) ? 0.5f : ((float)shape_cc * (1.0f / 127.0f));
+    float sm_ms = 0.4f + (1.0f - shape) * 14.0f;
+    float env_c = v16_coef_ms(sm_ms);
+    /* 16 steps per 4 quarter-note beats: at hz=2.0 (120 BPM quarter), 1 bar = 2.0 s (8 steps/s) */
+    float step_inc = hz * 0.25f * V16_INV_SR;
+
+    float ph = st->phase;
+    float el = v16_san(st->env_l);
+    float er = v16_san(st->env_r);
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        int step = ((int)(ph * 16.0f)) & 15;
+        float tl = (float)k_slicer_pat_l[pat][step] * 0.01f;
+        float tr = (float)k_slicer_pat_r[pat][step] * 0.01f;
+        el += (tl - el) * env_c;
+        er += (tr - er) * env_c;
+        float gl = 1.0f - depth * (1.0f - el);
+        float gr = 1.0f - depth * (1.0f - er);
+        l[i] = xl * (1.0f - mix + mix * gl);
+        r[i] = xr * (1.0f - mix + mix * gr);
+        ph += step_inc;
+        if (ph >= 1.0f) ph -= 1.0f;
+    }
+    st->phase = ph;
+    st->env_l = el;
+    st->env_r = er;
+}
+
+/* -------------------------------------------------------------------------
+ * 2. Bitcrusher (FXCAT_DRIVE2, sub 3)
+ *    p0=Bit Depth, p1=Sample Rate, p2=Mix, p3=Post LPF, ext[0]=Clock Jitter
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_BITCRUSH);
+    v16_bitcrush_st_t *st = &g_v16->bitcrush[sidx];
+    float bits_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float bits   = 16.0f - bits_n * 14.0f;
+    float levels = v16_exp2(bits - 1.0f);
+    if (levels < 1.0f) levels = 1.0f;
+    float inv_levels = 1.0f / levels;
+
+    float sr_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float target_sr = 48000.0f * v16_exp2(-sr_n * 6.32f);
+    if (target_sr < 600.0f) target_sr = 600.0f;
+    float base_inc = target_sr * V16_INV_SR;
+
+    float mix = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float fc_n = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float fc_hz = 600.0f * v16_exp2(fc_n * 4.737f);
+    float lp_c = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.01f, 0.85f);
+    float jitter = (float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f);
+
+    float ph = st->phase;
+    float hl = v16_san(st->hold_l), hr = v16_san(st->hold_r);
+    float lp1l = v16_san(st->lp1_l), lp2l = v16_san(st->lp2_l);
+    float lp1r = v16_san(st->lp1_r), lp2r = v16_san(st->lp2_r);
+    uint32_t rng = st->rng;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float j = (jitter > 0.0f) ? (1.0f + jitter * 0.45f * v16_noise(&rng)) : 1.0f;
+        ph += base_inc * j;
+        if (ph >= 1.0f) {
+            ph -= (float)(int)ph;
+            float ql = xl * levels;
+            float qr = xr * levels;
+            int32_t il = (ql >= 0.0f) ? (int32_t)(ql + 0.5f) : (int32_t)(ql - 0.5f);
+            int32_t ir = (qr >= 0.0f) ? (int32_t)(qr + 0.5f) : (int32_t)(qr - 0.5f);
+            hl = v16_clamp((float)il * inv_levels, -1.5f, 1.5f);
+            hr = v16_clamp((float)ir * inv_levels, -1.5f, 1.5f);
+        }
+        lp1l += (hl - lp1l) * lp_c;
+        lp2l += (lp1l - lp2l) * lp_c;
+        lp1r += (hr - lp1r) * lp_c;
+        lp2r += (lp1r - lp2r) * lp_c;
+        l[i] = xl * (1.0f - mix) + lp2l * mix;
+        r[i] = xr * (1.0f - mix) + lp2r * mix;
+    }
+    st->phase = ph;
+    st->hold_l = hl; st->hold_r = hr;
+    st->lp1_l = lp1l; st->lp2_l = lp2l;
+    st->lp1_r = lp1r; st->lp2_r = lp2r;
+    st->rng = rng;
+}
+
+/* -------------------------------------------------------------------------
+ * 3. Tape (FXCAT_DRIVE2, sub 4) - Airwindows ToTape9-inspired (MIT)
+ *    p0=Drive/Saturation, p1=Wow/Flutter, p2=HF Rolloff, p3=Mix,
+ *    ext[0]=Hiss/Crackle, ext[1]=Voicing (0=Studio, 1=Cassette, 2=VHS)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_tape(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_TAPE);
+    v16_tape_st_t *st = &g_v16->tape[sidx];
+    float drv_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float wf_n  = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float hf_n  = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix   = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float hiss_n = (float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t voice = g_v16->ext_p[sidx][1];
+    if (voice > 2u) voice = 0u;
+
+    float drive = 1.0f + drv_n * ((voice == 0u) ? 2.4f : (voice == 1u) ? 3.5f : 4.6f);
+    float head_bump_amt = (voice == 0u) ? 0.14f : (voice == 1u) ? 0.22f : 0.28f;
+    float max_slew = (voice == 0u) ? (0.80f - drv_n * 0.45f)
+                   : (voice == 1u) ? (0.55f - drv_n * 0.32f)
+                   : (0.40f - drv_n * 0.24f);
+    float hf_hz = (voice == 0u) ? (4500.0f + hf_n * 11500.0f)
+                : (voice == 1u) ? (2600.0f + hf_n * 8400.0f)
+                : (1600.0f + hf_n * 5400.0f);
+    float hf_c = v16_clamp(V16_TWO_PI * hf_hz * V16_INV_SR, 0.05f, 0.85f);
+    float wow_depth = wf_n * ((voice == 0u) ? 14.0f : (voice == 1u) ? 32.0f : 56.0f);
+    float flt_depth = wf_n * ((voice == 0u) ? 4.5f  : (voice == 1u) ? 11.0f : 22.0f);
+    float wow_inc = 0.6f * V16_INV_SR;
+    float flt_inc = 5.5f * V16_INV_SR;
+    float comp = (1.0f / (0.65f + 0.35f * drive)) * 1.35f;
+
+    const float hb_c = 0.0118f;
+    uint32_t wr = st->wr;
+    uint32_t rng = st->rng;
+    float gate_env = v16_san(st->gate_env);
+    float hb_z1_l = st->hb_z1_l, hb_z2_l = st->hb_z2_l;
+    float hb_z1_r = st->hb_z1_r, hb_z2_r = st->hb_z2_r;
+    float slew_l = st->slew_l, slew_r = st->slew_r;
+    float hf_l = st->hf_l, hf_r = st->hf_r;
+    float wow_ph = st->wow_ph, flt_ph = st->flt_ph;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
+        gate_env += (pk - gate_env) * ((pk > gate_env) ? 0.08f : 0.0005f);
+
+        hb_z1_l += (xl - hb_z1_l) * hb_c;
+        hb_z2_l += (hb_z1_l - hb_z2_l) * (hb_c * 0.4f);
+        float bl = xl + (hb_z1_l - hb_z2_l) * head_bump_amt;
+        hb_z1_r += (xr - hb_z1_r) * hb_c;
+        hb_z2_r += (hb_z1_r - hb_z2_r) * (hb_c * 0.4f);
+        float br = xr + (hb_z1_r - hb_z2_r) * head_bump_amt;
+
+        float dl = v16_clamp(bl * drive, -1.0f, 1.0f);
+        float dr = v16_clamp(br * drive, -1.0f, 1.0f);
+        float sl = v16_sin01(dl * 0.25f) * comp;
+        float sr = v16_sin01(dr * 0.25f) * comp;
+
+        float dl_s = v16_clamp(sl - slew_l, -max_slew, max_slew);
+        float dr_s = v16_clamp(sr - slew_r, -max_slew, max_slew);
+        slew_l = v16_san(slew_l + dl_s);
+        slew_r = v16_san(slew_r + dr_s);
+
+        st->buf_l[wr] = v16_f2q15(slew_l);
+        st->buf_r[wr] = v16_f2q15(slew_r);
+        wr = (wr + 1u) & V16_TAPE_MASK;
+
+        wow_ph += wow_inc;
+        if (wow_ph >= 1.0f) wow_ph -= 1.0f;
+        flt_ph += flt_inc;
+        if (flt_ph >= 1.0f) flt_ph -= 1.0f;
+        float mod_d = 96.0f + wow_depth * v16_sin01(wow_ph)
+                            + flt_depth * v16_sin01(flt_ph);
+        float wl = v16_read_ring_pow2_lin(st->buf_l, V16_TAPE_MASK, wr, mod_d);
+        float wr_s = v16_read_ring_pow2_lin(st->buf_r, V16_TAPE_MASK, wr, mod_d + 2.0f);
+
+        hf_l += (wl - hf_l) * hf_c;
+        hf_r += (wr_s - hf_r) * hf_c;
+        float out_l = hf_l;
+        float out_r = hf_r;
+
+        if (hiss_n > 0.005f && gate_env > 1e-4f) {
+            float g = v16_clamp((gate_env - 1e-4f) * 50.0f, 0.0f, 1.0f);
+            float h_amp = hiss_n * hiss_n * 0.012f * g;
+            out_l += v16_noise(&rng) * h_amp;
+            out_r += v16_noise(&rng) * h_amp;
+        }
+
+        l[i] = xl * (1.0f - mix) + v16_clamp(out_l, -1.5f, 1.5f) * mix;
+        r[i] = xr * (1.0f - mix) + v16_clamp(out_r, -1.5f, 1.5f) * mix;
+    }
+    st->hb_z1_l = hb_z1_l; st->hb_z2_l = hb_z2_l;
+    st->hb_z1_r = hb_z1_r; st->hb_z2_r = hb_z2_r;
+    st->slew_l = slew_l; st->slew_r = slew_r;
+    st->hf_l = hf_l; st->hf_r = hf_r;
+    st->wow_ph = wow_ph; st->flt_ph = flt_ph;
+    st->wr = wr;
+    st->rng = rng;
+    st->gate_env = gate_env;
+}
+
+/* -------------------------------------------------------------------------
+ * 4. Voltage Sag / Env Follower (FXCAT_DRIVE2, sub 5)
+ *    p0=Trigger, p1=Sag Amount, p2=Recovery (10..800 ms exp), p3=Mix,
+ *    ext[0]: 0=Voltage Sag, 1=Env Filter, 2=Blowup Fuzz/Gate
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_sag(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SAG);
+    v16_sag_st_t *st = &g_v16->sag[sidx];
+    float trig_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float trig   = 0.02f + trig_n * 0.60f;
+    float sag_amt = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float rec_t  = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float rec_ms = 10.0f * v16_exp2(6.3219f * rec_t); /* 10..800 ms exp */
+    float rec_c  = v16_coef_ms(rec_ms);
+    float mix    = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t mode = g_v16->ext_p[sidx][0];
+    if (mode > 2u) mode = 0u;
+
+    float env = v16_san(st->env);
+    float vr  = v16_clamp(v16_san(st->v_rail), 0.10f, 1.0f);
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
+        env += (pk - env) * ((pk > env) ? 0.18f : 0.0025f);
+        float over = (env > trig) ? ((env - trig) / (1.0f - trig + 0.05f)) : 0.0f;
+        float target_rail = 1.0f - v16_clamp(over * (1.2f + sag_amt * 2.2f), 0.0f, 0.88f * sag_amt);
+        if (target_rail < vr) {
+            vr += (target_rail - vr) * 0.15f;
+        } else {
+            vr += (target_rail - vr) * rec_c;
+        }
+
+        float yl = xl, yr = xr;
+        if (mode == 0u) {
+            float bias = (1.0f - vr) * 0.18f * sag_amt;
+            float head = 0.15f + 0.85f * vr;
+            yl = v16_tanh((xl + bias) / head) * head;
+            yr = v16_tanh((xr + bias) / head) * head;
+            yl = v16_dc(yl, &st->dc_x_l, &st->dc_y_l);
+            yr = v16_dc(yr, &st->dc_x_r, &st->dc_y_r);
+        } else if (mode == 1u) {
+            float mod = v16_clamp(env * (1.0f + sag_amt * 3.0f) * vr, 0.0f, 1.0f);
+            float fc_hz = 220.0f + mod * 3400.0f;
+            float f = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.02f, 0.58f);
+            const float q = 0.35f;
+            float hpl = xl - st->svf_lp_l - q * st->svf_bp_l;
+            st->svf_bp_l = v16_san(st->svf_bp_l + f * hpl);
+            st->svf_lp_l = v16_san(st->svf_lp_l + f * st->svf_bp_l);
+            float hpr = xr - st->svf_lp_r - q * st->svf_bp_r;
+            st->svf_bp_r = v16_san(st->svf_bp_r + f * hpr);
+            st->svf_lp_r = v16_san(st->svf_lp_r + f * st->svf_bp_r);
+            yl = st->svf_lp_l + 0.45f * st->svf_bp_l;
+            yr = st->svf_lp_r + 0.45f * st->svf_bp_r;
+        } else {
+            float gate_thr = (1.0f - vr) * 0.25f * sag_amt;
+            float gl = (v16_abs(xl) < gate_thr) ? (v16_abs(xl) / (gate_thr + 1e-4f)) : 1.0f;
+            float gr = (v16_abs(xr) < gate_thr) ? (v16_abs(xr) / (gate_thr + 1e-4f)) : 1.0f;
+            float drv = 3.0f + sag_amt * 8.0f;
+            float bias = (1.0f - vr) * 0.35f;
+            yl = v16_tanh((xl * drv + bias) * gl) * 0.85f;
+            yr = v16_tanh((xr * drv + bias) * gr) * 0.85f;
+            yl = v16_dc(yl, &st->dc_x_l, &st->dc_y_l);
+            yr = v16_dc(yr, &st->dc_x_r, &st->dc_y_r);
+        }
+        l[i] = xl * (1.0f - mix) + v16_clamp(yl, -1.5f, 1.5f) * mix;
+        r[i] = xr * (1.0f - mix) + v16_clamp(yr, -1.5f, 1.5f) * mix;
+    }
+    st->env = env;
+    st->v_rail = vr;
+}
+
+/* -------------------------------------------------------------------------
+ * 5. Auto Swell (FXCAT_FREEZE, sub 2)
+ *    p0=Sensitivity, p1=Attack (20..2000 ms exp), p2=Tone LPF, p3=Mix,
+ *    ext[0]=Curve (0=Violin Exp, 1=Linear, 2=S-Curve)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SWELL);
+    v16_swell_st_t *st = &g_v16->swell[sidx];
+    float sens = 0.01f + (1.0f - (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f)) * 0.25f;
+    float atk_t = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float atk_ms = 20.0f * v16_exp2(6.6439f * atk_t); /* 20..2000 ms exp */
+    float atk_inc = 1.0f / (atk_ms * 48.0f);
+    float tone_hz = 800.0f * v16_exp2(((float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f)) * 4.32f);
+    float lp_c = v16_clamp(V16_TWO_PI * tone_hz * V16_INV_SR, 0.02f, 0.85f);
+    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t curve = g_v16->ext_p[sidx][0];
+    if (curve > 2u) curve = 0u;
+
+    float fe = v16_san(st->fast_env);
+    float pe = v16_san(st->prev_env);
+    float se = v16_clamp(v16_san(st->swell_env), 0.0f, 1.0f);
+    float lp_l = st->lp_l, lp_r = st->lp_r;
+    uint8_t trig = st->triggered;
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
+        fe += (pk - fe) * ((pk > fe) ? 0.12f : 0.0008f);
+        if (fe > sens && fe > pe * 2.2f + sens * 0.5f && !trig) {
+            se = 0.0f;
+            trig = 1u;
+        } else if (fe < sens * 0.35f) {
+            trig = 0u;
+        }
+        pe += (fe - pe) * 0.004f;
+        se += atk_inc;
+        if (se > 1.0f) se = 1.0f;
+
+        float g = se;
+        if (curve == 0u)      g = se * se;
+        else if (curve == 2u) g = se * se * (3.0f - 2.0f * se);
+
+        lp_l += (xl - lp_l) * lp_c;
+        lp_r += (xr - lp_r) * lp_c;
+        l[i] = xl * (1.0f - mix) + (lp_l * g) * mix;
+        r[i] = xr * (1.0f - mix) + (lp_r * g) * mix;
+    }
+    st->fast_env  = fe;
+    st->prev_env  = pe;
+    st->swell_env = se;
+    st->lp_l      = lp_l;
+    st->lp_r      = lp_r;
+    st->triggered = trig;
+}
+
+/* -------------------------------------------------------------------------
+ * 6. Sample Grabber (FXCAT_FREEZE, sub 3) - CBA Mood-style micro-looper
+ *    p0=Length(15..1000 ms exp), p1=Clock/Pitch(0.5x..2x), p2=Scrub/Slip,
+ *    p3=Mix, ext[0]=Mode (0=Auto-Grab, 1=Continuous Slip, 2=Latch trig_held)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_grabber(int sidx, float l[48], float r[48], const fx_block_t *b, int trig_held) {
+    int inst = v16_pick_inst(V16_POOL_GRABBER, sidx);
+    if (inst < 0 || !b) return;
+    v16_grab_st_t *st = &g_v16->grab[inst];
+    float len_t = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float len_ms = 15.0f * v16_exp2(6.0589f * len_t); /* 15..1000 ms exp */
+    uint32_t target_len = (uint32_t)(len_ms * 48.0f);
+    if (target_len < 720u) target_len = 720u;
+    if (target_len >= V16_GRAB_LEN) target_len = V16_GRAB_LEN - 2u;
+    st->loop_len = target_len;
+
+    float pitch_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float rate = v16_exp2((pitch_n - 0.5f) * 2.0f); /* 0.5x .. 2.0x */
+    float scrub = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t mode = g_v16->ext_p[sidx][0];
+    if (mode > 2u) mode = 0u;
+
+    uint8_t trig_now = trig_held ? 1u : 0u;
+    if (mode == 2u && trig_now && !st->prev_trig) {
+        st->latched ^= 1u;
+    }
+    st->prev_trig = trig_now;
+
+    uint32_t wr = st->wr;
+    float d1 = st->d1;
+    float len_f = (float)target_len;
+    float half_f = len_f * 0.5f;
+    float inv_len = 1.0f / len_f;
+    if (d1 >= len_f) d1 = 0.0f;
+
+    float env = st->env;
+    float prev_env = st->prev_env;
+    uint32_t hold_cnt = st->hold_cnt;
+    float dir = (st->dir < 0.0f) ? -1.0f : 1.0f;
+    uint32_t rng = st->rng;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
+        env += (pk - env) * ((pk > env) ? 0.1f : 0.001f);
+
+        int freeze_rec = 0;
+        if (mode == 0u) {
+            if (env > 0.08f && env > prev_env * 2.0f) {
+                hold_cnt = target_len;
+            }
+            if (hold_cnt > 0u) hold_cnt--;
+            else freeze_rec = (env > 0.005f) ? 1 : 0;
+        } else if (mode == 2u) {
+            freeze_rec = st->latched ? 1 : 0;
+        }
+        prev_env += (env - prev_env) * 0.005f;
+
+        if (!freeze_rec) {
+            st->buf_l[wr] = v16_f2q15(xl);
+            st->buf_r[wr] = v16_f2q15(xr);
+            wr++;
+            if (wr >= V16_GRAB_LEN) wr = 0u;
+        }
+
+        /* Explicit delay d1 behind wr:
+         * read_idx = wr - 1 - d1 advances by +(rate * dir) per sample!
+         *   freeze_rec == 0: d1_inc = 1.0 - rate * dir (live slip / forward delay)
+         *   freeze_rec == 1: d1_inc = 0.0 - rate * dir (forward loop when dir=+1) */
+        d1 += (freeze_rec ? 0.0f : 1.0f) - rate * dir;
+        if (d1 < 0.0f || d1 >= len_f) {
+            if (d1 < 0.0f) d1 += len_f;
+            if (d1 >= len_f) d1 -= len_f;
+            if (d1 < 0.0f || d1 >= len_f) d1 = 0.0f;
+            if (scrub > 0.25f) {
+                float rval = v16_noise(&rng) * 0.5f + 0.5f;
+                if (rval < scrub * 0.45f) dir = -dir;
+                if (rval > 1.0f - scrub * 0.5f) d1 = rval * (len_f - 2.0f);
+            }
+        }
+        float d2 = d1 + half_f;
+        if (d2 >= len_f) d2 -= len_f;
+
+        /* Triangle crossfade: w1=0 at d1 wrap boundaries (0, len_f), w1=1 at midpoint */
+        float t = d1 * inv_len;
+        float w1 = (t < 0.5f) ? (t * 2.0f) : ((1.0f - t) * 2.0f);
+        float w2 = 1.0f - w1;
+        float wl = v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d1) * w1
+                 + v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d2) * w2;
+        float wr_s = v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d1) * w1
+                   + v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d2) * w2;
+
+        l[i] = xl * (1.0f - mix) + v16_clamp(wl, -1.5f, 1.5f) * mix;
+        r[i] = xr * (1.0f - mix) + v16_clamp(wr_s, -1.5f, 1.5f) * mix;
+    }
+    st->wr = wr;
+    st->d1 = d1;
+    st->env = env;
+    st->prev_env = prev_env;
+    st->hold_cnt = hold_cnt;
+    st->dir = dir;
+    st->rng = rng;
+}
+
+/* -------------------------------------------------------------------------
+ * 7. Airwindows Galactic-inspired Reverb (FXCAT_EXT, sub 1, MIT)
+ *    p0=Replace/Decay, p1=Brightness (higher=brighter), p2=Detune/Vibrato,
+ *    p3=Mix (log taper), ext[0]=Bigness/Size (0=default 64, 1..127 -> 0.45..1.0x)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_GALACTIC, sidx);
+    if (inst < 0 || !b) return;
+    v16_gal_st_t *st = &g_v16->gal[inst];
+    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float fb = 0.55f + dec_n * 0.41f;
+    /* Higher p1 = brighter (higher LPF cutoff coefficient) */
+    float damp = 0.12f + ((float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f)) * 0.72f;
+    float det_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    uint8_t big_cc = g_v16->ext_p[sidx][0];
+    float big = (big_cc == 0u) ? (64.0f / 127.0f) : ((float)(big_cc & 0x7Fu) * (1.0f / 127.0f));
+    float size_scale = 0.45f + big * 0.55f;
+    float vib_depth = det_n * 28.0f * (0.5f + big * 0.8f);
+    float lfo_inc = (0.28f + det_n * 0.65f) * V16_INV_SR;
+
+    int16_t *dl[4] = { st->d0_l, st->d1_l, st->d2_l, st->d3_l };
+    int16_t *dr[4] = { st->d0_r, st->d1_r, st->d2_r, st->d3_r };
+    uint32_t tap_l[4], tap_r[4];
+    for (int k = 0; k < 4; k++) {
+        uint32_t tl = (uint32_t)((float)k_gal_dlen_l[k] * size_scale);
+        if (tl < 64u) tl = 64u;
+        if (tl > k_gal_dlen_l[k]) tl = k_gal_dlen_l[k];
+        tap_l[k] = tl;
+        uint32_t tr = tl + V16_GAL_R_OFF;
+        uint32_t max_r = k_gal_dlen_l[k] + V16_GAL_R_OFF;
+        if (tr > max_r) tr = max_r;
+        tap_r[k] = tr;
+    }
+
+    uint32_t vib_p = st->vib_p;
+    float lfo_ph = st->lfo_ph;
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float in_l = xl * 0.5f;
+        float in_r = xr * 0.5f;
+
+        /* 4 cascaded input diffusers with independent L/R positions */
+        in_l = v16_allpass_step(st->ap0_l, V16_GAL_AP0, &st->ap_pl[0], in_l, 0.52f);
+        in_l = v16_allpass_step(st->ap1_l, V16_GAL_AP1, &st->ap_pl[1], in_l, 0.52f);
+        in_l = v16_allpass_step(st->ap2_l, V16_GAL_AP2, &st->ap_pl[2], in_l, 0.50f);
+        in_l = v16_allpass_step(st->ap3_l, V16_GAL_AP3, &st->ap_pl[3], in_l, 0.50f);
+        in_r = v16_allpass_step(st->ap0_r, V16_GAL_AP0, &st->ap_pr[0], in_r, 0.52f);
+        in_r = v16_allpass_step(st->ap1_r, V16_GAL_AP1, &st->ap_pr[1], in_r, 0.52f);
+        in_r = v16_allpass_step(st->ap2_r, V16_GAL_AP2, &st->ap_pr[2], in_r, 0.50f);
+        in_r = v16_allpass_step(st->ap3_r, V16_GAL_AP3, &st->ap_pr[3], in_r, 0.50f);
+
+        /* 4x4 Householder FDN read using size-scaled tap offset (no modulo) */
+        float ol[4], or_[4];
+        float sum_l = 0.0f, sum_r = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            uint32_t ll = k_gal_dlen_l[k];
+            uint32_t lr = ll + V16_GAL_R_OFF;
+            int32_t rl = (int32_t)st->d_pl[k] - (int32_t)tap_l[k];
+            if (rl < 0) rl += (int32_t)ll;
+            int32_t rr = (int32_t)st->d_pr[k] - (int32_t)tap_r[k];
+            if (rr < 0) rr += (int32_t)lr;
+            float sl = v16_q152f(dl[k][rl]);
+            float sr = v16_q152f(dr[k][rr]);
+            st->damp_l[k] += (sl - st->damp_l[k]) * damp;
+            st->damp_r[k] += (sr - st->damp_r[k]) * damp;
+            ol[k] = v16_san(st->damp_l[k]);
+            or_[k] = v16_san(st->damp_r[k]);
+            sum_l += ol[k];
+            sum_r += or_[k];
+        }
+        float hl = sum_l * 0.5f;
+        float hr = sum_r * 0.5f;
+        for (int k = 0; k < 4; k++) {
+            float nl = (ol[k] - hl) * fb + ((k & 1) ? in_r : in_l) * 0.35f;
+            float nr = (or_[k] - hr) * fb + ((k & 1) ? in_l : in_r) * 0.35f;
+            uint32_t ll = k_gal_dlen_l[k];
+            uint32_t lr = ll + V16_GAL_R_OFF;
+            uint32_t pl = st->d_pl[k];
+            uint32_t pr = st->d_pr[k];
+            dl[k][pl] = v16_f2q15(v16_tanh(nl));
+            dr[k][pr] = v16_f2q15(v16_tanh(nr));
+            if (++pl >= ll) pl = 0u;
+            if (++pr >= lr) pr = 0u;
+            st->d_pl[k] = pl;
+            st->d_pr[k] = pr;
+        }
+
+        float wet_l = (ol[0] + ol[1] - ol[2] + ol[3]) * 0.45f;
+        float wet_r = (or_[0] - or_[1] + or_[2] + or_[3]) * 0.45f;
+
+        st->vib_l[vib_p] = v16_f2q15(wet_l);
+        st->vib_r[vib_p] = v16_f2q15(wet_r);
+        vib_p = (vib_p + 1u) & V16_GAL_VIB_MASK;
+        lfo_ph += lfo_inc;
+        if (lfo_ph >= 1.0f) lfo_ph -= 1.0f;
+        float dl_v = 64.0f + vib_depth * v16_sin01(lfo_ph);
+        float dr_v = 64.0f + vib_depth * v16_sin01(lfo_ph + 0.25f);
+        wet_l = v16_read_ring_pow2_lin(st->vib_l, V16_GAL_VIB_MASK, vib_p, dl_v);
+        wet_r = v16_read_ring_pow2_lin(st->vib_r, V16_GAL_VIB_MASK, vib_p, dr_v);
+
+        wet_l = v16_tanh(v16_dc(wet_l, &st->dc_xl, &st->dc_yl));
+        wet_r = v16_tanh(v16_dc(wet_r, &st->dc_xr, &st->dc_yr));
+        l[i] = xl * (1.0f - mix) + wet_l * mix;
+        r[i] = xr * (1.0f - mix) + wet_r * mix;
+    }
+    st->vib_p = vib_p;
+    st->lfo_ph = lfo_ph;
+}
+
+/* -------------------------------------------------------------------------
+ * 8. Airwindows kCyberCity / kRockstar-inspired Reverb (FXCAT_EXT, sub 2, MIT)
+ *    p0=Regen/Decay, p1=Tone/Distance (higher=brighter), p2=Atmosphere/Air,
+ *    p3=Mix (log taper), ext[0]=Voicing (0=kCyberCity Neon Space, 1=kRockstar Airy Hall)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_CYBERCITY, sidx);
+    if (inst < 0 || !b) return;
+    v16_cyb_st_t *st = &g_v16->cyb[inst];
+    float reg_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float tone_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float air_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    uint8_t voice = g_v16->ext_p[sidx][0] ? 1u : 0u;
+
+    float fb = (voice == 0u) ? (0.48f + reg_n * 0.44f) : (0.52f + reg_n * 0.42f);
+    /* Higher p1 = brighter / closer */
+    float damp = 0.16f + tone_n * ((voice == 0u) ? 0.65f : 0.45f);
+    float lfo_inc = (voice == 0u ? 0.42f : 0.25f) * V16_INV_SR;
+
+    int16_t *dl[6] = { st->d0_l, st->d1_l, st->d2_l, st->d3_l, st->d4_l, st->d5_l };
+    int16_t *dr[6] = { st->d0_r, st->d1_r, st->d2_r, st->d3_r, st->d4_r, st->d5_r };
+
+    uint32_t er_p = st->er_p;
+    float lfo_ph = st->lfo_ph;
+    float gate_env = st->gate_env;
+    uint32_t rng = st->rng;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
+        gate_env += (pk - gate_env) * ((pk > gate_env) ? 0.1f : 0.0005f);
+
+        st->er_l[er_p] = v16_f2q15(xl);
+        st->er_r[er_p] = v16_f2q15(xr);
+        float er_l = 0.0f, er_r = 0.0f;
+        for (int t = 0; t < 3; t++) {
+            int32_t idx = (int32_t)er_p - (int32_t)k_cyb_er_taps[t];
+            if (idx < 0) idx += (int32_t)V16_CYB_ER_LEN;
+            float g = 0.34f - (float)t * 0.08f;
+            er_l += v16_q152f(st->er_l[idx]) * g;
+            er_r += v16_q152f(st->er_r[idx]) * g;
+        }
+        if (++er_p >= V16_CYB_ER_LEN) er_p = 0u;
+
+        float ol[6], or_[6];
+        float sum_l = 0.0f, sum_r = 0.0f;
+        for (int k = 0; k < 6; k++) {
+            float sl = v16_q152f(dl[k][st->d_pl[k]]);
+            float sr = v16_q152f(dr[k][st->d_pr[k]]);
+            st->lp_l[k] += (sl - st->lp_l[k]) * damp;
+            st->lp_r[k] += (sr - st->lp_r[k]) * damp;
+            ol[k] = v16_san(st->lp_l[k]);
+            or_[k] = v16_san(st->lp_r[k]);
+            sum_l += ol[k];
+            sum_r += or_[k];
+        }
+        float hl = sum_l * (2.0f / 6.0f);
+        float hr = sum_r * (2.0f / 6.0f);
+        lfo_ph += lfo_inc;
+        if (lfo_ph >= 1.0f) lfo_ph -= 1.0f;
+        float air_mod = v16_sin01(lfo_ph) * air_n * 0.04f;
+        float room = (voice == 0u && air_n > 0.05f && gate_env > 1e-4f)
+                   ? (v16_noise(&rng) * air_n * 0.002f * v16_clamp((gate_env - 1e-4f) * 40.0f, 0.0f, 1.0f))
+                   : 0.0f;
+
+        for (int k = 0; k < 6; k++) {
+            float src_l = (k < 3) ? er_l : xl * 0.35f;
+            float src_r = (k < 3) ? er_r : xr * 0.35f;
+            float nl = (ol[k] - hl) * (fb + ((k & 1) ? air_mod : -air_mod)) + src_l * 0.28f + room;
+            float nr = (or_[k] - hr) * (fb - ((k & 1) ? air_mod : -air_mod)) + src_r * 0.28f - room;
+            uint32_t ll = k_cyb_dlen_l[k];
+            uint32_t lr = ll + V16_CYB_R_OFF;
+            uint32_t pl = st->d_pl[k];
+            uint32_t pr = st->d_pr[k];
+            dl[k][pl] = v16_f2q15(v16_tanh(nl));
+            dr[k][pr] = v16_f2q15(v16_tanh(nr));
+            if (++pl >= ll) pl = 0u;
+            if (++pr >= lr) pr = 0u;
+            st->d_pl[k] = pl;
+            st->d_pr[k] = pr;
+        }
+
+        float wet_l = (ol[0] - ol[1] + ol[2] + ol[3] - ol[4] + ol[5]) * 0.32f + er_l * 0.25f;
+        float wet_r = (or_[0] + or_[1] - or_[2] + or_[3] + or_[4] - or_[5]) * 0.32f + er_r * 0.25f;
+        wet_l = v16_tanh(v16_dc(wet_l, &st->dc_xl, &st->dc_yl));
+        wet_r = v16_tanh(v16_dc(wet_r, &st->dc_xr, &st->dc_yr));
+        l[i] = xl * (1.0f - mix) + wet_l * mix;
+        r[i] = xr * (1.0f - mix) + wet_r * mix;
+    }
+    st->er_p = er_p;
+    st->lfo_ph = lfo_ph;
+    st->gate_env = gate_env;
+    st->rng = rng;
+}
+
+/* -------------------------------------------------------------------------
+ * 9. Lo-Fi / Glitch / Pitch Delay (FXCAT_EXT, sub 3)
+ *    p0=Time(20..1500 ms quadratic via fx_curve_lofi_delay_ms), p1=Feedback,
+ *    p2=Mode(0..42 LoFi, 43..84 Pitch, 85..127 Glitch), p3=Mix (log taper),
+ *    ext[0]=Pitch Interval (0=0 st, 1..127 -> -12..+12 st centered at 64),
+ *    ext[1]=Flutter/Degrad
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_LOFI_DLY, sidx);
+    if (inst < 0 || !b) return;
+    v16_lfd_st_t *st = &g_v16->lfd[inst];
+    float dly_ms = fx_curve_lofi_delay_ms(b->p[0] & 0x7Fu);
+    float target_dly = v16_clamp(dly_ms * 48.0f, 960.0f, (float)(V16_LFD_LEN - 4u));
+    float fb = ((float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f)) * 0.94f;
+    uint8_t mode_cc = b->p[2] & 0x7Fu;
+    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    uint8_t intv_cc = g_v16->ext_p[sidx][0] & 0x7Fu;
+    int semi = 0;
+    if (intv_cc != 0u) {
+        int num = ((int)intv_cc - 64) * 12;
+        semi = (num >= 0) ? ((num + 31) / 63) : ((num - 31) / 63);
+        if (semi < -12) semi = -12;
+        if (semi > 12) semi = 12;
+    }
+    float pitch_ratio = v16_exp2((float)semi * (1.0f / 12.0f));
+    float flt_n = (float)(g_v16->ext_p[sidx][1] & 0x7Fu) * (1.0f / 127.0f);
+    float lp_c = 0.45f - flt_n * 0.30f;
+
+    uint32_t wr = st->wr;
+    float sd = v16_san(st->smooth_dly);
+    float lfo_ph = st->lfo_ph;
+    float lfo_inc = (1.8f + flt_n * 3.5f) * V16_INV_SR;
+    float p_inc = (1.0f - pitch_ratio) * (1.0f / 1024.0f);
+    float sr_inc = 0.25f + (1.0f - flt_n) * 0.65f;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        sd += (target_dly - sd) * 0.002f;
+        lfo_ph += lfo_inc;
+        if (lfo_ph >= 1.0f) lfo_ph -= 1.0f;
+        float mod = v16_sin01(lfo_ph) * flt_n * 24.0f;
+        float rd_l, rd_r;
+
+        if (mode_cc <= 42u) {
+            rd_l = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, sd + mod);
+            rd_r = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, sd - mod);
+            st->sr_ph += sr_inc;
+            if (st->sr_ph >= 1.0f) {
+                st->sr_ph -= 1.0f;
+                st->hold_l = rd_l;
+                st->hold_r = rd_r;
+            }
+            rd_l = st->hold_l;
+            rd_r = st->hold_r;
+        } else if (mode_cc <= 84u) {
+            float d0 = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, sd);
+            float d1 = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, sd);
+            st->p_ph += p_inc;
+            if (st->p_ph >= 1.0f) st->p_ph -= 1.0f;
+            else if (st->p_ph < 0.0f) st->p_ph += 1.0f;
+            float p2 = st->p_ph + 0.5f;
+            if (p2 >= 1.0f) p2 -= 1.0f;
+            float w1 = v16_abs(v16_sin01(st->p_ph * 0.5f));
+            float w2 = 1.0f - w1;
+            float o1 = sd + st->p_ph * 1024.0f;
+            float o2 = sd + p2 * 1024.0f;
+            rd_l = 0.25f * d0 + 0.75f * (v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, o1) * w1
+                                       + v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, o2) * w2);
+            rd_r = 0.25f * d1 + 0.75f * (v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, o1) * w1
+                                       + v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, o2) * w2);
+        } else {
+            if (st->glitch_cnt == 0u) {
+                uint32_t gl = 600u + (uint32_t)((v16_noise(&st->rng) * 0.5f + 0.5f) * 3000.0f);
+                st->glitch_half = (gl >> 1) + 1u;
+                st->glitch_pos = st->glitch_half - 1u;
+                st->glitch_base = (uint32_t)sd;
+                st->glitch_cnt = gl;
+            }
+            st->glitch_cnt--;
+            if (st->glitch_pos == 0u) st->glitch_pos = st->glitch_half - 1u;
+            else st->glitch_pos--;
+            float gd = (float)(st->glitch_base + st->glitch_pos);
+            rd_l = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, gd + mod);
+            rd_r = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, gd - mod);
+        }
+
+        st->fb_lp_l += (rd_l - st->fb_lp_l) * lp_c;
+        st->fb_lp_r += (rd_r - st->fb_lp_r) * lp_c;
+        float fl = v16_dc(v16_tanh(xl + st->fb_lp_l * fb), &st->dc_xl, &st->dc_yl);
+        float fr = v16_dc(v16_tanh(xr + st->fb_lp_r * fb), &st->dc_xr, &st->dc_yr);
+        st->buf_l[wr] = v16_f2q15(fl);
+        st->buf_r[wr] = v16_f2q15(fr);
+        if (++wr >= V16_LFD_LEN) wr = 0u;
+
+        l[i] = xl * (1.0f - mix) + v16_tanh(rd_l) * mix;
+        r[i] = xr * (1.0f - mix) + v16_tanh(rd_r) * mix;
+    }
+    st->wr = wr;
+    st->smooth_dly = sd;
+    st->lfo_ph = lfo_ph;
+}
+
+/* -------------------------------------------------------------------------
+ * 10. Lo-Fi Reverb (FXCAT_EXT, sub 4)
+ *     p0=Decay(0.4..10 s), p1=Warp/Flutter, p2=Crush/Grit, p3=Mix (log taper),
+ *     ext[0]=Pre-delay (0..120 ms)
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_LOFI_REV, sidx);
+    if (inst < 0 || !b) return;
+    v16_lfr_st_t *st = &g_v16->lfr[inst];
+    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float fb = 0.45f + dec_n * 0.48f;
+    float warp = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float crush = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    float pd_ms = ((float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f)) * 118.0f;
+    float pd_s = v16_clamp(pd_ms * 48.0f, 1.0f, (float)(V16_LFR_PD_LEN - 2u));
+    float damp = 0.18f + crush * 0.55f;
+    float lfo_inc = (0.4f + warp * 2.4f) * V16_INV_SR;
+    float sr_inc = 0.25f + (1.0f - crush) * 0.70f;
+
+    int16_t *dl[4] = { st->d0_l, st->d1_l, st->d2_l, st->d3_l };
+    int16_t *dr[4] = { st->d0_r, st->d1_r, st->d2_r, st->d3_r };
+
+    uint32_t pd_p = st->pd_p;
+    float lfo_ph = st->lfo_ph;
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        st->pd_l[pd_p] = v16_f2q15(xl);
+        st->pd_r[pd_p] = v16_f2q15(xr);
+        if (++pd_p >= V16_LFR_PD_LEN) pd_p = 0u;
+        float pl = v16_read_ring_lin(st->pd_l, V16_LFR_PD_LEN, pd_p, pd_s);
+        float pr = v16_read_ring_lin(st->pd_r, V16_LFR_PD_LEN, pd_p, pd_s);
+
+        /* 2 input allpass diffusers with independent L/R positions */
+        pl = v16_allpass_step(st->ap0_l, V16_LFR_AP0, &st->ap_pl[0], pl, 0.55f);
+        pl = v16_allpass_step(st->ap1_l, V16_LFR_AP1, &st->ap_pl[1], pl, 0.50f);
+        pr = v16_allpass_step(st->ap0_r, V16_LFR_AP0, &st->ap_pr[0], pr, 0.55f);
+        pr = v16_allpass_step(st->ap1_r, V16_LFR_AP1, &st->ap_pr[1], pr, 0.50f);
+
+        lfo_ph += lfo_inc;
+        if (lfo_ph >= 1.0f) lfo_ph -= 1.0f;
+        float mod = v16_sin01(lfo_ph) * warp * 0.03f;
+        float ol[4], or_[4];
+        float sum_l = 0.0f, sum_r = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            float sl = v16_q152f(dl[k][st->d_pl[k]]);
+            float sr = v16_q152f(dr[k][st->d_pr[k]]);
+            st->damp_l[k] += (sl - st->damp_l[k]) * damp;
+            st->damp_r[k] += (sr - st->damp_r[k]) * damp;
+            ol[k] = v16_san(st->damp_l[k]);
+            or_[k] = v16_san(st->damp_r[k]);
+            sum_l += ol[k];
+            sum_r += or_[k];
+        }
+        float hl = sum_l * 0.5f, hr = sum_r * 0.5f;
+        for (int k = 0; k < 4; k++) {
+            float m = (k & 1) ? mod : -mod;
+            float nl = (ol[k] - hl) * (fb + m) + pl * 0.35f;
+            float nr = (or_[k] - hr) * (fb - m) + pr * 0.35f;
+            uint32_t ll = k_lfr_dlen_l[k];
+            uint32_t lr = ll + V16_LFR_R_OFF;
+            uint32_t p_l = st->d_pl[k];
+            uint32_t p_r = st->d_pr[k];
+            dl[k][p_l] = v16_f2q15(v16_tanh(nl));
+            dr[k][p_r] = v16_f2q15(v16_tanh(nr));
+            if (++p_l >= ll) p_l = 0u;
+            if (++p_r >= lr) p_r = 0u;
+            st->d_pl[k] = p_l;
+            st->d_pr[k] = p_r;
+        }
+
+        float wet_l = (ol[0] + ol[1] - ol[2] + ol[3]) * 0.42f;
+        float wet_r = (or_[0] - or_[1] + or_[2] + or_[3]) * 0.42f;
+        if (crush > 0.05f) {
+            st->sr_ph += sr_inc;
+            if (st->sr_ph >= 1.0f) {
+                st->sr_ph -= 1.0f;
+                st->hold_l = wet_l;
+                st->hold_r = wet_r;
+            }
+            wet_l = wet_l * (1.0f - crush) + st->hold_l * crush;
+            wet_r = wet_r * (1.0f - crush) + st->hold_r * crush;
+        }
+        wet_l = v16_tanh(v16_dc(wet_l, &st->dc_xl, &st->dc_yl));
+        wet_r = v16_tanh(v16_dc(wet_r, &st->dc_xr, &st->dc_yr));
+        l[i] = xl * (1.0f - mix) + wet_l * mix;
+        r[i] = xr * (1.0f - mix) + wet_r * mix;
+    }
+    st->pd_p = pd_p;
+    st->lfo_ph = lfo_ph;
+}
+
+/* -------------------------------------------------------------------------
+ * 11. Sympathetic String Resonator (FXCAT_EXT, sub 5)
+ *     p0=Decay, p1=Root Note (C2..B3), p2=Damping, p3=Mix,
+ *     ext[0]=Chord Voicing (0..5)
+ *     Inverted loop: outer s=0..5, inner i=0..47 for cache & register locality.
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_resonator(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_RESONATOR, sidx);
+    if (inst < 0 || !b) return;
+    v16_res_st_t *st = &g_v16->res[inst];
+    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float fb = 0.75f + dec_n * 0.244f;
+    if (fb > 0.995f) fb = 0.995f;
+    uint32_t note = ((uint32_t)(b->p[1] & 0x7Fu) * 23u + 63u) / 127u;
+    if (note > 23u) note = 23u;
+    float damp = 0.15f + (1.0f - (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f)) * 0.72f;
+    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t chord = g_v16->ext_p[sidx][0];
+    if (chord > 5u) chord = 0u;
+
+    float base_hz = k_res_root_hz[note];
+    float sum_l[48], sum_r[48];
+    for (int i = 0; i < 48; i++) {
+        sum_l[i] = 0.0f;
+        sum_r[i] = 0.0f;
+    }
+
+    for (int s = 0; s < V16_RES_STRINGS; s++) {
+        float freq = base_hz * v16_exp2((float)k_res_chords[chord][s] * (1.0f / 12.0f));
+        float dly = v16_clamp(V16_SR / freq, 8.0f, (float)(V16_RES_MAX_LEN - 4u));
+        uint32_t id_s = (uint32_t)dly;
+        float frac_s = dly - (float)id_s;
+        uint32_t wr = st->wr[s];
+        float lp_l = v16_san(st->lp_l[s]);
+        float lp_r = v16_san(st->lp_r[s]);
+        int16_t *bl = st->buf_l[s];
+        int16_t *br = st->buf_r[s];
+
+        for (int i = 0; i < 48; i++) {
+            float xl = v16_san(l[i]);
+            float xr = v16_san(r[i]);
+            uint32_t i0 = (wr - 1u - id_s) & V16_RES_MASK;
+            uint32_t i1 = (i0 - 1u) & V16_RES_MASK;
+            float sl0 = v16_q152f(bl[i0]);
+            float sl1 = v16_q152f(bl[i1]);
+            float sr0 = v16_q152f(br[i0]);
+            float sr1 = v16_q152f(br[i1]);
+            float dl = sl0 + (sl1 - sl0) * frac_s;
+            float dr = sr0 + (sr1 - sr0) * frac_s;
+            lp_l += (dl - lp_l) * damp;
+            lp_r += (dr - lp_r) * damp;
+            bl[wr] = v16_f2q15(v16_tanh(xl * 0.18f + lp_l * fb));
+            br[wr] = v16_f2q15(v16_tanh(xr * 0.18f + lp_r * fb));
+            wr = (wr + 1u) & V16_RES_MASK;
+            sum_l[i] += dl;
+            sum_r[i] += dr;
+        }
+        st->wr[s] = wr;
+        st->lp_l[s] = lp_l;
+        st->lp_r[s] = lp_r;
+    }
+
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        float out_l = v16_dc(sum_l[i] * (1.0f / 3.2f), &st->dc_xl, &st->dc_yl);
+        float out_r = v16_dc(sum_r[i] * (1.0f / 3.2f), &st->dc_xr, &st->dc_yr);
+        l[i] = xl * (1.0f - mix) + v16_tanh(out_l) * mix;
+        r[i] = xr * (1.0f - mix) + v16_tanh(out_r) * mix;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 12. Internal FX Feedback Looper (FXCAT_EXT, sub 6)
+ *     p0=Feedback(0..100%), p1=Loop Time(2..500 ms log), p2=Filter/Drive,
+ *     p3=Mix, ext[0]=Mode (0=Warm Tape FB, 1=Inverted Hollow, 2=Resonant Chaos)
+ *     Mandatory safety chain inside loop AND at output:
+ *       DC blocker (0.995) + rational tanh + hard clamp [-0.95, +0.95] + NaN guard
+ * ------------------------------------------------------------------------- */
+COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[48], float r[48], const fx_block_t *b) {
+    int inst = v16_pick_inst(V16_POOL_FB_LOOPER, sidx);
+    if (inst < 0 || !b) return;
+    v16_fbl_st_t *st = &g_v16->fbl[inst];
+    float fb_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float fb = fb_n * 0.99f;
+    float t_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float len_ms = 2.0f * v16_exp2(t_n * 7.965f);
+    float target_len = v16_clamp(len_ms * 48.0f, 96.0f, (float)(V16_FBL_LEN - 4u));
+    float flt_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    uint8_t mode = g_v16->ext_p[sidx][0];
+    if (mode > 2u) mode = 0u;
+
+    float fc_hz = 250.0f * v16_exp2(flt_n * 4.9f);
+    float f = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.02f, 0.55f);
+    float q = (mode == 2u) ? 0.25f : 0.65f;
+    float drv = 1.0f + flt_n * ((mode == 2u) ? 2.5f : 1.5f);
+    float pol = (mode == 1u) ? -1.0f : 1.0f;
+
+    uint32_t wr = st->wr;
+    float sl = v16_san(st->smooth_len);
+    for (int i = 0; i < 48; i++) {
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        sl += (target_len - sl) * 0.004f;
+        float rd_l = v16_read_ring_lin(st->buf_l, V16_FBL_LEN, wr, sl);
+        float rd_r = v16_read_ring_lin(st->buf_r, V16_FBL_LEN, wr, sl);
+
+        float sum_l = xl + rd_l * fb * pol;
+        float sum_r = xr + rd_r * fb * pol;
+
+        float hpl = sum_l - st->svf_lp_l - q * st->svf_bp_l;
+        st->svf_bp_l = v16_san(st->svf_bp_l + f * hpl);
+        st->svf_lp_l = v16_san(st->svf_lp_l + f * st->svf_bp_l);
+        float hpr = sum_r - st->svf_lp_r - q * st->svf_bp_r;
+        st->svf_bp_r = v16_san(st->svf_bp_r + f * hpr);
+        st->svf_lp_r = v16_san(st->svf_lp_r + f * st->svf_bp_r);
+
+        float fb_l = (mode == 2u) ? (st->svf_lp_l + 0.35f * st->svf_bp_l) : st->svf_lp_l;
+        float fb_r = (mode == 2u) ? (st->svf_lp_r + 0.35f * st->svf_bp_r) : st->svf_lp_r;
+
+        fb_l = v16_clamp(v16_tanh(v16_dc(fb_l, &st->dc_in_xl, &st->dc_in_yl) * drv), -0.95f, 0.95f);
+        fb_r = v16_clamp(v16_tanh(v16_dc(fb_r, &st->dc_in_xr, &st->dc_in_yr) * drv), -0.95f, 0.95f);
+
+        st->buf_l[wr] = v16_f2q15(fb_l);
+        st->buf_r[wr] = v16_f2q15(fb_r);
+        if (++wr >= V16_FBL_LEN) wr = 0u;
+
+        float out_l = xl * (1.0f - mix) + rd_l * mix;
+        float out_r = xr * (1.0f - mix) + rd_r * mix;
+        out_l = v16_clamp(v16_tanh(v16_dc(out_l, &st->dc_out_xl, &st->dc_out_yl)), -0.95f, 0.95f);
+        out_r = v16_clamp(v16_tanh(v16_dc(out_r, &st->dc_out_xr, &st->dc_out_yr)), -0.95f, 0.95f);
+        l[i] = v16_san(out_l);
+        r[i] = v16_san(out_r);
+    }
+    st->wr = wr;
+    st->smooth_len = sl;
+}

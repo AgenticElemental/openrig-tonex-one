@@ -79,6 +79,17 @@ impl BluetoothControllers {
         self.bt.as_ref()?.link_for_port(key)
     }
 
+    /// Resolves a stable Bluetooth `Link::id` to its currently connected OS MIDI port key.
+    pub fn resolve_port_key(&self, link_id: &str) -> Option<String> {
+        self.bt
+            .as_ref()?
+            .state()
+            .links
+            .iter()
+            .find(|l| l.id == link_id && l.state == openrig_midi::bluetooth::LinkState::Connected)
+            .and_then(|l| l.ports.first().cloned())
+    }
+
     /// Whether this MIDI port (key, name) is a Bluetooth controller's: one of a link's ports, a
     /// port of the bridge OpenRig runs itself on a computer (keyed `ble:`), or named as a
     /// remembered controller (the OS's own port can be listed a moment before its link says it

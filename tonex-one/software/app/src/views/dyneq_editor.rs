@@ -62,27 +62,56 @@ fn u8_slider_row(
     fmt: impl Fn(u8) -> String,
 ) -> bool {
     let mut changed = false;
-    openrig_core::adaptive::row(ui, |ui| {
-        ui.add_sized(
-            [LABEL_W, 18.0],
-            egui::Label::new(RichText::new(label).size(12.0).color(theme::MUTED)),
-        );
-        let avail = (ui.available_width() - VALUE_W - 12.0).clamp(110.0, 260.0);
-        ui.spacing_mut().slider_width = avail;
-        let prev = *val;
-        let mut resp = ui.add(rig::primary_slider(ui, val, 0..=max).show_value(false));
-        rig::reset_on_double_click(ui, &mut resp, val, def_v.min(max));
-        let wheel = openrig_core::widgets::apply_wheel_u8(ui, &mut resp, val, 0..=max, 1);
-        if resp.changed() && !rig::slider_change_is_primary(ui, &resp) {
-            *val = prev;
-        }
-        let typed = rig::typable_u8(ui, id, VALUE_W, val, 0..=max, &fmt, |t: String| {
-            RichText::new(t).size(12.0).monospace().color(theme::TEXT)
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let typed = rig::typable_u8(ui, id, VALUE_W, val, 0..=max, &fmt, |t: String| {
+                        RichText::new(t).size(12.0).monospace().color(theme::TEXT)
+                    });
+                    if typed {
+                        changed = true;
+                    }
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                let prev = *val;
+                let mut resp = ui.add(rig::primary_slider(ui, val, 0..=max).show_value(false));
+                rig::reset_on_double_click(ui, &mut resp, val, def_v.min(max));
+                let wheel = openrig_core::widgets::apply_wheel_u8(ui, &mut resp, val, 0..=max, 1);
+                if resp.changed() && !rig::slider_change_is_primary(ui, &resp) {
+                    *val = prev;
+                }
+                if resp.changed() || wheel {
+                    changed = true;
+                }
+            });
         });
-        if resp.changed() || wheel || typed {
-            changed = true;
-        }
-    });
+    } else {
+        openrig_core::adaptive::row(ui, |ui| {
+            ui.add_sized(
+                [LABEL_W, 18.0],
+                egui::Label::new(RichText::new(label).size(12.0).color(theme::MUTED)),
+            );
+            let avail = (ui.available_width() - VALUE_W - 12.0).clamp(110.0, 260.0);
+            ui.spacing_mut().slider_width = avail;
+            let prev = *val;
+            let mut resp = ui.add(rig::primary_slider(ui, val, 0..=max).show_value(false));
+            rig::reset_on_double_click(ui, &mut resp, val, def_v.min(max));
+            let wheel = openrig_core::widgets::apply_wheel_u8(ui, &mut resp, val, 0..=max, 1);
+            if resp.changed() && !rig::slider_change_is_primary(ui, &resp) {
+                *val = prev;
+            }
+            let typed = rig::typable_u8(ui, id, VALUE_W, val, 0..=max, &fmt, |t: String| {
+                RichText::new(t).size(12.0).monospace().color(theme::TEXT)
+            });
+            if resp.changed() || wheel || typed {
+                changed = true;
+            }
+        });
+    }
     changed
 }
 

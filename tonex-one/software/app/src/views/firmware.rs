@@ -198,9 +198,12 @@ fn backup_disabled_reason(
     connected: bool,
     busy: bool,
     openrig_in_flash: bool,
+    is_ble: bool,
     fw_label: &str,
 ) -> Option<String> {
-    if openrig_in_flash && connected {
+    if is_ble {
+        Some("Firmware Backup & Install require a direct USB-C connection.".to_string())
+    } else if openrig_in_flash && connected {
         Some(
             "OpenRig is already installed in flash, not factory stock. Step 2 only backs up \
              factory stock firmware so Restore Stock stays safe. Use Load... to import your \
@@ -578,12 +581,14 @@ fn backup_status_view(
 /// Step 2 for a pedal this app's build only runs in RAM on: a read-only backup of its boot flash
 /// (IK's firmware), so a later install or restore has it. No Load, Save Copy or Restore here.
 /// `can_back_up`: connected, and running a build that reads flash.
+#[allow(clippy::too_many_arguments)]
 fn pedal_backup_step(
     ui: &mut egui::Ui,
     backup_st: &BackupStatus,
     fw: &mut FirmwareBootState,
     busy: bool,
     can_back_up: bool,
+    is_ble: bool,
     fw_label: &str,
     out: &mut Vec<Intent>,
 ) {
@@ -609,12 +614,14 @@ fn pedal_backup_step(
         let running = matches!(backup_st, BackupStatus::Running { .. });
         let label = if running { "Backing Up…" } else { "Back Up Now" };
         let style = if done { BtnStyle::Secondary } else { BtnStyle::PrimaryCyan };
-        let enabled = can_back_up && !busy;
+        let enabled = can_back_up && !busy && !is_ble;
         let resp = action_button(ui, ui.available_width(), label, enabled, style);
         if resp.clicked() {
             out.push(Intent::FirmwareBackupStock);
         } else if !enabled {
-            let reason = if !can_back_up {
+            let reason = if is_ble {
+                "Firmware Backup & Install require a direct USB-C connection.".to_string()
+            } else if !can_back_up {
                 format!("Boot {fw_label} in Step 1 first.")
             } else {
                 "Wait for the current firmware operation to finish.".to_string()
@@ -660,6 +667,7 @@ pub fn show(
     }
 
     let connected = tonex.is_connected();
+    let is_ble = tonex.is_ble_transport();
     // The pedal this window is about: the connected one says, in loader mode the user picks.
     let board = if connected { tonex.board.unwrap_or_default() } else { fw.loader_board };
     let image = crate::sdp::bundled_image(board);
@@ -684,7 +692,7 @@ pub fn show(
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
-    if !fw_ready_v24 || busy {
+    if !fw_ready_v24 || busy || is_ble {
         fw.confirm_install = false;
         fw.confirm_restore = false;
         fw.risk_accepted = false;
@@ -729,6 +737,13 @@ pub fn show(
             ui.set_min_width(modal_w(ui.ctx()));
             ui.set_max_width(modal_w(ui.ctx()));
             ui.spacing_mut().item_spacing.y = 4.0;
+            if is_ble {
+                inline_callout(
+                    ui,
+                    theme::WARN,
+                    "Connected over Bluetooth MIDI. Firmware Backup & Install require a direct USB-C connection.",
+                );
+            }
 
             let install_running = matches!(
                 flash_st,
@@ -860,7 +875,7 @@ pub fn show(
             } else {
                 CardTone::ActiveCyan
             };
-            let s1_can_click = !busy && (fw.sdp_present || connected || fw.stock.is_some());
+            let s1_can_click = !busy && !is_ble && (fw.sdp_present || connected || fw.stock.is_some());
             step_card(ui, s1_tone, |ui| {
                 let (badge, badge_col) = if fw_ready_v24 {
                     ("READY", theme::OK)
@@ -910,10 +925,13 @@ pub fn show(
                 } else {
                     BtnStyle::PrimaryCyan
                 };
-                if action_button(ui, ui.available_width(), &btn_label, s1_can_click, s1_btn_style)
-                    .clicked()
-                {
+                let s1_resp = action_button(ui, ui.available_width(), &btn_label, s1_can_click, s1_btn_style);
+                if s1_resp.clicked() {
                     out.push(Intent::FirmwareBootRam);
+                } else if is_ble {
+                    s1_resp.on_disabled_hover_text(
+                        "Connect directly over USB-C to load, back up, restore, or install firmware.",
+                    );
                 }
 
                 if prog.running {
@@ -948,7 +966,7 @@ pub fn show(
             // A build that can't install on this pedal: a read-only backup, no install or restore.
             if ram_only {
                 step_connector(ui, fw_ready_v24);
-                pedal_backup_step(ui, &backup_st, fw, busy, connected && tonex.supports_flash_backup(), fw_label, out);
+                pedal_backup_step(ui, &backup_st, fw, busy, connected && tonex.supports_flash_backup(), is_ble, fw_label, out);
                 ui.add_space(6.0);
                 inline_callout(
                     ui,
@@ -1058,7 +1076,7 @@ pub fn show(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     let b_lbl = if backup_running { "Backing Up…" } else { "Back Up Now" };
-                    let b_enabled = connected && !busy && !openrig_in_flash;
+                    let b_enabled = connected && !busy && !openrig_in_flash && !is_ble;
                     let b_style = if !has_backup && b_enabled {
                         BtnStyle::PrimaryWarn
                     } else {
@@ -1068,20 +1086,22 @@ pub fn show(
                     if b_resp.clicked() {
                         out.push(Intent::FirmwareBackupStock);
                     } else if !b_enabled {
-                        if let Some(reason) = backup_disabled_reason(connected, busy, openrig_in_flash, &fw_label) {
+                        if let Some(reason) = backup_disabled_reason(connected, busy, openrig_in_flash, is_ble, &fw_label) {
                             openrig_core::widgets::disabled_hint(ui, b_resp, &reason, Some(&mut fw.backup_notice));
                         }
                     }
 
                     let r_lbl = if restore_running { "Restoring…" } else { "Restore Stock" };
-                    let r_enabled = fw_ready_v24 && has_backup && !busy;
+                    let r_enabled = fw_ready_v24 && has_backup && !busy && !is_ble;
                     let r_resp = action_button(ui, half_w, r_lbl, r_enabled, BtnStyle::WarmCaution);
                     if r_resp.clicked() {
                         fw.confirm_restore = true;
                         fw.confirm_install = false;
                         fw.risk_accepted = false;
                     } else if !r_enabled {
-                        let tip = if !has_backup {
+                        let tip = if is_ble {
+                            "Firmware Backup & Install require a direct USB-C connection.".to_string()
+                        } else if !has_backup {
                             "Create or load a verified stock backup first.".to_string()
                         } else if !fw_ready_v24 {
                             format!("Load OpenRig {fw_label} in Step 1 first.")
@@ -1103,9 +1123,9 @@ pub fn show(
             // ── STEP 3: Install OpenRig to Pedal (Reversible) ─────────────────
             // Shift: install without a backup, a ToneX One rescue. Never on the TONEX Pedal: its
             // first install always has its own verified backup to go back to.
-            let rescue = !install_unlocked && fw_ready_v24 && !is_pedal && ui.input(|i| i.modifiers.shift);
+            let rescue = !install_unlocked && fw_ready_v24 && !is_pedal && !is_ble && ui.input(|i| i.modifiers.shift);
             let f_enabled =
-                (fw_ready_v24 || upgrade) && (install_unlocked || rescue) && !busy && !fw.pending_upgrade;
+                (fw_ready_v24 || upgrade) && (install_unlocked || rescue) && !busy && !fw.pending_upgrade && !is_ble;
 
             let s3_tone = if install_done || (already_installed && fw_ready_v24) {
                 CardTone::Done
@@ -1182,7 +1202,11 @@ pub fn show(
                         fw.risk_accepted = false;
                     }
                 }
-                if !install_unlocked && !rescue {
+                if is_ble {
+                    f_resp.on_disabled_hover_text(
+                        "Connect directly over USB-C to load, back up, restore, or install firmware.",
+                    );
+                } else if !install_unlocked && !rescue {
                     f_resp.on_disabled_hover_text("Complete Step 2 stock backup first to unlock.");
                 }
             });
@@ -1197,7 +1221,7 @@ pub fn show(
         });
 
     // ── Clickwrap Risk & Responsibility Confirmation Modal ────────────────────────
-    if (fw.confirm_install || (fw.confirm_restore && has_backup)) && fw_ready_v24 && !busy {
+    if (fw.confirm_install || (fw.confirm_restore && has_backup)) && fw_ready_v24 && !busy && !is_ble {
         let is_install = fw.confirm_install;
         let title = if is_install {
             format!("Confirm Install OpenRig {fw_label}")
@@ -1331,17 +1355,20 @@ mod tests {
 
     #[test]
     fn backup_disabled_reason_covers_all_states() {
-        let installed = backup_disabled_reason(true, false, true, "v1.3.79").unwrap();
+        let ble = backup_disabled_reason(true, false, false, true, "v1.3.79").unwrap();
+        assert!(ble.contains("USB-C"), "{ble}");
+
+        let installed = backup_disabled_reason(true, false, true, false, "v1.3.79").unwrap();
         assert!(installed.contains("already installed in flash"), "{installed}");
         assert!(installed.contains("Restore Stock"), "{installed}");
 
-        let disconnected = backup_disabled_reason(false, false, false, "v1.3.79").unwrap();
+        let disconnected = backup_disabled_reason(false, false, false, false, "v1.3.79").unwrap();
         assert!(disconnected.contains("Connect the pedal"), "{disconnected}");
         assert!(disconnected.contains("v1.3.79"), "{disconnected}");
 
-        let busy = backup_disabled_reason(true, true, false, "v1.3.79").unwrap();
+        let busy = backup_disabled_reason(true, true, false, false, "v1.3.79").unwrap();
         assert!(busy.contains("Wait for the current firmware operation"), "{busy}");
 
-        assert_eq!(backup_disabled_reason(true, false, false, "v1.3.79"), None);
+        assert_eq!(backup_disabled_reason(true, false, false, false, "v1.3.79"), None);
     }
 }

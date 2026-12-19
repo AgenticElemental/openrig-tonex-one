@@ -11,7 +11,12 @@ use crate::theme;
 use eframe::egui::{self, RichText};
 
 /// Draws the section. Returns `true` to close the panel (nothing here does now).
-pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>) -> bool {
+pub fn section(
+    ui: &mut egui::Ui,
+    menu: &ControllersMenu,
+    ble_pedal_port: Option<&(String, String)>,
+    out: &mut Vec<Intent>,
+) -> bool {
     let max_w = ui.available_width().min(openrig_core::bluetooth_panel::PANEL_WIDTH);
     if !menu.entries.is_empty() {
         ui.label(RichText::new("Map shown (each controller has its own):").size(11.5).color(theme::MUTED));
@@ -113,6 +118,65 @@ pub fn section(ui: &mut egui::Ui, menu: &ControllersMenu, out: &mut Vec<Intent>)
             egui::Label::new(
                 RichText::new(
                     "Uncheck a device to ignore it across restarts (frees the port for DAWs). Applies to controllers on this computer/device only; controllers plugged into the pedal's USB port are handled by the pedal.",
+                )
+                .size(10.5)
+                .color(theme::MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+    }
+
+    let ble_candidates: Vec<(String, String)> = menu
+        .bluetooth
+        .map(|bt| {
+            bt.state()
+                .links
+                .iter()
+                .filter(|l| l.state == openrig_midi::bluetooth::LinkState::Connected && !l.ports.is_empty())
+                .map(|l| (l.id.clone(), l.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !ble_candidates.is_empty() || ble_pedal_port.is_some() {
+        ui.label(
+            RichText::new("Pedal via Bluetooth MIDI Adapter (Beta, e.g. WIDI UHost):")
+                .size(11.5)
+                .strong()
+                .color(theme::MUTED),
+        );
+        let usb_selected = ble_pedal_port.is_none();
+        let usb_btn = egui::Button::new(RichText::new("USB-C (Auto)").size(12.0))
+            .selected(usb_selected)
+            .min_size(egui::vec2(max_w, 0.0));
+        if ui.add(usb_btn).clicked() && !usb_selected {
+            out.push(Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(None)));
+        }
+        for (key, name) in &ble_candidates {
+            let selected = ble_pedal_port.is_some_and(|(k, _)| k == key);
+            let btn = egui::Button::new(RichText::new(name).size(12.0))
+                .selected(selected)
+                .min_size(egui::vec2(max_w, 0.0));
+            if ui.add(btn).clicked() && !selected {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(Some((
+                    key.clone(),
+                    name.clone(),
+                )))));
+            }
+        }
+        if let Some((sel_key, sel_name)) = ble_pedal_port {
+            if !ble_candidates.iter().any(|(k, _)| k == sel_key) {
+                ui.label(
+                    RichText::new(format!("{sel_name} (reconnecting...)"))
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+            }
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Best for live preset & parameter control. Large NAM/IR uploads are slower over Bluetooth; Firmware Backup/Install requires USB-C.",
                 )
                 .size(10.5)
                 .color(theme::MUTED),

@@ -37,19 +37,23 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         FX_EQ => [1.0; 8],
         FX_FILTER => [2.0; 8],
         FX_MOD => [2.0; 8],
-        FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        // 6 = Slicer (v16 live hardware delta: measured +0.0%, tiny conservative floor)
+        FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 2.0, 0.5, 2.0],
         // 6 = Harmonizer with guitar playing (its pitch tracker; silent it reads 3.5), 7 = Pitch Glide
         FX_PITCH => [3.0, 3.0, 6.0, 6.0, 3.0, 3.0, 5.5, 3.0],
         FX_DELAY => [6.0, 3.0, 3.0, 4.0, 5.5, 3.0, 17.0, 5.0], // 6 = 4-Tap Modulated, 7 = Reverse (measured)
         // 5, 6 = Studio Plate, Cloud (measured); 7 = Shimmer Plate (fw v1.3.71: 1.5 x Cloud on the pedal)
         FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 3.0, 3.0, 4.5],
         FX_ACOUSTIC => [4.0, 4.0, 4.0, 4.0, 7.0, 7.0, 4.0, 4.0], // 4, 5 = 12-string
-        FX_FREEZE => [5.0; 8],
-        FX_DRIVE2 => [1.0; 8],
+        // 2 = Auto Swell, 3 = Grabber (v16 live hardware deltas)
+        FX_FREEZE => [5.0, 5.0, 1.0, 2.0, 5.0, 5.0, 5.0, 5.0],
+        // 3 = Bitcrush, 4 = Tape, 5 = Sag (v16 live hardware deltas)
+        FX_DRIVE2 => [1.0, 1.0, 1.0, 1.0, 4.0, 2.0, 1.0, 1.0],
         // with guitar playing (fw v1.3.53; silent it costs ~0): its pitch tracking, peaks ~+13 %
         FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
-        // 4 parallel stereo RBJ biquads + 4 envelope followers in EXT_ITCM (fw v1.3.61)
-        FX_DYNEQ => [2.0; 8],
+        // FXCAT_EXT: 0 = DynEQ (4 parallel stereo RBJ biquads + 4 envelope followers, fw v1.3.61),
+        // 1 = Galactic, 2 = CyberCity, 3 = LoFi Delay, 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper (v16 deltas)
+        FX_DYNEQ => [2.0, 20.3, 14.0, 5.0, 9.3, 12.1, 5.0, 2.0],
         _ => [0.0; 8],
     };
     row[s]
@@ -179,5 +183,32 @@ mod tests {
         let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
         fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, FX_DELAY, 6)); // 4-Tap in Mod 2's slot
         assert_eq!(estimate(&fx, [false, false], false).parts, vec![(FX_MOD2, FX_DELAY, 17.0)]);
+    }
+
+    #[test]
+    fn v16_measured_sub_model_costs_match_hardware_deltas() {
+        use crate::tonex::{
+            FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC,
+            FXEXT_DYNEQ, FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR,
+            FXFRZ_AUTO_SWELL, FXFRZ_GRABBER, FXMOD2_SLICER,
+        };
+        let cost = |eff, sub| {
+            let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
+            fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, eff, sub));
+            estimate(&fx, [false, false], false).parts[0].2
+        };
+        assert_eq!(cost(FX_MOD2, FXMOD2_SLICER), 0.5);
+        assert_eq!(cost(FX_DRIVE2, FXDRV2_BITCRUSH), 1.0);
+        assert_eq!(cost(FX_DRIVE2, FXDRV2_TAPE), 4.0);
+        assert_eq!(cost(FX_DRIVE2, FXDRV2_SAG), 2.0);
+        assert_eq!(cost(FX_FREEZE, FXFRZ_AUTO_SWELL), 1.0);
+        assert_eq!(cost(FX_FREEZE, FXFRZ_GRABBER), 2.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_DYNEQ), 2.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_GALACTIC), 20.3);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_CYBERCITY), 14.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_DELAY), 5.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_REVERB), 9.3);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.1);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.0);
     }
 }

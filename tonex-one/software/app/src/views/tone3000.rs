@@ -19,7 +19,7 @@ pub fn show(ctx: &egui::Context, b: &Browser, st: &mut BrowserUi, tonex: &TonexM
         out.push(match a {
             Action::Request(r) => Intent::Tone3000(r),
             Action::Load(l) => Intent::Tone3000Load(l),
-            Action::SelectSlot(s) => Intent::Tonex(TonexIntent::SelectSlot(s.min(15) as u8)),
+            Action::SelectSlot(s) => Intent::Tonex(TonexIntent::SelectSlot(s.min(pod_midi::tonex::MAX_NUM_SLOTS - 1) as u8)),
         });
     }
 }

@@ -94,10 +94,12 @@ SOURCES = [
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
+    ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-O2", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
+    ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
-    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O3", "-ffast-math"]),
+    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O2", "-ffast-math"]),
     ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
     ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
     ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
@@ -107,6 +109,7 @@ SOURCES = [
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
     ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
+    ("preset_store.c", os.path.join(SCRIPT_DIR, "preset_store.c"), ["-Os", "-mlong-calls"]),  # 150-slot v2 SDRAM/QSPI store (v1.4.0), all SDRAM
     ("dyneq_store.c", os.path.join(SCRIPT_DIR, "dyneq_store.c"), ["-Os", "-mlong-calls"]),  # Dynamic EQ setting per block (v1.3.73), all SDRAM
     ("eq_store.c",    os.path.join(SCRIPT_DIR, "eq_store.c"),    ["-Os", "-mlong-calls"]),  # Multiband EQ setting per block (v1.3.77), all SDRAM
     ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os", "-mlong-calls"]),
@@ -263,6 +266,8 @@ PURE_COLD_OBJS = (
     "cold_stub.o",
     "nam_loader.o",
     "ptype.o",
+    "preset_store.o",
+    "fx_v16.o",
 )
 BASELINE_LEAK_OBJS = ("main.o",)
 
@@ -326,7 +331,7 @@ def verify_build_layout(elf_path: str, bin_path: str, cold_path: str, map_path: 
 
     cold_len = os.path.getsize(cold_path)
     cold_elf = secs[".text.cold"]["size"] + secs[".ext_itcm"]["size"]
-    staging_max = cold_staging_max(0x20249000 if name == "ik129" else COLD_STAGING_ADDR)
+    staging_max = cold_staging_max(COLD_STAGING_ADDR)
     print(f"Cold blob: {cold_len} / {staging_max} bytes ({staging_max - cold_len} below RAM-boot staging limit; "
           f"ELF sections={cold_elf} B)")
     if cold_len > staging_max or cold_elf > staging_max:
@@ -385,7 +390,7 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
-    staging_max = cold_staging_max(0x20249000 if name == "ik129" else COLD_STAGING_ADDR)
+    staging_max = cold_staging_max(COLD_STAGING_ADDR)
     if name in ("tonex_nam_a2", "ik129"):
         verify_build_layout(elf, bin_path, cold_path, map_path, name, objs)
     else:
@@ -429,14 +434,14 @@ USBDMA_MAX      = 0x20248000
 # Must match COLD_STAGING_ADDR / COLD_PRELOAD_FLAG_ADDR / COLD_MAGIC in fw/cold.h.
 # Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
-COLD_STAGING_ADDR = 0x20260000  # the ToneX One's; the TONEX Pedal's is ik129_boot.COLD_STAGING_ADDR
+COLD_STAGING_ADDR = 0x20248000  # shared ToneX One & ik129 boot-only staging (v1.4.0)
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
-COLD_FLASH_MAX = 0x20000  # the cold blob's flash slot (cold.h)
+COLD_FLASH_MAX = 0x40000  # the cold blob's flash slot (cold.h, 256 KB in v1.4.0)
 
 
 def cold_staging_max(staging_addr: int) -> int:
     """Up to the flag, not the NAM blob: the flag sits inside the staging pool (#32), and never past
-    the 128 KB the firmware copies from it."""
+    the 256 KB the firmware copies from it."""
     return min(COLD_PRELOAD_FLAG_ADDR - staging_addr, COLD_FLASH_MAX)
 
 

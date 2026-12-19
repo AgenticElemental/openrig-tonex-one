@@ -20,7 +20,7 @@ COLD_TEXT void looper_select(uint8_t i);          /* as an ALT tap would select 
 /* Looper mode knobs (all loops selected: they move every loop that holds audio together). */
 COLD_TEXT void looper_tone_knob(int band, float pos); /* Bass/Mid/Treble = the selected loop's tone */
 COLD_TEXT void looper_sel_knob(float pos);            /* Volume = the selected loop's level */
-void looper_stomp_press(uint32_t tick);
+COLD_TEXT void looper_stomp_press(uint32_t tick);
 void looper_stomp_hold(uint32_t ticks);
 void looper_stomp_release(uint32_t ticks);
 /* The hold reached the tuner. Do not clear, and do not leave a stopped loop playing. */
@@ -53,5 +53,12 @@ int looper_clear_armed(void);
 /* Peak audio level (0..1+) per loop since the last call (record level while recording,
  * playback level while playing, 0 while muted/empty), then clears them. */
 void looper_take_peaks(float pk[3]);
+
+/* v1.6 Usability #2: Momentary Stutter Looper (SDRAM buffer, 100..500 ms BPM-synced slice). */
+#define LOOPER_STUTTER_MIN_FRAMES 4800u  /* 100 ms @ 48 kHz */
+#define LOOPER_STUTTER_MAX_FRAMES 24000u /* 500 ms @ 48 kHz */
+COLD_TEXT void looper_stutter_set(int active, uint16_t bpm_x10);
+void looper_stutter_process_block(float *l, float *r, int n);
+int  looper_stutter_active(void);
 
 #endif

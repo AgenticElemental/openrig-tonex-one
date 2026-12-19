@@ -95,6 +95,9 @@ pub struct MidiSurface {
     ignored_ports: Vec<String>,
     /// Explicitly chosen wired MIDI input port name (`None` = Auto: APC first, else first connected).
     preferred_wired: Option<String>,
+    /// Port key (e.g. `ble:<id>`) currently claimed as the pedal link so it is never
+    /// double-opened as an external controller.
+    claimed_pedal_port: Option<String>,
     /// The wired controller picked (port name), open or opening.
     wired_pick: Option<String>,
     /// The pick made from the very first port list: its connection is no news.
@@ -163,6 +166,7 @@ impl MidiSurface {
             ports: Vec::new(),
             ignored_ports: selection.ignored_ports,
             preferred_wired: selection.preferred_wired_port,
+            claimed_pedal_port: None,
             wired_pick: None,
             quiet_pick: None,
             quiet_unplug: false,
@@ -272,6 +276,9 @@ impl MidiSurface {
         }
         let mut ports = Vec::new();
         for p in &self.ports {
+            if self.is_claimed_pedal_port(p) {
+                continue;
+            }
             let name = p.name();
             if !port_pick::is_controller_port(name) {
                 continue;
@@ -441,9 +448,50 @@ impl MidiSurface {
         self.bluetooth.as_ref().is_some_and(|b| b.is_bluetooth_port(device.key(), device.name()))
     }
 
+    /// Marks a port key (e.g. `ble:<id>`) as claimed by the pedal link so `MidiService` does not
+    /// double-open it as a foot controller.
+    pub fn set_claimed_pedal_port(&mut self, key: Option<String>) {
+        if self.claimed_pedal_port != key {
+            if let Some(ref k) = key {
+                self.leds.remove(k);
+                if let Some(i) = self.wireless.iter().position(|w| w.device.key() == k) {
+                    let mut w = self.wireless.remove(i);
+                    w.map.save_if_changed();
+                    if self.shown == Shown::Bluetooth(k.clone()) {
+                        self.shown = Shown::Wired;
+                    }
+                }
+            }
+            self.claimed_pedal_port = key;
+            self.repick();
+        }
+    }
+
+    /// Resolves a stable Bluetooth `Link::id` to its currently connected OS MIDI port key.
+    pub fn resolve_bluetooth_port_key(&self, link_id: &str) -> Option<String> {
+        self.bluetooth.as_ref()?.resolve_port_key(link_id)
+    }
+
+    /// Returns `true` when Bluetooth has a connected link owning `port_key`.
+    pub fn is_bluetooth_port_connected(&self, port_key: &str) -> bool {
+        self.bluetooth
+            .as_ref()
+            .and_then(|b| b.link_for_port(port_key))
+            .is_some_and(|l| l.state == openrig_midi::bluetooth::LinkState::Connected)
+    }
+
+    fn is_claimed_pedal_port(&self, device: &DeviceId) -> bool {
+        self.claimed_pedal_port.as_deref().is_some_and(|k| k == device.key())
+    }
+
     /// Picks the wired controller from the ports present and gives the service its filter.
     fn repick(&mut self) {
-        let ports: Vec<(&str, bool)> = self.ports.iter().map(|p| (p.name(), self.is_bluetooth_port(p))).collect();
+        let ports: Vec<(&str, bool)> = self
+            .ports
+            .iter()
+            .filter(|p| !self.is_claimed_pedal_port(p))
+            .map(|p| (p.name(), self.is_bluetooth_port(p)))
+            .collect();
         let pick = port_pick::pick_wired_with_preference(
             &ports,
             self.preferred_wired.as_deref(),
@@ -643,6 +691,9 @@ impl MidiSurface {
                     }
                 }
                 MidiEvent::Connected { device, .. } => {
+                    if self.is_claimed_pedal_port(&device) {
+                        continue;
+                    }
                     let bluetooth = self.is_bluetooth_port(&device);
                     let quiet = self.quiet_pick.as_deref() == Some(device.name());
                     if quiet {
@@ -659,10 +710,16 @@ impl MidiSurface {
                         self.retry_at = Some(now + RETRY_EVERY);
                     }
                 }
-                MidiEvent::Message { device, message: m } => actions.extend(self.handle_from(device.key(), message(m), now)),
+                MidiEvent::Message { device, message: m } => {
+                    if !self.is_claimed_pedal_port(&device) {
+                        actions.extend(self.handle_from(device.key(), message(m), now));
+                    }
+                }
                 MidiEvent::SysEx { device, bytes } => {
-                    if let Some(m) = pod_midi::Message::parse(&bytes) {
-                        actions.extend(self.handle_from(device.key(), m, now));
+                    if !self.is_claimed_pedal_port(&device) {
+                        if let Some(m) = pod_midi::Message::parse(&bytes) {
+                            actions.extend(self.handle_from(device.key(), m, now));
+                        }
                     }
                 }
             }

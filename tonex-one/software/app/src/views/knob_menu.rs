@@ -274,6 +274,29 @@ pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
 }
 
 /// Default parameter labels for a block when its card hasn't been visited yet in this session.
+fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str; 4] {
+    use pod_midi::tonex::{
+        FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC,
+        FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR, FXFRZ_AUTO_SWELL,
+        FXFRZ_GRABBER, FXMOD2_SLICER,
+    };
+    match (eff_blk, sub) {
+        (FX_MOD2, FXMOD2_SLICER) => ["Rate", "Depth", "Mix", "Pattern"],
+        (FX_DRIVE2, FXDRV2_BITCRUSH) => ["Bit Depth", "Sample Rate", "Mix", "Filter"],
+        (FX_DRIVE2, FXDRV2_TAPE) => ["Drive", "Wow & Flutter", "Head Tone", "Mix"],
+        (FX_DRIVE2, FXDRV2_SAG) => ["Trigger", "Sag", "Recovery", "Mix"],
+        (FX_FREEZE, FXFRZ_AUTO_SWELL) => ["Sensitivity", "Attack", "Tone", "Mix"],
+        (FX_FREEZE, FXFRZ_GRABBER) => ["Length", "Clock / Pitch", "Scrub / Slip", "Mix"],
+        (FX_DYNEQ, FXEXT_AW_GALACTIC) => ["Replace", "Brightness", "Detune", "Mix"],
+        (FX_DYNEQ, FXEXT_AW_CYBERCITY) => ["Regen", "Tone", "Atmosphere", "Mix"],
+        (FX_DYNEQ, FXEXT_LOFI_DELAY) => ["Time", "Feedback", "Glitch Mode", "Mix"],
+        (FX_DYNEQ, FXEXT_LOFI_REVERB) => ["Decay", "Warp", "Crush", "Mix"],
+        (FX_DYNEQ, FXEXT_RESONATOR) => ["Decay", "Root Note", "Damping", "Mix"],
+        (FX_DYNEQ, FXEXT_FB_LOOPER) => ["Feedback", "Loop Time", "Filter / Drive", "Mix"],
+        _ => default_param_labels(eff_blk),
+    }
+}
+
 fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
     match eff_blk {
         FX_GATE => ["Threshold", "Release / Ratio", "Hold / Knee", "Floor / Release"],
@@ -300,7 +323,9 @@ fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
 /// The name of block `blk`'s setting `pidx` (0-3) while it runs `model`: the editor slider's
 /// label once a card has shown it, else the usual one for that kind of block.
 pub fn setting_label(ctx: &egui::Context, blk: usize, model: u8, pidx: usize) -> String {
-    setting_name(ctx, blk, pidx).unwrap_or_else(|| default_param_labels(fx_effective_block(blk, model))[pidx.min(3)].to_string())
+    let eff = fx_effective_block(blk, model);
+    let sub = pod_midi::tonex::fx_sub_model(blk, model);
+    setting_name(ctx, blk, pidx).unwrap_or_else(|| default_param_labels_for(eff, sub)[pidx.min(3)].to_string())
 }
 
 fn param_label_for(ctx: &egui::Context, p: &Published, blk: usize, pidx: usize) -> String {
@@ -308,7 +333,8 @@ fn param_label_for(ctx: &egui::Context, p: &Published, blk: usize, pidx: usize) 
         return cached;
     }
     let eff = fx_effective_block(blk, p.models[blk]);
-    default_param_labels(eff)[pidx.min(3)].to_string()
+    let sub = pod_midi::tonex::fx_sub_model(blk, p.models[blk]);
+    default_param_labels_for(eff, sub)[pidx.min(3)].to_string()
 }
 
 /// The Pedal knobs drawer: the preset's knob mode and clickable assignment pickers for all 8 knobs.

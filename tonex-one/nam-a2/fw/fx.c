@@ -1,4 +1,5 @@
 #include "fx.h"
+#include "fx_v16.h"
 #include "sw_fade.h"
 #include "fx_curves.h"
 #include "acoustic.h"
@@ -8,6 +9,7 @@
 #include "comp.h"
 #include "dsp_math.h"
 #include "fx_plate.h"
+#include "fx_spring.h"
 #include "fx_store.h"
 #include "sdram.h"
 #include <stddef.h>
@@ -123,6 +125,7 @@ typedef struct {
     float    ph_ap_l[8], ph_ap_r[8];
     float    ph_fb_l, ph_fb_r;
     float    htrem_lp_l, htrem_lp_r;
+    float    trem_env_l, trem_env_r; /* v1.6 (#64): 1 ms envelope slew for sweepable tremolo shape */
 } fx_slot_state_t;
 
 static fx_slot_state_t g_slot_fx[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
@@ -212,6 +215,7 @@ typedef struct {
     uint8_t       clear_req;
     uint8_t       last_mode;
     plate_t       pl;          /* Studio Plate / Cloud tank layout and state (pl.mode 0: Freeverb) */
+    spring_state_t sp;         /* v1.6 (#76): clean-room MIT Spring Reverb state (uses t->plate_fast) */
 } rev_inst_t;
 static rev_inst_t g_rev[FX_TIME_INSTANCES];
 
@@ -240,9 +244,37 @@ static float one_pole_alpha(float hz) {
 /* Per-preset Delay/Reverb 12 dB/oct Butterworth Low & High Cuts + Delay Kill Dry + Gate SC */
 static fx_tone_cfg_t g_fx_tone;
 static uint8_t g_rev_ext = REV_EXT_DEFAULT; /* the live preset's reverb extras (v1.3.71) */
+static uint16_t g_fx_preset_flags = 0u;     /* v1.6: PRESET_V2_FLAG_* */
+static uint8_t  g_fx_ext_p[FX_ASSIGNABLE_SLOTS][4]; /* v1.6: per-slot extended params (#64/#77) */
 
 void fx_set_rev_ext(uint8_t v) {
     g_rev_ext = rev_ext_valid(v);
+}
+
+__attribute__((section(".itcm"), noinline, optimize("Os")))
+static float fx_time_mix_tgt(uint8_t cc, float scale) {
+    return (g_fx_preset_flags & 0x01u)
+         ? (fx_curve_time_mix_log(cc) * scale)
+         : ((float)cc * (scale / 127.0f));
+}
+
+void fx_set_preset_flags(uint16_t flags) {
+    g_fx_preset_flags = flags;
+#if defined(__arm__)
+    if (cold_code_ready()) fx_v16_set_preset_flags(flags);
+#endif
+}
+
+void fx_set_ext_p(int slot_idx, const uint8_t p[4]) {
+    if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS || !p) return;
+    g_fx_ext_p[slot_idx][0] = p[0] & 0x7Fu;
+    g_fx_ext_p[slot_idx][1] = p[1] & 0x7Fu;
+    g_fx_ext_p[slot_idx][2] = p[2] & 0x7Fu;
+    g_fx_ext_p[slot_idx][3] = p[3] & 0x7Fu;
+    acoustic_set_ext_p(slot_idx, p[0] & 0x7Fu);
+#if defined(__arm__)
+    if (cold_code_ready()) fx_v16_set_ext_p(slot_idx, g_fx_ext_p[slot_idx]);
+#endif
 }
 static eq_biquad_t   g_dly_lo_bq __attribute__((section(".dtcm")));
 static eq_biquad_t   g_dly_hi_bq __attribute__((section(".dtcm")));
@@ -339,6 +371,9 @@ void fx_set_time_fx_level(float g) {
 void fx_begin_block(void) {
     g_mod1_pool_idx   = 0u;
     g_rotary_pool_idx = 0u;
+#if defined(__arm__)
+    if (cold_code_ready()) fx_v16_begin_block();
+#endif
 }
 
 void fx_reset_slot_state(int slot_idx) {
@@ -349,6 +384,9 @@ void fx_reset_slot_state(int slot_idx) {
     acoustic_reset_slot(slot_idx);
     feedback_reset_slot(slot_idx);
     dyneq_reset_slot(slot_idx);
+#if defined(__arm__)
+    if (cold_code_ready()) fx_v16_reset_slot(slot_idx);
+#endif
 }
 
 /* Once per preset switch: SDRAM code, OCRAM stays for the audio path */
@@ -608,7 +646,7 @@ void fx_reset_pre_time_state(void) {
     fx_reset_pre_time_keep(0u, 0u);
 }
 
-void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
+COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         if (!((keep_slots >> i) & 1u)) fx_reset_slot_state(i);
     }
@@ -661,6 +699,9 @@ COLD_TEXT int fx_ring_clear_step(fx_ring_job_t *job, uint8_t keep, uint32_t max_
         if (job->off >= n) { job->ring++; job->off = 0u; }
         return 0;
     }
+#if defined(__arm__)
+    if (cold_code_ready() && !fx_v16_clear_dirty_step(&job->v16_reg, &job->v16_off, max_bytes)) return 0;
+#endif
     return 1;
 }
 
@@ -725,23 +766,41 @@ const mtap_unit_t *mtap_find(const mtap_cfg_t *c, uint8_t block) {
 COLD_TEXT static void mtap_compute(mtap_rt_t *M, const mtap_unit_t *u) {
     M->src = *u;
     M->free = (u->flags & MTAP_FLAG_FREE) ? 1u : 0u;
-    float sl = 0.0f, sr = 0.0f;
+    int loud = (u->flags & MTAP_FLAG_LOUD) ? 1 : 0;
+    float lvl_max = loud ? MTAP_LEVEL_MAX_LOUD : MTAP_LEVEL_MAX;
+    float sl = 0.0f, sr = 0.0f, sum_gl = 0.0f, sum_gr = 0.0f;
     M->uniform_fb = 1u;
     for (uint32_t t = 0; t < MTAP_TAPS; t++) {
         const mtap_tap_t *tp = &u->tap[t];
         float v = (float)((((uint32_t)tp->time_hi & 0x7Fu) << 7) | ((uint32_t)tp->time_lo & 0x7Fu));
         M->t[t] = M->free ? v * (MTAP_FREE_MS_MAX * 48.0f / 16383.0f) : v * (1.0f / (float)MTAP_SYNC_ONE);
-        float g = (float)(tp->lvl_cc & 0x7Fu) * (MTAP_LEVEL_MAX / 127.0f);
+        float g = (float)(tp->lvl_cc & 0x7Fu) * (lvl_max / 127.0f);
         float pan = (float)(tp->pan_cc & 0x7Fu) * (1.0f / 127.0f);
         M->gl[t] = g * (1.0f - pan);
         M->gr[t] = g * pan;
         M->fl[t] = (float)(tp->fb_cc & 0x7Fu) * (1.0f / 127.0f);
         if ((tp->fb_cc & 0x7Fu) != (u->tap[0].fb_cc & 0x7Fu)) M->uniform_fb = 0u;
+        sum_gl += M->gl[t];
+        sum_gr += M->gr[t];
         sl += M->gl[t] * M->fl[t];
         sr += M->gr[t] * M->fl[t];
     }
-    float smax = (sl > sr) ? sl : sr;
-    M->fb_max = (smax > 1e-6f) ? (0.97f / smax) : 1.0f;
+    if (loud) {
+        /* #90: normalize feedback by total tap gain so Feedback alone sets decay (no runaway). */
+        float sum_max = (sum_gl > sum_gr) ? sum_gl : sum_gr;
+        if (sum_max > 1e-4f) {
+            float fb_k = 1.0f / sum_max;
+            for (uint32_t t = 0; t < MTAP_TAPS; t++) M->fl[t] *= fb_k;
+            sl *= fb_k;
+            sr *= fb_k;
+        }
+        float smax = (sl > sr) ? sl : sr;
+        M->fb_max = (smax > 1e-6f) ? (0.97f / smax) : 1.0f;
+        if (M->fb_max > 0.98f) M->fb_max = 0.98f;
+    } else {
+        float smax = (sl > sr) ? sl : sr;
+        M->fb_max = (smax > 1e-6f) ? (0.97f / smax) : 1.0f;
+    }
     M->custom = 1u;
 }
 
@@ -913,6 +972,9 @@ static int fx_reset_clear_region_step(fx_reset_job_t *job, uint32_t max_bytes) {
 
 int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
     if (fx_reset_clear_region_step(job, max_bytes)) return 0;
+#if defined(__arm__)
+    if (cold_code_ready() && !fx_v16_clear_dirty_step(&job->v16_reg, &job->v16_off, max_bytes)) return 0;
+#endif
     /* Everything cleared: the small state and its buffer pointers, in one go. */
     memset(g_pitch, 0, sizeof(g_pitch));
     memset(g_rev, 0, sizeof(g_rev));
@@ -928,7 +990,7 @@ int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
 }
 
 void fx_reset_state(void) {
-    fx_reset_job_t job = { 0u, 0u };
+    fx_reset_job_t job = { 0u, 0u, 0u, 0u };
     while (!fx_reset_state_step(&job, 0xFFFFFFFFu)) {}
 }
 
@@ -980,6 +1042,9 @@ void fx_init(void) {
     if (!g_eq_slots && sdram_ok()) {
         g_eq_slots = (eq_slot_cache_t *)sdram_alloc(FX_ASSIGNABLE_SLOTS * sizeof(eq_slot_cache_t));
     }
+#if defined(__arm__)
+    if (cold_code_ready()) fx_v16_init();
+#endif
     fx_set_eq_ext(NULL);
     fx_set_tone_cfg(NULL);
     fx_reset_state();
@@ -1126,7 +1191,7 @@ void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b
 }
 
 __attribute__((optimize("Os")))  /* 25 times a second: keep it small, not unrolled */
-void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
+COLD_TEXT void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
                          float out_pk[FX_ASSIGNABLE_SLOTS]) {
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         comp_meter_t *m = &g_comp_meter[i];
@@ -1655,13 +1720,16 @@ void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t 
  *    model: 0=TS808, 1=Klon Centaur, 2=ProCo RAT, 3=Big Muff Fuzz, 4=Bluesbreaker, 5=Treble Booster
  *    p0=Drive, p1=Tone, p2=Level, p3=Clean Blend
  * ---------------------------------------------------------------------------- */
+__attribute__((optimize("Os")))
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     float drv_n  = (float)b->p[0] * (1.0f / 127.0f);
     float ton_n  = (float)b->p[1] * (1.0f / 127.0f);
-    float lvl    = (float)b->p[2] * (2.2f / 127.0f);
-    float blend  = (float)b->p[3] * (0.75f / 127.0f);
     uint8_t mode = fx_sub_model(b->model);
+    float lvl    = (g_fx_preset_flags & 0x02u)
+                 ? fx_curve_drive_unity_lvl(b->p[2], fx_curve_drive_unity_cal(0, mode))
+                 : ((float)b->p[2] * (2.2f / 127.0f));
+    float blend  = (float)b->p[3] * (0.75f / 127.0f);
 
     float hp_a, lp_c, gain, base_clean;
     switch (mode) {
@@ -1727,13 +1795,16 @@ void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *
  *       p0=Fuzz, p1=Bias (64 = sweet spot; lower starves it into a gated sputter), p2=Volume,
  *       p3=Input (the guitar's volume knob: rolling it back cleans the fuzz up and brightens it)
  * ---------------------------------------------------------------------------- */
+__attribute__((optimize("Os")))
 void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     float p0  = (float)b->p[0] * (1.0f / 127.0f);
     float p1  = (float)b->p[1] * (1.0f / 127.0f);
-    float lvl = (float)b->p[2] * (2.2f / 127.0f);
-    float p3  = (float)b->p[3] * (1.0f / 127.0f);
     uint8_t mode = fx_sub_model(b->model);
+    float lvl = (g_fx_preset_flags & 0x02u)
+              ? fx_curve_drive_unity_lvl(b->p[2], fx_curve_drive_unity_cal(1, mode))
+              : ((float)b->p[2] * (2.2f / 127.0f));
+    float p3  = (float)b->p[3] * (1.0f / 127.0f);
 
     if (mode == 0u) {
         /* RC Booster. Bass: low shelf around 120 Hz, Treble: high shelf from 2.5 kHz, both one-pole
@@ -1891,7 +1962,7 @@ static inline int eq_ext_band_count(const eq_ext_cfg_t *cfg, uint8_t mode) {
 }
 
 __attribute__((noinline, optimize("Os")))
-static void eq_ext_update_coeffs(eq_slot_cache_t *ec, uint8_t mode) {
+COLD_TEXT static void eq_ext_update_coeffs(eq_slot_cache_t *ec, uint8_t mode) {
     const eq_ext_cfg_t *cfg = &ec->cfg;
     int n_bands = eq_ext_band_count(cfg, mode);
     int is_mesa = (mode == 7u && (cfg->flags & EQ_FLAG_PARAM5) == 0u);
@@ -2297,6 +2368,23 @@ static inline float ap1_step(float x, float a, float *st) {
     return y;
 }
 
+static inline float trem_shape_val(uint32_t ph, uint8_t shape_cc) {
+    float s = 0.5f + 0.5f * lfo_sin_approx(ph);
+    if (shape_cc == 0u || shape_cc == 64u) return s;
+    float f = (float)(ph >> 8) * (1.0f / 16777216.0f);
+    if (shape_cc < 64u) {
+        /* Aligned to Sine/Square phase: peak 1.0 at f=0.25, trough 0.0 at f=0.75. */
+        float tri = (f < 0.25f) ? (0.5f + 2.0f * f)
+                  : (f < 0.75f) ? (1.5f - 2.0f * f)
+                                : (2.0f * f - 1.5f);
+        float m = (float)(64u - shape_cc) * (1.0f / 63.0f);
+        return s * (1.0f - m) + tri * m;
+    }
+    float sq = (f < 0.5f) ? 1.0f : 0.0f;
+    float m = (float)(shape_cc - 64u) * (1.0f / 63.0f);
+    return s * (1.0f - m) + sq * m;
+}
+
 __attribute__((section(".itcm")))
 void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
@@ -2347,35 +2435,43 @@ void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b
         }
         st->ph_fb_l = fbl; st->ph_fb_r = fbr;
     } else if (mode == 3u) {
-        /* Optical Tremolo (p3 = stereo pan phase spread 0°..180°) */
+        /* Optical Tremolo (p3 = stereo pan phase spread 0°..180°, fx_ext_p[0] = shape: 0/64 Sine, 1 Tri, 127 Sq) */
         uint32_t spread = (uint32_t)(p3 * 2147483648.0f);
+        uint8_t shape_cc = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? g_fx_ext_p[slot_idx][0] : 0u;
+        float el = st->trem_env_l, er = st->trem_env_r;
+        const float slew = coef_ms(1.0f);
         for (int i = 0; i < 48; i++) {
-            float ll = 0.5f + 0.5f * lfo_sin_approx(ph);
-            float lr = 0.5f + 0.5f * lfo_sin_approx(ph + spread);
-            l[i] *= (1.0f - depth * mix * (1.0f - ll));
-            r[i] *= (1.0f - depth * mix * (1.0f - lr));
+            el += slew * (trem_shape_val(ph, shape_cc) - el);
+            er += slew * (trem_shape_val(ph + spread, shape_cc) - er);
+            l[i] *= (1.0f - depth * mix * (1.0f - el));
+            r[i] *= (1.0f - depth * mix * (1.0f - er));
             ph += dph;
         }
+        st->trem_env_l = el; st->trem_env_r = er;
     } else if (mode == 4u) {
         /* Fender Brownface Harmonic Tremolo: lows & highs alternate in opposing phase! */
         float lpl = st->htrem_lp_l, lpr = st->htrem_lp_r;
+        float el = st->trem_env_l, er = st->trem_env_r;
         uint32_t spread = (uint32_t)(p3 * 1073741824.0f);
+        uint8_t shape_cc = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? g_fx_ext_p[slot_idx][0] : 0u;
+        const float slew = coef_ms(1.0f);
         for (int i = 0; i < 48; i++) {
             float xl = l[i], xr = r[i];
             lpl += 0.085f * (xl - lpl); /* ~650 Hz split */
             lpr += 0.085f * (xr - lpr);
             float hil = xl - lpl, hir = xr - lpr;
 
-            float al = 0.5f + 0.5f * lfo_sin_approx(ph);
-            float ar = 0.5f + 0.5f * lfo_sin_approx(ph + spread);
+            el += slew * (trem_shape_val(ph, shape_cc) - el);
+            er += slew * (trem_shape_val(ph + spread, shape_cc) - er);
             float d  = depth * mix;
-            float wl = lpl * (1.0f - d * (1.0f - al)) + hil * (1.0f - d * al);
-            float wrs = lpr * (1.0f - d * (1.0f - ar)) + hir * (1.0f - d * ar);
+            float wl = lpl * (1.0f - d * (1.0f - el)) + hil * (1.0f - d * el);
+            float wrs = lpr * (1.0f - d * (1.0f - er)) + hir * (1.0f - d * er);
             l[i] = wl;
             r[i] = wrs;
             ph += dph;
         }
         st->htrem_lp_l = lpl; st->htrem_lp_r = lpr;
+        st->trem_env_l = el;  st->trem_env_r = er;
     } else {
         /* 5: Leslie Rotary Speaker (horn fast Doppler + drum slower warm stereo swirl!) */
         int16_t *rl = (g_rotary_pool_idx == 0u) ? FXRAM->mod2_l : REVRAM->mod2_b_l;
@@ -2514,7 +2610,7 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     uint32_t dly_blocks = ((mt_custom ? (uint32_t)mtap_longest(M, b) : (mode == 7u ? 2u * dly : dly)) / 48u) + 32u;
 
     float fb_tgt  = (float)b->p[1] * ((mode == 5u ? 0.50f : 0.96f) / 127.0f);
-    float mix_tgt = (float)b->p[2] * (1.00f / 127.0f);
+    float mix_tgt = fx_time_mix_tgt(b->p[2], 1.00f);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     int pingpong  = (mode == 1u) ? 1 : 0;
     int kill_dry  = ((g_fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u) && input_en;
@@ -2941,7 +3037,8 @@ static void rev_finish(rev_inst_t *R, float l[48], float r[48], float wbl[48], f
  * Runs from ITCM via the cold blob. */
 EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], const fx_block_t *b,
                                      int input_en, int kind) {
-    if (R->pl.mode != (uint8_t)(kind + 1)) {
+    if (R->pl.mode != (uint8_t)(kind + 1) || R->sp.active) {
+        R->sp.active = 0u;
         memset(R->t->plate_fast, 0, PLATE_FAST_SAMPLES * sizeof(float));
         memset(R->plate_mem, 0, PLATE_SLOW_SAMPLES * sizeof(float));
         plate_setup(&R->pl, kind);
@@ -2970,7 +3067,7 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], co
                 (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f),
                 shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f, g_rev_ext & REV_EXT_SHIM_MASK);
 
-    const float mix_tgt = (float)b->p[2] * (0.72f / 127.0f);
+    const float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
     const float width   = shimmer ? 1.0f : (0.5f + (float)b->p[3] * (0.5f / 127.0f));
     float mix = R->mix_slew;
     for (int i = 0; i < 48; i++) {
@@ -2984,7 +3081,7 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], co
     rev_finish(R, l, r, wl, wr, in_pk, input_en);
 }
 
-__attribute__((section(".itcm")))
+__attribute__((section(".itcm"), optimize("Os")))
 void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
     if (R->clear_req) rev_clear_inst(R);
@@ -3001,7 +3098,52 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
         /* without SDRAM / cold ITCM: the nearest classic type */
         mode = (mode == 5u) ? 1u : ((mode == 7u) ? 4u : 0u);
     }
-    if (R->pl.mode) rev_clear_inst(R); /* back from the plate / cloud tank: start the combs clean */
+    if (mode == 2u && ext_itcm_ready() && T) {
+        /* v1.6 (#76): clean-room MIT Spring Reverb tank in T->plate_fast (zero DTCM bloat). */
+        if (!R->sp.active || R->last_mode != 2u || R->pl.mode != 0u) {
+            rev_clear_inst(R);
+            spring_reset(&R->sp, T->plate_fast);
+            R->sp.active = 1u;
+            R->last_mode = 2u;
+        }
+        float in[48], wl[48], wr[48];
+        float in_pk = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+        float ins = R->in_slew;
+#endif
+        for (int i = 0; i < 48; i++) {
+#ifdef FX_CLICKLESS_BLOCKS
+            ins = fx_onoff_step(ins, input_en ? 1.0f : 0.0f);
+            float x = 0.25f * (l[i] + r[i]) * sw_fade_shape(ins);
+#else
+            float x = input_en ? (0.25f * (l[i] + r[i])) : 0.0f;
+#endif
+            in[i] = x;
+            float ax = f_abs(x);
+            if (ax > in_pk) in_pk = ax;
+        }
+#ifdef FX_CLICKLESS_BLOCKS
+        R->in_slew = ins;
+#endif
+        spring_block(&R->sp, T->plate_fast, in, wl, wr,
+                     (float)b->p[0] * (1.0f / 127.0f),
+                     (float)b->p[1] * (1.0f / 127.0f),
+                     (float)b->p[3] * (1.0f / 127.0f));
+        const float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
+        const float width = 0.5f + (float)b->p[3] * (0.5f / 127.0f);
+        float mix = R->mix_slew;
+        for (int i = 0; i < 48; i++) {
+            mix += 0.008f * (mix_tgt - mix);
+            const float w1 = mix * (0.5f * width + 0.5f), w2 = mix * (0.5f * (1.0f - width));
+            const float yl = wl[i], yr = wr[i];
+            wl[i] = yl * w1 + yr * w2;
+            wr[i] = yr * w1 + yl * w2;
+        }
+        R->mix_slew = mix;
+        rev_finish(R, l, r, wl, wr, in_pk, input_en);
+        return;
+    }
+    if (R->pl.mode || R->sp.active) rev_clear_inst(R); /* back from plate/cloud/spring: start combs clean */
     /* shim_buf is shared between Shimmer's +1 oct ring (mode 4) and natural pre-delay (modes 0..3) */
     if (R->last_mode != mode && (R->last_mode == 4u || mode == 4u)) {
         memset(T->shim_buf, 0, sizeof(T->shim_buf));
@@ -3033,17 +3175,17 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
         fb_min = 0.42f; fb_span = 0.36f;
     } else if (mode == 4u) { /* Ambient Shimmer: lush long hall + unconditionally stable +1 Oct shimmer! */
         pre_smp = 0u; /* uses shim_buf for pitch ring; combs start at 25.3 ms */
-        fb_min = 0.56f; fb_span = 0.28f; damp_off = 0.14f;
+        fb_min = 0.72f; fb_span = 0.24f; damp_off = 0.10f;
     }
 
     float fb      = fb_min + ((float)b->p[0] * (fb_span / 127.0f));
     float damp1   = damp_off + ((float)b->p[1] * (0.68f / 127.0f));
     if (damp1 > 0.88f) damp1 = 0.88f;
     float damp2   = 1.0f - damp1;
-    float mix_tgt = (float)b->p[2] * (0.72f / 127.0f);
+    float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     float width   = (mode == 4u) ? 0.90f : (0.5f + p3 * 0.5f);
-    float shim_amt = (mode == 4u) ? (0.12f + p3 * 0.42f) : 0.0f;
+    float shim_amt = (mode == 4u) ? (0.15f + p3 * 0.85f) : 0.0f;
 
     float mix = R->mix_slew;
     uint32_t swr = R->shim_wr;
@@ -3083,7 +3225,7 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
             sdx = raw_oct; sdy = hp;
             slp += 0.36f * (hp - slp);
             oct_out = fast_tanh(slp * g_time_lvl_inv) * g_time_lvl;
-            in += oct_out * shim_amt * 0.14f;
+            in += oct_out * shim_amt * 0.28f;
         }
 
         float out_l = 0.0f;
@@ -3103,13 +3245,13 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
         out_r = rev_allpass(T->ra_r1, RA1_R, &R->ra_i[3], out_r, ap_c);
 
         if (mode == 4u) {
-            /* Normalize 4-comb sum (0.20x) before storing into shimmer pitch ring! */
-            T->shim_buf[swr & SHIM_BUF_MASK] = f_to_q15(0.20f * (out_l + out_r));
+            /* Soft-clip 4-comb sum before storing into shimmer pitch ring so int16_t never wraps. */
+            T->shim_buf[swr & SHIM_BUF_MASK] = f_to_q15(fast_tanh(0.32f * (out_l + out_r)));
             swr++;
         }
 
-        wbl[i] = out_l * wet1 + out_r * wet2 + oct_out * (mix * shim_amt * 0.45f);
-        wbr[i] = out_r * wet1 + out_l * wet2 + oct_out * (mix * shim_amt * 0.45f);
+        wbl[i] = out_l * wet1 + out_r * wet2 + oct_out * (mix * shim_amt * 0.85f);
+        wbr[i] = out_r * wet1 + out_l * wet2 + oct_out * (mix * shim_amt * 0.85f);
     }
     R->mix_slew = mix;
 #ifdef FX_CLICKLESS_BLOCKS

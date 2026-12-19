@@ -45,7 +45,7 @@ pub(super) struct TypeMemState {
     pending: Option<PendingSwitch>,
     /// Slots whose stored memory was asked for after the pedal saved them (auto-save): the app's
     /// copy of the preset takes it when it comes.
-    take_into_preset: u16,
+    take_into_preset: std::collections::HashSet<u8>,
 }
 
 /// Sections of a record's payload (fw `ptype.h` PT_SEC_*), in payload order after
@@ -451,17 +451,15 @@ impl TonexManager {
 
     /// A slot's stored memory (asked for with its stored preset): part of what the pedal holds.
     fn on_slot_type_mem(&mut self, slot: u8, mem: Vec<TypeMemRecord>) {
-        let idx = (slot as usize).min(NUM_SLOTS - 1);
-        if let Some(stored) = self.pedal_stored[idx].as_mut() {
+        let idx = slot as usize;
+        if let Some(stored) = self.pedal_stored.get_mut(idx).and_then(|s| s.as_mut()) {
             stored.type_mem = mem.clone();
         }
         if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
             b.type_mem = mem.clone();
             self.stash_active_if_dirty(); // the draft, measured against the true saved copy
         }
-        let bit = 1u16 << idx;
-        if self.types.take_into_preset & bit != 0 {
-            self.types.take_into_preset &= !bit;
+        if self.types.take_into_preset.remove(&slot) {
             if let Some(p) = self.presets_mut().get_mut(idx) {
                 p.type_mem = mem;
             }
@@ -475,10 +473,10 @@ impl TonexManager {
             return;
         }
         if take {
-            self.types.take_into_preset |= 1 << (slot & 0x0F);
+            self.types.take_into_preset.insert(slot);
         }
         if let Some(dev) = self.device.as_mut() {
-            let _ = dev.request_type_mem(Some(slot & 0x0F));
+            let _ = dev.request_type_mem(Some(slot));
         }
     }
 
@@ -506,7 +504,7 @@ impl TonexManager {
     pub(super) fn put_slot_type_mem(&mut self, slot: u8, mem: &[TypeMemRecord]) {
         if self.pedal_types() {
             if let Some(dev) = self.device.as_mut() {
-                let _ = dev.put_type_mem(Some(slot & 0x0F), mem);
+                let _ = dev.put_type_mem(Some(slot), mem);
             }
         }
     }
@@ -565,7 +563,7 @@ impl TonexManager {
     pub(super) fn reset_type_mem_link(&mut self) {
         self.finish_type_switch();
         self.types.rx = None;
-        self.types.take_into_preset = 0;
+        self.types.take_into_preset.clear();
     }
 }
 

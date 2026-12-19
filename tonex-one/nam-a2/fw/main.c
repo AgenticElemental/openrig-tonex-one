@@ -17,6 +17,7 @@
 #include "fw_version.h"
 #include "dsp.h"
 #include "tuner.h"
+#include "preset_store.h"
 #include "qspi_ro.h"
 #include "flash_bk.h"
 #include "autosave.h"
@@ -167,11 +168,27 @@ static void send_param_report(uint8_t param, uint8_t val) {
     g_proto.blocks_dirty = 1u;
 }
 
+static int g_ext_slot_override = -1;
+static midi_bank_state_t g_midi_bank;
+
+COLD_TEXT static int resolve_slot_arg(uint8_t raw_byte, int allow_live, int has_silent_bit) {
+    if (g_ext_slot_override >= 0) {
+        return (g_ext_slot_override < DSP_NUM_SLOTS) ? g_ext_slot_override : -1;
+    }
+    if (allow_live && (raw_byte & 0x7Fu) == 0x7Fu) return -1;
+    if (has_silent_bit) return (int)(raw_byte & 0x3Fu);
+    return (int)(raw_byte & 0x7Fu);
+}
+
+static inline void sysex_append_slot_hi(uint8_t *buf, int *n, int slot) {
+    if (slot >= 127 && slot < DSP_NUM_SLOTS) buf[(*n)++] = (uint8_t)((slot >> 7) & 0x7Fu);
+}
+
 /* The preset selected on the pedal, for the USB host. Before v1.3.46: Program Change <slot>. */
 COLD_TEXT static void send_slot_report(uint8_t slot) {
-    uint8_t msg[SLOT_REPORT_LEN];
-    slot_report_sysex(msg, slot);
-    usb_midi_send_sysex(msg, sizeof(msg));
+    uint8_t msg[SLOT_REPORT_MAX_LEN];
+    int len = slot_report_sysex_ext(msg, (uint16_t)slot);
+    usb_midi_send_sysex(msg, (uint32_t)len);
 }
 
 COLD_TEXT static void apply_param(uint8_t param, uint8_t val);
@@ -285,31 +302,32 @@ COLD_TEXT static void send_ping_reply(void) {
     uint16_t mask = dsp_valid_slot_mask();
     uint8_t cpu_pct = (uint8_t)((st->cpu_pct_x10 + 5u) / 10u);
     if (cpu_pct > 127u) cpu_pct = 127u;
-    uint8_t msg[44] = {
+    uint8_t msg[45] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x41,
-        FW_VERSION_MAJOR, FW_VERSION_MINOR,    /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
-        DSP_NUM_SLOTS,
+        FW_VERSION_MAJOR & 0x7Fu, FW_VERSION_MINOR & 0x7Fu, /* firmware v1.x (unified with OpenRig version; patch in byte 21) */
+        16u,                                   /* legacy 7-bit clean slot count; real 150 advertised via HELLO PROTO_FEAT_SLOTS_150 */
         st->active_slot & 0x7Fu,
         cpu_pct,
         (uint8_t)(mask & 0x7Fu),
         (uint8_t)((mask >> 7) & 0x7Fu),
         (uint8_t)((mask >> 14) & 0x03u),
-        f_to_cc(st->gain),
-        f_to_cc(st->bass),
-        f_to_cc(st->mid),
-        f_to_cc(st->treble),
-        f_to_cc(st->volume),
+        f_to_cc(st->gain) & 0x7Fu,
+        f_to_cc(st->bass) & 0x7Fu,
+        f_to_cc(st->mid) & 0x7Fu,
+        f_to_cc(st->treble) & 0x7Fu,
+        f_to_cc(st->volume) & 0x7Fu,
         st->bypass & 1u,
-        route_legacy_cold(), /* v1.3.51: older apps read 0/1 */
+        route_legacy_cold() & 0x7Fu,           /* v1.3.51: older apps read 0/1 */
         st->color_idx & 7u,
-        FW_VERSION_PATCH,                      /* patch (fw_version.h): 46 -> v1.3.46 delay lines cleared at start-up (no power-on noise); see CHANGELOG */
-        g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
+        FW_VERSION_PATCH & 0x7Fu,              /* patch (fw_version.h) */
+        g_booted_from_flash & 1u,              /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         board_info()->id & 0x7Fu,              /* exp/tonex-pedal: BOARD_ID_* (board.h); absent = ToneX One */
         FW_BOARD_BUILD & 0x7Fu,                /* exp/tonex-pedal: the board's own test build (fw_version.h) */
         codec_board_variant() & 0x7Fu,         /* exp/tonex-pedal: board version (codec.h), 0 = only one */
         /* 26..41: chip unique ID (chip_uid.h), one hex digit's value (0..15) per byte, as in the USB serial */
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         tempmon_temp_c() & 0x7Fu,              /* 42: die temperature in C, 127 if unavailable */
+        (uint8_t)((st->active_slot >> 7) & 0x7Fu), /* 43: active_slot high 7 bits (0..1 for 0..149) */
         0xF7
     };
     char uid[CHIP_UID_HEX_LEN + 1u];
@@ -326,7 +344,7 @@ COLD_TEXT static void send_mtap_state(uint8_t target);
 
 /* MTAP_SET payload -> live preset or slot, then MTAP_STATE back. */
 COLD_TEXT static void mtap_sysex_set(const uint8_t *p) {
-    uint8_t target = p[0] & 0x7Fu;
+    int slot_arg = resolve_slot_arg(p[0], 1, 0);
     mtap_unit_t u;
     u.block = p[2] & 0x7Fu;
     u.flags = p[3] & 0x7Fu;
@@ -335,8 +353,8 @@ COLD_TEXT static void mtap_sysex_set(const uint8_t *p) {
         u.tap[t].time_hi = q[0] & 0x7Fu; u.tap[t].time_lo = q[1] & 0x7Fu;
         u.tap[t].fb_cc = q[2] & 0x7Fu; u.tap[t].pan_cc = q[3] & 0x7Fu; u.tap[t].lvl_cc = q[4] & 0x7Fu;
     }
-    dsp_set_mtap((target < DSP_NUM_SLOTS) ? (int)target : -1, p[1] & 1u, &u);
-    send_mtap_state(target);
+    dsp_set_mtap(slot_arg, p[1] & 1u, &u);
+    send_mtap_state((slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu);
 }
 
 /* <1 = stored> 2 x (<block> <flags> 4 x <t_hi t_lo fb pan lvl>): 1 + 2 x MTAP_UNIT_WIRE bytes */
@@ -356,43 +374,50 @@ COLD_TEXT static int mtap_to_wire(const mtap_cfg_t *c, uint8_t *w) {
     return n;
 }
 
-/* MTAP_STATE 0x64: <slot|0x7F> then mtap_to_wire */
+/* MTAP_STATE 0x64: <slot|0x7F> then mtap_to_wire [optional trailing slot_hi7 if slot >= 128] */
 COLD_TEXT static void send_mtap_state(uint8_t target) {
+    int slot_arg = resolve_slot_arg(target, 1, 0);
     mtap_cfg_t c;
-    dsp_get_mtap((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
-    uint8_t r[7u + 1u + FX_TIME_INSTANCES * MTAP_UNIT_WIRE];
-    uint32_t n = 0;
+    dsp_get_mtap(slot_arg, &c);
+    uint8_t r[8u + 1u + FX_TIME_INSTANCES * MTAP_UNIT_WIRE];
+    int n = 0;
     r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x64;
-    r[n++] = target;
-    n += (uint32_t)mtap_to_wire(&c, &r[n]);
+    r[n++] = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
+    n += mtap_to_wire(&c, &r[n]);
+    sysex_append_slot_hi(r, &n, slot_arg);
     r[n++] = 0xF7;
-    usb_midi_send_sysex(r, n);
+    usb_midi_send_sysex(r, (uint32_t)n);
 }
 
-/* DYNEQ_STATE 0x4C (v1.3.61, #33): <slot|0x7F> <32 B bands> [v1.3.73+, #79: <block>]. `blk` = an
- * FX_* block for that block's own setting, or 0x7F for the preset's (an editor before v1.3.73). */
+/* DYNEQ_STATE 0x4C (v1.3.61, #33): <slot|0x7F> <32 B bands> [blk|0x7F] [slot_hi7 if stored slot >= 127]. */
 COLD_TEXT static void send_dyneq_state(uint8_t target, uint8_t blk) {
+    int slot_arg = resolve_slot_arg(target, 1, 0);
     dyneq_cfg_t c;
-    dsp_get_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
-    uint8_t r[8u + DYNEQ_WIRE_LEN];
-    uint32_t n = 0;
+    dsp_get_dyneq(slot_arg, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
+    uint8_t r[10u + DYNEQ_WIRE_LEN];
+    int n = 0;
     r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Cu;
-    r[n++] = target;
+    r[n++] = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
     dyneq_to_wire(&c, &r[n]);
-    n += DYNEQ_WIRE_LEN;
-    if (blk < FX_NUM_BLOCKS) r[n++] = blk;
+    n += (int)DYNEQ_WIRE_LEN;
+    if (blk < FX_NUM_BLOCKS) {
+        r[n++] = blk;
+    } else if (slot_arg >= 127) {
+        r[n++] = 0x7Fu; /* unambiguous sentinel so stored slot >= 127 is always 41 bytes */
+    }
+    sysex_append_slot_hi(r, &n, slot_arg);
     r[n++] = 0xF7;
-    usb_midi_send_sysex(r, n);
+    usb_midi_send_sysex(r, (uint32_t)n);
 }
 
 /* DYNEQ_SET 0x57: <slot|0x7F> <32 B bands> [v1.3.73+: <block>] */
 COLD_TEXT static void dyneq_sysex_set(const uint8_t *p, int plen) {
-    uint8_t target = p[0] & 0x7Fu;
+    int slot_arg = resolve_slot_arg(p[0], 1, 0);
     uint8_t blk = (plen >= 34) ? (uint8_t)(p[33] & 0x7Fu) : 0x7Fu;
     dyneq_cfg_t c;
     dyneq_from_wire(&c, &p[1]);
-    dsp_set_dyneq((target < DSP_NUM_SLOTS) ? (int)target : -1, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
-    send_dyneq_state(target, blk);
+    dsp_set_dyneq(slot_arg, (blk < FX_NUM_BLOCKS) ? (int)blk : -1, &c);
+    send_dyneq_state((slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu, blk);
 }
 
 /* Wire helpers for per-block NAM metadata calibration (v1.3.62): 9 bytes (flags + 4 x 2x7b). */
@@ -411,19 +436,21 @@ COLD_TEXT static int nam_cal_to_wire(const nam_cal_cfg_t *c, uint8_t out[NAM_CAL
 }
 
 COLD_TEXT static void send_nam_cal_state(uint8_t target) {
+    int slot_arg = resolve_slot_arg(target, 1, 0);
     nam_cal_cfg_t c;
-    dsp_get_nam_cal((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
-    uint8_t r[7u + NAM_CAL_WIRE_LEN];
-    uint32_t n = 0;
+    dsp_get_nam_cal(slot_arg, &c);
+    uint8_t r[8u + NAM_CAL_WIRE_LEN];
+    int n = 0;
     r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Du;
-    r[n++] = target;
-    n += (uint32_t)nam_cal_to_wire(&c, &r[n]);
+    r[n++] = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
+    n += nam_cal_to_wire(&c, &r[n]);
+    sysex_append_slot_hi(r, &n, slot_arg);
     r[n++] = 0xF7;
-    usb_midi_send_sysex(r, n);
+    usb_midi_send_sysex(r, (uint32_t)n);
 }
 
 COLD_TEXT static void nam_cal_sysex_set(const uint8_t *p) {
-    uint8_t target = p[0] & 0x7Fu;
+    int slot_arg = resolve_slot_arg(p[0], 1, 0);
     nam_cal_cfg_t c;
     c.magic = NAM_CAL_MAGIC;
     c.flags = p[1] & 0x3Fu;
@@ -439,8 +466,8 @@ COLD_TEXT static void nam_cal_sysex_set(const uint8_t *p) {
     c.out_db10[0] = vals[1];
     c.in_db10[1]  = vals[2];
     c.out_db10[1] = vals[3];
-    dsp_set_nam_cal((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
-    send_nam_cal_state(target);
+    dsp_set_nam_cal(slot_arg, &c);
+    send_nam_cal_state((slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu);
 }
 
 /* Wire helpers for per-slot extra EQ HP/LP cuts (v1.3.62): 12 bytes = 3 x { blk|0x7F, lo, hi, slopes }. */
@@ -467,32 +494,63 @@ COLD_TEXT static int eq_cut_ext_to_wire(const eq_cut_ext_t *ext, uint8_t out[EQ_
 }
 
 COLD_TEXT static void send_eq_cut_blk_state(uint8_t target) {
+    int slot_arg = resolve_slot_arg(target, 1, 0);
     eq_cut_ext_t ext;
-    dsp_get_eq_cut_ext((target < DSP_NUM_SLOTS) ? (int)target : -1, &ext);
-    uint8_t r[7u + EQ_CUT_EXT_WIRE_LEN];
-    uint32_t n = 0;
+    dsp_get_eq_cut_ext(slot_arg, &ext);
+    uint8_t r[8u + EQ_CUT_EXT_WIRE_LEN];
+    int n = 0;
     r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x4Eu;
-    r[n++] = target;
-    n += (uint32_t)eq_cut_ext_to_wire(&ext, &r[n]);
+    r[n++] = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
+    n += eq_cut_ext_to_wire(&ext, &r[n]);
+    sysex_append_slot_hi(r, &n, slot_arg);
     r[n++] = 0xF7;
-    usb_midi_send_sysex(r, n);
+    usb_midi_send_sysex(r, (uint32_t)n);
 }
 
 COLD_TEXT static void eq_cut_blk_sysex_set(const uint8_t *p) {
-    uint8_t target = p[0] & 0x7Fu;
+    int slot_arg   = resolve_slot_arg(p[0], 1, 0);
     uint8_t blk    = p[1] & 0x0Fu;
     uint8_t lo_cc  = p[2] & 0x7Fu;
     uint8_t hi_cc  = p[3] & 0x7Fu;
     uint8_t slopes = p[4] & 0x0Fu;
-    dsp_set_eq_cut_block((target < DSP_NUM_SLOTS) ? (int)target : -1, blk, lo_cc, hi_cc, slopes);
-    send_eq_cut_blk_state(target);
+    dsp_set_eq_cut_block(slot_arg, blk, lo_cc, hi_cc, slopes);
+    send_eq_cut_blk_state((slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu);
 }
 
-static void send_autosave_state(void) {
+COLD_TEXT static void send_autosave_state(void) {
     uint16_t m = autosave_saved_mask();
     uint8_t msg[11] = { 0xF0, 0x7D, 0x4E, 0x32, 0x62, (uint8_t)(autosave_enabled() ? 1u : 0u),
                         (uint8_t)(m & 0x7Fu), (uint8_t)((m >> 7) & 0x7Fu), (uint8_t)((m >> 14) & 0x03u),
                         g_booted_from_flash, 0xF7 };
+    usb_midi_send_sysex(msg, sizeof(msg));
+}
+
+static uint16_t autosave_page_mask(uint8_t page) {
+    uint32_t bits[5];
+    autosave_saved_bits(bits);
+    unsigned start = (unsigned)page * 16u;
+    if (start >= (unsigned)DSP_NUM_SLOTS) return 0u;
+    unsigned w = start >> 5;
+    unsigned sh = start & 31u;
+    return (uint16_t)((bits[w] >> sh) & 0xFFFFu);
+}
+
+static void autosave_clear_page_mask(uint8_t page, uint16_t m) {
+    unsigned start = (unsigned)page * 16u;
+    if (start >= (unsigned)DSP_NUM_SLOTS) return;
+    uint32_t clr[5] = { 0u, 0u, 0u, 0u, 0u };
+    unsigned w = start >> 5;
+    unsigned sh = start & 31u;
+    clr[w] = ((uint32_t)m) << sh;
+    autosave_clear_saved_bits(clr);
+}
+
+COLD_TEXT static void send_autosave_state_page(uint8_t page) {
+    if (page >= 10u) page = 9u;
+    uint16_t m = autosave_page_mask(page);
+    uint8_t msg[12] = { 0xF0, 0x7D, 0x4E, 0x32, 0x62, (uint8_t)(autosave_enabled() ? 1u : 0u),
+                        (uint8_t)(m & 0x7Fu), (uint8_t)((m >> 7) & 0x7Fu), (uint8_t)((m >> 14) & 0x03u),
+                        g_booted_from_flash, page, 0xF7 };
     usb_midi_send_sysex(msg, sizeof(msg));
 }
 
@@ -519,23 +577,28 @@ static void send_fx_state_reply(void) {
 }
 
 /* TYPE_MEM (0x1B, v1.3.55): the per-type memory of a slot or of the live preset (`wire` 0x7F), in
- * parts: <slot|0x7F> <part> <more 0|1> then records <block> <key> <len> <payload> (ptype.h). */
+ * parts: <slot|0x7F> <part> <more> then records <block> <key> <len> <payload> [slot_hi7 if more & 0x02]. */
 COLD_TEXT static void send_type_mem(uint8_t wire) {
-    uint8_t tag = (wire == PT_WIRE_LIVE) ? (uint8_t)PT_SLOT_LIVE : (uint8_t)(wire & 0x0Fu);
+    int slot_arg = resolve_slot_arg(wire, 1, 0);
+    uint8_t tag = (slot_arg < 0) ? (uint8_t)PT_SLOT_LIVE : (uint8_t)slot_arg;
     int total = pt_count(tag), cursor = 0;
     uint8_t part = 0u;
     do {
-        uint8_t r[8 + 240];
+        uint8_t r[256];
+        int max_pl = (int)(sizeof(r) - 10u); /* 5 hdr + slot + part + more + optional slot_hi7 + F7 */
         int n = 0;
         r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x1B;
-        r[n++] = wire & 0x7Fu;
+        r[n++] = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
         r[n++] = part & 0x7Fu;
         int more_at = n++;
         int before = cursor;
-        n += pt_wire_get(tag, &cursor, r + n, 240);
-        r[more_at] = (cursor < total && cursor > before) ? 1u : 0u;
+        n += pt_wire_get(tag, &cursor, r + n, max_pl);
+        uint8_t more = (cursor < total && cursor > before) ? 1u : 0u;
+        if (slot_arg >= 127) more |= 0x02u; /* distinguishes stored slot 127 from live 0x7F */
+        r[more_at] = more;
+        if (more & 0x02u) r[n++] = (uint8_t)((slot_arg >> 7) & 0x7Fu);
         r[n++] = 0xF7;
-        usb_midi_send_sysex(r, n);
+        usb_midi_send_sysex(r, (uint32_t)n);
         if (cursor == before) break;
         part++;
     } while (cursor < total && part < 0x7Fu);
@@ -572,10 +635,10 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
                 + 1 + FX_TIME_INSTANCES * MTAP_UNIT_WIRE + FX_NUM_BLOCKS + 2 + DYNEQ_BANDS * 8u
                 + NAM_CAL_WIRE_LEN + EQ_CUT_EXT_WIRE_LEN + 1 + 1 + 1
                 + 1 + FX_ASSIGNABLE_SLOTS * (1 + DYNEQ_WIRE_LEN)
-                + 1 + FX_ASSIGNABLE_SLOTS * (1 + EQ_WIRE_LEN) + 7 + 2];
+                + 1 + FX_ASSIGNABLE_SLOTS * (1 + EQ_WIRE_LEN) + 7 + 4];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
-    out[k++] = st->active_slot & 0x0Fu;
+    out[k++] = st->active_slot & 0x7Fu;
     out[k++] = st->nam1_ready & 1u;
     out[k++] = st->nam2_ready & 1u;
     out[k++] = (uint8_t)FX_NUM_BLOCKS;
@@ -648,7 +711,7 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
     for (uint8_t blk = 0u; blk < FX_NUM_BLOCKS; blk++) {
         if (!dsp_block_is_dyneq(st, blk)) continue;
         dyneq_cfg_t c;
-        dsp_get_dyneq(scalars ? (int)(st->active_slot & 0x0Fu) : -1, (int)blk, &c);
+        dsp_get_dyneq(scalars ? (int)st->active_slot : -1, (int)blk, &c);
         out[k++] = blk;
         dyneq_to_wire(&c, &out[k]);
         k += (int)DYNEQ_WIRE_LEN;
@@ -660,7 +723,7 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
     for (uint8_t blk = 0u; blk < FX_NUM_BLOCKS; blk++) {
         if (!dsp_block_is_multiband_eq(st, blk)) continue;
         eq_ext_cfg_t eqc;
-        dsp_get_eq_ext(scalars ? (int)(st->active_slot & 0x0Fu) : -1, (int)blk, &eqc);
+        dsp_get_eq_ext(scalars ? (int)st->active_slot : -1, (int)blk, &eqc);
         out[k++] = blk;
         eq_to_wire(&eqc, &out[k]);
         k += (int)EQ_WIRE_LEN;
@@ -674,6 +737,9 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
         out[k++] = f_to_cc(st->volume);
         out[k++] = st->color_idx & 7u;
         out[k++] = route_wire7_cold(st->route_mode);
+    }
+    if (st->active_slot >= 128u) {
+        out[k++] = (uint8_t)((st->active_slot >> 7) & 0x7Fu);
     }
     out[k++] = 0xF7;
     usb_midi_send_sysex(out, k);
@@ -855,10 +921,9 @@ COLD_TEXT static void select_slot_for_app(int slot) {
 
 static void select_next_valid_slot(void) {
     dsp_state_t *st = dsp_state();
-    uint16_t mask = dsp_valid_slot_mask();
     for (int step = 1; step <= DSP_NUM_SLOTS; step++) {
         int cand = (st->active_slot + step) % DSP_NUM_SLOTS;
-        if (mask & (1u << cand)) {
+        if (dsp_slot_is_valid(cand)) {
             select_slot_and_notify(cand);
             return;
         }
@@ -867,10 +932,9 @@ static void select_next_valid_slot(void) {
 
 static void select_prev_valid_slot(void) {
     dsp_state_t *st = dsp_state();
-    uint16_t mask = dsp_valid_slot_mask();
     for (int step = 1; step <= DSP_NUM_SLOTS; step++) {
         int cand = (st->active_slot + DSP_NUM_SLOTS - step) % DSP_NUM_SLOTS;
-        if (mask & (1u << cand)) {
+        if (dsp_slot_is_valid(cand)) {
             select_slot_and_notify(cand);
             return;
         }
@@ -1189,14 +1253,86 @@ typedef struct {
     uint32_t crc32;                      /* CRC32 over all bytes before crc32 */
 } openrig_persist_led_t;
 
+/* v1.4.0: active/AB/extended slots expanded to 0..149, stored after LED order in the header sector
+ * so v1 openrig_persist_hdr_t stays 100% binary-compatible. */
+#define PERSIST_V16_MAGIC  0x31363156u /* "V161" */
+#define PERSIST_V16B_MAGIC 0x32363156u /* "V162" */
 typedef struct {
-    openrig_persist_hdr_t hdr;
-    openrig_persist_ext_t ext;
-    openrig_persist_out_t out;
-    openrig_persist_tmp_t tmp;
-    openrig_persist_lim_t lim;
-    openrig_persist_led_t led;
+    uint32_t magic;
+    uint8_t  active_slot;
+    uint8_t  ab_slot_a;
+    uint8_t  ab_slot_b;
+    uint8_t  reserved;
+    uint8_t  ext_slots[16];
+    uint32_t autosave_bits[5];
+    uint32_t crc32;
+} openrig_persist_v16_t;
+
+/* v1.6 Usability #1/#2: footswitch mode mask/order and full hold action/arg (appended so V161 stays intact). */
+typedef struct {
+    uint32_t magic;
+    uint8_t  fs_mode_mask;
+    uint8_t  fs_mode_order[5];
+    uint8_t  stomp_hold_action;
+    uint8_t  stomp_hold_arg;
+    uint32_t crc32;
+} openrig_persist_v16b_t;
+
+typedef struct {
+    openrig_persist_hdr_t  hdr;
+    openrig_persist_ext_t  ext;
+    openrig_persist_out_t  out;
+    openrig_persist_tmp_t  tmp;
+    openrig_persist_lim_t  lim;
+    openrig_persist_led_t  led;
+    openrig_persist_v16_t  v16;
+    openrig_persist_v16b_t v16b;
 } openrig_persist_sector_t;
+
+COLD_TEXT static void persist_v16b_fill(openrig_persist_v16b_t *v) {
+    const dsp_state_t *st = dsp_state();
+    memset(v, 0, sizeof(*v));
+    v->magic = PERSIST_V16B_MAGIC;
+    v->fs_mode_mask = fs_mode_mask_sanitize(st->fs_mode_mask);
+    fs_mode_order_sanitize(v->fs_mode_order, st->fs_mode_order);
+    v->stomp_hold_action = (st->stomp_hold_action <= 7u) ? st->stomp_hold_action : 0u;
+    v->stomp_hold_arg = st->stomp_hold_arg & 0x7Fu;
+    v->crc32 = qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16b_t, crc32));
+}
+
+COLD_TEXT static int persist_v16b_valid(const openrig_persist_v16b_t *v) {
+    return v->magic == PERSIST_V16B_MAGIC &&
+           v->crc32 == qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16b_t, crc32));
+}
+
+COLD_TEXT static int persist_v16b_same(const openrig_persist_v16b_t *v) {
+    openrig_persist_v16b_t now;
+    persist_v16b_fill(&now);
+    return persist_v16b_valid(v) && memcmp(v, &now, sizeof(now)) == 0;
+}
+
+COLD_TEXT static void persist_v16_fill(openrig_persist_v16_t *v) {
+    const dsp_state_t *st = dsp_state();
+    memset(v, 0, sizeof(*v));
+    v->magic       = PERSIST_V16_MAGIC;
+    v->active_slot = st->active_slot;
+    v->ab_slot_a   = st->ab_slot_a;
+    v->ab_slot_b   = st->ab_slot_b;
+    memcpy(v->ext_slots, st->ext_slots, 16u);
+    autosave_saved_bits(v->autosave_bits);
+    v->crc32       = qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16_t, crc32));
+}
+
+COLD_TEXT static int persist_v16_valid(const openrig_persist_v16_t *v) {
+    return v->magic == PERSIST_V16_MAGIC &&
+           v->crc32 == qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16_t, crc32));
+}
+
+COLD_TEXT static int persist_v16_same(const openrig_persist_v16_t *v) {
+    openrig_persist_v16_t now;
+    persist_v16_fill(&now);
+    return persist_v16_valid(v) && memcmp(v, &now, sizeof(now)) == 0;
+}
 
 /* Shared non-reentrant persist sector staging buffer in .usbdma (keeps ~700 B off DTCM stack
  * during persist_save_to_flash / persist_save_header_settings / persist_restore_presets). */
@@ -1338,9 +1474,11 @@ static int persist_ext_valid(const openrig_persist_ext_t *x, uint8_t mc) {
 #define COLD_FLASH_FLAG_ADDR  0x2027FFE0u
 #define COLD_FLASH_FLAG_MAGIC 0x464C5348u /* "FLSH" stamped by boot_stub.c on cold QSPI boot */
 
-/* Auto-save settings read from the header at boot (handed to autosave_init). */
+/* Auto-save settings read from the header at boot (handed to autosave_init_bits). */
 static uint8_t  g_boot_autosave_en;
-static uint16_t g_boot_autosave_saved;
+static uint32_t g_boot_autosave_bits[5];
+/* Scoped permission ONLY around Step 3 first-time installation finalization from RAM. */
+static uint8_t  g_install_finalize_write;
 
 COLD_TEXT static void persist_restore_presets(int from_flash);
 
@@ -1372,68 +1510,148 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     openrig_persist_tmp_t *tmpm = &g_persist_sec.tmp;
     openrig_persist_lim_t *limm = &g_persist_sec.lim;
     openrig_persist_led_t *ledm = &g_persist_sec.led;
-    uint8_t *pool = (uint8_t *)0x20248000u;
+    openrig_persist_v16_t *v16m = &g_persist_sec.v16;
     memset(&g_persist_sec, 0, sizeof(g_persist_sec));
 
+    int hdr_ok = 0;
+    int legacy_pool_ok = 0;
+    int v2_settings_ok = 0;
     if (from_flash) {
         const volatile uint32_t *orbg = (const volatile uint32_t *)(0x60000000u + QSPI_OPENRIG_MAGIC_OFF);
         if (*orbg != QSPI_OPENRIG_MAGIC) return;
 
-        memcpy(hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(*hdr));
-        if (hdr->magic != PERSIST_HDR_MAGIC ||
-            hdr->version != PERSIST_HDR_VERSION ||
-            hdr->pool_size != QSPI_PERSIST_POOL_LEN) {
-            return;
+        /* 1. Try v2 global settings sector at PRESET_V2_SETTINGS_OFF (0x00430000) first. */
+        memcpy(hdr, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF), sizeof(*hdr));
+        if (hdr->magic == PERSIST_HDR_MAGIC &&
+            hdr->version == PERSIST_HDR_VERSION &&
+            hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
+            qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == hdr->hdr_crc32) {
+            hdr_ok = 1;
+            v2_settings_ok = 1;
+            memcpy(ext,  (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(*ext));
+            memcpy(outm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(*outm));
+            memcpy(tmpm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(*tmpm));
+            memcpy(limm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(*limm));
+            memcpy(ledm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
+            memcpy(v16m, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
+            memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
         }
-        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)hdr,
-                                           (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-        if (calc_hdr_crc != hdr->hdr_crc32) return;
 
-        memcpy(pool, (const void *)(0x60000000u + QSPI_PERSIST_POOL_OFF), QSPI_PERSIST_POOL_LEN);
-        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr->pool_crc32) {
-            /* Pool corrupted: restore clean Factory A2-Lite defaults! */
-            dsp_init();
-            return;
+        /* 2. Always check legacy 0x00100000/0x00110000 pool CRC for one-time migration even if v2
+         *    settings at 0x00430000 were already saved before the first preset flush. */
+        {
+            openrig_persist_hdr_t leg_hdr;
+            memcpy(&leg_hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(leg_hdr));
+            if (leg_hdr.magic == PERSIST_HDR_MAGIC &&
+                leg_hdr.version == PERSIST_HDR_VERSION &&
+                leg_hdr.pool_size == QSPI_PERSIST_POOL_LEN &&
+                qspi_crc32((const uint8_t *)&leg_hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == leg_hdr.hdr_crc32) {
+                legacy_pool_ok = (qspi_crc32((const uint8_t *)(0x60000000u + QSPI_PERSIST_POOL_OFF),
+                                             QSPI_PERSIST_POOL_LEN) == leg_hdr.pool_crc32);
+                if (!v2_settings_ok) {
+                    *hdr = leg_hdr;
+                    hdr_ok = 1;
+                    memcpy(ext,  (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(*ext));
+                    memcpy(outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(*outm));
+                    memcpy(tmpm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(*tmpm));
+                    memcpy(limm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(*limm));
+                    memcpy(ledm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
+                    memcpy(v16m, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
+                    memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
+                }
+            }
         }
-        memcpy(ext,  (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(*ext));
-        memcpy(outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(*outm));
-        memcpy(tmpm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, tmp)), sizeof(*tmpm));
-        memcpy(limm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, lim)), sizeof(*limm));
-        memcpy(ledm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
     } else {
         if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) return;
-        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)hdr, (uint32_t)sizeof(*hdr))) return;
-        if (hdr->magic != PERSIST_HDR_MAGIC ||
-            hdr->version != PERSIST_HDR_VERSION ||
-            hdr->pool_size != QSPI_PERSIST_POOL_LEN) {
-            return;
+        if (qspi_ro_read(PRESET_V2_SETTINGS_OFF, (uint8_t *)hdr, (uint32_t)sizeof(*hdr)) &&
+            hdr->magic == PERSIST_HDR_MAGIC &&
+            hdr->version == PERSIST_HDR_VERSION &&
+            hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
+            qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == hdr->hdr_crc32) {
+            hdr_ok = 1;
+            v2_settings_ok = 1;
+            if (!qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, ext),
+                              (uint8_t *)ext, (uint32_t)sizeof(*ext))) {
+                memset(ext, 0, sizeof(*ext));
+            }
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, out),
+                               (uint8_t *)outm, (uint32_t)sizeof(*outm));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, tmp),
+                               (uint8_t *)tmpm, (uint32_t)sizeof(*tmpm));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, lim),
+                               (uint8_t *)limm, (uint32_t)sizeof(*limm));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, led),
+                               (uint8_t *)ledm, (uint32_t)sizeof(*ledm));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16),
+                               (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
+                               (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
         }
-        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)hdr,
-                                           (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-        if (calc_hdr_crc != hdr->hdr_crc32) return;
+        {
+            openrig_persist_hdr_t leg_hdr;
+            if (qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&leg_hdr, (uint32_t)sizeof(leg_hdr)) &&
+                leg_hdr.magic == PERSIST_HDR_MAGIC &&
+                leg_hdr.version == PERSIST_HDR_VERSION &&
+                leg_hdr.pool_size == QSPI_PERSIST_POOL_LEN &&
+                qspi_crc32((const uint8_t *)&leg_hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == leg_hdr.hdr_crc32) {
+                if (!preset_store_flash_valid()) {
+                    uint32_t crc = 0xFFFFFFFFu;
+                    int read_ok = 1;
+                    for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
+                        if (!qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, g_fw_sec_buf, 4096u)) {
+                            read_ok = 0;
+                            break;
+                        }
+                        crc = qspi_crc32_update(crc, g_fw_sec_buf, 4096u);
+                    }
+                    legacy_pool_ok = read_ok && ((~crc) == leg_hdr.pool_crc32);
+                }
+                if (!v2_settings_ok) {
+                    *hdr = leg_hdr;
+                    hdr_ok = 1;
+                    if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, ext),
+                                      (uint8_t *)ext, (uint32_t)sizeof(*ext))) {
+                        memset(ext, 0, sizeof(*ext));
+                    }
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, out),
+                                       (uint8_t *)outm, (uint32_t)sizeof(*outm));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, tmp),
+                                       (uint8_t *)tmpm, (uint32_t)sizeof(*tmpm));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, lim),
+                                       (uint8_t *)limm, (uint32_t)sizeof(*limm));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, led),
+                                       (uint8_t *)ledm, (uint32_t)sizeof(*ledm));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16),
+                                       (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
+                                       (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
+                }
+            }
+        }
+    }
 
-        for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
-            if (!qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, pool + off, 4096u)) {
-                dsp_init();
+    /* Always attempt v2 load (OPS2 at 0x00200000) independently of legacy 0x00100000 validity. */
+    if (!preset_store_ready()) (void)preset_store_init();
+    int load_res = preset_store_load_or_migrate(from_flash, legacy_pool_ok);
+    dsp_sync_store_ptrs();
+    if (load_res == PRESET_LOAD_NONE) {
+        dsp_init();
+        pt_set_boot_from_flash(from_flash);
+        return;
+    }
+
+    if (!hdr_ok) {
+        /* Valid v2 presets exist even without a settings sector: load first valid slot cleanly. */
+        pt_load_flash(from_flash);
+        for (int s = 0; s < DSP_NUM_SLOTS; s++) {
+            if (dsp_slot_is_valid(s)) {
+                dsp_select_slot(s);
                 return;
             }
         }
-        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr->pool_crc32) {
-            dsp_init();
-            return;
-        }
-        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, ext),
-                          (uint8_t *)ext, (uint32_t)sizeof(*ext))) {
-            memset(ext, 0, sizeof(*ext));
-        }
-        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, out),
-                           (uint8_t *)outm, (uint32_t)sizeof(*outm));
-        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, tmp),
-                           (uint8_t *)tmpm, (uint32_t)sizeof(*tmpm));
-        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, lim),
-                           (uint8_t *)limm, (uint32_t)sizeof(*limm));
-        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, led),
-                           (uint8_t *)ledm, (uint32_t)sizeof(*ledm));
+        dsp_init();
+        pt_set_boot_from_flash(from_flash);
+        return;
     }
 
     dsp_state_t *st = dsp_state();
@@ -1450,8 +1668,9 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     persist_led_load(ledm);
     st->tuner_hold_en   = hdr->tuner_hold_en ? 1u : 0u;
     st->tuner_mute      = hdr->tuner_mute ? 1u : 0u;
-    g_boot_autosave_en    = (hdr->autosave_en == 1u) ? 1u : 0u;
-    g_boot_autosave_saved = (uint16_t)(hdr->autosave_saved[0] | ((uint16_t)hdr->autosave_saved[1] << 8));
+    g_boot_autosave_en      = (hdr->autosave_en == 1u) ? 1u : 0u;
+    memset(g_boot_autosave_bits, 0, sizeof(g_boot_autosave_bits));
+    g_boot_autosave_bits[0] = (uint32_t)(hdr->autosave_saved[0] | ((uint16_t)hdr->autosave_saved[1] << 8));
 
     uint8_t mc = hdr->midi_map_count;
     if (mc > MIDI_MAP_MAX) mc = (uint8_t)MIDI_MAP_MAX;
@@ -1462,20 +1681,32 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     memset(g_midi_fb, 0, sizeof(g_midi_fb));
     if (persist_ext_valid(ext, mc)) {
         memcpy(g_midi_fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
-        st->stomp_hold_action = ext->reserved[0] & 1u;
+        if (!persist_v16b_valid(&g_persist_sec.v16b)) {
+            st->stomp_hold_action = ext->reserved[0] & 1u;
+        }
         st->pedal_lock = (uint8_t)(((ext->reserved[0] >> 1) & 3u) != 0u); /* v1.3.70-73 level 2: locked */
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
-    pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
-    dqs_load_flash(from_flash); /* each Dynamic EQ block's own setting (v1.3.73) */
-    eqs_load_flash(from_flash); /* each Multiband EQ block's own setting (v1.3.77) */
     uint8_t target = hdr->active_slot & 0x0Fu;
+    const uint8_t *ext_slots = hdr->ext_slots;
+    if (persist_v16_valid(v16m)) {
+        if (v16m->active_slot < (uint8_t)DSP_NUM_SLOTS) target = v16m->active_slot;
+        if (v16m->ab_slot_a < (uint8_t)DSP_NUM_SLOTS)   st->ab_slot_a = v16m->ab_slot_a;
+        if (v16m->ab_slot_b < (uint8_t)DSP_NUM_SLOTS)   st->ab_slot_b = v16m->ab_slot_b;
+        ext_slots = v16m->ext_slots;
+        memcpy(g_boot_autosave_bits, v16m->autosave_bits, sizeof(g_boot_autosave_bits));
+    }
+    if (persist_v16b_valid(&g_persist_sec.v16b)) {
+        dsp_set_fs_mode_cfg(g_persist_sec.v16b.fs_mode_mask, g_persist_sec.v16b.fs_mode_order);
+        dsp_set_stomp_hold_cfg(g_persist_sec.v16b.stomp_hold_action, g_persist_sec.v16b.stomp_hold_arg);
+    }
+
+    pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
     if (!dsp_select_slot((int)target)) {
-        uint16_t mask = dsp_valid_slot_mask();
         int picked = 0;
         for (int s = 0; s < DSP_NUM_SLOTS; s++) {
-            if (mask & (1u << s)) {
+            if (dsp_slot_is_valid(s)) {
                 dsp_select_slot(s);
                 picked = 1;
                 break;
@@ -1486,16 +1717,21 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             return;
         }
     }
-    dsp_set_ext_stomp_cfg(hdr->ext_count, hdr->ext_led_mode, hdr->ext_bank_colors, hdr->ext_slots);
+    dsp_set_ext_stomp_cfg(hdr->ext_count, hdr->ext_led_mode, hdr->ext_bank_colors, ext_slots);
 }
 
 /* Slots whose RAM holds edits the user hasn't saved (marked by the app, SysEx 0x3E: it writes a
  * preset's unsaved edits into its slot before switching to it). A flash save keeps the saved
  * (flash) records for them, so saving one preset never saves another preset's unsaved edits. */
-static uint16_t g_draft_mask = 0u;
+static uint32_t g_draft_bits[DSP_SLOT_MASK_WORDS];
 
-/* Was a CRC-valid pool saved to flash before (so it holds a saved copy of every slot)? */
+static inline int  draft_get(int slot) { return ps_bit_get(g_draft_bits, slot); }
+static inline void draft_set(int slot) { ps_bit_set(g_draft_bits, slot); }
+static inline void draft_clr(int slot) { ps_bit_clr(g_draft_bits, slot); }
+
+/* Was a CRC-valid v2 OPS2 store or legacy v1 pool saved to flash before? */
 COLD_TEXT static int persist_flash_pool_valid(void) {
+    if (preset_store_flash_valid()) return 1;
     openrig_persist_hdr_t *h = &g_persist_sec.hdr;
     if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)h, (uint32_t)sizeof(*h))) return 0;
     if (h->magic != PERSIST_HDR_MAGIC ||
@@ -1583,69 +1819,47 @@ COLD_TEXT static void flash_audio_hold_leave(int was_held) {
 /* A capture or IR loaded into the preset that's playing is an edit like a knob (v1.3.72): Save
  * keeps it, and saving anything else keeps the preset's saved capture / IR (pool_keep.h). */
 static void mark_live_load_draft(uint8_t slot, int silent) {
-    if (!silent && slot == dsp_state()->active_slot) g_draft_mask |= (uint16_t)(1u << (slot & 0x0Fu));
-}
-
-/* pool_keep.h reader: saved pool bytes at a pool-relative offset. */
-COLD_TEXT static int persist_pool_read(uint32_t off, uint8_t *dst, uint32_t len) {
-    return qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, dst, len);
+    if (!silent && slot == dsp_state()->active_slot) draft_set((int)slot);
 }
 
 COLD_TEXT static int persist_save_to_flash_locked(void) {
+    if (!g_booted_from_flash && !g_install_finalize_write) return 0; /* RAM test: never write flash */
     if (!flash_owner_allows_persist(&g_flash_owner)) return 0;
     int was_held = flash_audio_hold_enter();
     codec_pins_t pins = codec_pins_save();
     int ok = 0;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1) {
-        /* CRITICAL SAFETY RULE: only reaches here when "ORBG" magic is confirmed in QSPI flash! */
-        const uint8_t *pool = (const uint8_t *)0x20248000u;
-        /* Presets with unsaved edits keep their saved bytes (pool_keep.h): records, captures, IRs. */
-        uint16_t keep = (g_draft_mask != 0u && persist_flash_pool_valid()) ? g_draft_mask : 0u;
-        uint32_t pool_crc = 0xFFFFFFFFu;
-        ok = 1;
-        for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
-            const uint8_t *src = pool + off;
-            if (keep != 0u) {
-                memcpy(g_fw_sec_buf, src, 4096u);
-                int touched = 0;
-                for (int k = 0; k < DSP_NUM_SLOTS && touched >= 0; k++) {
-                    if (((keep >> k) & 1u) == 0u) continue;
-                    pool_range_t r[POOL_KEEP_MAX_RANGES];
-                    int n = dsp_saved_slot_ranges(k, QSPI_PERSIST_POOL_OFF, r);
-                    int t = (n < 0) ? -1 : pool_keep_patch(g_fw_sec_buf, off, 4096u, r, n, persist_pool_read);
-                    touched = (t < 0) ? -1 : touched + t;
-                }
-                if (touched > 0) src = g_fw_sec_buf; /* -1: can't read the saved copy, save as before */
-            }
-            pool_crc = qspi_crc32_update(pool_crc, src, 4096u);
-            if (qspi_write_sector_verified(QSPI_PERSIST_POOL_OFF + off, src, 4096u) == 0) {
-                ok = 0;
-                break;
-            }
-            if (g_backup_led_mode != 0u) {
-                backup_led_render();
-            } else {
-                board_led_pwm_tick();
-            }
-            usb_midi_flush_tx(2u);
-        }
+        /* CRITICAL SAFETY RULE: only reaches here when g_booted_from_flash != 0 AND "ORBG" magic is confirmed!
+         * Writes ONLY to disjoint v2 QSPI region 0x00200000..0x00434FFF; legacy 0x00100000..0x0014FFFF is untouched. */
+        ok = preset_store_flush_dirty(g_draft_bits);
+        if (g_backup_led_mode != 0u) backup_led_render();
+        else board_led_pwm_tick();
+        usb_midi_flush_tx(2u);
 
         if (ok) {
             const dsp_state_t *st = dsp_state();
             openrig_persist_sector_t *sec = &g_persist_sec;
+            uint32_t saved_pool_crc = 0u;
+            if (qspi_ro_read(PRESET_V2_SETTINGS_OFF, (uint8_t *)&sec->hdr, (uint32_t)sizeof(sec->hdr)) &&
+                sec->hdr.magic == PERSIST_HDR_MAGIC) {
+                saved_pool_crc = sec->hdr.pool_crc32;
+            } else if (qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&sec->hdr, (uint32_t)sizeof(sec->hdr)) &&
+                       sec->hdr.magic == PERSIST_HDR_MAGIC) {
+                saved_pool_crc = sec->hdr.pool_crc32;
+            }
             memset(sec, 0, sizeof(*sec));
             sec->hdr.magic           = PERSIST_HDR_MAGIC;
             sec->hdr.version         = PERSIST_HDR_VERSION;
             sec->hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
-            sec->hdr.pool_crc32      = ~pool_crc;
-            sec->hdr.active_slot     = st->active_slot;
+            sec->hdr.pool_crc32      = saved_pool_crc;
+            sec->hdr.active_slot     = (st->active_slot < 16u) ? st->active_slot : 0u;
             sec->hdr.stomp_mode      = st->stomp_mode;
-            sec->hdr.ab_slot_a       = st->ab_slot_a;
-            sec->hdr.ab_slot_b       = st->ab_slot_b;
+            sec->hdr.ab_slot_a       = (st->ab_slot_a < 16u) ? st->ab_slot_a : 0u;
+            sec->hdr.ab_slot_b       = (st->ab_slot_b < 16u) ? st->ab_slot_b : 0u;
             sec->hdr.ext_count       = st->ext_count;
             sec->hdr.ext_led_mode    = st->ext_led_mode;
             memcpy(sec->hdr.ext_bank_colors, st->ext_bank_colors, 4u);
-            memcpy(sec->hdr.ext_slots, st->ext_slots, 16u);
+            for (int i = 0; i < 16; i++) sec->hdr.ext_slots[i] = st->ext_slots[i] & 0x0Fu;
             sec->hdr.vol_follow_knob = st->vol_follow_knob;
             sec->hdr.hp_boost_cc     = st->hp_boost_cc;
             sec->hdr.input_trim_cc   = st->input_trim_cc;
@@ -1665,15 +1879,15 @@ COLD_TEXT static int persist_save_to_flash_locked(void) {
             persist_tmp_fill(&sec->tmp);
             persist_lim_fill(&sec->lim);
             persist_led_fill(&sec->led);
-            if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec,
+            persist_v16_fill(&sec->v16);
+            persist_v16b_fill(&sec->v16b);
+            if (qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec,
                                            (uint32_t)sizeof(*sec)) == 0) {
                 ok = 0;
             }
         }
-        /* Per-type memory (v1.3.55) in its own sector; the presets don't depend on it. */
-        if (ok) (void)pt_save_flash(g_draft_mask);
-        if (ok) (void)dqs_save_flash(g_draft_mask); /* each Dynamic EQ block's own setting (v1.3.73) */
-        if (ok) (void)eqs_save_flash(g_draft_mask); /* each Multiband EQ block's own setting (v1.3.77) */
+        /* Per-type memory (v2: 0x00431000..0x00434FFF, full 150-bit draft mask). */
+        if (ok && !pt_save_flash_bits(g_draft_bits)) ok = 0;
     }
 
     codec_pins_restore(pins);
@@ -1702,10 +1916,14 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
     openrig_persist_sector_t *sec = &g_persist_sec;
     openrig_persist_hdr_t *hdr = &sec->hdr;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1 &&
-        qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)sec, (uint32_t)sizeof(*sec)) &&
-        hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
-        hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
-        hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))) {
+        ((qspi_ro_read(PRESET_V2_SETTINGS_OFF, (uint8_t *)sec, (uint32_t)sizeof(*sec)) &&
+          hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
+          hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
+          hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))) ||
+         (qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)sec, (uint32_t)sizeof(*sec)) &&
+          hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
+          hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
+          hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))))) {
         uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
         if (hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
             hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
@@ -1714,7 +1932,8 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             sec->ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
             memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
-            persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led)) {
+            persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led) &&
+            persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b)) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
@@ -1729,7 +1948,9 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_tmp_fill(&sec->tmp);
             persist_lim_fill(&sec->lim);
             persist_led_fill(&sec->led);
-            res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
+            persist_v16_fill(&sec->v16);
+            persist_v16b_fill(&sec->v16b);
+            res = qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
             (void)flash_owner_release(&g_flash_owner, FLASH_PERSIST);
@@ -1937,7 +2158,7 @@ COLD_TEXT static void backup_release_codec(void) {
  * controller_proto.c. All of it runs from SDRAM. */
 
 typedef char gate_knob_map_check[(KNOB_MAP_WIRE == 12u) ? 1 : -1]; /* GATE_KNOB_MAP_WIRE */
-typedef char proto_blocks_check[(PROTO_BLOCKS == FX_NUM_BLOCKS && PROTO_SLOTS == DSP_NUM_SLOTS) ? 1 : -1];
+typedef char proto_blocks_check[(PROTO_BLOCKS == FX_NUM_BLOCKS && PROTO_SLOTS <= DSP_NUM_SLOTS) ? 1 : -1];
 typedef char proto_params_check[(PROTO_PARAM_FIRST == PARAM_FIRST &&
                                  PROTO_PARAM_FIRST + PROTO_PARAM_COUNT - 1u == PARAM_LAST) ? 1 : -1];
 
@@ -1959,7 +2180,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.fw_patch    = FW_VERSION_PATCH;
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
-                               PROTO_FEAT_CHAIN | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -1984,8 +2205,8 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_HP_BOOST)         = st->hp_boost_cc & 0x7Fu;
     PV(PARAM_INPUT_TRIM)       = st->input_trim_cc & 0x7Fu;
     PV(PARAM_STOMP_MODE)       = param_stomp_mode_value(st->stomp_mode);
-    PV(PARAM_AB_SLOT_A)        = st->ab_slot_a & 0x0Fu;
-    PV(PARAM_AB_SLOT_B)        = st->ab_slot_b & 0x0Fu;
+    PV(PARAM_AB_SLOT_A)        = st->ab_slot_a & 0x7Fu;
+    PV(PARAM_AB_SLOT_B)        = st->ab_slot_b & 0x7Fu;
     PV(PARAM_TRAILS)           = ONOFF(st->trails_en);
     PV(PARAM_TUNER)            = ONOFF(tuner_state()->active);
     PV(PARAM_TUNER_HOLD)       = ONOFF(st->tuner_hold_en);
@@ -2004,8 +2225,13 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_PEDAL_LOCK)       = param_pedal_lock_value(st->pedal_lock);
 #undef PV
 #undef ONOFF
-    uint8_t msg[PROTO_PARAMS_LEN];
-    usb_midi_send_sysex(msg, proto_params_msg(msg, v));
+    uint8_t msg[PROTO_PARAMS_LEN + 1u];
+    int n = proto_params_msg(msg, v);
+    if (st->ab_slot_a >= 128u || st->ab_slot_b >= 128u) {
+        msg[n - 1] = (uint8_t)(((st->ab_slot_a >> 7) & 1u) | (((st->ab_slot_b >> 7) & 1u) << 1));
+        msg[n++] = 0xF7u;
+    }
+    usb_midi_send_sysex(msg, (uint32_t)n);
 }
 
 /* The live preset's 14 block records, by block id. */
@@ -2071,7 +2297,7 @@ COLD_TEXT static void proto_send_presets(void) {
         ps[k].name  = filled ? dsp_slot_name(k) : NULL;
     }
     uint8_t a = st->active_slot & 0x0Fu;
-    if ((ps[a].flags & PROTO_PRESET_FILLED) && (((g_draft_mask >> a) & 1u) || dsp_live_differs_from_slot(a))) {
+    if ((ps[a].flags & PROTO_PRESET_FILLED) && (draft_get((int)a) || dsp_live_differs_from_slot(a))) {
         ps[a].flags |= PROTO_PRESET_EDITED;
     }
     uint8_t msg[PROTO_PRESETS_MAX];
@@ -2118,6 +2344,33 @@ COLD_TEXT static void proto_tick(uint32_t now) {
     }
 }
 
+/* PRESETS_PAGE 0x0F: paged slice of all 150 slots. */
+COLD_TEXT static void proto_send_presets_page(const uint8_t *p) {
+    uint16_t start = (uint16_t)(((uint16_t)(p[1] & 0x7Fu) << 7) | (p[0] & 0x7Fu));
+    uint8_t count = p[2] & 0x7Fu;
+    if (count < 1u) count = 1u;
+    if (count > PROTO_PAGE_MAX) count = (uint8_t)PROTO_PAGE_MAX;
+    if (start >= (uint16_t)DSP_NUM_SLOTS) {
+        count = 0u;
+    } else if ((uint32_t)start + count > (uint32_t)DSP_NUM_SLOTS) {
+        count = (uint8_t)((uint32_t)DSP_NUM_SLOTS - start);
+    }
+    const dsp_state_t *st = dsp_state();
+    uint16_t active = (uint16_t)st->active_slot;
+    proto_preset_t ps[PROTO_PAGE_MAX];
+    for (uint8_t i = 0u; i < count; i++) {
+        int s = (int)start + (int)i;
+        int filled = dsp_slot_is_valid(s);
+        ps[i].flags = filled ? PROTO_PRESET_FILLED : 0u;
+        ps[i].name  = filled ? dsp_slot_name(s) : NULL;
+        if (filled && s == (int)active && (draft_get(s) || dsp_live_differs_from_slot(s))) {
+            ps[i].flags |= PROTO_PRESET_EDITED;
+        }
+    }
+    uint8_t msg[PROTO_PRESETS_PAGE_MAX];
+    usb_midi_send_sysex(msg, proto_presets_page_msg(msg, active, (uint16_t)DSP_NUM_SLOTS, start, count, ps));
+}
+
 /* The commands the protocol adds. Returns 0 for any other command (handle_sysex_cmd runs it). */
 COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
     switch (cmd) {
@@ -2140,6 +2393,9 @@ COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
     case PROTO_CMD_PRESETS_GET:
         proto_send_presets();
         return 1;
+    case PROTO_CMD_PRESETS_PAGE_GET:
+        proto_send_presets_page(p);
+        return 1;
     case PROTO_CMD_BLOCKS_GET:
         proto_send_blocks();
         return 1;
@@ -2147,19 +2403,21 @@ COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
         proto_send_chain();
         return 1;
     case PROTO_CMD_PRESET_SET_NAME: { /* editor: <slot> <name_len 0..19> <name>, stored in flash */
-        uint8_t slot;
+        uint8_t raw_slot;
         char name[PROTO_NAME_MAX + 1u];
-        if (proto_parse_set_name(p, plen, &slot, name) != 0) {
+        if (proto_parse_set_name(p, plen, &raw_slot, name) != 0) {
             proto_send_error(cmd, PROTO_ERR_SHORT);
             return 1;
         }
+        int slot_i = resolve_slot_arg(raw_slot, 0, 0);
         uint8_t status;
-        if (slot >= DSP_NUM_SLOTS || !dsp_set_slot_name((int)slot, name)) status = PROTO_NAME_SLOT_EMPTY;
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS || !dsp_set_slot_name(slot_i, name)) status = PROTO_NAME_SLOT_EMPTY;
         else if (!g_booted_from_flash) status = PROTO_NAME_NOT_INSTALLED; /* RAM test: until power off */
         else status = persist_save_to_flash() ? PROTO_NAME_STORED : PROTO_NAME_FLASH_FAILED;
-        uint8_t ack[PROTO_NAME_ACK_LEN];
-        usb_midi_send_sysex(ack, proto_name_ack_msg(ack, slot, status));
-        proto_send_presets();
+        uint8_t ack[PROTO_NAME_ACK_MAX_LEN];
+        uint16_t ack_slot = (slot_i >= 0) ? (uint16_t)slot_i : (uint16_t)raw_slot;
+        usb_midi_send_sysex(ack, (uint32_t)proto_name_ack_msg_ext(ack, ack_slot, status));
+        if (slot_i < (int)PROTO_SLOTS) proto_send_presets();
         return 1;
     }
     default:
@@ -2230,8 +2488,8 @@ COLD_TEXT static void usb_reattach_tick(uint32_t tick) {
 
 COLD_TEXT static void handle_flush_persist(void) {
     uint8_t status;
-    if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) {
-        status = 1u; /* running in RAM-only mode (stock firmware still in flash) */
+    if (!g_booted_from_flash || !qspi_ensure_ready() || qspi_is_openrig_installed() != 1) {
+        status = 1u; /* running in RAM-only mode: never write flash */
     } else {
         status = persist_save_to_flash() ? 0u : 2u;
     }
@@ -2239,18 +2497,18 @@ COLD_TEXT static void handle_flush_persist(void) {
     usb_midi_send_sysex(ack, sizeof(ack));
 }
 
-COLD_TEXT static void handle_slot_asset_info(uint8_t slot) {
-    uint8_t syx[160];
+COLD_TEXT static void handle_slot_asset_info(int slot_i) {
+    uint8_t syx[161];
     int o = 0;
     syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
     syx[o++] = 0x1Eu;
-    syx[o++] = (uint8_t)(slot & 0x0Fu);
+    syx[o++] = (uint8_t)(slot_i & 0x7Fu);
     for (uint8_t kind = 0u; kind < 4u; kind++) {
         uint8_t flags = 0u;
         uint32_t len = 0u;
         float scale = 0.0f;
         char name[24];
-        (void)dsp_get_slot_asset_info((int)slot, kind, &flags, &len, &scale, name);
+        (void)dsp_get_slot_asset_info(slot_i, kind, &flags, &len, &scale, name);
         syx[o++] = (uint8_t)(flags & 0x7Fu);
         syx[o++] = (uint8_t)((len >> 7) & 0x7Fu);
         syx[o++] = (uint8_t)(len & 0x7Fu);
@@ -2262,18 +2520,21 @@ COLD_TEXT static void handle_slot_asset_info(uint8_t slot) {
         syx[o++] = (uint8_t)nlen;
         for (int i = 0; i < nlen; i++) syx[o++] = (uint8_t)(name[i] & 0x7Fu);
     }
+    sysex_append_slot_hi(syx, &o, slot_i);
     syx[o++] = 0xF7u;
-    usb_midi_send_sysex(syx, o);
+    usb_midi_send_sysex(syx, (uint32_t)o);
 }
 
 COLD_TEXT static void handle_slot_asset_read(const uint8_t *p) {
-    uint8_t slot = p[0] & 0x0Fu;
+    int slot_i = resolve_slot_arg(p[0], 0, 0);
+    if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+    uint8_t slot = (uint8_t)(slot_i & 0x7Fu);
     uint8_t kind = p[1] & 0x03u;
     uint32_t off = ((uint32_t)(p[2] & 0x7Fu) << 7) | (uint32_t)(p[3] & 0x7Fu);
     uint32_t len = ((uint32_t)(p[4] & 0x7Fu) << 7) | (uint32_t)(p[5] & 0x7Fu);
     if (len > 256u) len = 256u;
     uint8_t raw[260];
-    int ok = dsp_read_slot_asset_chunk((int)slot, kind, off, len, raw);
+    int ok = dsp_read_slot_asset_chunk(slot_i, kind, off, len, raw);
     uint32_t crc = ok ? qspi_crc32(raw, len) : 0u;
     if (ok) {
         raw[len + 0u] = (uint8_t)(crc & 0xFFu);
@@ -2281,11 +2542,13 @@ COLD_TEXT static void handle_slot_asset_read(const uint8_t *p) {
         raw[len + 2u] = (uint8_t)((crc >> 16) & 0xFFu);
         raw[len + 3u] = (uint8_t)((crc >> 24) & 0xFFu);
     }
-    uint8_t syx[330];
+    uint8_t syx[332];
     int o = 0;
     syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
     syx[o++] = 0x1Fu;
-    syx[o++] = ok ? 0u : 1u;
+    uint8_t st_byte = ok ? 0u : 1u;
+    if (slot_i >= 128) st_byte |= 0x40u; /* unambiguous slot_hi7 flag */
+    syx[o++] = st_byte;
     syx[o++] = slot;
     syx[o++] = kind;
     syx[o++] = (uint8_t)((off >> 7) & 0x7Fu);
@@ -2295,8 +2558,148 @@ COLD_TEXT static void handle_slot_asset_read(const uint8_t *p) {
     if (ok) {
         o += pack7_bytes(raw, (int)(len + 4u), syx + o);
     }
+    if (st_byte & 0x40u) syx[o++] = (uint8_t)((slot_i >> 7) & 0x7Fu);
     syx[o++] = 0xF7u;
-    usb_midi_send_sysex(syx, o);
+    usb_midi_send_sysex(syx, (uint32_t)o);
+}
+
+/* v1.6 Multiplexed SysEx Channel (0x6B -> reply 0x53). Runs from SDRAM (COLD_TEXT). */
+COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
+    if (plen < 2) {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT);
+        return;
+    }
+    uint8_t sub = p[0] & 0x7Fu;
+    dsp_state_t *st = dsp_state();
+    uint8_t r[96];
+    int n = 0;
+    r[n++] = 0xF0u; r[n++] = 0x7Du; r[n++] = 0x4Eu; r[n++] = 0x32u;
+    r[n++] = SYSEX_V16_REP;
+    r[n++] = sub;
+
+    if (sub == 0x07u) {
+        /* Bulk GET all v1.6 preset extras: <0x07> <slot|0x7F> */
+        int raw_slot = (int)(p[1] & 0x7Fu);
+        int slot_arg = (g_ext_slot_override >= 0) ? g_ext_slot_override
+                     : ((raw_slot == 0x7F) ? -1 : raw_slot);
+        int slot_lo = (slot_arg < 0) ? 0x7F : (slot_arg & 0x7F);
+        uint16_t flags = dsp_get_preset_flags(slot_arg);
+        uint8_t vols[FX_NUM_BLOCKS];
+        dsp_get_fx_out_vol(slot_arg, vols);
+        r[n++] = (uint8_t)slot_lo;
+        r[n++] = (uint8_t)(flags & 0x7Fu);
+        r[n++] = (uint8_t)((flags >> 7) & 0x7Fu);
+        r[n++] = dsp_get_looper_pos(slot_arg) & 1u;
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) r[n++] = vols[i] & 0x7Fu;
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+            uint8_t ep[4];
+            dsp_get_fx_ext_p(slot_arg, (uint8_t)i, ep);
+            for (int k = 0; k < 4; k++) r[n++] = ep[k] & 0x7Fu;
+        }
+        sysex_append_slot_hi(r, &n, slot_arg);
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+
+    uint8_t op = p[1] & 0x7Fu;
+    if (op == 1u && g_proto.role != PROTO_ROLE_EDITOR) {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_ROLE);
+        return;
+    }
+
+    if (sub == 0x05u) {
+        /* Global footswitch mode mask & order */
+        if (op == 1u) {
+            if (plen < 8) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            uint8_t ord[5];
+            for (int i = 0; i < 5; i++) ord[i] = p[3 + i] & 0x7Fu;
+            dsp_set_fs_mode_cfg(p[2] & 0x7Fu, ord);
+            if (g_booted_from_flash) (void)persist_save_header_settings();
+        }
+        r[n++] = fs_mode_mask_sanitize(st->fs_mode_mask);
+        uint8_t ord[5];
+        fs_mode_order_sanitize(ord, st->fs_mode_order);
+        for (int i = 0; i < 5; i++) r[n++] = ord[i];
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+
+    if (sub == 0x06u) {
+        /* Global footswitch hold action & arg */
+        if (op == 1u) {
+            if (plen < 4) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            dsp_set_stomp_hold_cfg(p[2] & 0x7Fu, p[3] & 0x7Fu);
+            if (g_booted_from_flash) (void)persist_save_header_settings();
+        }
+        r[n++] = (st->stomp_hold_action <= 7u) ? st->stomp_hold_action : 0u;
+        r[n++] = st->stomp_hold_arg & 0x7Fu;
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+
+    if (plen < 3) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+    int raw_slot = (int)(p[2] & 0x7Fu);
+    int slot_arg = (g_ext_slot_override >= 0) ? g_ext_slot_override
+                 : ((raw_slot == 0x7F) ? -1 : raw_slot);
+    int slot_lo = (slot_arg < 0) ? 0x7F : (slot_arg & 0x7F);
+    r[n++] = (uint8_t)slot_lo;
+
+    if (sub == 0x01u) {
+        /* preset_v2_flags */
+        if (op == 1u) {
+            if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            uint16_t flags = (uint16_t)((p[3] & 0x7Fu) | ((uint16_t)(p[4] & 0x7Fu) << 7));
+            dsp_set_preset_flags(slot_arg, flags);
+        }
+        uint16_t flags = dsp_get_preset_flags(slot_arg);
+        r[n++] = (uint8_t)(flags & 0x7Fu);
+        r[n++] = (uint8_t)((flags >> 7) & 0x7Fu);
+    } else if (sub == 0x02u) {
+        /* fx_out_vol (#93) */
+        if (op == 1u) {
+            if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            uint8_t blk = p[3] & 0x7Fu;
+            if (blk == 0x7Fu && plen >= (4 + FX_NUM_BLOCKS)) {
+                for (int i = 0; i < FX_NUM_BLOCKS; i++) dsp_set_fx_out_vol(slot_arg, i, p[4 + i] & 0x7Fu);
+            } else {
+                dsp_set_fx_out_vol(slot_arg, (int)blk, p[4] & 0x7Fu);
+            }
+        }
+        uint8_t vols[FX_NUM_BLOCKS];
+        dsp_get_fx_out_vol(slot_arg, vols);
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) r[n++] = vols[i] & 0x7Fu;
+    } else if (sub == 0x03u) {
+        /* fx_ext_p (#64/#77/future) */
+        if (plen < 4) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        uint8_t blk = p[3] & 0x7Fu;
+        if (blk >= FX_NUM_BLOCKS) blk = 0u;
+        if (op == 1u) {
+            if (plen < 8) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            uint8_t ep[4] = { p[4] & 0x7Fu, p[5] & 0x7Fu, p[6] & 0x7Fu, p[7] & 0x7Fu };
+            dsp_set_fx_ext_p(slot_arg, blk, ep);
+        }
+        uint8_t ep[4];
+        dsp_get_fx_ext_p(slot_arg, blk, ep);
+        r[n++] = blk;
+        for (int k = 0; k < 4; k++) r[n++] = ep[k] & 0x7Fu;
+    } else if (sub == 0x04u) {
+        /* looper_pos (Usability #3) */
+        if (op == 1u) {
+            if (plen < 4) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            dsp_set_looper_pos(slot_arg, p[3] & 1u);
+        }
+        r[n++] = dsp_get_looper_pos(slot_arg) & 1u;
+    } else {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
+        return;
+    }
+
+    sysex_append_slot_hi(r, &n, slot_arg);
+    r[n++] = 0xF7u;
+    usb_midi_send_sysex(r, n);
 }
 
 COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
@@ -2385,7 +2788,9 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x44, reg, (uint8_t)(ok ? 0 : 1), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x10u && plen >= 1) { /* UPLOAD_BEGIN (NAM1): <slot> [name...] */
-        g_ul_slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        g_ul_slot = (uint8_t)slot_i;
         g_ul_nam_unit = 0u;
         g_ul_bytes_written = 0;
         memset(g_ul_raw, 0, sizeof(g_ul_raw));
@@ -2394,11 +2799,16 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
         }
         g_ul_name[ni] = '\0';
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, g_ul_slot, 0x00, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, (uint8_t)(slot_i & 0x7Fu), 0x00 };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x13u && plen >= 2) { /* UPLOAD_BEGIN_NAM: <slot> <nam_unit 0|1> [name...] */
-        g_ul_slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        g_ul_slot = (uint8_t)slot_i;
         g_ul_nam_unit = p[1] & 1u;
         g_ul_bytes_written = 0;
         memset(g_ul_raw, 0, sizeof(g_ul_raw));
@@ -2407,16 +2817,25 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
         }
         g_ul_name[ni] = '\0';
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, g_ul_slot, g_ul_nam_unit, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, (uint8_t)(slot_i & 0x7Fu), g_ul_nam_unit };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x14u && plen >= 1) { /* CLEAR_NAM2: <slot> */
-        uint8_t slot = p[0] & 0x0Fu;
-        dsp_clear_nam2(slot);
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x54, slot, 0x00, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        dsp_clear_nam2(slot_i);
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x54, (uint8_t)(slot_i & 0x7Fu), 0x00 };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x15u && plen >= 2) { /* UPLOAD_BEGIN_IR: <slot> <cab_unit 0|1 | 2 = long> [name...] */
-        g_ul_slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        g_ul_slot = (uint8_t)slot_i;
         g_ul_nam_unit = p[1] & 1u; /* reuse unit field for cab_unit 0=CAB1, 1=CAB2 */
         g_ul_bytes_written = 0;
         memset(g_ul_raw, 0, ((p[1] & 2u) ? CAB_LONG_SAMPLES : CAB_IR_SAMPLES) * 2u + 4u);
@@ -2425,39 +2844,54 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
         }
         g_ul_name[ni] = '\0';
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x55, g_ul_slot, g_ul_nam_unit, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x55, (uint8_t)(slot_i & 0x7Fu), g_ul_nam_unit };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x16u && plen >= 2) { /* UPLOAD_COMMIT_IR: <slot | (silent?0x40:0)> <cab_unit 0|1 | 2 = long> */
-        uint8_t slot   = p[0] & 0x0Fu;
+        int slot_i     = resolve_slot_arg(p[0], 0, 1);
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
         uint8_t unit   = p[1] & 1u;
         int ok = 0;
-        if ((p[1] & 2u) && g_ul_bytes_written >= (CAB_LONG_SAMPLES * 2u + 4u)) {
-            /* Long (2048-sample) IR: always CAB 1 (v1.2.11+) */
-            float scale = 1.0f / 32768.0f;
-            memcpy(&scale, g_ul_raw, 4u);
-            ok = dsp_load_ir_long_ex((int)slot, (const int16_t *)(g_ul_raw + 4u), scale, g_ul_name, (int)silent) != 0;
-            unit = 0u;
-        } else if (!(p[1] & 2u) && g_ul_bytes_written >= (CAB_IR_SAMPLES * 2u + 4u)) {
-            float scale = 1.0f / 32768.0f;
-            memcpy(&scale, g_ul_raw, 4u);
-            const int16_t *pcm = (const int16_t *)(g_ul_raw + 4u);
-            ok = dsp_load_ir_unit_ex((int)slot, (int)unit, pcm, scale, g_ul_name, (int)silent) != 0;
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
+            int was_draft = draft_get(slot_i);
+            mark_live_load_draft((uint8_t)slot_i, (int)silent);
+            if ((p[1] & 2u) && g_ul_bytes_written >= (CAB_LONG_SAMPLES * 2u + 4u)) {
+                /* Long (2048-sample) IR: always CAB 1 (v1.2.11+) */
+                float scale = 1.0f / 32768.0f;
+                memcpy(&scale, g_ul_raw, 4u);
+                ok = dsp_load_ir_long_ex(slot_i, (const int16_t *)(g_ul_raw + 4u), scale, g_ul_name, (int)silent) != 0;
+                unit = 0u;
+            } else if (!(p[1] & 2u) && g_ul_bytes_written >= (CAB_IR_SAMPLES * 2u + 4u)) {
+                float scale = 1.0f / 32768.0f;
+                memcpy(&scale, g_ul_raw, 4u);
+                const int16_t *pcm = (const int16_t *)(g_ul_raw + 4u);
+                ok = dsp_load_ir_unit_ex(slot_i, (int)unit, pcm, scale, g_ul_name, (int)silent) != 0;
+            }
+            if (!ok && !was_draft) draft_clr(slot_i);
         }
-        if (ok) mark_live_load_draft(slot, (int)silent);
-        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x56, slot, unit, (uint8_t)(ok ? 0 : 1), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x56, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), unit, (uint8_t)(ok ? 0 : 1) };
+        int an = 8;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         if (!silent) {
             pedal_ui_flash_all(12u);
         }
     } else if (cmd == 0x17u && plen >= 2) { /* CLEAR_IR: <slot> <cab_unit 0|1> */
-        uint8_t slot = p[0] & 0x0Fu;
+        int slot_i   = resolve_slot_arg(p[0], 0, 0);
         uint8_t unit = p[1] & 1u;
-        dsp_clear_ir_unit((int)slot, (int)unit);
-        mark_live_load_draft(slot, 0);
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x57, slot, unit, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
+            dsp_clear_ir_unit(slot_i, (int)unit);
+            mark_live_load_draft((uint8_t)slot_i, 0);
+        }
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x57, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), unit };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x11u && plen >= 4) { /* UPLOAD_CHUNK: <slot> <off_hi7> <off_lo7> <7-bit groups...> */
         uint32_t off = ((uint32_t)(p[1] & 0x7Fu) << 7) | (uint32_t)(p[2] & 0x7Fu);
         int i = 3;
@@ -2477,16 +2911,18 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
          *   NAM1: [gain bass mid treb vol color [block_level]]  (v1.3.18+: optional level CC)
          *   NAM2: [block_level]                                 (v1.3.18+: optional; older apps send none)
          * Optional Block Level is stored with the capture so Auto-Match survives slot reload (#14). */
-        uint8_t slot   = p[0] & 0x0Fu;
+        int slot_i     = resolve_slot_arg(p[0], 0, 1);
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
+        uint8_t slot   = (slot_i >= 0) ? (uint8_t)slot_i : 0u;
         int ok = 0;
-        if (g_ul_bytes_written >= sizeof(g_ul_raw)) {
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS && g_ul_bytes_written >= sizeof(g_ul_raw)) {
+            int was_draft = draft_get((int)slot);
+            mark_live_load_draft(slot, (int)silent);
             int res = dsp_load_raw_weights_unit_ex(slot, (int)g_ul_nam_unit, (const float *)g_ul_raw,
                                                    DSP_A2LITE_WEIGHTS, g_ul_name, (int)silent);
             ok = (res != 0);
             if (ok) {
                 dsp_state_t *st = dsp_state();
-                mark_live_load_draft(slot, (int)silent);
                 if (!silent) {
                     int keep_live = (slot == st->active_slot);
                     if (keep_live) {
@@ -2530,38 +2966,51 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                      * until cmd 0x35 arrives with the exact FX enable/routing state (zero burst/click!). */
                     g_silent_active_dirty = 1u;
                 }
+            } else if (!was_draft) {
+                draft_clr((int)slot);
             }
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x52, slot, (uint8_t)(ok ? 0 : 1), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x52, (uint8_t)(slot & 0x7Fu), (uint8_t)(ok ? 0 : 1) };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         if (!silent) {
             pedal_ui_flash_all(20u);
         }
     } else if (cmd == SYSEX_SET_PARAM && plen >= 2) { /* SET_PARAM (v1.3.46): <param> <value> */
         apply_param(p[0] & 0x7Fu, p[1] & 0x7Fu);
-    } else if (cmd == SYSEX_SELECT_SLOT && plen >= 1) { /* SELECT_PRESET (v1.3.46): <slot 0..15> */
-        if (p[0] < DSP_NUM_SLOTS) select_slot_for_app((int)p[0]);
+    } else if (cmd == SYSEX_SELECT_SLOT && plen >= 1) { /* SELECT_PRESET: <slot_lo7> [slot_hi7] */
+        uint16_t slot = (plen >= 2) ? (uint16_t)(((uint16_t)(p[1] & 0x7Fu) << 7) | (p[0] & 0x7Fu)) : (uint16_t)(p[0] & 0x7Fu);
+        if (slot < (uint16_t)DSP_NUM_SLOTS) select_slot_for_app((int)slot);
     } else if (cmd == 0x20u && plen >= 1) { /* SAVE_PARAMS: <slot> */
-        uint8_t slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
         uint8_t status = 1u;
-        if (!flash_owner_is_busy(&g_flash_owner)) {
-            uint16_t prev_draft = g_draft_mask;
-            g_draft_mask &= (uint16_t)~(1u << slot); /* saved now */
-            dsp_save_params_to_slot(slot);
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS && !flash_owner_is_busy(&g_flash_owner)) {
+            uint32_t prev_draft[DSP_SLOT_MASK_WORDS];
+            memcpy(prev_draft, g_draft_bits, sizeof(prev_draft));
+            draft_clr(slot_i); /* saved now */
+            dsp_save_params_to_slot(slot_i);
             if (!g_booted_from_flash || persist_save_to_flash()) {
                 status = 0u;
             } else {
-                g_draft_mask = prev_draft;
+                memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits));
             }
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x60, slot, status, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x21u && plen >= 2) { /* CLONE_SLOT: <src_slot> <dst_slot> */
-        uint8_t src = p[0] & 0x0Fu;
-        uint8_t dst = p[1] & 0x0Fu;
-        int ok = dsp_clone_slot((int)src, (int)dst);
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x61, dst, (uint8_t)(ok ? 0 : 1), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x60, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), status };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
+    } else if (cmd == 0x21u && plen >= 2) { /* CLONE_SLOT: <src_lo7> <dst_lo7> [<src_hi7> <dst_hi7>] */
+        int src = (plen >= 4) ? (int)(((uint16_t)(p[2] & 0x7Fu) << 7) | (p[0] & 0x7Fu)) : (int)(p[0] & 0x7Fu);
+        int dst = (plen >= 4) ? (int)(((uint16_t)(p[3] & 0x7Fu) << 7) | (p[1] & 0x7Fu)) : (int)(p[1] & 0x7Fu);
+        int ok = dsp_clone_slot(src, dst);
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x61, (uint8_t)(dst & 0x7Fu), (uint8_t)(ok ? 0 : 1) };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, dst);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         if (ok) send_ping_reply();
     } else if (cmd == PROTO_CMD_BLOCK_SET_PARAM && plen >= 3) { /* BLOCK_SET_PARAM: <block 0..13> <pidx 0..3> <val 0..127> */
         if (p[0] < FX_NUM_BLOCKS) {
@@ -2573,26 +3022,34 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             dsp_set_fx_enable(p[0], p[1] & 1u);
             controller_edit();
         }
-    } else if (cmd == 0x4Du && plen >= 1) { /* CLEAR_SLOT (v1.3.49, #26): <slot>; reply 0x5B <slot> <status> */
+    } else if (cmd == 0x4Du && plen >= 1) { /* CLEAR_SLOT (v1.3.49, #26): <slot>; reply 0x5B <slot> <status> [slot_hi7] */
         /* status: 0 cleared and saved, 1 refused (slot 0 / the only preset / busy), 2 cleared until power-off
          * (RAM test: nothing is written), 3 cleared but the flash write failed. */
-        uint8_t slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
         uint8_t status = 1u;
-        if (!flash_owner_is_busy(&g_flash_owner)) {
-            if (slot != 0u && slot == dsp_state()->active_slot) select_next_valid_slot();
-            if (dsp_clear_slot((int)slot)) {
-                uint16_t prev_draft = g_draft_mask;
-                g_draft_mask &= (uint16_t)~(1u << slot);
-                autosave_clear_saved((uint16_t)(1u << slot));
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS && !flash_owner_is_busy(&g_flash_owner)) {
+            if (slot_i != 0 && slot_i == (int)dsp_state()->active_slot) select_next_valid_slot();
+            if (dsp_clear_slot(slot_i)) {
+                uint32_t prev_draft[DSP_SLOT_MASK_WORDS];
+                memcpy(prev_draft, g_draft_bits, sizeof(prev_draft));
+                draft_clr(slot_i);
+                {
+                    uint32_t clr[DSP_SLOT_MASK_WORDS] = { 0u, 0u, 0u, 0u, 0u };
+                    clr[(unsigned)slot_i >> 5] = 1u << ((unsigned)slot_i & 31u);
+                    autosave_clear_saved_bits(clr);
+                }
                 if (!g_booted_from_flash) status = 2u;
                 else if (persist_save_to_flash()) status = 0u;
-                else { g_draft_mask = prev_draft; status = 3u; }
+                else { memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits)); status = 3u; }
             }
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x5B, slot, status, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x5B, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), status };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
         send_ping_reply();
-        proto_send_presets();
+        if (slot_i < (int)PROTO_SLOTS) proto_send_presets();
     } else if (cmd == 0x32u && plen >= FX_NUM_BLOCKS) { /* FX_SET_ORDER: <b0..b8> */
         uint8_t ord[FX_NUM_BLOCKS];
         for (int i = 0; i < FX_NUM_BLOCKS; i++) ord[i] = p[i] & 0x0Fu;
@@ -2602,13 +3059,15 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x33u) { /* FX_GET_STATE: reply 0x73 with full 9-block chain + order + NAM1/2 flags */
         send_fx_state_reply();
     } else if (cmd == 0x34u && plen >= EXT_CFG_PAYLOAD_LEN) { /* STOMP_SET_EXT_CFG (ext_cfg.h) */
-        ext_cfg_t c = ext_cfg_from_sysex(p);
+        ext_cfg_t c = ext_cfg_from_sysex_ex(p, plen);
         dsp_set_ext_stomp_cfg(c.count, c.led_mode, c.cols, c.slots);
         uint8_t ack[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x74, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x35u && plen >= (8 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6)) {
         /* SLOT_SET_STATE (v2.2): silent direct write of 14-block FX chain + 7-bit models + order + optional lanes/split/mics */
-        uint8_t slot = p[0] & 0x0Fu;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        uint8_t slot = (uint8_t)slot_i;
         uint8_t ord[FX_NUM_BLOCKS];
         fx_block_t fxb[FX_NUM_BLOCKS];
         for (int i = 0; i < FX_NUM_BLOCKS; i++) ord[i] = p[8 + i] & 0x0Fu;
@@ -2668,8 +3127,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             g_silent_active_dirty = 0u;
             dsp_select_slot(slot);
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x75, slot, (uint8_t)(ok ? 0 : 1), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x75, (uint8_t)(slot & 0x7Fu), (uint8_t)(ok ? 0 : 1) };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x36u && plen >= 1) {
         /* MIDI_MAP_SET: onboard 64-entry standalone MIDI mapping table!
          *   subcmd 0: clear all
@@ -2761,12 +3223,16 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         send_type_mem(p[0] & 0x7Fu);
     } else if (cmd == 0x1Au && plen >= 3) {
         /* TYPE_MEM_PUT (v1.3.55): <slot|0x7F> <part> <more> <records>: part 0 replaces the memory,
-         * later parts add to it. Reply 0x1D <slot|0x7F> <part> <0 ok | 1 a record was bad>. */
-        uint8_t wire = p[0] & 0x7Fu;
-        uint8_t tag = (wire == PT_WIRE_LIVE) ? (uint8_t)PT_SLOT_LIVE : (uint8_t)(wire & 0x0Fu);
+         * later parts add to it. Reply 0x1D <slot|0x7F> <part> <0 ok | 1 a record was bad> [slot_hi7]. */
+        int slot_arg = resolve_slot_arg(p[0], 1, 0);
+        uint8_t wire = (slot_arg >= 0) ? (uint8_t)(slot_arg & 0x7Fu) : 0x7Fu;
+        uint8_t tag = (slot_arg < 0) ? (uint8_t)PT_SLOT_LIVE : (uint8_t)slot_arg;
         int ok = pt_wire_put(tag, (p[1] & 0x7Fu) == 0u, p + 3, plen - 3);
-        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x1D, wire, (uint8_t)(p[1] & 0x7Fu), (uint8_t)(ok ? 0u : 1u), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x1D, wire, (uint8_t)(p[1] & 0x7Fu), (uint8_t)(ok ? 0u : 1u) };
+        int an = 8;
+        sysex_append_slot_hi(ack, &an, slot_arg);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x39u && plen >= 13) { /* CAB_SET_MIC_CFG: <unit 0|1> <12 mic bytes> */
         uint8_t unit = p[0] & 1u;
         cab_mic_cfg_t m;
@@ -2805,8 +3271,8 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         dsp_set_split_cfg(&sp, lanes_ptr);
         uint8_t ack[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x78, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x3Bu && plen >= 33) { /* FX_SET_EQ_EXT: <slot 0..15 or 0x7F live> <32 eq bytes> [<lo> <hi> [<block>]] */
-        uint8_t target = p[0] & 0x7Fu;
+    } else if (cmd == 0x3Bu && plen >= 33) { /* FX_SET_EQ_EXT: <slot|0x7F> <32 eq bytes> [<lo> <hi> [<block>]] */
+        int slot_arg = resolve_slot_arg(p[0], 1, 0);
         eq_ext_cfg_t eq;
         for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
             eq.bands[i].freq_cc = p[1 + i * 3]     & 0x7Fu;
@@ -2815,7 +3281,6 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         eq.level_cc = p[31] & 0x7Fu;
         eq.flags    = (p[32] | EQ_FLAG_VALID) & 0x7Fu;
-        int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
         uint8_t blk = (plen >= 36) ? (uint8_t)(p[35] & 0x7Fu) : 0x7Fu;
         if (blk < FX_NUM_BLOCKS && cold_code_ready()) {
             dsp_set_eq_ext_block(slot_arg, (int)blk, &eq);
@@ -2824,15 +3289,21 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             dsp_set_eq_ext(slot_arg, &eq);
             if (plen >= 35) dsp_set_eq_cut(slot_arg, p[33], p[34]); /* v1.2.11+: <lo_cut> <hi_cut> */
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7B, target, 0x00, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x3Cu && plen >= 1 + (int)KNOB_MAP_WIRE) { /* KNOB_SET_MAP: <slot 0..15 or 0x7F live> <12 or 16 bytes> */
-        uint8_t target = p[0] & 0x7Fu;
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7B, (uint8_t)(slot_arg >= 0 ? (slot_arg & 0x7Fu) : 0x7Fu), 0x00 };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_arg);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
+    } else if (cmd == 0x3Cu && plen >= 1 + (int)KNOB_MAP_WIRE) { /* KNOB_SET_MAP: <slot|0x7F> <12 or 16 bytes> */
+        int slot_arg = resolve_slot_arg(p[0], 1, 0);
         knob_map_t m;
         knob_map_from_wire(&m, &p[1], plen - 1);
-        dsp_set_knob_map((target < DSP_NUM_SLOTS) ? (int)target : -1, &m);
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7C, target, 0x00, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        dsp_set_knob_map(slot_arg, &m);
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7C, (uint8_t)(slot_arg >= 0 ? (slot_arg & 0x7Fu) : 0x7Fu), 0x00 };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_arg);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x3Du && plen >= 2) { /* STOMP_LOCK_MASK (#7): <lo7> <hi7> -> reply 0x7D */
         uint16_t mask = (uint16_t)((p[0] & 0x7Fu) | ((uint16_t)(p[1] & 0x7Fu) << 7));
         dsp_state()->stomp_lock_mask = mask;
@@ -2840,13 +3311,18 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7D, (uint8_t)(mask & 0x7Fu), (uint8_t)((mask >> 7) & 0x7Fu), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x3Eu && plen >= 2) { /* SLOT_DRAFT: <slot> <1 = holds unsaved edits | 0 = saved> */
-        uint8_t slot = p[0] & 0x0Fu;
-        if (p[1] & 1u) g_draft_mask |= (uint16_t)(1u << slot);
-        else g_draft_mask &= (uint16_t)~(1u << slot);
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7E, slot, (uint8_t)(p[1] & 1u), 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
+            if (p[1] & 1u) draft_set(slot_i);
+            else draft_clr(slot_i);
+        }
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7E, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), (uint8_t)(p[1] & 1u) };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_i);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> [<dly_duck>] [<frz_motion>] [<rev_ext>] */
-        uint8_t target = p[0] & 0x7Fu;
+        int slot_arg = resolve_slot_arg(p[0], 1, 0);
         fx_tone_cfg_t t;
         fx_tone_default(&t);
         t.dly_lo_cc   = p[1] & 0x7Fu;
@@ -2856,13 +3332,15 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         t.flags       = p[5] & 0x7Fu;
         if (plen >= 7) t.dly_duck_cc = p[6] & 0x7Fu;
         if (plen >= 8) t.frz_motion_cc = p[7] & 0x7Fu;
-        else if (target >= DSP_NUM_SLOTS || target == dsp_state()->active_slot)
+        else if (slot_arg < 0 || slot_arg == (int)dsp_state()->active_slot)
             t.frz_motion_cc = dsp_state()->fx_tone.frz_motion_cc; /* apps before v1.5.10 keep Motion */
-        int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
         dsp_set_fx_tone(slot_arg, &t);
         if (plen >= 9) dsp_set_rev_ext(slot_arg, p[8]); /* apps before v1.5.14 leave it as it is */
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, target, 0x00, 0xF7 };
-        usb_midi_send_sysex(ack, sizeof(ack));
+        uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, (uint8_t)(slot_arg >= 0 ? (slot_arg & 0x7Fu) : 0x7Fu), 0x00 };
+        int an = 7;
+        sysex_append_slot_hi(ack, &an, slot_arg);
+        ack[an++] = 0xF7;
+        usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x4Bu && plen >= (int)(4u + MTAP_TAPS * 5u)) {
         /* MTAP_SET (v1.3.46): <slot|0x7F> <unit 0/1> <block|0x7F> <flags> 4 x <t_hi t_lo fb pan lvl>; reply 0x64 */
         mtap_sysex_set(p);
@@ -2879,12 +3357,13 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         } else if (op == 1u) {
             tempo_tap_now();
         } else if (op == 2u && plen >= 4) {
-            dsp_set_tempo_div((p[1] < DSP_NUM_SLOTS) ? (int)p[1] : -1, p[2] & 0x7Fu, p[3] & 0x7Fu);
+            dsp_set_tempo_div(resolve_slot_arg(p[1], 1, 0), p[2] & 0x7Fu, p[3] & 0x7Fu);
             (void)dsp_tempo_apply();
             send_fx_state_reply();
         } else if (op == 3u && plen >= 2 + FX_NUM_BLOCKS) {
+            int slot_arg = resolve_slot_arg(p[1], 1, 0);
             for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++)
-                dsp_set_tempo_div((p[1] < DSP_NUM_SLOTS) ? (int)p[1] : -1, b, p[2 + b] & 0x7Fu);
+                dsp_set_tempo_div(slot_arg, b, p[2 + b] & 0x7Fu);
             (void)dsp_tempo_apply();
             send_fx_state_reply();
         }
@@ -2893,7 +3372,8 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x54u) { /* FLUSH_PERSIST (v1.3.60): write RAM preset bank to QSPI flash once */
         handle_flush_persist();
     } else if (cmd == 0x55u && plen >= 1) { /* SLOT_ASSET_INFO (v1.3.60): <slot> -> reply 0x1E */
-        handle_slot_asset_info(p[0] & 0x0Fu);
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS) handle_slot_asset_info(slot_i);
     } else if (cmd == 0x56u && plen >= 6) { /* SLOT_ASSET_READ (v1.3.60): <slot> <kind> <off> <len> -> reply 0x1F */
         handle_slot_asset_read(p);
     } else if (cmd == 0x57u && plen >= 33) { /* DYNEQ_SET (v1.3.61, #33): <slot|0x7F> <32 B bands> [<block>, v1.3.73] -> reply 0x4C */
@@ -2908,22 +3388,36 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         eq_cut_blk_sysex_set(p);
     } else if (cmd == 0x5Cu && plen >= 1) { /* EQ_CUT_BLK_GET (v1.3.62): <slot|0x7F> -> reply 0x4E */
         send_eq_cut_blk_state(p[0] & 0x7Fu);
-    } else if (cmd == 0x22u) { /* AUTOSAVE_GET (v1.3.6): reply 0x62 */
-        send_autosave_state();
+    } else if (cmd == 0x22u) { /* AUTOSAVE_GET (v1.3.6+): optional <page 0..9> -> reply 0x62 */
+        if (plen >= 1) {
+            send_autosave_state_page(p[0] & 0x7Fu);
+        } else {
+            send_autosave_state();
+        }
     } else if (cmd == 0x23u && plen >= 1) { /* AUTOSAVE_SET: <0 off | 1 on>, kept in flash + LED chase; reply 0x62 */
         autosave_apply_and_chase((p[0] & 1u) != 0u);
-    } else if (cmd == 0x24u && plen >= 3) { /* AUTOSAVE_TAKEN: <mask lo7 mid7 hi2> OpenRig took these in; reply 0x62 */
+    } else if (cmd == 0x24u && plen >= 3) { /* AUTOSAVE_TAKEN: <mask lo7 mid7 hi2> [<page 0..9>]; reply 0x62 */
         uint16_t m = (uint16_t)((p[0] & 0x7Fu) | ((uint16_t)(p[1] & 0x7Fu) << 7) | ((uint16_t)(p[2] & 0x03u) << 14));
-        autosave_clear_saved(m);
+        uint8_t page = (plen >= 4) ? (p[3] & 0x7Fu) : 0u;
+        if (page >= 10u) page = 9u;
+        autosave_clear_page_mask(page, m);
         (void)persist_save_header_settings();
-        send_autosave_state();
+        if (plen >= 4) {
+            send_autosave_state_page(page);
+        } else {
+            send_autosave_state();
+        }
     } else if (cmd == 0x25u && plen >= 1) { /* SLOT_GET_STATE: <slot>; reply 0x63 = 0x73 dump of the stored preset + 7 scalars */
         static dsp_state_t view;
-        if (dsp_slot_view((int)(p[0] & 0x0Fu), &view)) {
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS && dsp_slot_view(slot_i, &view)) {
             send_fx_state(&view, 0x63u, 1);
         } else {
-            uint8_t nak[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x63, (uint8_t)(p[0] & 0x0Fu), 0xF7 };
-            usb_midi_send_sysex(nak, sizeof(nak));
+            uint8_t nak[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x63, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u) };
+            int an = 6;
+            sysex_append_slot_hi(nak, &an, slot_i);
+            nak[an++] = 0xF7;
+            usb_midi_send_sysex(nak, (uint32_t)an);
         }
     } else if (cmd == 0x4Au) { /* FW_INSTALLED_MATCH: reply 0x6F <0 same | 1 different | 2 none | 3 unreadable> */
         if (!g_fwcmp.active) fw_compare_start();
@@ -3391,9 +3885,16 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                              * sectors 0x00000..0x38000 - NEVER overwrite an existing CRC-valid preset
                              * bank at 0x100000/0x110000 with volatile RAM! */
                             if (!persist_flash_pool_valid()) {
-                                if (!flash_owner_begin_finalize(&g_flash_owner) ||
-                                    !persist_save_to_flash_locked()) {
+                                if (!flash_owner_begin_finalize(&g_flash_owner)) {
                                     ok = 0;
+                                } else {
+                                    g_install_finalize_write = 1u;
+                                    preset_store_set_install_finalize(1);
+                                    pt_set_install_finalize(1);
+                                    if (!persist_save_to_flash_locked()) ok = 0;
+                                    pt_set_install_finalize(0);
+                                    preset_store_set_install_finalize(0);
+                                    g_install_finalize_write = 0u;
                                 }
                             }
                         } else {
@@ -3663,6 +4164,8 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             ik125_panel_set_diag_override(0u);
         }
 #endif
+    } else if (cmd == SYSEX_V16_CMD) {
+        handle_v16_sysex(p, plen);
     } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x53u && p[1] == 0x44u && p[2] == 0x50u) {
         /* REBOOT TO SDP ("SDP"): defer USB detach by 350 ms so WinMM closes cleanly first */
         schedule_reboot(1u);
@@ -3688,6 +4191,27 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     if (verdict == PROTO_GATE_IGNORE) return;
     if (verdict != 0u) {
         proto_send_error(cmd, verdict);
+        return;
+    }
+    if (cmd == PROTO_CMD_SLOT_EXT) {
+        uint16_t ext_slot = (uint16_t)(((uint16_t)(p[1] & 0x7Fu) << 7) | (p[0] & 0x7Fu));
+        uint8_t inner_cmd = p[2] & 0x7Fu;
+        const uint8_t *inner_p = p + 3;
+        int inner_plen = plen - 3;
+        if (inner_cmd == PROTO_CMD_SLOT_EXT || ext_slot >= (uint16_t)DSP_NUM_SLOTS) {
+            proto_send_error(cmd, PROTO_ERR_UNKNOWN);
+            return;
+        }
+        uint8_t inner_verdict = proto_gate(inner_cmd, inner_plen, g_proto.role, proto_busy());
+        if (inner_verdict == PROTO_GATE_IGNORE) return;
+        if (inner_verdict != 0u) {
+            proto_send_error(inner_cmd, inner_verdict);
+            return;
+        }
+        int prev_ext = g_ext_slot_override;
+        g_ext_slot_override = (int)ext_slot;
+        if (!handle_proto_cmd(inner_cmd, inner_p, inner_plen)) handle_sysex_cmd(inner_cmd, inner_p, inner_plen);
+        g_ext_slot_override = prev_ext;
         return;
     }
     if (g_proto.role == PROTO_ROLE_EDITOR) {
@@ -3811,8 +4335,16 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
     case 26:
         st->stomp_mode = param_stomp_mode_from_value(val);
         break;
-    case 27: st->ab_slot_a  = val & 0x0Fu; break;
-    case 28: st->ab_slot_b  = val & 0x0Fu; break;
+    case 27: {
+        int s = resolve_slot_arg(val, 0, 0);
+        if (s >= 0 && s < DSP_NUM_SLOTS) st->ab_slot_a = (uint8_t)s;
+        break;
+    }
+    case 28: {
+        int s = resolve_slot_arg(val, 0, 0);
+        if (s >= 0 && s < DSP_NUM_SLOTS) st->ab_slot_b = (uint8_t)s;
+        break;
+    }
     case 29: st->trails_en     = (val >= 64u) ? 1u : 0u; break;
     case 30: tuner_set_active(val >= 64u ? 1 : 0); send_tuner_sysex(); break;
     case 31: st->tuner_hold_en = (val >= 64u) ? 1u : 0u; break;
@@ -3893,9 +4425,11 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
     }
 
     switch (e->action) {
-    case MM_ACT_SELECT_SLOT:
-        select_slot_and_notify((int)(e->arg0 & 0x0Fu));
+    case MM_ACT_SELECT_SLOT: {
+        uint16_t slot = midi_map_slot_arg(e);
+        if (slot < (uint16_t)DSP_NUM_SLOTS) select_slot_and_notify((int)slot);
         return;
+    }
     case MM_ACT_TOGGLE_BYPASS:
         st->bypass = st->bypass ? 0u : 1u;
         send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
@@ -3934,15 +4468,22 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         select_prev_valid_slot();
         return;
     case MM_ACT_SAVE_SLOT:
-        if (flash_owner_is_busy(&g_flash_owner)) return;
+        if (!g_booted_from_flash || flash_owner_is_busy(&g_flash_owner)) return;
         dsp_save_params_to_slot((int)st->active_slot);
         {
-            uint16_t prev_draft = g_draft_mask;
-            g_draft_mask &= (uint16_t)~(1u << (st->active_slot & 0x0Fu));
-            if (!persist_save_to_flash() && g_booted_from_flash) {
-                g_draft_mask = prev_draft;
-            } else if (g_midi_from_controller) {
+            uint32_t prev_draft[DSP_SLOT_MASK_WORDS];
+            uint32_t prev_as[DSP_SLOT_MASK_WORDS];
+            memcpy(prev_draft, g_draft_bits, sizeof(prev_draft));
+            autosave_saved_bits(prev_as);
+            draft_clr((int)st->active_slot);
+            if (g_midi_from_controller) {
                 autosave_note_saved_on_pedal(st->active_slot);
+            }
+            if (!persist_save_to_flash()) {
+                memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits));
+                if (g_midi_from_controller) {
+                    autosave_set_saved_bits(prev_as);
+                }
             }
         }
         pedal_ui_flash_all(15u);
@@ -4001,7 +4542,7 @@ static midi_press_t g_midi_presses[MIDI_PRESS_MAX]; /* buttons timed for tap / h
 
 /* origin: 1 = a controller plugged into the pedal (g_midi_from_controller), also for a hold fired later */
 COLD_TEXT static void run_midi_mapping_cb(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {
-    (void)ctx;
+    if (ctx && e->action == MM_ACT_SELECT_SLOT) return; /* already handled via bank-select slot */
     uint8_t was = g_midi_from_controller;
     g_midi_from_controller = origin;
     run_midi_mapping(e, val, pressed);
@@ -4013,7 +4554,34 @@ COLD_TEXT static void run_midi_mapping_cb(const midi_map_entry_t *e, uint8_t val
  * isn't mapped: the pedal has no built-in CC or Program Change behaviour. Tap and hold mappings
  * are timed: a tap runs on the release, a hold once the button has been down 0.6 s (midi_map_dispatch). */
 COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
-    midi_map_dispatch(g_midi_map, g_midi_map_count, g_midi_presses, m, g_ui_tick, g_midi_from_controller, run_midi_mapping_cb, 0);
+    if (m->type == MM_TYPE_CC && (m->number == 0u || m->number == 32u)) {
+        midi_bank_on_cc(&g_midi_bank, m->channel, m->number, m->value);
+    }
+    int bank_fired = 0;
+    if (m->type == MM_TYPE_PC && g_midi_bank.lsb[m->channel & 0x0Fu] > 0u) {
+        uint16_t bank_slot = midi_bank_pc_slot(&g_midi_bank, m->channel, m->number);
+        if (bank_slot < (uint16_t)DSP_NUM_SLOTS) {
+            /* If a PC or slot-select mapping exists on this channel/omni for this PC, select the bank-addressed slot. */
+            int matched = 0;
+            for (int i = midi_map_next_match(g_midi_map, g_midi_map_count, m, 0);
+                 i >= 0;
+                 i = midi_map_next_match(g_midi_map, g_midi_map_count, m, i + 1)) {
+                if (g_midi_map[i].action == MM_ACT_SELECT_SLOT) {
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched) {
+                if (switch_preset((int)bank_slot)) {
+                    preset_changed_reports(-1);
+                    pedal_ui_flash_all(12u);
+                }
+                bank_fired = 1;
+            }
+        }
+    }
+    midi_map_dispatch(g_midi_map, g_midi_map_count, g_midi_presses, m, g_ui_tick, g_midi_from_controller,
+                      run_midi_mapping_cb, bank_fired ? (void *)1 : 0);
 }
 
 COLD_TEXT static void midi_press_fire(uint32_t now) {
@@ -4117,11 +4685,13 @@ static void autosave_write(void) {
         autosave_abort_hold();
         return;
     }
-    uint16_t prev_draft = g_draft_mask;
-    uint16_t m = autosave_commit_begin();
-    g_draft_mask &= (uint16_t)~m; /* saved now: these slots' RAM is what goes to flash */
+    uint32_t prev_draft[DSP_SLOT_MASK_WORDS];
+    uint32_t m[DSP_SLOT_MASK_WORDS];
+    memcpy(prev_draft, g_draft_bits, sizeof(prev_draft));
+    autosave_commit_begin_bits(m);
+    for (unsigned i = 0u; i < DSP_SLOT_MASK_WORDS; i++) g_draft_bits[i] &= ~m[i]; /* saved now */
     int ok = persist_save_to_flash();
-    if (!ok) g_draft_mask = prev_draft;
+    if (!ok) memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits));
     autosave_commit_end(ok);
     if (autosave_host_present()) send_autosave_state();
 }
@@ -4132,7 +4702,7 @@ static void autosave_write(void) {
 static int mapping_state(const midi_map_entry_t *e) {
     dsp_state_t *st = dsp_state();
     switch (e->action) {
-    case MM_ACT_SELECT_SLOT:   return st->active_slot == (e->arg0 & 0x0Fu);
+    case MM_ACT_SELECT_SLOT:   return st->active_slot == midi_map_slot_arg(e);
     case MM_ACT_TOGGLE_BYPASS: return st->bypass == 0u;
     case MM_ACT_TOGGLE_TUNER:  return tuner_state()->active != 0;
     case MM_ACT_TOGGLE_TRAILS: return st->trails_en != 0u;
@@ -4306,7 +4876,8 @@ void fw_main(void) {
     /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
      * On RAM-only SDP boot, this returns immediately without touching FlexSPI! */
     persist_load_from_flash();
-    autosave_init(g_booted_from_flash, g_boot_autosave_en, g_boot_autosave_saved);
+    dsp_set_draft_bits(g_draft_bits);
+    autosave_init_bits(g_booted_from_flash, g_boot_autosave_en, g_boot_autosave_bits);
 
     /* Bring up USB Composite Audio (48kHz stereo full-duplex) + USB MIDI 1.0 first (60 ms detach delay);
      * from then on usb_role switches the port to host mode when a controller is plugged in instead. */
@@ -4351,6 +4922,7 @@ void fw_main(void) {
         .autosave_toggle_on_pedal     = autosave_toggle_on_pedal,
         .autosave_chase_draw          = autosave_chase_draw,
         .send_looper_state            = looper_report_editor,
+        .tap_tempo                    = tempo_tap_now,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;

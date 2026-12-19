@@ -40,12 +40,17 @@ enum {
     PROTO_CMD_PARAMS_GET       = 0x2D,
     PROTO_CMD_BLOCK_SET_PARAM  = 0x30,
     PROTO_CMD_BLOCK_SET_ENABLE = 0x31,
-    PROTO_CMD_CHAIN_GET        = 0x50
+    PROTO_CMD_CHAIN_GET        = 0x50,
+    PROTO_CMD_PRESETS_PAGE_GET = 0x52, /* public + editor: <start_lo7> <start_hi7> <count 1..16> */
+    PROTO_CMD_SLOT_EXT         = 0x6A, /* editor only: <slot_lo7> <slot_hi7> <inner_cmd> <inner_payload...> */
+    SYSEX_V16_CMD              = 0x6B  /* v1.6 multiplexed channel (GET public, SET editor only) */
 };
 
 /* Pedal -> host messages the protocol adds. */
 enum {
-    PROTO_MSG_CHAIN    = 0x4F,
+    PROTO_MSG_PRESETS_PAGE = 0x0F,
+    PROTO_MSG_CHAIN        = 0x4F,
+    SYSEX_V16_REP          = 0x53,
     PROTO_MSG_ERROR    = 0x5F,
     PROTO_MSG_HELLO    = 0x65,
     PROTO_MSG_PRESETS  = 0x66,
@@ -70,8 +75,9 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_TUNER  0x02u
 #define PROTO_FEAT_METERS 0x04u
 #define PROTO_FEAT_NAMES  0x08u
-#define PROTO_FEAT_BLOCKS 0x10u
-#define PROTO_FEAT_CHAIN  0x20u
+#define PROTO_FEAT_BLOCKS    0x10u
+#define PROTO_FEAT_CHAIN     0x20u
+#define PROTO_FEAT_SLOTS_150 0x40u
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */
@@ -87,6 +93,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_NAME_NOT_INSTALLED 3u /* RAM test boot: kept until power off */
 
 #define PROTO_SLOTS           16u
+#define PROTO_PAGE_MAX        16u           /* max presets per PRESETS_PAGE (0x0F) response */
 #define PROTO_BLOCKS          FX_NUM_BLOCKS /* block id = the firmware's FX_* index */
 #define PROTO_PARAM_FIRST     14u           /* PARAM_GAIN (param_sysex.h) */
 #define PROTO_PARAM_COUNT     31u           /* 14..44 (v1.3.70: +Pedal Lock; v1.3.60: +Output Limiter) */
@@ -113,8 +120,10 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_BLOCKS_LEN      (8u + PROTO_BLOCKS * PROTO_BLOCK_REC_LEN)
 #define PROTO_SPLIT_LEN       9u
 #define PROTO_CHAIN_LEN       (8u + PROTO_BLOCKS * 2u + PROTO_SPLIT_LEN)
-#define PROTO_PRESETS_MAX     (8u + PROTO_SLOTS * (2u + PROTO_NAME_MAX))
-#define PROTO_NAME_ACK_LEN    8u
+#define PROTO_PRESETS_MAX      (8u + PROTO_SLOTS * (2u + PROTO_NAME_MAX))
+#define PROTO_PRESETS_PAGE_MAX (13u + PROTO_PAGE_MAX * (2u + PROTO_NAME_MAX))
+#define PROTO_NAME_ACK_LEN     8u
+#define PROTO_NAME_ACK_MAX_LEN 9u
 
 typedef struct {
     uint32_t gen;          /* USB bus resets + suspends seen when this session started */
@@ -224,11 +233,18 @@ typedef struct {
  * bytes become '?'. An empty slot sends no name. */
 COLD_TEXT int proto_presets_msg(uint8_t out[PROTO_PRESETS_MAX], uint8_t active_slot,
                                 const proto_preset_t presets[PROTO_SLOTS]);
+/* Paged preset directory (0x0F): F0 7D 4E 32 0F <active_lo7> <active_hi7> <total_lo7> <total_hi7>
+ * <start_lo7> <start_hi7> <count> { <flags> <name_len> <name...> }* F7. */
+COLD_TEXT int proto_presets_page_msg(uint8_t out[PROTO_PRESETS_PAGE_MAX],
+                                     uint16_t active_slot, uint16_t total_slots,
+                                     uint16_t start, uint8_t count,
+                                     const proto_preset_t *presets);
 
 /* PRESET_SET_NAME payload <slot> <name_len> <name>: the slot (as sent, 0..127) and the name, NUL
  * padded to PROTO_NAME_MAX + 1, longer names cut to PROTO_NAME_MAX, bytes outside 0x20..0x7E as '?'.
  * Returns 0, or -1 when the payload holds fewer name bytes than name_len says (ERROR 3). */
 COLD_TEXT int proto_parse_set_name(const uint8_t *p, int plen, uint8_t *slot, char name[PROTO_NAME_MAX + 1u]);
 COLD_TEXT int proto_name_ack_msg(uint8_t out[PROTO_NAME_ACK_LEN], uint8_t slot, uint8_t status);
+COLD_TEXT int proto_name_ack_msg_ext(uint8_t out[PROTO_NAME_ACK_MAX_LEN], uint16_t slot, uint8_t status);
 
 #endif /* CONTROLLER_PROTO_H */

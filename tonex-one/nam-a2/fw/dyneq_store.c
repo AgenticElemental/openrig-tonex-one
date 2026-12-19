@@ -4,6 +4,8 @@
 
 #include "dyneq_store.h"
 #include "cold.h"
+#include "dsp.h"
+#include "preset_store.h"
 #include "qspi_ro.h"
 #include "sdram.h"
 
@@ -68,15 +70,32 @@ COLD_TEXT static int dqs_same(const dyneq_cfg_t *a, const dyneq_cfg_t *b) {
     return memcmp(a->band, b->band, sizeof(a->band)) == 0;
 }
 
-COLD_TEXT static int dqs_ok_slot(int slot) { return slot >= 0 && slot < (int)DQS_SLOTS; }
+COLD_TEXT static int dqs_ok_slot(int slot) {
+    return slot >= 0 && slot < (preset_store_ready() ? DSP_NUM_SLOTS : (int)DQS_SLOTS);
+}
 COLD_TEXT static int dqs_ok_block(int sidx) { return sidx >= 0 && sidx < (int)DQS_BLOCKS; }
-COLD_TEXT static dyneq_cfg_t *dqs_rec(int slot, int sidx) { return &g_dqs_slot[slot * (int)DQS_BLOCKS + sidx]; }
+COLD_TEXT static dyneq_cfg_t *dqs_rec(int slot, int sidx) {
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        return p ? &p->blk_dyneq[sidx] : 0;
+    }
+    return &g_dqs_slot[slot * (int)DQS_BLOCKS + sidx];
+}
 
 /* ---- the store ---- */
 
-COLD_TEXT int dqs_ready(void) { return g_dqs_img != 0; }
+COLD_TEXT int dqs_ready(void) { return g_dqs_live != 0; }
 
 COLD_TEXT void dqs_init(void) {
+    if (preset_store_ready()) {
+        if (!g_dqs_live) {
+            dyneq_cfg_t *live = (dyneq_cfg_t *)sdram_alloc(DQS_BLOCKS * sizeof(dyneq_cfg_t));
+            if (!live) return;
+            g_dqs_live = live;
+        }
+        for (unsigned b = 0; b < DQS_BLOCKS; b++) dyneq_cfg_default(&g_dqs_live[b]);
+        return;
+    }
     if (!g_dqs_img) {
         dyneq_cfg_t *live = (dyneq_cfg_t *)sdram_alloc(DQS_BLOCKS * sizeof(dyneq_cfg_t));
         dyneq_cfg_t *slots = live ? (dyneq_cfg_t *)sdram_alloc(DQS_SLOTS * DQS_BLOCKS * sizeof(dyneq_cfg_t)) : 0;
@@ -93,20 +112,26 @@ COLD_TEXT void dqs_init(void) {
 }
 
 COLD_TEXT void dqs_slot_load(int slot, const dyneq_cfg_t *legacy) {
-    if (!g_dqs_img || !dqs_ok_slot(slot)) return;
+    if (!g_dqs_live || !dqs_ok_slot(slot)) return;
     for (int b = 0; b < (int)DQS_BLOCKS; b++) {
-        const dyneq_cfg_t *own = dqs_rec(slot, b);
-        dqs_clean(&g_dqs_live[b], (own->magic == DYNEQ_MAGIC) ? own : legacy);
+        if (preset_store_ready()) {
+            preset_v2_t *p = preset_store_slot(slot);
+            const dyneq_cfg_t *own = (p && ((p->blk_dyneq_mask >> b) & 1u)) ? &p->blk_dyneq[b] : 0;
+            dqs_clean(&g_dqs_live[b], (own && own->magic == DYNEQ_MAGIC) ? own : legacy);
+        } else {
+            const dyneq_cfg_t *own = dqs_rec(slot, b);
+            dqs_clean(&g_dqs_live[b], (own->magic == DYNEQ_MAGIC) ? own : legacy);
+        }
     }
 }
 
 COLD_TEXT void dqs_live_apply(void) {
-    if (!g_dqs_img) return;
+    if (!g_dqs_live) return;
     for (int b = 0; b < (int)DQS_BLOCKS; b++) dyneq_set_block_cfg(b, &g_dqs_live[b]);
 }
 
 COLD_TEXT void dqs_live_set(int sidx, const dyneq_cfg_t *c) {
-    if (!g_dqs_img || !dqs_ok_block(sidx)) return;
+    if (!g_dqs_live || !dqs_ok_block(sidx)) return;
     dqs_clean(&g_dqs_live[sidx], c);
     dyneq_set_block_cfg(sidx, &g_dqs_live[sidx]);
 }
@@ -116,14 +141,30 @@ COLD_TEXT void dqs_live_set_all(const dyneq_cfg_t *c) {
 }
 
 COLD_TEXT void dqs_live_get(int sidx, const dyneq_cfg_t *legacy, dyneq_cfg_t *out) {
-    if (g_dqs_img && dqs_ok_block(sidx)) *out = g_dqs_live[sidx];
+    if (g_dqs_live && dqs_ok_block(sidx)) *out = g_dqs_live[sidx];
     else dqs_clean(out, legacy);
 }
 
 COLD_TEXT void dqs_slot_save(int slot, const dyneq_cfg_t *legacy) {
-    if (!g_dqs_img || !dqs_ok_slot(slot)) return;
+    if (!g_dqs_live || !dqs_ok_slot(slot)) return;
     dyneq_cfg_t base;
     dqs_clean(&base, legacy);
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (!p) return;
+        uint16_t mask = 0u;
+        for (int b = 0; b < (int)DQS_BLOCKS; b++) {
+            if (dqs_same(&g_dqs_live[b], &base)) {
+                memset(&p->blk_dyneq[b], 0, sizeof(p->blk_dyneq[b]));
+            } else {
+                p->blk_dyneq[b] = g_dqs_live[b];
+                mask |= (uint16_t)(1u << b);
+            }
+        }
+        p->blk_dyneq_mask = mask;
+        preset_store_mark_slot_dirty(slot);
+        return;
+    }
     for (int b = 0; b < (int)DQS_BLOCKS; b++) {
         dyneq_cfg_t *rec = dqs_rec(slot, b);
         if (dqs_same(&g_dqs_live[b], &base)) memset(rec, 0, sizeof(*rec)); /* follows the preset's */
@@ -132,28 +173,67 @@ COLD_TEXT void dqs_slot_save(int slot, const dyneq_cfg_t *legacy) {
 }
 
 COLD_TEXT void dqs_slot_clear(int slot) {
-    if (g_dqs_img && dqs_ok_slot(slot)) memset(dqs_rec(slot, 0), 0, DQS_BLOCKS * sizeof(dyneq_cfg_t));
+    if (!g_dqs_live || !dqs_ok_slot(slot)) return;
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (p) {
+            p->blk_dyneq_mask = 0u;
+            memset(p->blk_dyneq, 0, sizeof(p->blk_dyneq));
+            preset_store_mark_slot_dirty(slot);
+        }
+        return;
+    }
+    memset(dqs_rec(slot, 0), 0, DQS_BLOCKS * sizeof(dyneq_cfg_t));
 }
 
 COLD_TEXT void dqs_slot_set_all(int slot) { dqs_slot_clear(slot); }
 
 COLD_TEXT void dqs_slot_copy(int src, int dst) {
-    if (g_dqs_img && dqs_ok_slot(src) && dqs_ok_slot(dst) && src != dst) {
-        memcpy(dqs_rec(dst, 0), dqs_rec(src, 0), DQS_BLOCKS * sizeof(dyneq_cfg_t));
+    if (!g_dqs_live || !dqs_ok_slot(src) || !dqs_ok_slot(dst) || src == dst) return;
+    if (preset_store_ready()) {
+        preset_v2_t *ps = preset_store_slot(src);
+        preset_v2_t *pd = preset_store_slot(dst);
+        if (ps && pd) {
+            pd->blk_dyneq_mask = ps->blk_dyneq_mask;
+            memcpy(pd->blk_dyneq, ps->blk_dyneq, sizeof(pd->blk_dyneq));
+            preset_store_mark_slot_dirty(dst);
+        }
+        return;
     }
+    memcpy(dqs_rec(dst, 0), dqs_rec(src, 0), DQS_BLOCKS * sizeof(dyneq_cfg_t));
 }
 
 COLD_TEXT void dqs_slot_get(int slot, int sidx, const dyneq_cfg_t *legacy, dyneq_cfg_t *out) {
-    const dyneq_cfg_t *own = (g_dqs_img && dqs_ok_slot(slot) && dqs_ok_block(sidx)) ? dqs_rec(slot, sidx) : 0;
-    dqs_clean(out, (own && own->magic == DYNEQ_MAGIC) ? own : legacy);
+    if (g_dqs_live && dqs_ok_slot(slot) && dqs_ok_block(sidx)) {
+        if (preset_store_ready()) {
+            preset_v2_t *p = preset_store_slot(slot);
+            const dyneq_cfg_t *own = (p && ((p->blk_dyneq_mask >> sidx) & 1u)) ? &p->blk_dyneq[sidx] : 0;
+            dqs_clean(out, (own && own->magic == DYNEQ_MAGIC) ? own : legacy);
+            return;
+        }
+        const dyneq_cfg_t *own = dqs_rec(slot, sidx);
+        dqs_clean(out, (own && own->magic == DYNEQ_MAGIC) ? own : legacy);
+        return;
+    }
+    dqs_clean(out, legacy);
 }
 
 COLD_TEXT void dqs_slot_set(int slot, int sidx, const dyneq_cfg_t *c) {
-    if (g_dqs_img && dqs_ok_slot(slot) && dqs_ok_block(sidx)) dqs_clean(dqs_rec(slot, sidx), c);
+    if (!g_dqs_live || !dqs_ok_slot(slot) || !dqs_ok_block(sidx)) return;
+    if (preset_store_ready()) {
+        preset_v2_t *p = preset_store_slot(slot);
+        if (p) {
+            dqs_clean(&p->blk_dyneq[sidx], c);
+            p->blk_dyneq_mask |= (uint16_t)(1u << sidx);
+            preset_store_mark_slot_dirty(slot);
+        }
+        return;
+    }
+    dqs_clean(dqs_rec(slot, sidx), c);
 }
 
 COLD_TEXT int dqs_live_differs(int slot, const dyneq_cfg_t *slot_legacy) {
-    if (!g_dqs_img || !dqs_ok_slot(slot)) return 0;
+    if (!g_dqs_live || !dqs_ok_slot(slot)) return 0;
     for (int b = 0; b < (int)DQS_BLOCKS; b++) {
         dyneq_cfg_t saved;
         dqs_slot_get(slot, b, slot_legacy, &saved);
@@ -188,7 +268,7 @@ COLD_TEXT static uint32_t dqs_read_flash(uint8_t *buf, int from_flash) {
 }
 
 COLD_TEXT void dqs_load_flash(int from_flash) {
-    if (!g_dqs_img) return;
+    if (preset_store_ready() || !g_dqs_img) return;
     memset(g_dqs_slot, 0, DQS_SLOTS * DQS_BLOCKS * sizeof(dyneq_cfg_t));
     uint32_t used = dqs_read_flash(g_dqs_old, from_flash);
     const uint8_t *recs = g_dqs_old + sizeof(dqs_hdr_t);
@@ -207,7 +287,7 @@ COLD_TEXT static void dqs_img_add(dqs_hdr_t *h, uint32_t slot, uint32_t sidx, co
 }
 
 COLD_TEXT int dqs_save_flash(uint16_t draft_mask) {
-    if (!g_dqs_img) return 1;
+    if (preset_store_ready() || !g_dqs_img) return 1;
     dqs_hdr_t h = { DQS_MAGIC, 0u, 0u, 0u };
     /* Slots with unsaved edits keep what flash holds for them (as the preset pool does). */
     uint32_t old_used = draft_mask ? dqs_read_flash(g_dqs_old, 0) : 0u;

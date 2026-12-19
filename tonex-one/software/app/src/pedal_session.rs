@@ -5,30 +5,43 @@
 //! Pure state, no MIDI: `TonexManager` feeds it the pedal's events, asks it which preset name to
 //! write, and shows the errors it returns.
 
-use pod_midi::tonex::{HelloReply, PedalErrorCode, PresetEntry, PresetNameStatus};
+use pod_midi::tonex::{HelloReply, PedalErrorCode, PresetEntry, PresetNameStatus, MAX_NUM_SLOTS};
 #[cfg(test)]
 use pod_midi::tonex_flash::flash_refusal;
 use pod_midi::tonex_proto::{self as proto, FEATURE_PRESET_NAMES, PRESET_NAME_MAX, PROTO_MAJOR, SESSION_FW};
 use std::collections::HashSet;
 
-const SLOTS: usize = 16;
+const SLOTS: usize = MAX_NUM_SLOTS;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PedalSession {
     hello: Option<HelloReply>,
     /// The display name stored in each slot on the pedal, as far as the app knows; `None` when it
     /// doesn't (not asked yet, or a clone or upload just replaced it).
-    names: [Option<String>; SLOTS],
-    /// Bitmask of slots the pedal reported as filled in PRESETS (`None` until first PRESETS reply).
-    filled_mask: Option<u16>,
+    names: Vec<Option<String>>,
+    /// Per-slot filled state reported by the pedal (`None` until first PRESETS / PRESETS_PAGE reply).
+    filled: Option<Vec<bool>>,
     /// PRESET_SET_NAME writes not acknowledged yet: a PRESETS the pedal sent before handling them
     /// is older than what the app wrote, so it doesn't overwrite `names` for these slots.
-    pending: [u8; SLOTS],
+    pending: Vec<u8>,
     /// Name writes to send again once the pedal's firmware install or backup is done: it refused
     /// them as busy, or the job's worker took their answers.
-    retry: [bool; SLOTS],
+    retry: Vec<bool>,
     /// Refusals already logged this session, by (cmd, code).
     logged: HashSet<(u8, u8)>,
+}
+
+impl Default for PedalSession {
+    fn default() -> Self {
+        Self {
+            hello: None,
+            names: vec![None; SLOTS],
+            filled: None,
+            pending: vec![0; SLOTS],
+            retry: vec![false; SLOTS],
+            logged: HashSet::new(),
+        }
+    }
 }
 
 /// What a refusal from the pedal means for the app.
@@ -61,16 +74,28 @@ impl PedalSession {
     /// The pedal's preset list (after PRESETS_GET, and whenever a preset was renamed, filled or
     /// cleared).
     pub fn on_presets(&mut self, slots: &[PresetEntry]) {
-        let mut mask = 0u16;
+        let filled = self.filled.get_or_insert_with(|| vec![false; SLOTS]);
         for (i, entry) in slots.iter().enumerate().take(SLOTS) {
-            if entry.filled {
-                mask |= 1u16 << i;
-            }
+            filled[i] = entry.filled;
             if self.pending[i] == 0 {
                 self.names[i] = Some(entry.name.clone());
             }
         }
-        self.filled_mask = Some(mask);
+    }
+
+    /// One page of the pedal's preset list (after PRESETS_PAGE_GET / `0x0F`).
+    pub fn on_presets_page(&mut self, start_slot: usize, slots: &[PresetEntry]) {
+        let filled = self.filled.get_or_insert_with(|| vec![false; SLOTS]);
+        for (off, entry) in slots.iter().enumerate() {
+            let i = start_slot + off;
+            if i >= SLOTS {
+                break;
+            }
+            filled[i] = entry.filled;
+            if self.pending[i] == 0 {
+                self.names[i] = Some(entry.name.clone());
+            }
+        }
     }
 
     /// The display name the pedal reported for `slot`, if known and non-empty.
@@ -84,7 +109,7 @@ impl PedalSession {
 
     /// Number of slots the pedal reported as filled (`0` before first PRESETS reply).
     pub fn filled_count(&self) -> usize {
-        self.filled_mask.map_or(0, |m| m.count_ones() as usize)
+        self.filled.as_ref().map_or(0, |v| v.iter().filter(|&&f| f).count())
     }
 
     /// A capture was uploaded into slot `slot` (NAM 1) as `upload_name`: the pedal replaced the
@@ -160,7 +185,7 @@ impl PedalSession {
     /// The slots whose name writes to send again, now.
     pub fn take_retries(&mut self) -> Vec<u8> {
         let slots = (0..SLOTS as u8).filter(|&i| self.retry[i as usize]).collect();
-        self.retry = [false; SLOTS];
+        self.retry.fill(false);
         slots
     }
 
@@ -271,7 +296,9 @@ mod tests {
         assert_eq!(s.name_to_write(1, "Crunch"), None, "already sent");
         assert_eq!(s.name_to_write(2, "A very long preset name indeed").as_deref(), Some("A very long preset"));
         assert_eq!(s.name_to_write(3, "   "), None, "empty: the pedal keeps its upload name");
-        assert_eq!(s.name_to_write(16, "x"), None);
+        assert_eq!(s.name_to_write(16, "Slot17").as_deref(), Some("Slot17"));
+        assert_eq!(s.name_to_write(149, "Slot150").as_deref(), Some("Slot150"));
+        assert_eq!(s.name_to_write(150, "x"), None);
     }
 
     #[test]

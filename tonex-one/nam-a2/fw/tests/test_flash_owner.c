@@ -81,7 +81,10 @@ static void tempo_retains_due_when_busy_and_retries(void) {
 static void autosave_defers_cleanly_while_flash_busy(void) {
     g_hold_req = g_hold_silent = g_hold_calls = g_slot_saves = 0;
     g_enabled = g_writable = 0u;
-    g_saved_mask = g_ram_mask = g_committing = g_saved_before = 0u;
+    as_zero(g_saved_bits);
+    as_zero(g_ram_bits);
+    as_zero(g_committing);
+    as_zero(g_saved_before);
     g_live_dirty = g_live_slot = g_ping_seen = g_failed = g_state = 0u;
     g_now = g_edit_tick = g_quiet_ticks = g_ping_tick = g_fail_tick = g_fade_ticks = 0u;
 
@@ -108,7 +111,7 @@ static void autosave_defers_cleanly_while_flash_busy(void) {
     uint16_t mask = autosave_commit_begin();
     CHECK(mask == (1u << 3) && g_slot_saves == 1, "commits slot 3 edits");
     autosave_commit_end(1);
-    CHECK(g_ram_mask == 0u && g_hold_req == 0, "clears ram mask and unholds after commit");
+    CHECK(!as_any(g_ram_bits) && g_hold_req == 0, "clears ram mask and unholds after commit");
 }
 
 int main(void) {

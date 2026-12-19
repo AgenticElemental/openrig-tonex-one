@@ -248,12 +248,11 @@ mappings can flip it (map action 26). The pedal keeps the value across power cyc
 `PARAMS` rather than storing it yourself. v1.3.70–v1.3.73 also locked ALT (43–85) and the
 footswitch (86–127), and the 3 s hold only unlocked.
 
-### 4.4 Presets: SELECT_PRESET (`0x27`), PRESET (`0x5E`), PRESETS_GET / PRESETS (`0x2A` / `0x66`)
+### 4.4 Presets: SELECT_PRESET (`0x27`), PRESET (`0x5E`), PRESETS_GET / PRESETS (`0x2A` / `0x66`), PRESETS_PAGE_GET / PRESETS_PAGE (`0x52` / `0x0F`)
 
-`SELECT_PRESET <slot>` loads a preset; selecting an empty slot, or a slot above 15, does nothing
-(no reply). The pedal
-sends `PRESET <slot>` when one is selected on the pedal, and `PARAMS` then `BLOCKS` after any
-preset change.
+`SELECT_PRESET <slot_lo7> [slot_hi7]` loads a preset (`slot = (hi7 << 7) | lo7` when 2 bytes are sent; legacy 1-byte `<slot>` addresses 0-127); selecting an empty slot, or a slot above `total - 1`, does nothing (no reply). The pedal sends `PRESET <slot_lo7> F7` (7 bytes for slots 0-127) or `PRESET <slot_lo7> <slot_hi7> F7` (8 bytes for slots >= 128) when one is selected on the pedal, and `PARAMS` then `BLOCKS` after any preset change.
+
+Legacy `PRESETS_GET` (`0x2A`) replies with the first 16 slots:
 
 ```
 F0 7D 4E 32 66 <active_slot> <count=16>
@@ -261,11 +260,27 @@ F0 7D 4E 32 66 <active_slot> <count=16>
             F7
 ```
 
-- `flags`: bit 0 filled (holds a capture), bit 1 unsaved edits (the live preset differs from the
-  stored one; only meaningful for the active slot).
-- `name`: the preset's display name as the OpenRig app shows it; the app writes it with
-  `PRESET_SET_NAME` on save and rename. Before an app that does this has saved the preset, it is
-  the name the capture was uploaded with. Empty for empty slots.
+When `HELLO_REPLY` advertises `PROTO_FEAT_SLOTS_150` (`0x40`, bit 6), hosts should use paged presets:
+
+```
+Host -> pedal:  F0 7D 4E 32 52 <start_lo7> <start_hi7> <count 1..16> F7
+Pedal -> host:  F0 7D 4E 32 0F <active_lo7> <active_hi7> <total_lo7> <total_hi7>
+                               <start_lo7> <start_hi7> <count>
+                               count x ( <flags> <name_len 0..19> <name...> )
+                            F7
+```
+
+- `total`: total number of preset slots on the device (150 on `FW v1.4.0+`).
+- `flags`: bit 0 filled (holds a capture), bit 1 unsaved edits (the live preset differs from the stored one; only meaningful for the active slot).
+- `name`: the preset's display name as the OpenRig app shows it; the app writes it with `PRESET_SET_NAME` on save and rename. Before an app that does this has saved the preset, it is the name the capture was uploaded with. Empty for empty slots.
+
+**Extended Slot Envelope (`0x6A`, editor only).** For editor commands whose legacy wire layout carries a 4-bit or 7-bit slot byte, hosts targeting slots >= 16 (up to 149) wrap the command in a stateless single-call envelope:
+
+```
+F0 7D 4E 32 6A <slot_lo7> <slot_hi7> <inner_cmd> <inner_payload...> F7
+```
+
+The firmware decodes `slot = ((hi7 & 0x7F) << 7) | (lo7 & 0x7F)`, validates `inner_cmd` (nested `0x6A` is rejected), and overrides the target slot for that single dispatch only. Replies carrying a slot byte preserve the exact legacy layout for `slot < 128` (and live `0x7F`) and append a trailing `<slot_hi7>` byte immediately before `F7` only when `slot >= 128`.
 
 ### 4.5 Effect blocks: BLOCKS_GET / BLOCKS (`0x2C` / `0x70`), BLOCK (`0x71`), BLOCK_SET_ENABLE (`0x31`), BLOCK_SET_PARAM (`0x30`)
 
@@ -460,3 +475,32 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
 - firmware v1.3.78 (still 1.0): added read-only `CHAIN_GET` (`0x50`) returning `CHAIN` (`0x4F`) with
   chain order, per-block routing lanes, and parallel split/merge settings (advertised via feature bit 5,
   `0x20`).
+- firmware v1.6.0 (still 1.0): added multiplexed v1.6 channel `SYSEX_V16_CMD` (`0x6B`) replying
+  with `SYSEX_V16_REP` (`0x53`). GET operations and bulk GET `0x07` are allowed for controller and
+  editor roles; SET operations (`op = 1`) require the editor role (`ERROR` code 2 otherwise). Stored
+  slots `>= 127` use the stateless `0x6A <lo7> <hi7>` envelope (editor role required) on send and append trailing
+  `<slot_hi7>` on reply (`0x7F` unwrapped = live preset; `0x7F` with `hi7 = 0` = stored slot 127).
+
+## 5. v1.6 Multiplexed Channel (`0x6B` -> `0x53`)
+
+All messages use the standard header `F0 7D 4E 32 6B <sub> ... F7` and reply with
+`F0 7D 4E 32 53 <sub> ... [<slot_hi7>] F7`. Every byte is 7-bit clean (`0x00`-`0x7F`).
+
+| Sub | Name | Request payload | Reply payload (`0x53 <sub> ...`) |
+|---|---|---|---|
+| `0x01` | `preset_v2_flags` | `<op 0=get\|1=set> <slot\|0x7F> [<lo7> <hi7>]` | `<slot_lo7> <flags_lo7> <flags_hi7> [<slot_hi7>]` |
+| `0x02` | `fx_out_vol` (#93) | `<op 0=get\|1=set> <slot\|0x7F> <blk 0..13 \| 0x7F=all> [<vol 0..127>]` (or 14 bytes when `blk=0x7F`) | `<slot_lo7> <14 x vol> [<slot_hi7>]` |
+| `0x03` | `fx_ext_p` (#64, #77) | `<op 0=get\|1=set> <slot\|0x7F> <blk 0..13> [<p0> <p1> <p2> <p3>]` | `<slot_lo7> <blk> <p0> <p1> <p2> <p3> [<slot_hi7>]` |
+| `0x04` | `looper_pos` | `<op 0=get\|1=set> <slot\|0x7F> [<pos 0=post\|1=pre>]` | `<slot_lo7> <pos> [<slot_hi7>]` |
+| `0x05` | Footswitch Mode Order & Mask (global) | `<op 0=get\|1=set> [<mask 1..0x1F> <ord0..ord4>]` | `<mask> <ord0..ord4>` |
+| `0x06` | Footswitch Hold Action & Arg (global) | `<op 0=get\|1=set> [<action 0..7> <arg0 0..127>]` | `<action> <arg0>` |
+| `0x07` | Bulk GET all v1.6 preset extras | `<slot\|0x7F>` | `<slot_lo7> <flags_lo7> <flags_hi7> <looper_pos> <14 x fx_out_vol> <56 B fx_ext_p[14][4]> [<slot_hi7>]` |
+
+Flag bits (`preset_v2_flags`):
+- `0x01`: `PRESET_V2_FLAG_LOG_MIX` (audio log wet mix taper on Delay/Reverb/Plate)
+- `0x02`: `PRESET_V2_FLAG_UNITY_DRIVE` (calibrated per-model unity output taper on Drive/Drive2)
+- `0x04`: `PRESET_V2_FLAG_MTAP_LOUD` (4-Tap loud ceiling with feedback normalization)
+
+Hold actions (`0x06`): `0`=Tuner (3 s), `1`=Bypass (3 s), `2`=Clear Looper (3 s), `3`=Freeze
+momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..13`, >=250 ms),
+`6`=Momentary Stutter Looper (>=250 ms, 100-500 ms BPM-synced slice), `7`=Off.

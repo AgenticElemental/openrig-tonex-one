@@ -14,6 +14,7 @@ static dsp_state_t g_st;
 dsp_state_t *dsp_state(void) { return &g_st; }
 void dsp_set_fx_enable(uint8_t block, uint8_t en) { (void)block; (void)en; }
 uint16_t dsp_valid_slot_mask(void) { return 0xFFFFu; }
+int dsp_slot_is_valid(int slot) { return slot >= 0 && slot < DSP_NUM_SLOTS; }
 void board_led_set(int led, int r, int g, int b) { (void)led; (void)r; (void)g; (void)b; }
 void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b) { (void)led; (void)r; (void)g; (void)b; }
 void board_led_color_idx(int led, uint8_t c) { (void)led; (void)c; }
@@ -39,6 +40,9 @@ void looper_stomp_press(uint32_t tick) { (void)tick; }
 void looper_stomp_hold(uint32_t ticks) { (void)ticks; }
 void looper_stomp_release(uint32_t ticks) { (void)ticks; }
 void looper_stomp_to_tuner(void) {}
+void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) { (void)op; (void)a; (void)b; (void)now; }
+void looper_stutter_set(int active, uint16_t bpm_x10) { (void)active; (void)bpm_x10; }
+void freeze_set_trigger(int pressed) { (void)pressed; }
 void looper_send_state(void) {}
 void looper_draw_leds(uint32_t tick) { (void)tick; }
 
@@ -71,7 +75,7 @@ static void reset(uint8_t mode, uint8_t layer, uint8_t sel) {
     g_sel_reads = 0;
     g_autosave_toggles = 0;
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100); /* past the first tick and any stale tap window */
 }

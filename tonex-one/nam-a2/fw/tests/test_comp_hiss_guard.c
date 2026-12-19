@@ -14,6 +14,7 @@
 #include "../comp.c"
 #include "../fx.c"
 #include "../fx_plate.c"
+#include "../fx_spring.c"
 
 int g_ext_itcm = 0;
 int sdram_ok(void) { return 0; }
