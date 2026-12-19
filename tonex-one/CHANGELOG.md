@@ -2,6 +2,38 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.5.20] - 2026-12-19 (Bundled Firmware v1.3.83)
+
+Everything since v1.5.16 (bundled firmware v1.3.75). Versions v1.5.17 to v1.5.19 were local test builds and were not published.
+
+### New: on the pedal & firmware (v1.3.83)
+- **DSP CPU optimization pass (PR #81, PR #113, AgenticElemental, FatherYamal):** Enables the Cortex-M7 32 KB L1 D-cache via a 4-region MPU (with clean `sdram_dcache_disable()` ROM/reset handoff), bit-exact 4-bin register-tiled `cab_ir` complex-MAC, block-level looper dispatch, and `ik129` Pitch SOLA copy + 4-lag Harmonizer tracker eliminating one-block CPU spikes. Verified on both ToneX One and full-size TONEX Pedal hardware.
+- **ALT LED colour order detected automatically at power-up (#25, PeeWee2023):** Reads the LED forward-voltage fingerprint at boot so units with swapped green/blue dies display the right colours automatically. An order saved by the user's LED check still wins, and only explicit user saves ("LED2") persist.
+- **More resilient Step 2 backup + probe diagnostics (#101, sturanb92):** Probes `0x00140000` with `alt=0/1`, steps down QSPI read modes automatically on unstable backup sectors, adds a 5th strictly read-only ROM IP FIFO mode (`mode=4`, bypassing FlexSPI AHB with IRQs enabled and per-sector keepalives), and surfaces `Diag: JEDEC=... size=... fw=... mode=... tried=... sr=... diff=...` in backup error details.
+- **Non-blocking die temperature readout (TEMPMON):** Reads the MCU's `TEMPMON` sensor in `PING 0x41` and displays it next to the rightmost clock in matching font size; click to toggle C/F (or right-click).
+- **Live level meters while tuning:** Staggers tuner and level-meter SysEx at 25 Hz so all active block meters stay live when tuning unmuted, and only Guitar In moves when muted.
+- **Per-block Multiband EQ settings (#92, danielrigler):** Every EQ block keeps its own bands, level, and flags independently without mirroring across copies.
+- **Optional Compressor Hiss Guard (#72, danielrigler):** Per-block flag lets you disable the compressor's `-60 dB` low-level boost pullback for full natural sustain (default ON for backwards compatibility).
+- **Freeze / Feedbacker MIDI pulse & public chain query (#42, #75, buzzyc, highway11):** Pulses trigger-only PC/MMC Freeze triggers so state never sticks, and exposes read-only public SysEx `0x50 CHAIN_GET -> 0x4F CHAIN` for external controllers.
+- **Reliability & safety hardening:** `flash_owner_t` ownership checks, GPIO/NAMB/`UPLOAD_COMMIT` validation, OCRAM reclamation, and stricter memory/stack gates.
+
+### New: in the app
+- **Modular free-canvas Stage View (#66, #80, mima1919-bot, robbah99):** Drag, resize (`0.5`-step snapping), combine (`Shift+drag`), scale, switch horizontal/vertical faders, toggle labels and optional inline block level meters, rename/delete/save custom layouts with Undo/Redo/Reset and unsaved-change markers, run windowed or fullscreen (`F`/`F11`), pick panels visually (`Panels` / `N` for Notes), switch setlists, and add `Tempo`, `Clock`, `CPU`, and `CPU Temp` monitor tiles.
+- **Stage & Main View tuner upgrades:** `Tuner: ON (T)` / `Tuner: OFF (T)` button, green/red `Mute: ON` / `Mute: OFF` in both Main and Stage View, fixed-width note slot so sharp notes never shift the cents bar, and full-width 60 Hz Stage tuner.
+- **Signal Flow Add / Delete / Undo (#82, #32, danielrigler):** `+ Add Block` inserts an empty block after the selected block (or after Input), respects visible bypassed blocks at the 16-block cap in `All` view, supports right-click/touch-hold `Delete Block`, inspector `Delete`, and `Del` key, hides only the deleted block without switching `All -> Active Only`, and supports `Ctrl+Z` / `Ctrl+Y` for add/empty/swap/delete.
+- **Dynamic EQ live In/Out spectrum, drag-to-enable & +/-24 dB range (#104, #32, ikaridubwarrior-prog):** Shows live In/Out FFT spectrum behind the graph, auto-enables disabled bands when dragged, widens the display range to `+/-26 dB` (`+24`/`+12`/`0`/`-12`/`-24` labels and GR bar), and keeps drag clamping at `+/-12 dB` Static Gain.
+- **Unified block headers & UI consistency sweep (#105, #106, #108, splisp, danielrigler):** Amp, Cab, and FX blocks share one top header structure, `choice_chip` styling makes interactive buttons clearer, `Output Level` naming is unified on NAM 1/NAM 2 (#108), and Merge `Pan L / R` sets hard `0 / 127` (#106).
+- **Starter Pack (PR #98, FatherYamal):** Optional 16-preset TONE3000 starter setlist installer downloaded using your own TONE3000 sign-in.
+- **Wired MIDI selector & DAW meter pause:** Choose wired MIDI input ports explicitly, pause 25 Hz live meter/spectrum streaming (`DAW mode`) while keeping preset editing active, and clearer USB-C vs wireless Bluetooth MIDI controller wording.
+- **Prerelease-aware auto-updater (desktop & Android):** Prerelease installs now see newer RCs and final releases automatically, while stable installs stay strictly on stable releases, with monotonic Android `versionCode` mapping for `-rc.N` builds.
+
+### Fixed
+- **Input calibration mismatch (#109, mima1919-bot):** Full Backup keeps live `nam_cal` paired with its live capture, and A/B Compare resolves missing reference capture files before sending `0x59` calibration so a no-metadata capture can never inherit another capture's `+15 dB` boost.
+- **TONE3000 browser first login (#110, danielrigler):** Signing in from Favorites or Download history now switches immediately to Search and focuses the query field without restarting.
+- **Signal Flow extended FX type swap (#32):** Changing/swapping block types now supports all extended FX categories (`14..=18`: Acoustic, Audio Freeze, Boost/Fuzz, Feedbacker, Dynamic EQ) with `cab1_long` / `delay_fit_plan` guards and safe deferred live-pedal `0x1C -> 0x73 -> 0x1B` handling.
+- **Stage View polish:** Fixed layout dropdown width loop, gated layout Save/Delete to Edit Layout mode, preserved unsaved layout drafts when switching layouts, vertically centered modal text inputs, auto-focused/selected `+ Add Item` search text, and Edit Mode double-click shortcuts.
+- **MIDI Learn & UI stability:** Discrete targets ignore CC release `< 64` during MIDI Learn (#42), failed flash saves restore the previous baseline, and Rule 5 clippy checks disallow blocking WinMM MIDI open/close and unbounded `JoinHandle::join()`.
+
 ## [v1.5.16] - 2026-12-17 (Bundled Firmware v1.3.75)
 
 ### New: the full-size TONEX Pedal (#32)

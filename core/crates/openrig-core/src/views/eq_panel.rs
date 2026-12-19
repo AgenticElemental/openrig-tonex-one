@@ -1219,7 +1219,7 @@ fn show_parametric_ui(
         .min(n_bands - 1);
 
     // 1. Large interactive 20 Hz .. 20 kHz curve canvas with draggable band nodes
-    let graph_w = ui.available_width().max(340.0);
+    let graph_w = ui.available_width().max(220.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 168.0), Sense::hover());
     paint_response_canvas(
         ui,
@@ -1408,78 +1408,91 @@ fn show_parametric_ui(
     } else {
         50
     };
-    crate::adaptive::row(ui, |ui| {
-        eq_left_label(
-            ui,
-            128.0,
-            RichText::new(format!("Band {} Freq", sel + 1))
-                .size(12.0)
-                .color(bcol),
-        );
-        let mut r = ui.add(
-            crate::rig::primary_slider(ui, &mut cfg.bands[sel].freq_cc, 0..=127).show_value(false),
-        );
-        crate::rig::reset_on_double_click(
-            ui,
-            &mut r,
-            &mut cfg.bands[sel].freq_cc,
-            hz_to_freq_cc(def_hz),
-        );
-        apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
-        crate::rig::typable_u8(
-            ui,
-            ("eq_freq", sel),
-            72.0,
-            &mut cfg.bands[sel].freq_cc,
-            0..=127,
-            |v| fmt_freq_hz(freq_cc_to_hz(v)),
-            |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
-        );
-    });
-    crate::adaptive::row(ui, |ui| {
-        eq_left_label(
-            ui,
-            128.0,
-            RichText::new(format!("Band {} Gain", sel + 1)).size(12.0),
-        );
-        let mut r = ui.add(
-            crate::rig::primary_slider(ui, &mut cfg.bands[sel].gain_cc, 0..=127).show_value(false),
-        );
-        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].gain_cc, 64);
-        apply_wheel_u8_distinct(ui, &mut r, &mut cfg.bands[sel].gain_cc, 0..=127, |v| {
-            fmt_db(gain_cc_to_db(v))
-        });
-        crate::rig::typable_u8(
-            ui,
-            ("eq_gain", sel),
-            72.0,
-            &mut cfg.bands[sel].gain_cc,
-            0..=127,
-            |v| fmt_db(gain_cc_to_db(v)),
-            |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
-        );
-    });
-    crate::adaptive::row(ui, |ui| {
-        eq_left_label(
-            ui,
-            128.0,
-            RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0),
-        );
-        let mut r = ui.add(
-            crate::rig::primary_slider(ui, &mut cfg.bands[sel].q_cc, 0..=127).show_value(false),
-        );
-        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].q_cc, def_q);
-        apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].q_cc, 0..=127, 1);
-        crate::rig::typable_u8(
-            ui,
-            ("eq_q", sel),
-            72.0,
-            &mut cfg.bands[sel].q_cc,
-            0..=127,
-            |v| format!("{:.2}", q_cc_to_q(v)),
-            |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
-        );
-    });
+    let narrow = ui.available_width() < 430.0;
+    let draw_band_slider =
+        |ui: &mut egui::Ui,
+         id_salt: &str,
+         label: RichText,
+         val: &mut u8,
+         def_v: u8,
+         fmt: &dyn Fn(u8) -> String,
+         distinct_wheel: bool| {
+            if narrow {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        eq_inline_label(ui, label);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            crate::rig::typable_u8(
+                                ui,
+                                (id_salt, sel),
+                                72.0,
+                                val,
+                                0..=127,
+                                fmt,
+                                |t: String| {
+                                    RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                                },
+                            );
+                        });
+                    });
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                        let mut r =
+                            ui.add(crate::rig::primary_slider(ui, val, 0..=127).show_value(false));
+                        crate::rig::reset_on_double_click(ui, &mut r, val, def_v);
+                        if distinct_wheel {
+                            apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
+                        } else {
+                            apply_wheel_u8(ui, &mut r, val, 0..=127, 1);
+                        }
+                    });
+                });
+            } else {
+                crate::adaptive::row(ui, |ui| {
+                    eq_left_label(ui, 128.0, label);
+                    let mut r =
+                        ui.add(crate::rig::primary_slider(ui, val, 0..=127).show_value(false));
+                    crate::rig::reset_on_double_click(ui, &mut r, val, def_v);
+                    if distinct_wheel {
+                        apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
+                    } else {
+                        apply_wheel_u8(ui, &mut r, val, 0..=127, 1);
+                    }
+                    crate::rig::typable_u8(ui, (id_salt, sel), 72.0, val, 0..=127, fmt, |t: String| {
+                        RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                    });
+                });
+            }
+        };
+    draw_band_slider(
+        ui,
+        "eq_freq",
+        RichText::new(format!("Band {} Freq", sel + 1))
+            .size(12.0)
+            .color(bcol),
+        &mut cfg.bands[sel].freq_cc,
+        hz_to_freq_cc(def_hz),
+        &|v| fmt_freq_hz(freq_cc_to_hz(v)),
+        false,
+    );
+    draw_band_slider(
+        ui,
+        "eq_gain",
+        RichText::new(format!("Band {} Gain", sel + 1)).size(12.0),
+        &mut cfg.bands[sel].gain_cc,
+        64,
+        &|v| fmt_db(gain_cc_to_db(v)),
+        true,
+    );
+    draw_band_slider(
+        ui,
+        "eq_q",
+        RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0),
+        &mut cfg.bands[sel].q_cc,
+        def_q,
+        &|v| format!("{:.2}", q_cc_to_q(v)),
+        false,
+    );
 
     ui.add_space(4.0);
     show_eq_footer_controls(ui, cfg, accent, saved);
@@ -1514,6 +1527,7 @@ pub fn cut_sliders_saved(
     );
     let saved_lo = saved.map(|s| (s.low_cut_cc, s.low_cut_slope));
     let saved_hi = saved.map(|s| (s.high_cut_cc, s.high_cut_slope));
+    let narrow = ui.available_width() < 430.0;
     for (label, hint, value, slope_bits, off, fmt, saved) in [
         (
             "Low Cut",
@@ -1534,45 +1548,93 @@ pub fn cut_sliders_saved(
             saved_hi,
         ),
     ] {
-        crate::adaptive::row(ui, |ui| {
-            let saved = saved.filter(|s| *s != (*value, *slope_bits));
-            let saved_text = saved.map(|(v, sl)| {
-                format!(
-                    "{} · {}",
-                    cut_label(fmt(v)),
-                    CutSlope::from_bits(sl).label()
-                )
-            });
-            crate::rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved_text.as_deref());
-            let mut r = ui
-                .add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false))
-                .on_hover_text(hint);
-            if let Some((v, _)) = saved.filter(|(v, _)| *v != *value) {
-                crate::rig::unsaved::saved_tick(ui, &r, v as f32 / 127.0);
-            }
-            crate::rig::reset_on_double_click(ui, &mut r, value, off);
-            apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
-            crate::rig::typable_u8(
-                ui,
-                ("eq_cut", label),
-                64.0,
-                value,
-                0..=127,
-                |v| cut_label(fmt(v)),
-                |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
-            );
-            let cur_slope = CutSlope::from_bits(*slope_bits);
-            egui::ComboBox::from_id_salt(ui.id().with(("eq_cut_slope", label)))
-                .selected_text(cur_slope.short_label())
-                .fit_width(ui, 64.0)
-                .show_ui(ui, |ui| {
-                    for s in CutSlope::ALL {
-                        if ui.selectable_label(cur_slope == s, s.label()).clicked() {
-                            *slope_bits = s.to_bits();
-                        }
-                    }
-                });
+        let saved = saved.filter(|s| *s != (*value, *slope_bits));
+        let saved_text = saved.map(|(v, sl)| {
+            format!(
+                "{} · {}",
+                cut_label(fmt(v)),
+                CutSlope::from_bits(sl).label()
+            )
         });
+        if narrow {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let lbl_w = (ui.available_width() - 148.0).clamp(64.0, 128.0);
+                    crate::rig::unsaved::setting_label(
+                        ui,
+                        lbl_w,
+                        label,
+                        12.0,
+                        saved_text.as_deref(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cur_slope = CutSlope::from_bits(*slope_bits);
+                        egui::ComboBox::from_id_salt(ui.id().with(("eq_cut_slope", label)))
+                            .selected_text(cur_slope.short_label())
+                            .fit_width(ui, 64.0)
+                            .show_ui(ui, |ui| {
+                                for s in CutSlope::ALL {
+                                    if ui.selectable_label(cur_slope == s, s.label()).clicked() {
+                                        *slope_bits = s.to_bits();
+                                    }
+                                }
+                            });
+                        crate::rig::typable_u8(
+                            ui,
+                            ("eq_cut", label),
+                            64.0,
+                            value,
+                            0..=127,
+                            |v| cut_label(fmt(v)),
+                            |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
+                        );
+                    });
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                    let mut r = ui
+                        .add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false))
+                        .on_hover_text(hint);
+                    if let Some((v, _)) = saved.filter(|(v, _)| *v != *value) {
+                        crate::rig::unsaved::saved_tick(ui, &r, v as f32 / 127.0);
+                    }
+                    crate::rig::reset_on_double_click(ui, &mut r, value, off);
+                    apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
+                });
+            });
+        } else {
+            crate::adaptive::row(ui, |ui| {
+                crate::rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved_text.as_deref());
+                let mut r = ui
+                    .add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false))
+                    .on_hover_text(hint);
+                if let Some((v, _)) = saved.filter(|(v, _)| *v != *value) {
+                    crate::rig::unsaved::saved_tick(ui, &r, v as f32 / 127.0);
+                }
+                crate::rig::reset_on_double_click(ui, &mut r, value, off);
+                apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
+                crate::rig::typable_u8(
+                    ui,
+                    ("eq_cut", label),
+                    64.0,
+                    value,
+                    0..=127,
+                    |v| cut_label(fmt(v)),
+                    |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
+                );
+                let cur_slope = CutSlope::from_bits(*slope_bits);
+                egui::ComboBox::from_id_salt(ui.id().with(("eq_cut_slope", label)))
+                    .selected_text(cur_slope.short_label())
+                    .fit_width(ui, 64.0)
+                    .show_ui(ui, |ui| {
+                        for s in CutSlope::ALL {
+                            if ui.selectable_label(cur_slope == s, s.label()).clicked() {
+                                *slope_bits = s.to_bits();
+                            }
+                        }
+                    });
+            });
+        }
     }
     prev != (
         cfg.low_cut_cc,
@@ -1589,36 +1651,88 @@ fn show_eq_footer_controls(
     saved: Option<&MultiBandEqCfg>,
 ) {
     cut_sliders_saved(ui, cfg, saved);
-    crate::adaptive::row(ui, |ui| {
-        let saved_lvl = saved.map(|s| s.level_cc).filter(|l| *l != cfg.level_cc);
-        let saved_text = saved_lvl.map(|l| fmt_db(gain_cc_to_db(l)));
-        crate::rig::unsaved::setting_label(ui, 128.0, "Output Level", 12.0, saved_text.as_deref());
-        let mut r =
-            ui.add(crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false));
-        if let Some(l) = saved_lvl {
-            crate::rig::unsaved::saved_tick(ui, &r, l as f32 / 127.0);
-        }
-        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.level_cc, 64);
-        apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
-            fmt_db(gain_cc_to_db(v))
+    let saved_lvl = saved.map(|s| s.level_cc).filter(|l| *l != cfg.level_cc);
+    let saved_text = saved_lvl.map(|l| fmt_db(gain_cc_to_db(l)));
+    if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let lbl_w = (ui.available_width() - 148.0).clamp(72.0, 128.0);
+                crate::rig::unsaved::setting_label(
+                    ui,
+                    lbl_w,
+                    "Output Level",
+                    12.0,
+                    saved_text.as_deref(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Flat All")
+                        .on_hover_text("Reset all band gains and output level to 0.0 dB")
+                        .clicked()
+                    {
+                        cfg.flatten_gains();
+                    }
+                    crate::rig::typable_u8(
+                        ui,
+                        "eq_level",
+                        64.0,
+                        &mut cfg.level_cc,
+                        0..=127,
+                        |v| fmt_db(gain_cc_to_db(v)),
+                        |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
+                    );
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                let mut r = ui.add(
+                    crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false),
+                );
+                if let Some(l) = saved_lvl {
+                    crate::rig::unsaved::saved_tick(ui, &r, l as f32 / 127.0);
+                }
+                crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.level_cc, 64);
+                apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
+                    fmt_db(gain_cc_to_db(v))
+                });
+            });
         });
-        crate::rig::typable_u8(
-            ui,
-            "eq_level",
-            72.0,
-            &mut cfg.level_cc,
-            0..=127,
-            |v| fmt_db(gain_cc_to_db(v)),
-            |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
-        );
-        if ui
-            .small_button("Flat All")
-            .on_hover_text("Reset all band gains and output level to 0.0 dB")
-            .clicked()
-        {
-            cfg.flatten_gains();
-        }
-    });
+    } else {
+        crate::adaptive::row(ui, |ui| {
+            crate::rig::unsaved::setting_label(
+                ui,
+                128.0,
+                "Output Level",
+                12.0,
+                saved_text.as_deref(),
+            );
+            let mut r = ui
+                .add(crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false));
+            if let Some(l) = saved_lvl {
+                crate::rig::unsaved::saved_tick(ui, &r, l as f32 / 127.0);
+            }
+            crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.level_cc, 64);
+            apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
+                fmt_db(gain_cc_to_db(v))
+            });
+            crate::rig::typable_u8(
+                ui,
+                "eq_level",
+                72.0,
+                &mut cfg.level_cc,
+                0..=127,
+                |v| fmt_db(gain_cc_to_db(v)),
+                |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
+            );
+            if ui
+                .small_button("Flat All")
+                .on_hover_text("Reset all band gains and output level to 0.0 dB")
+                .clicked()
+            {
+                cfg.flatten_gains();
+            }
+        });
+    }
 }
 
 fn eq_inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {

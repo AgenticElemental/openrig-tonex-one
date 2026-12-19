@@ -31,7 +31,7 @@ const fn drive2(sub: u8, id: &'static str, name: &'static str, short: &'static s
     ModelSpec::new(Family::Drive2, sub, id, name, short, blurb, params)
 }
 
-const MODELS: [ModelSpec; 3] = [
+const MODELS: [ModelSpec; 6] = [
     drive2(
         0,
         "drive2.rc_booster",
@@ -64,6 +64,56 @@ const MODELS: [ModelSpec; 3] = [
     .circuit(1)
     .defaults([100, 64, 60, 127])
     .presets(&[preset("Fuzz Face Si: Gilmour Lead", [100, 70, 56, 127]), preset("Fuzz Face Si: Starved Sputter", [127, 12, 64, 127])]),
+    drive2(
+        3,
+        "drive2.bitcrusher",
+        "Bitcrusher / SRR",
+        "Bitcrusher",
+        "Bit-depth and sample-rate reduction with a smoothing low-pass filter for lo-fi digital grit.",
+        [
+            p(
+                "Bit Depth",
+                "Bits",
+                steps(&[
+                    "16-bit", "15-bit", "14-bit", "13-bit", "12-bit", "11-bit", "10-bit", "9-bit",
+                    "8-bit", "7-bit", "6-bit", "5-bit", "4-bit", "3-bit", "2-bit",
+                ]),
+            ),
+            p("Sample Rate", "Rate", num(Curve::Exp2 { base: 48_000.0, oct: -6.321928, div: 127.0, pow2: Pow2::Fast }, Unit::Hz)),
+            knob("Mix", "Mix"),
+            p("Filter", "Filter", num(Curve::Exp2 { base: 600.0, oct: 4.736966, div: 127.0, pow2: Pow2::Fast }, Unit::Hz)),
+        ],
+    )
+    .circuit(2)
+    .defaults([48, 36, 100, 96])
+    .presets(&[preset("8-Bit Console Grit", [72, 48, 100, 88]), preset("Subtle Lo-Fi Crunch", [36, 28, 72, 104])]),
+    drive2(
+        4,
+        "drive2.tape_cassette",
+        "Tape Cassette (ToTape9)",
+        "Tape Cassette",
+        "Analog tape saturation with wow and flutter modulation, head tone shaping, and hiss control.",
+        [knob("Drive", "Drive"), knob("Wow & Flutter", "Wow"), knob("Head Tone", "Tone"), knob("Mix", "Mix")],
+    )
+    .circuit(3)
+    .defaults([56, 32, 72, 127])
+    .presets(&[preset("Warm Cassette Deck", [56, 32, 72, 127]), preset("Worn VHS Flutter", [84, 76, 48, 127])]),
+    drive2(
+        5,
+        "drive2.voltage_sag",
+        "Dynamic Voltage Sag",
+        "Voltage Sag",
+        "Dying-battery dynamic sag that compresses, filters, or gates hard-picked attacks.",
+        [
+            knob("Trigger", "Trig"),
+            knob("Sag", "Sag"),
+            p("Recovery", "Recov", num(Curve::Exp2 { base: 10.0, oct: 6.321928, div: 127.0, pow2: Pow2::Fast }, Unit::Ms)),
+            knob("Mix", "Mix"),
+        ],
+    )
+    .circuit(4)
+    .defaults([56, 72, 48, 127])
+    .presets(&[preset("Starved Power Rail", [56, 72, 48, 127]), preset("Slam Blowup Gate", [40, 108, 64, 127])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

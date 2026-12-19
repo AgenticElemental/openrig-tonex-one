@@ -155,36 +155,57 @@ pub fn action_link(
     accent: Color32,
 ) -> egui::Response {
     let h = choice_row_height(ui);
-    ui.scope(|ui| {
-        ui.style_mut().text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::proportional(CHOICE_TEXT),
-        );
-        let v = ui.visuals_mut();
-        v.override_text_color = None;
-        for w in [
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-        ] {
-            w.corner_radius = CornerRadius::same(6);
+    // Avoid `ui.scope(...)` here: in egui 0.31 a nested Ui breaks `horizontal_wrapped` line
+    // wrapping across sibling controls on narrow viewports.
+    let style = ui.style_mut();
+    let prev_btn_font = style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(CHOICE_TEXT),
+    );
+    let prev_override = style.visuals.override_text_color;
+    let prev_inactive = style.visuals.widgets.inactive;
+    let prev_hovered = style.visuals.widgets.hovered;
+    let prev_active = style.visuals.widgets.active;
+
+    let v = &mut style.visuals;
+    v.override_text_color = None;
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+    ] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    v.widgets.inactive.weak_bg_fill = theme::CARD;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.35));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, accent);
+    v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.25);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    let resp = ui.add(
+        egui::Button::new(label)
+            .min_size(vec2(0.0, h))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    );
+
+    let style = ui.style_mut();
+    match prev_btn_font {
+        Some(f) => {
+            style.text_styles.insert(egui::TextStyle::Button, f);
         }
-        v.widgets.inactive.weak_bg_fill = theme::CARD;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.35));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, accent);
-        v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.25);
-        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        ui.add(
-            egui::Button::new(label)
-                .min_size(vec2(0.0, h))
-                .wrap_mode(egui::TextWrapMode::Extend),
-        )
-    })
-    .inner
+        None => {
+            style.text_styles.remove(&egui::TextStyle::Button);
+        }
+    }
+    style.visuals.override_text_color = prev_override;
+    style.visuals.widgets.inactive = prev_inactive;
+    style.visuals.widgets.hovered = prev_hovered;
+    style.visuals.widgets.active = prev_active;
+    resp
 }
 
 /// Explains a disabled control on pointer hover and (when `notice` is provided) on touch/primary tap.
@@ -219,49 +240,70 @@ pub fn choice_chip(
     accent: Color32,
 ) -> egui::Response {
     let h = choice_row_height(ui);
-    ui.scope(|ui| {
-        ui.style_mut().text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::proportional(CHOICE_TEXT),
-        );
-        let v = ui.visuals_mut();
-        v.override_text_color = None;
-        for w in [
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-        ] {
-            w.corner_radius = CornerRadius::same(6);
+    // Avoid `ui.scope(...)` here: in egui 0.31 a nested Ui breaks `horizontal_wrapped` line
+    // wrapping across sibling chips, laying long chip rows out on one line past narrow viewports.
+    let style = ui.style_mut();
+    let prev_btn_font = style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(CHOICE_TEXT),
+    );
+    let prev_override = style.visuals.override_text_color;
+    let prev_inactive = style.visuals.widgets.inactive;
+    let prev_hovered = style.visuals.widgets.hovered;
+    let prev_active = style.visuals.widgets.active;
+
+    let v = &mut style.visuals;
+    v.override_text_color = None;
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+    ] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    if selected {
+        v.widgets.inactive.weak_bg_fill = accent.gamma_multiply(0.36);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+        v.widgets.hovered.weak_bg_fill = accent.gamma_multiply(0.50);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.60);
+        v.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    } else {
+        let resting_fg = Color32::from_rgb(0xc4, 0xc9, 0xd4);
+        v.widgets.inactive.weak_bg_fill = theme::CARD;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, theme::LINE);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, resting_fg);
+        v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.6));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+        v.widgets.active.weak_bg_fill = theme::CARD_HOVER;
+        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+    }
+
+    let resp = ui.add(
+        egui::Button::new(label)
+            .min_size(vec2(0.0, h))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    );
+
+    let style = ui.style_mut();
+    match prev_btn_font {
+        Some(f) => {
+            style.text_styles.insert(egui::TextStyle::Button, f);
         }
-        if selected {
-            v.widgets.inactive.weak_bg_fill = accent.gamma_multiply(0.36);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent);
-            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
-            v.widgets.hovered.weak_bg_fill = accent.gamma_multiply(0.50);
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
-            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-            v.widgets.active.weak_bg_fill = accent.gamma_multiply(0.60);
-            v.widgets.active.bg_stroke = Stroke::new(1.2_f32, accent);
-            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        } else {
-            let resting_fg = Color32::from_rgb(0xc4, 0xc9, 0xd4);
-            v.widgets.inactive.weak_bg_fill = theme::CARD;
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, theme::LINE);
-            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, resting_fg);
-            v.widgets.hovered.weak_bg_fill = theme::CARD_HOVER;
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.6));
-            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
-            v.widgets.active.weak_bg_fill = theme::CARD_HOVER;
-            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+        None => {
+            style.text_styles.remove(&egui::TextStyle::Button);
         }
-        ui.add(
-            egui::Button::new(label)
-                .min_size(vec2(0.0, h))
-                .wrap_mode(egui::TextWrapMode::Extend),
-        )
-    })
-    .inner
+    }
+    style.visuals.override_text_color = prev_override;
+    style.visuals.widgets.inactive = prev_inactive;
+    style.visuals.widgets.hovered = prev_hovered;
+    style.visuals.widgets.active = prev_active;
+    resp
 }
 
 /// Framed card container with a fixed outer width and inner padding.

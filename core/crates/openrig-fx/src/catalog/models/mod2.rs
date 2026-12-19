@@ -21,7 +21,7 @@ const fn m2(sub: u8, id: &'static str, name: &'static str, short: &'static str, 
     ModelSpec::new(Family::Mod2, sub, id, name, short, blurb, params)
 }
 
-const MODELS: [ModelSpec; 6] = [
+const MODELS: [ModelSpec; 7] = [
     m2(
         0,
         "mod2.phaser4",
@@ -82,6 +82,29 @@ const MODELS: [ModelSpec; 6] = [
     )
     .defaults([18, 66, 84, 70])
     .presets(&[preset("Slow Leslie Swirl", [18, 66, 84, 70]), preset("Fast Leslie Rotary", [84, 78, 88, 80])]),
+    m2(
+        6,
+        "mod2.slicer",
+        "Pattern Slicer",
+        "Pattern Slicer",
+        "Rhythmic 16-step tremolo gate slicer; Pattern selects the chop groove and Rate follows tempo.",
+        [
+            rate(0.5, 11.5),
+            DEPTH,
+            MIX,
+            p(
+                "Pattern",
+                "Pat",
+                steps(&[
+                    "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8",
+                    "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16",
+                ]),
+            ),
+        ],
+    )
+    .circuit(1)
+    .defaults([44, 100, 127, 0])
+    .presets(&[preset("Eighth-Note Chop", [44, 100, 127, 0]), preset("Syncopated Gate Groove", [52, 112, 127, 25])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

@@ -16,7 +16,7 @@ const PARAMS: [ParamSpec; 4] = [
 const LATCH: Extras = Extras { ui: &[UiExtra::FreezeTrigger { momentary: false }], ..Extras::NONE };
 const HOLD: Extras = Extras { ui: &[UiExtra::FreezeTrigger { momentary: true }], ..Extras::NONE };
 
-const MODELS: [ModelSpec; 2] = [
+const MODELS: [ModelSpec; 4] = [
     ModelSpec::new(
         Family::Freeze,
         0,
@@ -41,7 +41,41 @@ const MODELS: [ModelSpec; 2] = [
     .defaults([100, 32, 60, 82])
     .extras(HOLD)
     .presets(&[preset("Momentary Sustain Swell", [100, 32, 60, 82])]),
+    ModelSpec::new(
+        Family::Freeze,
+        2,
+        "freeze.auto_swell",
+        "Auto Swell",
+        "Auto Swell",
+        "Automatic envelope volume swell that fades in each picked note or chord like a violin bow.",
+        [
+            knob("Sensitivity", "Sens"),
+            p("Attack", "Attack", num(Curve::Exp2 { base: 20.0, oct: 6.643856, div: 127.0, pow2: Pow2::Fast }, Unit::Ms)),
+            knob("Tone", "Tone"),
+            knob("Mix", "Mix"),
+        ],
+    )
+    .circuit(1)
+    .defaults([56, 52, 96, 127])
+    .presets(&[preset("Slow Violin Swell", [56, 52, 96, 127]), preset("Quick Pad Bloom", [48, 32, 84, 127])]),
+    ModelSpec::new(
+        Family::Freeze,
+        3,
+        "freeze.micro_looper",
+        "Sample Grabber",
+        "Sample Grab",
+        "Micro-looper that grabs short grains and loops them with variable clock pitch and slip.",
+        [
+            p("Length", "Len", num(Curve::Exp2 { base: 15.0, oct: 6.058894, div: 127.0, pow2: Pow2::Fast }, Unit::Ms)),
+            p("Clock / Pitch", "Pitch", num(Curve::Lin { lo: -12.0, step: 24.0 / 127.0 }, Unit::Semitones)),
+            knob("Scrub / Slip", "Scrub"),
+            knob("Mix", "Mix"),
+        ],
+    )
+    .circuit(2)
+    .defaults([64, 64, 48, 72])
+    .presets(&[preset("Stutter Micro Loop", [64, 64, 48, 72]), preset("Octave Up Shimmer Grain", [48, 127, 60, 80])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =
-    FamilySpec { family: Family::Freeze, name: "Audio Freeze", default_sub: 0, mix_param: None, fallback: Fallback::Parity, models: &MODELS };
+    FamilySpec { family: Family::Freeze, name: "Audio Freeze", default_sub: 0, mix_param: None, fallback: Fallback::Sub(0), models: &MODELS };

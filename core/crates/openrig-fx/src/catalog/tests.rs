@@ -12,20 +12,20 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Comp => assignable(8, |s| s),
         // fx_process_drive: cases 1..6, default TS808.
         Family::Drive => assignable(7, |_| 0),
-        // fx_process_drive2: 0 RC Booster, 2 silicon, anything else germanium.
-        Family::Drive2 => assignable(3, |_| 1),
+        // fx_process_drive2: 0 RC Booster, 2 silicon, 3 bitcrusher, 4 tape, 5 sag, anything else germanium.
+        Family::Drive2 => assignable(6, |_| 1),
         // feedback_process: bits 0..1 harmonic, bit 2 Hold: all eight.
         Family::Feedback => assignable(8, |s| s),
         // fx_process_eq: 0..3 tone stacks, 4..7 multi-band.
         Family::Eq => assignable(8, |s| s),
-        // FXCAT_EXT: sub 0 = Dynamic EQ (v1.3.61); other subs are currently pass-through.
-        Family::Ext => (0..8u8).map(|s| (s == 0).then_some(0)).collect(),
+        // FXCAT_EXT: sub 0..6 are implemented (dyneq + 6 new v1.6 FX); sub 7 pass-through.
+        Family::Ext => (0..8u8).map(|s| (s < 7).then_some(s)).collect(),
         // fx_process_filter: 2 = pedal, 4 = LFO, 1 = env down, 2 | 3 band-pass, else auto-wah.
         Family::Filter => assignable(5, |_| 0),
         // fx_process_mod: 1..4 explicit, else stereo chorus.
         Family::Mod => assignable(5, |_| 0),
-        // fx_process_mod2: <= 2 phasers / vibe, 3, 4, else rotary.
-        Family::Mod2 => assignable(6, |_| 5),
+        // fx_process_mod2: <= 2 phasers / vibe, 3, 4, 6 slicer, else rotary.
+        Family::Mod2 => assignable(7, |_| 5),
         // fx_process_pitch: 2, 3, 5, 6, 7 explicit, 4 whammy, else ratio (m == 0 ? 0.5 : 2.0).
         Family::Pitch => assignable(8, |_| 1),
         // fx_process_delay_trails: 7 = Reverse (v1.3.53; before it ran the plain path).
@@ -34,8 +34,8 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Reverb => assignable(8, |s| s),
         // acoustic_process: voice >= 6 -> 0.
         Family::Acoustic => assignable(6, |_| 0),
-        // freeze_process: `sub & 1`.
-        Family::Freeze => assignable(2, |s| s & 1),
+        // freeze_process: 0 latch, 1 momentary, 2 auto swell, 3 sample grabber, else 0.
+        Family::Freeze => assignable(4, |_| 0),
         // amp_sim_process: 1..16 (0 is the NAM capture), past 16 returns untouched.
         Family::Amp => (0..24u8).map(|s| (1..=16).contains(&s).then_some(s)).collect(),
         // cab_ir_process: 0 custom, 1..16 built in, past 16 -> 1 (Mesa 4x12).
@@ -64,7 +64,8 @@ fn every_firmware_case_has_exactly_one_spec_and_resolve_follows_the_firmware() {
     }
     // Assignable families see only the low 3 bits, as the firmware does.
     assert_eq!(resolve(Family::Drive, 8 + 6).map(|(m, e)| (m.id, e)), Some(("drive.sd1", true)));
-    assert_eq!(resolve(Family::Freeze, 3).map(|(m, e)| (m.id, e)), Some(("freeze.momentary", false)));
+    assert_eq!(resolve(Family::Freeze, 3).map(|(m, e)| (m.id, e)), Some(("freeze.micro_looper", true)));
+    assert_eq!(resolve(Family::Freeze, 4).map(|(m, e)| (m.id, e)), Some(("freeze.latch", false)));
     assert!(resolve(Family::Amp, 0).is_none() && resolve(Family::Amp, 17).is_none());
 }
 
@@ -91,21 +92,21 @@ const IDS: &[&str] = &[
     "gate.classic", "gate.hard", "gate.expander",
     "comp.opto", "comp.vca", "comp.dyna", "comp.ross", "comp.blend", "comp.cs3", "comp.fet", "comp.squeezer",
     "drive.ts808", "drive.klon", "drive.rat", "drive.muff", "drive.bluesbreaker", "drive.treble_boost", "drive.sd1",
-    "drive2.rc_booster", "drive2.fuzz_ge", "drive2.fuzz_si",
+    "drive2.rc_booster", "drive2.fuzz_ge", "drive2.fuzz_si", "drive2.bitcrusher", "drive2.tape_cassette", "drive2.voltage_sag",
     "feedback.fundamental", "feedback.octave", "feedback.octave_fifth", "feedback.two_octaves",
     "feedback.hold_fundamental", "feedback.hold_octave", "feedback.hold_octave_fifth", "feedback.hold_two_octaves",
     "eq.three_band", "eq.mid_scoop", "eq.british", "eq.tilt", "eq.param3", "eq.graphic10", "eq.param10", "eq.mesa5",
-    "ext.dyneq",
+    "ext.dyneq", "ext.aw_galactic", "ext.aw_cybercity", "ext.lofi_delay", "ext.lofi_reverb", "ext.resonator", "ext.fb_looper",
     "filter.autowah", "filter.funk_wah", "filter.crybaby", "filter.qtron", "filter.lfo",
     "mod.chorus", "mod.tri_chorus", "mod.flanger", "mod.jet_flanger", "mod.vibrato",
-    "mod2.phaser4", "mod2.phaser8", "mod2.univibe", "mod2.opto_trem", "mod2.harmonic_trem", "mod2.rotary",
+    "mod2.phaser4", "mod2.phaser8", "mod2.univibe", "mod2.opto_trem", "mod2.harmonic_trem", "mod2.rotary", "mod2.slicer",
     "pitch.octave_down", "pitch.octave_up", "pitch.organ", "pitch.detune", "pitch.whammy", "pitch.drop", "pitch.harmonizer",
     "pitch.glide",
     "delay.tape", "delay.pingpong", "delay.digital", "delay.bbd", "delay.mod", "delay.slapback", "delay.four_tap",
     "delay.reverse",
     "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer", "reverb.studio_plate", "reverb.cloud", "reverb.shimmer_plate",
     "acoustic.dreadnought", "acoustic.jumbo", "acoustic.parlor", "acoustic.nylon", "acoustic.dread12", "acoustic.jumbo12",
-    "freeze.latch", "freeze.momentary",
+    "freeze.latch", "freeze.momentary", "freeze.auto_swell", "freeze.micro_looper",
     "amp.twin", "amp.bassman", "amp.jc120", "amp.dumble", "amp.ac30", "amp.plexi", "amp.jcm800", "amp.rockerverb",
     "amp.dual_recto", "amp.mark", "amp.5150", "amp.slo100", "amp.be100", "amp.vh4", "amp.svt", "amp.b7k",
     "cab.custom", "cab.mesa_4x12", "cab.marshall_4x12_gb", "cab.marshall_4x12_t75", "cab.evh_4x12", "cab.orange_4x12",
@@ -145,9 +146,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 3), (Feedback, 8), (Eq, 8), (Ext, 1), (Filter, 5), (Mod, 5), (Mod2, 6), (Pitch, 8), (Delay, 8), (Reverb, 8), (Acoustic, 6), (Freeze, 2), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 7), (Filter, 5), (Mod, 5), (Mod2, 7), (Pitch, 8), (Delay, 8), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 120);
+    assert_eq!(models().count(), 132);
 }
 
 /// Every knob of every model and every setting outside the knobs.
@@ -393,6 +394,7 @@ fn tempo_sync() {
     for m in models() {
         let want = match m.family {
             Family::Delay => Some((0, TempoSync::Time)),
+            Family::Ext if m.id == "ext.lofi_delay" => Some((0, TempoSync::Time)),
             Family::Mod | Family::Mod2 => Some((0, TempoSync::Rate)),
             Family::Filter if m.sub == 4 => Some((0, TempoSync::Rate)),
             _ => None,
