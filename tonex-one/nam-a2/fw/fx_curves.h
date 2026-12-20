@@ -132,4 +132,11 @@ static inline float fx_curve_drive_unity_lvl(uint8_t lvl_cc, float unity_gain) {
     return unity_gain * db_to_lin_approx(db);
 }
 
+/* Noise Gate / Expander threshold curve: p0=0..31 -> -96..-65 dB, p0=32..127 -> -65..-20 dB. */
+static inline float fx_curve_gate_thresh_db(uint8_t p0) {
+    p0 &= 0x7Fu;
+    if (p0 < 32u) return -96.0f + (float)p0 * (31.0f / 32.0f);
+    return -65.0f + (float)(p0 - 32u) * (45.0f / 95.0f);
+}
+
 #endif /* FX_CURVES_H */

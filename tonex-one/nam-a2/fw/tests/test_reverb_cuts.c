@@ -181,7 +181,7 @@ static void test_butterworth_wet_cuts(void) {
         setup_rev();
         if (pass == 1) fx_set_tone_cfg(&t);
         srand(99);
-        fx_block_t b = { 1u, 1u, { 64u, 20u, 127u, 96u } }; /* Plate */
+        fx_block_t b = { 1u, 1u, { 64u, 20u, 64u, 96u } }; /* Plate, Mix 50% (dry=1.0 so l-d isolates wet) */
         double e = 0.0;
         for (int blk = 0; blk < 1000; blk++) {
             float l[48], r[48], d[48];

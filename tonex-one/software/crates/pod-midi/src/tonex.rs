@@ -328,6 +328,17 @@ pub const COMP_NO_HISS_FW: (u8, u8, u8) = (1, 3, 77);
 /// and per-slot independent EQ HP/LP cuts (`0x5B`/`0x5C` -> `0x4E`).
 pub const NAM_CAL_FW: (u8, u8, u8) = (1, 3, 62);
 
+/// Noise gate / downward expander threshold curve matching firmware `fx_curve_gate_thresh_db`.
+/// Maps MIDI `0..=127` to `-96.0..=-20.0 dB` with a knee at `32` (`-65.0 dB`).
+pub fn gate_thresh_db(v: u8) -> f32 {
+    let p0 = v & 0x7F;
+    if p0 < 32 {
+        -96.0 + p0 as f32 * (31.0 / 32.0)
+    } else {
+        -65.0 + (p0 - 32) as f32 * (45.0 / 95.0)
+    }
+}
+
 /// Ordered list of the 10 assignable FX categories (as canonical block IDs) for UI menus.
 pub const ASSIGNABLE_FX_CATEGORIES: [usize; 10] = [
     FX_GATE,
@@ -2642,6 +2653,133 @@ pub const V16_SUB_LOOPER_POS: u8 = 0x04;
 pub const V16_SUB_FS_MODE_CFG: u8 = 0x05;
 pub const V16_SUB_FS_HOLD_CFG: u8 = 0x06;
 pub const V16_SUB_BULK_EXTRAS: u8 = 0x07;
+pub const V16_SUB_ENV_TRIG: u8 = 0x08;
+
+/// Per-preset Envelope / Level Trigger wire constants (`fw/env_trig.h`, FW v1.4.4+).
+pub const ENV_TRIG_WIRE_LEN: usize = 11;
+pub const ENV_FLAG_ENABLED: u8 = 0x01;
+pub const ENV_FLAG_INVERT: u8 = 0x02;
+pub const ENV_FLAG_LATCH: u8 = 0x04;
+pub const ENV_FLAG_SRC_POST: u8 = 0x08;
+pub const ENV_TGT_BLOCK_ENABLE: u8 = 0;
+pub const ENV_TGT_BLOCK_PARAM: u8 = 1;
+pub const ENV_TGT_SPLIT_BLEND: u8 = 2;
+
+/// Per-preset Envelope / Level Trigger configuration (`env_trig_cfg_t`, 11 bytes on wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TonexEnvTrigCfg {
+    pub flags: u8,
+    pub target_kind: u8,
+    pub target_blk: u8,
+    pub target_param: u8,
+    pub thresh_cc: u8,
+    pub sens_cc: u8,
+    pub attack_cc: u8,
+    pub release_cc: u8,
+    pub min_cc: u8,
+    pub max_cc: u8,
+    pub rsv: u8,
+}
+
+impl TonexEnvTrigCfg {
+    pub fn enabled(&self) -> bool {
+        (self.flags & ENV_FLAG_ENABLED) != 0
+    }
+    pub fn invert(&self) -> bool {
+        (self.flags & ENV_FLAG_INVERT) != 0
+    }
+    pub fn latch(&self) -> bool {
+        (self.flags & ENV_FLAG_LATCH) != 0
+    }
+    pub fn src_post(&self) -> bool {
+        (self.flags & ENV_FLAG_SRC_POST) != 0
+    }
+    pub fn set_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.flags |= bit & 0x0F;
+        } else {
+            self.flags &= !(bit & 0x0F);
+        }
+    }
+    pub fn sanitize(&mut self) {
+        self.flags &= 0x0F;
+        self.target_kind = if self.target_kind <= ENV_TGT_SPLIT_BLEND {
+            self.target_kind
+        } else {
+            0
+        };
+        self.target_blk = if (self.target_blk as usize) < FX_NUM_BLOCKS {
+            self.target_blk
+        } else {
+            0
+        };
+        self.target_param &= 0x03;
+        self.thresh_cc &= 0x7F;
+        self.sens_cc &= 0x7F;
+        self.attack_cc &= 0x7F;
+        self.release_cc &= 0x7F;
+        self.min_cc &= 0x7F;
+        self.max_cc &= 0x7F;
+        self.rsv = 0;
+    }
+    pub fn to_wire(&self) -> [u8; ENV_TRIG_WIRE_LEN] {
+        let mut c = *self;
+        c.sanitize();
+        [
+            c.flags,
+            c.target_kind,
+            c.target_blk,
+            c.target_param,
+            c.thresh_cc,
+            c.sens_cc,
+            c.attack_cc,
+            c.release_cc,
+            c.min_cc,
+            c.max_cc,
+            0,
+        ]
+    }
+    pub fn from_wire(b: &[u8]) -> Option<Self> {
+        if b.len() < ENV_TRIG_WIRE_LEN {
+            return None;
+        }
+        let mut c = Self {
+            flags: b[0],
+            target_kind: b[1],
+            target_blk: b[2],
+            target_param: b[3],
+            thresh_cc: b[4],
+            sens_cc: b[5],
+            attack_cc: b[6],
+            release_cc: b[7],
+            min_cc: b[8],
+            max_cc: b[9],
+            rsv: b[10],
+        };
+        c.sanitize();
+        Some(c)
+    }
+    pub fn with_musical_defaults(target_blk: u8) -> Self {
+        let mut c = Self {
+            flags: ENV_FLAG_ENABLED,
+            target_kind: ENV_TGT_BLOCK_ENABLE,
+            target_blk,
+            target_param: 0,
+            thresh_cc: 64,
+            sens_cc: 38,
+            attack_cc: 20,
+            release_cc: 55,
+            min_cc: 0,
+            max_cc: 127,
+            rsv: 0,
+        };
+        c.sanitize();
+        c
+    }
+    pub fn is_uninitialized(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Delay/Reverb audio log mix taper (#95).
 pub const PRESET_V2_FLAG_LOG_MIX: u16 = 0x0001;
@@ -2709,6 +2847,8 @@ pub struct TonexV16PresetExtras {
     pub fx_out_vol: [u8; FX_NUM_BLOCKS],
     #[serde(default = "default_fx_ext_p")]
     pub fx_ext_p: [[u8; 4]; FX_NUM_BLOCKS],
+    #[serde(default)]
+    pub env_trig: TonexEnvTrigCfg,
 }
 
 impl Default for TonexV16PresetExtras {
@@ -2718,6 +2858,7 @@ impl Default for TonexV16PresetExtras {
             looper_pos: LOOPER_POS_POST,
             fx_out_vol: default_fx_out_vol(),
             fx_ext_p: default_fx_ext_p(),
+            env_trig: TonexEnvTrigCfg::default(),
         }
     }
 }
@@ -2735,6 +2876,7 @@ impl TonexV16PresetExtras {
             && self.looper_pos == LOOPER_POS_POST
             && self.fx_out_vol.iter().all(|&v| v == 0 || v == 64)
             && self.fx_ext_p == default_fx_ext_p()
+            && self.env_trig == TonexEnvTrigCfg::default()
     }
     pub fn log_mix(&self) -> bool {
         self.flags & PRESET_V2_FLAG_LOG_MIX != 0
@@ -2803,6 +2945,8 @@ pub enum TonexEvent {
         /// Firmware v1.3.73+: every Dynamic EQ block's band gains (64 + 2 per dB), by `FX_*` block
         /// (64 for the blocks that aren't one).
         dyneq_block_half_db: Option<[[u8; DYNEQ_BANDS]; FX_NUM_BLOCKS]>,
+        /// Firmware v1.4.4+: Envelope / Level Trigger output meter (0..127).
+        env_trig_cc: u8,
     },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     /// The pedal changed one of its parameters (`CC_*` id): SysEx 0x5D from v1.3.46, a CC on
@@ -2885,6 +3029,8 @@ pub enum TonexEvent {
     V16FsHoldCfg(TonexFsHoldCfg),
     /// Firmware v1.6 (`0x53 0x07`): bulk preset extras.
     V16BulkExtras { target: Option<u8>, extras: TonexV16PresetExtras },
+    /// Firmware v1.4.4+ (`0x53 0x08`): per-preset Envelope / Level Trigger config.
+    V16EnvTrig { target: Option<u8>, cfg: TonexEnvTrigCfg },
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -4006,6 +4152,12 @@ impl TonexMidi {
     pub fn v16_get_bulk_extras_msg(slot: Option<u8>) -> Vec<u8> {
         Self::v16_slot_msg(slot, V16_SUB_BULK_EXTRAS, None, &[])
     }
+    pub fn v16_get_env_trig_msg(slot: Option<u8>) -> Vec<u8> {
+        Self::v16_slot_msg(slot, V16_SUB_ENV_TRIG, None, &[])
+    }
+    pub fn v16_set_env_trig_msg(slot: Option<u8>, cfg: &TonexEnvTrigCfg) -> Vec<u8> {
+        Self::v16_slot_msg(slot, V16_SUB_ENV_TRIG, Some(1), &cfg.to_wire())
+    }
 
     pub fn get_v16_preset_flags(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_preset_flags_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -4045,6 +4197,12 @@ impl TonexMidi {
     }
     pub fn get_v16_bulk_extras(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_bulk_extras_msg(slot)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_v16_env_trig(&mut self, slot: Option<u8>) -> Result<()> {
+        self.output.send(&Self::v16_get_env_trig_msg(slot)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_v16_env_trig(&mut self, slot: Option<u8>, cfg: &TonexEnvTrigCfg) -> Result<()> {
+        self.output.send(&Self::v16_set_env_trig_msg(slot, cfg)).map_err(|e| anyhow!("{e}"))
     }
 
     /// Sets per-slot (`Some(0..=149)`) or live (`None`) Delay/Reverb Low & High Cut, Kill Dry, Gate Sidechain,
@@ -5759,6 +5917,11 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     }
                     per
                 });
+                let env_trig_cc = if bytes.len() >= 101 && bytes.last() == Some(&0xF7) {
+                    bytes[bytes.len() - 2] & 0x7F
+                } else {
+                    0
+                };
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
                     out_db7: bytes[6] & 0x7F,
@@ -5768,6 +5931,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     out_lim_gr_half_db,
                     dyneq_gain_half_db,
                     dyneq_block_half_db,
+                    env_trig_cc,
                 });
             }
             0x1C if bytes.len() >= 9 => {
@@ -6097,7 +6261,16 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     }
                     V16_SUB_BULK_EXTRAS if p.len() >= 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4 => {
                         let ext_len = 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4;
-                        let target = decode_target(p[1], p.get(ext_len).copied());
+                        let (env_trig, slot_hi_idx) = if p.len() >= ext_len + ENV_TRIG_WIRE_LEN {
+                            let et = TonexEnvTrigCfg::from_wire(
+                                &p[ext_len..ext_len + ENV_TRIG_WIRE_LEN],
+                            )
+                            .unwrap_or_default();
+                            (et, ext_len + ENV_TRIG_WIRE_LEN)
+                        } else {
+                            (TonexEnvTrigCfg::default(), ext_len)
+                        };
+                        let target = decode_target(p[1], p.get(slot_hi_idx).copied());
                         let flags = (p[2] as u16 & 0x7F) | ((p[3] as u16 & 0x7F) << 7);
                         let looper_pos = p[4] & 0x01;
                         let mut fx_out_vol = [FX_OUT_VOL_UNITY; FX_NUM_BLOCKS];
@@ -6118,8 +6291,17 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                                 looper_pos,
                                 fx_out_vol,
                                 fx_ext_p,
+                                env_trig,
                             },
                         });
+                    }
+                    V16_SUB_ENV_TRIG if p.len() >= 2 + ENV_TRIG_WIRE_LEN => {
+                        let target = decode_target(p[1], p.get(2 + ENV_TRIG_WIRE_LEN).copied());
+                        if let Some(cfg) =
+                            TonexEnvTrigCfg::from_wire(&p[2..2 + ENV_TRIG_WIRE_LEN])
+                        {
+                            return Some(TonexEvent::V16EnvTrig { target, cfg });
+                        }
                     }
                     _ => {}
                 }
@@ -9908,6 +10090,104 @@ mod master_volume_tests {
         assert_eq!(extras.looper_pos, LOOPER_POS_PRE);
         assert_eq!(extras.fx_out_vol, [80u8; FX_NUM_BLOCKS]);
         assert_eq!(extras.fx_ext_p[FX_MOD][0], 64);
+        assert_eq!(extras.env_trig, TonexEnvTrigCfg::default());
+
+        // Env trigger (0x08) TX/RX roundtrip (live + stored slot 149)
+        let et_cfg = TonexEnvTrigCfg::with_musical_defaults(FX_DRIVE as u8);
+        let et_tx_live = TonexMidi::v16_set_env_trig_msg(None, &et_cfg);
+        assert_eq!(&et_tx_live[..8], &[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_ENV_TRIG, 1, 0x7F]);
+        assert_eq!(&et_tx_live[8..8 + ENV_TRIG_WIRE_LEN], &et_cfg.to_wire());
+        assert_eq!(et_tx_live.last(), Some(&0xF7));
+        let mut et_rx_live = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_ENV_TRIG, 0x7F];
+        et_rx_live.extend_from_slice(&et_cfg.to_wire());
+        et_rx_live.push(0xF7);
+        assert_eq!(parse_incoming(&et_rx_live), Some(TonexEvent::V16EnvTrig { target: None, cfg: et_cfg }));
+
+        let et_tx_149 = TonexMidi::v16_set_env_trig_msg(Some(149), &et_cfg);
+        assert_eq!(&et_tx_149[..10], &[0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_ENV_TRIG, 1]);
+        let mut et_rx_149 = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_ENV_TRIG, 21];
+        et_rx_149.extend_from_slice(&et_cfg.to_wire());
+        et_rx_149.push(1);
+        et_rx_149.push(0xF7);
+        assert_eq!(parse_incoming(&et_rx_149), Some(TonexEvent::V16EnvTrig { target: Some(149), cfg: et_cfg }));
+
+        // Bulk extras (0x07) v1.4.4+ (92 bytes live, 93 bytes stored slot 149)
+        let mut bulk_v144_live = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 0x7F, 0x03, 0x00, 1];
+        bulk_v144_live.extend([80u8; FX_NUM_BLOCKS]);
+        for row in &ext_p {
+            bulk_v144_live.extend_from_slice(row);
+        }
+        bulk_v144_live.extend_from_slice(&et_cfg.to_wire());
+        bulk_v144_live.push(0xF7);
+        assert_eq!(bulk_v144_live.len(), 92);
+        let Some(TonexEvent::V16BulkExtras { target, extras }) = parse_incoming(&bulk_v144_live) else {
+            panic!("expected v1.4.4 live V16BulkExtras");
+        };
+        assert_eq!(target, None);
+        assert_eq!(extras.env_trig, et_cfg);
+
+        let mut bulk_v144_149 = bulk_v144_live[..bulk_v144_live.len() - 1].to_vec();
+        bulk_v144_149[6] = 21;
+        bulk_v144_149.push(1); // slot_hi7
+        bulk_v144_149.push(0xF7);
+        assert_eq!(bulk_v144_149.len(), 93);
+        let Some(TonexEvent::V16BulkExtras { target, extras }) = parse_incoming(&bulk_v144_149) else {
+            panic!("expected v1.4.4 slot-149 V16BulkExtras");
+        };
+        assert_eq!(target, Some(149));
+        assert_eq!(extras.env_trig, et_cfg);
+
+        // Meters 0x42 trailing env_trig_cc byte (100 vs 101 bytes)
+        let mut meters_100 = vec![0u8; 100];
+        meters_100[0] = 0xF0;
+        meters_100[1] = 0x7D;
+        meters_100[2] = 0x4E;
+        meters_100[3] = 0x32;
+        meters_100[4] = 0x42;
+        meters_100[99] = 0xF7;
+        assert!(matches!(parse_incoming(&meters_100), Some(TonexEvent::Meters { env_trig_cc: 0, .. })));
+
+        let mut meters_101 = vec![0u8; 101];
+        meters_101[0] = 0xF0;
+        meters_101[1] = 0x7D;
+        meters_101[2] = 0x4E;
+        meters_101[3] = 0x32;
+        meters_101[4] = 0x42;
+        meters_101[99] = 73;
+        meters_101[100] = 0xF7;
+        assert!(matches!(parse_incoming(&meters_101), Some(TonexEvent::Meters { env_trig_cc: 73, .. })));
+
+        // sanitize() matches fw/env_trig.c exactly (invalid target_kind/blk wrap to 0, param & 3)
+        let mut bad = TonexEnvTrigCfg {
+            flags: 0xFF,
+            target_kind: 9,
+            target_blk: 99,
+            target_param: 0x06,
+            thresh_cc: 0x85,
+            sens_cc: 0x80,
+            attack_cc: 0xFF,
+            release_cc: 0x90,
+            min_cc: 0x81,
+            max_cc: 0xFE,
+            rsv: 42,
+        };
+        bad.sanitize();
+        assert_eq!(bad.flags, 0x0F);
+        assert_eq!(bad.target_kind, 0);
+        assert_eq!(bad.target_blk, 0);
+        assert_eq!(bad.target_param, 2);
+        assert_eq!(bad.rsv, 0);
+        assert_eq!(bad.thresh_cc, 5);
+        assert_eq!(bad.max_cc, 0x7E);
+
+        // is_uninitialized() only matches complete Self::default()
+        assert!(TonexEnvTrigCfg::default().is_uninitialized());
+        let configured_zero = TonexEnvTrigCfg {
+            target_kind: ENV_TGT_BLOCK_PARAM,
+            target_blk: FX_DRIVE as u8,
+            ..Default::default()
+        };
+        assert!(!configured_zero.is_uninitialized());
     }
 
     #[test]
@@ -10060,5 +10340,13 @@ mod master_volume_tests {
         assert!(backend.sysex_enabled);
         assert!(!dev.is_ble_transport());
         assert_eq!(dev.port_name(), "ToneX One");
+    }
+
+    #[test]
+    fn gate_thresh_db_matches_firmware_curve() {
+        assert!((gate_thresh_db(0) - (-96.0)).abs() < 1e-4);
+        assert!((gate_thresh_db(32) - (-65.0)).abs() < 1e-4);
+        assert!((gate_thresh_db(64) - (-49.842106)).abs() < 1e-3);
+        assert!((gate_thresh_db(127) - (-20.0)).abs() < 1e-4);
     }
 }

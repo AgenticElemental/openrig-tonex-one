@@ -366,6 +366,7 @@ void fx_set_delay_needs(uint32_t n0, uint32_t n1);
 
 /* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
 void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
+void fx_reverb_set_ext_p(int inst, uint8_t mod_cc);
 void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);

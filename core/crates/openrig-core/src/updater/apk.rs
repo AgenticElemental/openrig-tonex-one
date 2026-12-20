@@ -54,6 +54,25 @@ impl AndroidVersion {
     }
 }
 
+/// True when `apk_code` is strictly newer than the installed APK versionCode (using the raw
+/// installed code when available so prerelease `-rc.N` codes compare accurately).
+pub fn is_apk_version_code_newer(
+    apk_code: i64,
+    installed_raw_code: Option<i64>,
+    installed: AndroidVersion,
+) -> bool {
+    apk_code > installed_raw_code.unwrap_or_else(|| installed.version_code())
+}
+
+/// True when a cached APK's versionCode is already installed (or older than what is installed).
+pub fn is_cached_already_installed(
+    cached_code: i64,
+    installed_raw_code: Option<i64>,
+    installed: AndroidVersion,
+) -> bool {
+    cached_code <= installed_raw_code.unwrap_or_else(|| installed.version_code())
+}
+
 /// The running app's Android build: the app's version (`AppMeta::version`) with the build number
 /// from its installed versionCode. Build 0 when the versionCode is unknown or belongs to another
 /// version (a hand-made build), so any published build of that version counts as newer.
@@ -252,8 +271,11 @@ impl CachedApk {
         }
     }
 
-    /// The installed build's name once this APK is in (`v1.4.81-android.3`).
+    /// The installed build's name once this APK is in (`v1.4.81-android.3` or `v1.6.0-rc.6`).
     pub fn label(&self) -> String {
+        if super::is_prerelease_version(&self.tag) {
+            return self.tag.clone();
+        }
         AndroidVersion::from_version_code(self.version_code)
             .map_or_else(|| self.tag.clone(), |v| v.label())
     }
@@ -729,5 +751,33 @@ mod tests {
             install_failure(42, None, &names).0,
             "The update wasn't installed"
         );
+    }
+
+    #[test]
+    fn prerelease_version_codes_compare_and_label_accurately() {
+        let installed_rc2 = installed("1.6.0-rc.2", Some(10_599_902));
+        // rc.2 -> rc.4 and rc.2 -> 1.6.0 final must be accepted.
+        assert!(is_apk_version_code_newer(10_599_904, Some(10_599_902), installed_rc2));
+        assert!(is_apk_version_code_newer(10_600_000, Some(10_599_902), installed_rc2));
+        // rc.2 -> rc.2 must be rejected.
+        assert!(!is_apk_version_code_newer(10_599_902, Some(10_599_902), installed_rc2));
+
+        // Cached APK already-installed check uses raw installed code.
+        assert!(!is_cached_already_installed(10_599_904, Some(10_599_902), installed_rc2));
+        assert!(is_cached_already_installed(10_599_904, Some(10_599_904), installed_rc2));
+
+        // CachedApk::label keeps prerelease tag verbatim instead of decoding 10599906.
+        let rc6 = ReleaseInfo {
+            tag: "v1.6.0-rc.6".into(),
+            version: (1, 6, 0),
+            notes: String::new(),
+            html_url: String::new(),
+            asset_name: "OpenRig-TestApp-v1.6.0-rc.6.apk".into(),
+            asset_url: String::new(),
+            asset_size: 1,
+            sha256_url: None,
+        };
+        let cached_rc6 = CachedApk::new(&rc6, "00".repeat(32), 10_599_906);
+        assert_eq!(cached_rc6.label(), "v1.6.0-rc.6");
     }
 }

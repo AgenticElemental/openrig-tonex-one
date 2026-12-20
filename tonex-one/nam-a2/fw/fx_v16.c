@@ -210,10 +210,13 @@ typedef struct {
 typedef struct {
     float    env;
     float    v_rail;
+    float    hit_scale;
     float    svf_lp_l, svf_bp_l;
     float    svf_lp_r, svf_bp_r;
     float    dc_x_l, dc_y_l;
     float    dc_x_r, dc_y_r;
+    uint32_t rng;
+    uint8_t  above_trig;
 } v16_sag_st_t;
 
 typedef struct {
@@ -589,6 +592,9 @@ COLD_TEXT static void v16_restore_region_defaults(uint32_t r) {
         case V16_REG_SAG:
             for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
                 g_v16->sag[s].v_rail = 1.0f;
+                g_v16->sag[s].rng = 0x5A61C0DEu + (uint32_t)s * 173u;
+                g_v16->sag[s].hit_scale = 1.0f;
+                g_v16->sag[s].above_trig = 0u;
             }
             break;
         case V16_REG_SWELL:
@@ -750,6 +756,9 @@ COLD_TEXT void fx_v16_reset_slot(int sidx) {
     g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
     memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
     g_v16->sag[sidx].v_rail = 1.0f;
+    g_v16->sag[sidx].rng = 0x5A61C0DEu + (uint32_t)sidx * 173u;
+    g_v16->sag[sidx].hit_scale = 1.0f;
+    g_v16->sag[sidx].above_trig = 0u;
     memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
     g_v16->swell[sidx].swell_env = 1.0f;
 
@@ -1006,16 +1015,29 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
     float mix    = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
     uint8_t mode = g_v16->ext_p[sidx][0];
     if (mode > 2u) mode = 0u;
+    uint8_t col_cc = g_v16->ext_p[sidx][1] & 0x7Fu;
+    float collapse = (col_cc == 0u) ? 0.60f : ((float)(col_cc - 1u) * (1.0f / 126.0f));
 
     float env = v16_san(st->env);
-    float vr  = v16_clamp(v16_san(st->v_rail), 0.10f, 1.0f);
+    float vr  = v16_clamp(v16_san(st->v_rail), 0.08f, 1.0f);
+    float hit_scale = (st->hit_scale > 0.1f) ? st->hit_scale : 1.0f;
+    uint32_t rng = st->rng ? st->rng : (0x5A61C0DEu + (uint32_t)sidx * 173u);
+    uint8_t above_trig = st->above_trig;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
         float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
         env += (pk - env) * ((pk > env) ? 0.18f : 0.0025f);
+        if (env > trig) {
+            if (!above_trig) {
+                hit_scale = 0.80f + 0.40f * (v16_noise(&rng) * 0.5f + 0.5f);
+                above_trig = 1u;
+            }
+        } else if (env < trig * 0.7f) {
+            above_trig = 0u;
+        }
         float over = (env > trig) ? ((env - trig) / (1.0f - trig + 0.05f)) : 0.0f;
-        float target_rail = 1.0f - v16_clamp(over * (1.2f + sag_amt * 2.2f), 0.0f, 0.88f * sag_amt);
+        float target_rail = 1.0f - v16_clamp(over * hit_scale * (1.2f + sag_amt * 2.4f), 0.0f, 0.92f * sag_amt);
         if (target_rail < vr) {
             vr += (target_rail - vr) * 0.15f;
         } else {
@@ -1028,6 +1050,16 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
             float head = 0.15f + 0.85f * vr;
             yl = v16_tanh((xl + bias) / head) * head;
             yr = v16_tanh((xr + bias) / head) * head;
+            float depth = 1.0f - vr;
+            float vol_g = 1.0f - collapse * (0.88f * depth * (0.45f + 0.55f * depth));
+            if (vol_g < 0.08f) vol_g = 0.08f;
+            yl *= vol_g;
+            yr *= vol_g;
+            if (collapse > 0.25f && depth > 0.35f) {
+                float dz = (collapse - 0.25f) * (depth - 0.35f) * 0.06f;
+                yl = (v16_abs(yl) < dz) ? 0.0f : (yl > 0.0f ? yl - dz : yl + dz);
+                yr = (v16_abs(yr) < dz) ? 0.0f : (yr > 0.0f ? yr - dz : yr + dz);
+            }
             yl = v16_dc(yl, &st->dc_x_l, &st->dc_y_l);
             yr = v16_dc(yr, &st->dc_x_r, &st->dc_y_r);
         } else if (mode == 1u) {
@@ -1059,6 +1091,9 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
     }
     st->env = env;
     st->v_rail = vr;
+    st->hit_scale = hit_scale;
+    st->rng = rng;
+    st->above_trig = above_trig;
 }
 
 /* -------------------------------------------------------------------------
@@ -1544,13 +1579,14 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
     if (inst < 0 || !b) return;
     v16_lfr_st_t *st = &g_v16->lfr[inst];
     float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
-    float fb = 0.45f + dec_n * 0.48f;
+    float t60_s = 0.4f + dec_n * 9.6f;
+    float fb = v16_clamp(v16_exp2(-0.55985f / t60_s), 0.25f, 0.975f);
     float warp = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
     float crush = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
     float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
     float pd_ms = ((float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f)) * 118.0f;
     float pd_s = v16_clamp(pd_ms * 48.0f, 1.0f, (float)(V16_LFR_PD_LEN - 2u));
-    float damp = 0.18f + crush * 0.55f;
+    float damp = 0.72f - crush * 0.45f;
     float lfo_inc = (0.4f + warp * 2.4f) * V16_INV_SR;
     float sr_inc = 0.25f + (1.0f - crush) * 0.70f;
 

@@ -8,6 +8,7 @@
 #include "cold.h"
 #include "dsp.h"
 #include "dyneq.h"
+#include "env_trig.h"
 #include "fx.h"
 
 /* Disjoint QSPI v2 flash layout (never touches or erases legacy 0x00100000..0x0014FFFF).
@@ -129,8 +130,9 @@ typedef struct {
     uint16_t      blk_dyneq_mask;                         \
     dyneq_cfg_t   blk_dyneq[FX_ASSIGNABLE_SLOTS];         \
     uint8_t       looper_pos;                             \
-    uint8_t       fx_out_vol[FX_NUM_BLOCKS];              \
-    uint8_t       fx_ext_p[FX_NUM_BLOCKS][4]
+    uint8_t        fx_out_vol[FX_NUM_BLOCKS];              \
+    uint8_t        fx_ext_p[FX_NUM_BLOCKS][4];             \
+    env_trig_cfg_t env_trig
 
 typedef struct {
     PRESET_V2_FIELDS;

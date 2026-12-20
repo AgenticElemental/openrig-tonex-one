@@ -290,7 +290,7 @@ static void test_77_acusim(void) {
     const int bpm = 48 / DSP_BLOCK_SIZE;
     for (uint8_t v = 0u; v < 6u; v++) {
         acoustic_reset_slot(2);
-        acoustic_set_ext_p(2, (v & 1u) ? 127u : 0u);
+        acoustic_set_ext_p(2, (v & 1u) ? 127u : 0u, 0u);
         fx_block_t b = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | v, .p = { 110u, 64u, 80u, 64u } };
         float peak = 0.0f;
         for (int blk = 0; blk < 80 * bpm; blk++) {
@@ -308,11 +308,35 @@ static void test_77_acusim(void) {
         }
         CHECK(peak > 0.01f && peak < 2.0f, "#77 acusim voice bounded & audible");
     }
-    /* Regression: ext_depth_cc must survive acoustic_reset_slot(). */
-    acoustic_set_ext_p(2, 99u);
+    /* Regression: ext_depth_cc and ext_attack_cc must survive acoustic_reset_slot(). */
+    acoustic_set_ext_p(2, 99u, 77u);
     acoustic_reset_slot(2);
     CHECK(g_ac[2].ext_depth_cc == 99u, "#77 acusim ext_depth_cc survives acoustic_reset_slot()");
-    printf("  #77 acusim: all 6 voices stable & audible, ext_depth_cc preserved\n");
+    CHECK(g_ac[2].ext_attack_cc == 77u, "#77 acusim ext_attack_cc survives acoustic_reset_slot()");
+
+    /* Pick attack scaling: ext_attack_cc=127 produces stronger transient energy than ext_attack_cc=1. */
+    float atk_pk[2] = { 0.0f, 0.0f };
+    const uint8_t atk_vals[2] = { 1u, 127u };
+    for (int k = 0; k < 2; k++) {
+        acoustic_reset_slot(2);
+        acoustic_set_ext_p(2, 64u, atk_vals[k]);
+        fx_block_t ba = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | 0u, .p = { 127u, 64u, 127u, 64u } };
+        for (int blk = 0; blk < 20 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float x = (blk == 0 && i == 0) ? 0.6f : 0.0f;
+                l[i] = r[i] = x;
+            }
+            acoustic_process(2, l, r, &ba);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#77 acusim pick attack bounded");
+                float a = fabsf(l[i]);
+                if (a > atk_pk[k]) atk_pk[k] = a;
+            }
+        }
+    }
+    CHECK(atk_pk[1] > atk_pk[0], "#77 acusim ext_attack_cc=127 > ext_attack_cc=1 transient peak");
+    printf("  #77 acusim: all 6 voices stable, ext preserved, attack pk %.3f vs %.3f\n", atk_pk[0], atk_pk[1]);
 }
 
 static void test_usability_1_2_3(void) {
@@ -461,6 +485,156 @@ static void test_116_ambient_shimmer(void) {
            oct_mag[0], oct_mag[1], ratio);
 }
 
+static void test_122_reverb_mix_and_mod(void) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+
+    /* 1. Mix=127 reaches exact 0% dry bleed (steady-state); Mix<=64 preserves 100% dry;
+     *    Trails drain (input_en=0) preserves 100% dry. */
+    test_fx_setup();
+    fx_block_t b_wet = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 64u, 64u, 127u, 64u } };
+    float dry_test = 0.25f;
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+    /* Converge dry_cut_slew to 1.0 over ~40 ms while feeding silence. */
+    for (int blk = 0; blk < 40 * bpm; blk++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        fx_process_reverb_trails(0, l, r, &b_wet, 1);
+    }
+    /* First sample with non-zero dry has zero tank delay yet -> pure dry bleed check. */
+    memset(l, 0, sizeof(l));
+    memset(r, 0, sizeof(r));
+    l[0] = r[0] = dry_test;
+    fx_process_reverb_trails(0, l, r, &b_wet, 1);
+    CHECK(fabsf(l[0]) < 1e-4f && fabsf(r[0]) < 1e-4f, "#122 Mix=127 exact 0% dry bleed");
+    /* Trails drain (input_en=0) with drain_blocks forced to 0 must STILL smoothly restore full dry (1.0). */
+    g_rev[0].drain_blocks = 0u;
+    CHECK(g_rev[0].dry_cut_slew == 1.0f, "#122 dry_cut_slew at 1.0 before direct drain transition");
+    for (int blk = 0; blk < 12 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = dry_test;
+        fx_process_reverb_trails(0, l, r, &b_wet, 0);
+    }
+    CHECK(g_rev[0].dry_cut_slew == 0.0f, "#122 direct full-wet -> drain_blocks=0 restores dry_cut_slew to exact 0.0");
+    CHECK(fabsf(l[DSP_BLOCK_SIZE - 1] - dry_test) < 1e-5f && fabsf(r[DSP_BLOCK_SIZE - 1] - dry_test) < 1e-5f,
+          "#122 direct full-wet -> drain_blocks=0 restores dry gain to exact unity");
+
+    /* Mix=64 keeps 100% dry (dry_cut_slew stays 0.0). */
+    test_fx_setup();
+    fx_block_t b_mid = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 3u, .p = { 64u, 64u, 64u, 64u } };
+    for (int blk = 0; blk < 10 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.2f;
+        fx_process_reverb_trails(0, l, r, &b_mid, 1);
+    }
+    CHECK(g_rev[0].dry_cut_slew == 0.0f, "#122 Mix=64 preserves 100% dry");
+
+    /* 2. Studio Room extended decay stays bounded and rings out audibly. */
+    test_fx_setup();
+    fx_block_t b_room = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 3u, .p = { 127u, 32u, 100u, 96u } };
+    double room_late = 0.0;
+    float room_pk = 0.0f;
+    for (int blk = 0; blk < 800 * bpm; blk++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        if (blk == 0) l[0] = r[0] = 0.8f;
+        fx_process_reverb_trails(0, l, r, &b_room, 1);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            CHECK(isfinite(l[i]) && isfinite(r[i]), "#122 room finite");
+            float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+            if (a > room_pk) room_pk = a;
+            if (blk >= 400 * bpm && blk < 600 * bpm) room_late += (double)(l[i] * l[i] + r[i] * r[i]);
+        }
+    }
+    CHECK(room_pk < 6.0f && room_late > 1e-4, "#122 Studio Room extended decay audible & bounded");
+
+    /* 3. mod_cc=127 modulation bounds check on Spring & Plate (no ASan/UBSan violations). */
+    test_fx_setup();
+    fx_reverb_set_ext_p(0, 127u);
+    fx_block_t b_sp_mod = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 110u, 40u, 100u, 100u } };
+    for (int blk = 0; blk < 60 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = (blk < 5 * bpm) ? 0.3f : 0.0f;
+        fx_process_reverb_trails(0, l, r, &b_sp_mod, 1);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 8.0f, "#122 spring mod=127 bounded");
+    }
+    plate_t pl;
+    float pfast[PLATE_FAST_SAMPLES];
+    float pslow[PLATE_SLOW_SAMPLES];
+    memset(pfast, 0, sizeof(pfast));
+    memset(pslow, 0, sizeof(pslow));
+    plate_setup(&pl, PLATE_SHIMMER);
+    for (int blk = 0; blk < 40 * bpm; blk++) {
+        float pin[DSP_BLOCK_SIZE], pol[DSP_BLOCK_SIZE], por[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) pin[i] = (blk < 4 * bpm) ? 0.3f : 0.0f;
+        plate_block(&pl, pfast, pslow, pin, pol, por, 0.9f, 0.2f, 0.8f, 0u, 127u);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(pol[i]) && isfinite(por[i]), "#122 plate mod=127 finite");
+    }
+    fx_reverb_set_ext_p(0, 0u);
+    printf("  #122 reverb mix/mod/room: wet bleed=0, room pk=%.3f late=%.4f, mod=127 OK\n", room_pk, room_late);
+}
+
+static void test_126_gate_upgrades(void) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+
+    /* 1. Threshold curve: p0=0 -> -96 dB, p0=64 ~ -49.8 dB, monotonic. */
+    float t0 = fx_curve_gate_thresh_db(0u);
+    float t64 = fx_curve_gate_thresh_db(64u);
+    float t127 = fx_curve_gate_thresh_db(127u);
+    CHECK(fabsf(t0 - (-96.0f)) < 0.05f, "#126 gate thresh p0=0 == -96 dB");
+    CHECK(t64 > -52.0f && t64 < -47.0f, "#126 gate thresh p0=64 ~ -50 dB");
+    CHECK(fabsf(t127 - (-20.0f)) < 0.05f, "#126 gate thresh p0=127 == -20 dB");
+
+    /* 2. Downward Expander: ext_p[0] max reduction floor clamps attenuation. */
+    test_fx_setup();
+    uint8_t ep_floor[4] = { 127u, 0u, 0u, 0u }; /* ~6 dB max reduction */
+    fx_set_ext_p(0, ep_floor);
+    fx_block_t b_exp = { .enabled = 1u, .model = (FXCAT_GATE << 3) | 2u, .p = { 127u, 127u, 0u, 0u } };
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+    for (int blk = 0; blk < 120 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.001f; /* -60 dBFS, far below -20 dB */
+        fx_process_gate(0, l, r, &b_exp);
+    }
+    CHECK(g_slot_fx[0].gate_gain > 0.40f, "#126 expander ext_p[0]=127 caps reduction near -6 dB");
+    uint8_t ep_zero[4] = { 0u, 0u, 0u, 0u };
+    fx_set_ext_p(0, ep_zero);
+
+    /* 3. Classic Gate 3 dB close hysteresis + live gate meter readout. */
+    test_fx_setup();
+    uint8_t mg[FX_ASSIGNABLE_SLOTS];
+    float min_pk[FX_ASSIGNABLE_SLOTS], mout_pk[FX_ASSIGNABLE_SLOTS];
+    fx_take_comp_meters(mg, min_pk, mout_pk); /* clear */
+    fx_block_t b_cl = { .enabled = 1u, .model = (FXCAT_GATE << 3) | 0u, .p = { 100u, 20u, 0u, 0u } };
+    float thr_lin = db_to_lin_approx(fx_curve_gate_thresh_db(100u));
+    /* Open gate with loud signal above threshold. */
+    for (int blk = 0; blk < 30 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = thr_lin * 4.0f;
+        fx_process_gate(0, l, r, &b_cl);
+    }
+    CHECK(g_slot_fx[0].gate_gain > 0.9f, "#126 classic gate opened above thresh");
+    /* Drop to -1.5 dB below thresh (still inside 3 dB hysteresis window): gate stays open! */
+    for (int blk = 0; blk < 80 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = thr_lin * 0.84f;
+        fx_process_gate(0, l, r, &b_cl);
+    }
+    CHECK(g_slot_fx[0].gate_gain > 0.9f, "#126 classic gate stays open inside 3 dB hysteresis");
+    /* Now feed silence so gate closes and meter records negative GR. */
+    for (int blk = 0; blk < 200 * bpm; blk++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        fx_process_gate(0, l, r, &b_cl);
+    }
+    fx_take_comp_meters(mg, min_pk, mout_pk);
+    CHECK(mg[0] < 64u, "#126 gate meter reports gain reduction (< 64)");
+    CHECK(min_pk[0] > 0.0f, "#126 gate meter reports key peak");
+    /* 4. fx_reset_slot_state() must clear g_comp_meter[slot_idx]. */
+    for (int blk = 0; blk < 10 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.0f;
+        fx_process_gate(0, l, r, &b_cl);
+    }
+    fx_reset_slot_state(0);
+    fx_take_comp_meters(mg, min_pk, mout_pk);
+    CHECK(mg[0] == 64u && min_pk[0] == 0.0f && mout_pk[0] == 0.0f,
+          "#126 fx_reset_slot_state clears gate/comp meter");
+    printf("  #126 gate: t0=%.1f t64=%.1f t127=%.1f dB, reset meter OK\n", t0, t64, t127);
+}
+
 int main(void) {
     test_fx_setup();
     printf("test_v16_dsp\n");
@@ -471,6 +645,8 @@ int main(void) {
     test_64_trem_shape();
     test_76_spring_reverb();
     test_116_ambient_shimmer();
+    test_122_reverb_mix_and_mod();
+    test_126_gate_upgrades();
     test_77_acusim();
     test_usability_1_2_3();
     if (g_fails) {

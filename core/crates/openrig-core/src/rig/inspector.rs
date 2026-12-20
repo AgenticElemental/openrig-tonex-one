@@ -384,9 +384,79 @@ pub fn secondary_pointer_active(ui: &egui::Ui) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchSlideAxis {
+    Undecided,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TouchSlideGesture {
+    origin: egui::Pos2,
+    axis: TouchSlideAxis,
+    started_on_slider: bool,
+    last_scroll_pass: u64,
+}
+
+fn touch_slider_allows_edit(ui: &egui::Ui) -> bool {
+    let id = egui::Id::new("openrig_touch_slide_axis");
+    let (primary_down, primary_pressed, primary_released, press_origin, cur_pos) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+        )
+    });
+    if !primary_down && !primary_released {
+        ui.ctx().data_mut(|d| d.remove::<TouchSlideGesture>(id));
+        return true;
+    }
+    let stored = ui.ctx().data(|d| d.get_temp::<TouchSlideGesture>(id));
+    let Some(origin) = press_origin.or_else(|| stored.map(|g| g.origin)) else {
+        return !primary_released;
+    };
+    let pos = cur_pos.unwrap_or(origin);
+    let dx = (pos.x - origin.x).abs();
+    let dy = (pos.y - origin.y).abs();
+    let dist = pos.distance(origin);
+    let mut g = stored
+        .filter(|prev| {
+            !primary_pressed
+                && (prev.origin.x - origin.x).abs() <= 0.5
+                && (prev.origin.y - origin.y).abs() <= 0.5
+        })
+        .unwrap_or(TouchSlideGesture {
+            origin,
+            axis: TouchSlideAxis::Undecided,
+            started_on_slider: false,
+            last_scroll_pass: u64::MAX,
+        });
+    if g.axis == TouchSlideAxis::Undecided && dist > 6.0 {
+        if dx >= dy * 1.15 {
+            g.axis = TouchSlideAxis::Horizontal;
+        } else if dy > dx * 1.15 {
+            g.axis = TouchSlideAxis::Vertical;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, g));
+    if primary_down {
+        g.axis == TouchSlideAxis::Horizontal
+    } else {
+        g.axis == TouchSlideAxis::Horizontal || (g.axis == TouchSlideAxis::Undecided && dist <= 8.0)
+    }
+}
+
+fn touch_slide_gesture(ui: &egui::Ui) -> Option<TouchSlideGesture> {
+    let id = egui::Id::new("openrig_touch_slide_axis");
+    ui.ctx().data(|d| d.get_temp::<TouchSlideGesture>(id))
+}
+
 fn slider_allows_edit(ui: &egui::Ui) -> bool {
-    ui.input(|i| {
-        let non_primary = [
+    let non_primary = ui.input(|i| {
+        [
             egui::PointerButton::Secondary,
             egui::PointerButton::Middle,
             egui::PointerButton::Extra1,
@@ -398,9 +468,16 @@ fn slider_allows_edit(ui: &egui::Ui) -> bool {
                 || i.pointer.button_pressed(b)
                 || i.pointer.button_released(b)
                 || i.pointer.button_clicked(b)
-        });
-        !non_primary
-    })
+        })
+    });
+    if non_primary {
+        return false;
+    }
+    if crate::layout::get(ui.ctx()).touch {
+        touch_slider_allows_edit(ui)
+    } else {
+        true
+    }
 }
 
 /// An [`egui::Slider`] that only accepts edits from the primary (left) mouse button or keyboard.
@@ -416,10 +493,45 @@ pub fn primary_slider<'a, Num: egui::emath::Numeric>(
     range: std::ops::RangeInclusive<Num>,
 ) -> egui::Slider<'a> {
     let allow_edit = slider_allows_edit(ui);
+    let touch = crate::layout::get(ui.ctx()).touch;
+    let gesture = if touch { touch_slide_gesture(ui) } else { None };
+    let touch_vertical = gesture.is_some_and(|g| g.axis == TouchSlideAxis::Vertical);
+    if touch_vertical {
+        let pass_nr = ui.ctx().cumulative_pass_nr();
+        let (primary_down, delta) = ui.input(|i| (i.pointer.primary_down(), i.pointer.delta()));
+        if primary_down
+            && gesture.is_some_and(|g| g.started_on_slider && g.last_scroll_pass != pass_nr)
+            && delta.y != 0.0_f32
+        {
+            let id = egui::Id::new("openrig_touch_slide_axis");
+            ui.ctx().data_mut(|d| {
+                if let Some(mut g) = d.get_temp::<TouchSlideGesture>(id) {
+                    g.last_scroll_pass = pass_nr;
+                    d.insert_temp(id, g);
+                }
+            });
+            ui.scroll_with_delta(egui::vec2(0.0, delta.y));
+        }
+    }
+    let ctx_for_drag = ui.ctx().clone();
     let range_f64 = range.start().to_f64()..=range.end().to_f64();
     let slf = egui::Slider::from_get_set(range_f64, move |v: Option<f64>| {
         if let Some(v) = v {
-            if allow_edit {
+            if touch {
+                let id = egui::Id::new("openrig_touch_slide_axis");
+                ctx_for_drag.data_mut(|d| {
+                    if let Some(mut g) = d.get_temp::<TouchSlideGesture>(id) {
+                        if g.axis != TouchSlideAxis::Horizontal {
+                            g.started_on_slider = true;
+                            d.insert_temp(id, g);
+                        }
+                    }
+                });
+            }
+            if touch_vertical {
+                // Release only when this slider itself received the vertical swipe write.
+                ctx_for_drag.stop_dragging();
+            } else if allow_edit {
                 *value = Num::from_f64(v);
             }
         }
@@ -451,13 +563,16 @@ pub fn reset_on_double_click<Num: Copy + PartialEq>(
 ) -> bool {
     let key = response.id.with("dbl_reset");
     let mut state: SliderDblClick = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
-    let (now, pressed, down, press_pos, egui_dbl) = ui.input(|i| {
+    let touch = crate::layout::get(ui.ctx()).touch;
+    let (now, pressed, released, down, press_pos, press_origin, egui_dbl) = ui.input(|i| {
         let pos = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos());
         (
             i.time,
             i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
             i.pointer.button_down(egui::PointerButton::Primary),
             pos,
+            i.pointer.press_origin(),
             i.pointer
                 .button_double_clicked(egui::PointerButton::Primary),
         )
@@ -476,7 +591,39 @@ pub fn reset_on_double_click<Num: Copy + PartialEq>(
         }
     }
 
-    if pressed && in_rect {
+    if touch {
+        // On touch devices, only count completed short taps (<= 8 px, never vertical swipes)
+        // as double-tap reset candidates. Fall back to stored gesture origin when egui has
+        // already cleared press_origin() on release; reject if no origin is available.
+        let stored_gesture = ui
+            .ctx()
+            .data(|d| d.get_temp::<TouchSlideGesture>(egui::Id::new("openrig_touch_slide_axis")));
+        let axis_vertical = stored_gesture.is_some_and(|g| g.axis == TouchSlideAxis::Vertical);
+        if released && !axis_vertical {
+            if let (Some(origin), Some(p)) = (
+                press_origin.or_else(|| stored_gesture.map(|g| g.origin)),
+                press_pos,
+            ) {
+                let dist = p.distance(origin);
+                if dist <= 8.0 && response.rect.expand(4.0).contains(origin) {
+                    if state.last_press_t > 0.0
+                        && (now - state.last_press_t) <= 0.48
+                        && origin.distance(state.last_press_pos) <= 10.0
+                    {
+                        if *value != default {
+                            *value = default;
+                            response.mark_changed();
+                        }
+                        state.last_press_t = 0.0;
+                        snapped = true;
+                    } else {
+                        state.last_press_t = now;
+                        state.last_press_pos = origin;
+                    }
+                }
+            }
+        }
+    } else if pressed && in_rect {
         let p = press_pos.unwrap();
         if state.last_press_t > 0.0
             && (now - state.last_press_t) <= 0.48
@@ -838,6 +985,255 @@ mod tests {
         );
         let back = frame(&ctx, &mut t, &preset_a, &mut no_scroll, sel);
         assert!((back - before).abs() < 1.0, "back to A: {before} -> {back}");
+    }
+
+    #[test]
+    fn touch_primary_slider_ignores_vertical_swipe_and_tracks_horizontal_drag() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 400.0), true),
+            );
+        });
+        let mut t = 0.0;
+        let mut run = |val: &mut u8, events: Vec<egui::Event>| -> egui::Rect {
+            t += 1.0 / 60.0;
+            let mut rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(360.0, 400.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = ui.add(primary_slider(ui, val, 0..=127).show_value(false)).rect;
+                });
+            });
+            rect
+        };
+
+        let mut val: u8 = 50;
+        let rect = run(&mut val, vec![]);
+        let start = egui::pos2(rect.left() + 20.0, rect.center().y);
+        // Vertical swipe across the slider must NOT change value.
+        let _ = run(
+            &mut val,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&mut val, vec![egui::Event::PointerMoved(egui::pos2(start.x + 2.0, start.y + 40.0))]);
+        let _ = run(
+            &mut val,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(start.x + 2.0, start.y + 40.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(val, 50, "vertical touch swipe must not alter slider value");
+
+        // Clear idle frame, then horizontal drag must update value.
+        let _ = run(&mut val, vec![]);
+        let _ = run(
+            &mut val,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let far_right = egui::pos2(rect.right() - 10.0, start.y + 2.0);
+        let _ = run(&mut val, vec![egui::Event::PointerMoved(far_right)]);
+        let _ = run(
+            &mut val,
+            vec![egui::Event::PointerButton {
+                pos: far_right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(val > 80, "horizontal touch drag should move slider toward right, got {val}");
+    }
+
+    #[test]
+    fn touch_vertical_swipes_in_scroll_area_do_not_edit_or_double_tap_reset() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 240.0), true),
+            );
+        });
+        let mut t = 0.0;
+        let mut run = |val: &mut u8, events: Vec<egui::Event>| -> (egui::Rect, f32) {
+            t += 0.05;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut scroll_y = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(360.0, 240.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt("touch_slider_scroll")
+                        .show(ui, |ui| {
+                            ui.add_space(40.0);
+                            let mut r = ui.add(primary_slider(ui, val, 0..=127).show_value(false));
+                            reset_on_double_click(ui, &mut r, val, 64);
+                            slider_rect = r.rect;
+                            ui.add_space(600.0);
+                        });
+                    scroll_y = out.state.offset.y;
+                });
+            });
+            (slider_rect, scroll_y)
+        };
+
+        let mut val: u8 = 20;
+        let _ = run(&mut val, vec![]);
+        let (rect, offset_before) = run(&mut val, vec![]);
+        let start = egui::pos2(rect.center().x, rect.center().y);
+        let mut max_offset = offset_before;
+        // Perform two consecutive multi-step vertical swipes within 480ms.
+        for _ in 0..2 {
+            let _ = run(
+                &mut val,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            for dy in [12.0_f32, 24.0, 36.0, 48.0] {
+                let (_, y) = run(
+                    &mut val,
+                    vec![egui::Event::PointerMoved(egui::pos2(start.x, start.y - dy))],
+                );
+                max_offset = max_offset.max(y);
+            }
+            let (_, y2) = run(
+                &mut val,
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(start.x, start.y - 48.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            max_offset = max_offset.max(y2);
+            let _ = run(&mut val, vec![]);
+        }
+        assert_eq!(val, 20, "two vertical swipes must neither drag nor double-tap reset slider");
+        assert!(
+            max_offset >= offset_before + 30.0,
+            "vertical swipe over slider must keep scrolling past frame 2 (before={offset_before}, max={max_offset})"
+        );
+
+        // Background swipe on empty ScrollArea (fresh context so no momentum remains)
+        // must scroll ~1x (not ~2x) the swipe delta.
+        let bg_ctx = egui::Context::default();
+        bg_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 240.0), true),
+            );
+        });
+        let mut bg_t = 0.0;
+        let mut bg_run = |val: &mut u8, events: Vec<egui::Event>| -> (egui::Rect, f32) {
+            bg_t += 0.05;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut scroll_y = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(360.0, 240.0),
+                )),
+                time: Some(bg_t),
+                events,
+                ..Default::default()
+            };
+            let _ = bg_ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt("touch_slider_scroll_bg")
+                        .show(ui, |ui| {
+                            ui.add_space(40.0);
+                            let mut r = ui.add(primary_slider(ui, val, 0..=127).show_value(false));
+                            reset_on_double_click(ui, &mut r, val, 64);
+                            slider_rect = r.rect;
+                            ui.add_space(600.0);
+                        });
+                    scroll_y = out.state.offset.y;
+                });
+            });
+            (slider_rect, scroll_y)
+        };
+        let _ = bg_run(&mut val, vec![]);
+        let (bg_rect, bg_before) = bg_run(&mut val, vec![]);
+        let bg_start = egui::pos2(bg_rect.center().x, bg_rect.bottom() + 60.0);
+        let _ = bg_run(
+            &mut val,
+            vec![
+                egui::Event::PointerMoved(bg_start),
+                egui::Event::PointerButton {
+                    pos: bg_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut bg_after = bg_before;
+        for dy in [12.0_f32, 24.0, 36.0, 48.0] {
+            let (_, y) = bg_run(
+                &mut val,
+                vec![egui::Event::PointerMoved(egui::pos2(bg_start.x, bg_start.y - dy))],
+            );
+            bg_after = y;
+        }
+        let _ = bg_run(
+            &mut val,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(bg_start.x, bg_start.y - 48.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let bg_scrolled = bg_after - bg_before;
+        assert!(
+            bg_scrolled > 20.0 && bg_scrolled <= 56.0,
+            "background ScrollArea swipe must scroll ~1x delta (48 px), not 2x (got {bg_scrolled})"
+        );
+        assert_eq!(val, 20, "background swipe must not touch slider value");
     }
 
     #[test]

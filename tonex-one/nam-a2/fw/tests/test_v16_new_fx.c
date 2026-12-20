@@ -445,6 +445,92 @@ static void check_sticky_instance_ownership(void) {
     printf("  sticky ownership OK (slot0=%d, slot1 kept %d)\n", inst0, inst1);
 }
 
+static void check_lofi_reverb_rt60_and_damp(void) {
+    float late_rms[2] = { 0.0f, 0.0f };
+    const uint8_t dec_vals[2] = { 32u, 127u };
+    for (int k = 0; k < 2; k++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, 0u, 0u, 0u };
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t b = { 1, 0, { dec_vals[k], 0u, 0u, 127u } };
+        double acc = 0.0;
+        int cnt = 0;
+        for (int blk = 0; blk < 1200; blk++) {
+            float l[48] = {0}, r[48] = {0};
+            if (blk < 20) {
+                for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(0.05f * (float)(blk * 48 + i));
+            }
+            fx_v16_begin_block();
+            fx_v16_process_lofi_reverb(0, l, r, &b);
+            if (blk >= 800 && blk < 1000) {
+                for (int i = 0; i < 48; i++) { acc += (double)(l[i] * l[i]); cnt++; }
+            }
+        }
+        late_rms[k] = sqrtf((float)(acc / (double)cnt));
+    }
+    assert(late_rms[1] > late_rms[0] * 3.0f);
+
+    /* Damping polarity: crush=0 must be brighter (higher sample-to-sample diff) than crush=127. */
+    float diff[2] = { 0.0f, 0.0f };
+    const uint8_t crush_vals[2] = { 0u, 127u };
+    for (int k = 0; k < 2; k++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, 0u, 0u, 0u };
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t b = { 1, 0, { 90u, 0u, crush_vals[k], 127u } };
+        float prev = 0.0f;
+        double dacc = 0.0;
+        for (int blk = 0; blk < 200; blk++) {
+            float l[48], r[48];
+            for (int i = 0; i < 48; i++) {
+                float x = (blk < 100) ? 0.3f * sinf(0.65f * (float)(blk * 48 + i)) : 0.0f;
+                l[i] = r[i] = x;
+            }
+            fx_v16_begin_block();
+            fx_v16_process_lofi_reverb(0, l, r, &b);
+            if (blk >= 110 && blk < 180) {
+                for (int i = 0; i < 48; i++) {
+                    dacc += (double)fabsf(l[i] - prev);
+                    prev = l[i];
+                }
+            }
+        }
+        diff[k] = (float)dacc;
+    }
+    assert(diff[0] > diff[1]);
+    printf("  lofi_reverb RT60 & damp OK (late25=%.5f late100=%.5f, bright=%.2f dark=%.2f)\n",
+           late_rms[0], late_rms[1], diff[0], diff[1]);
+}
+
+static void check_sag_volume_collapse(void) {
+    float out_rms[2] = { 0.0f, 0.0f };
+    const uint8_t col_vals[2] = { 1u, 127u }; /* tonal-only vs deep collapse */
+    for (int k = 0; k < 2; k++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, col_vals[k], 0u, 0u };
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t b = { 1, 0, { 10u, 127u, 80u, 127u } };
+        double acc = 0.0;
+        int cnt = 0;
+        for (int blk = 0; blk < 60; blk++) {
+            float l[48], r[48];
+            for (int i = 0; i < 48; i++) {
+                float x = 0.85f * sinf(0.05f * (float)(blk * 48 + i));
+                l[i] = r[i] = x;
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &b);
+            if (blk >= 30) {
+                for (int i = 0; i < 48; i++) { acc += (double)(l[i] * l[i]); cnt++; }
+            }
+        }
+        out_rms[k] = sqrtf((float)(acc / (double)cnt));
+    }
+    assert(out_rms[1] < out_rms[0] * 0.5f);
+    printf("  sag volume collapse OK (ext[1]=1 rms=%.4f vs ext[1]=127 rms=%.4f)\n",
+           out_rms[0], out_rms[1]);
+}
+
 int main(void) {
     assert(fx_v16_init() == 1);
     size_t sz = fx_v16_sdram_bytes();
@@ -460,6 +546,8 @@ int main(void) {
     }
 
     check_sag_collapse_and_recover();
+    check_sag_volume_collapse();
+    check_lofi_reverb_rt60_and_damp();
     check_log_mix_taper(6); /* aw_galactic */
     check_log_mix_taper(7); /* aw_cybercity */
     check_log_mix_taper(8); /* lofi_delay */

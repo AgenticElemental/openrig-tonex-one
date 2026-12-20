@@ -116,16 +116,19 @@ static inline float pl_tap(const plate_line_t *L, const float *m, uint32_t d) {
     return m[L->off + p];
 }
 
-/* Pitch shifter grains: 1536 samples (64 ms at 24 kHz) inside a PLATE_SHIM_N ring. */
-#define SHIM_MASK  (PLATE_SHIM_N - 1u)
-#define SHIM_GRAIN 1536.0f
-#define SHIM_HP    0.9622f /* one-pole high-pass, 150 Hz at 24 kHz */
-#define SHIM_LP    0.7300f /* one-pole low-pass, ~5 kHz at 24 kHz (two in a row) */
+/* Pitch shifter grains: 3072 (L, 128 ms) and 3328 (R, 138.7 ms) samples at 24 kHz inside a
+ * PLATE_SHIM_N (4096) ring so the two halves disperse cleanly without beating. */
+#define SHIM_MASK    (PLATE_SHIM_N - 1u)
+#define SHIM_GRAIN   3072.0f
+#define SHIM_GRAIN_R 3328.0f
+#define SHIM_HP      0.9622f /* one-pole high-pass, 150 Hz at 24 kHz */
+#define SHIM_LP      0.7300f /* one-pole low-pass, ~5 kHz at 24 kHz (two in a row) */
 #ifndef SHIM_MAX
-#define SHIM_MAX   0.40f   /* the shifted share at Shimmer 100 % */
+#define SHIM_MAX     0.40f   /* the shifted share at Shimmer 100 % */
 #endif
 typedef char plate_shim_check[(PLATE_SHIM_OFF >= L_D1 + L_D2 + L_D3 + L_PRE &&
-                               (uint32_t)SHIM_GRAIN + 2u < PLATE_SHIM_N) ? 1 : -1];
+                               (uint32_t)SHIM_GRAIN + 2u < PLATE_SHIM_N &&
+                               (uint32_t)SHIM_GRAIN_R + 2u < PLATE_SHIM_N) ? 1 : -1];
 
 /* The ring's sample d steps back (1 <= d <= SHIM_GRAIN + 1), between samples by linear interpolation. */
 static inline float shim_read(const float *ring, uint32_t wr, float d) {
@@ -138,12 +141,12 @@ static inline float shim_read(const float *ring, uint32_t wr, float d) {
 
 /* One sample through a shifter: stores x, returns it shifted. Two grains half a period apart;
  * each fades out (sin^2) where its delay jumps, and their gains always sum to 1. */
-static inline float shim_step(float *ring, uint32_t wr, uint32_t *ph, int32_t inc, float x) {
+static inline float shim_step(float *ring, uint32_t wr, uint32_t *ph, int32_t inc, float grain, float x) {
     ring[wr & SHIM_MASK] = x;
     const uint32_t p1 = *ph, p2 = p1 + 0x80000000u;
     *ph = p1 + (uint32_t)inc;
-    const float d1 = 1.0f + (float)p1 * (SHIM_GRAIN / 4294967296.0f);
-    const float d2 = 1.0f + (float)p2 * (SHIM_GRAIN / 4294967296.0f);
+    const float d1 = 1.0f + (float)p1 * (grain / 4294967296.0f);
+    const float d2 = 1.0f + (float)p2 * (grain / 4294967296.0f);
     const float s = lfo_sin(p1 >> 1); /* sin(pi * phase): 0 where grain 1 jumps */
     const float w1 = s * s;
     return w1 * shim_read(ring, wr, d1) + (1.0f - w1) * shim_read(ring, wr, d2);
@@ -159,8 +162,9 @@ COLD_TEXT static void shim_set_interval(plate_t *P, uint8_t interval) {
         { 0.5f, 0.5f },          /* -1 octave */
     };
     const uint8_t iv = interval & 3u;
+    COLD_RODATA static const float GRAIN[2] = { SHIM_GRAIN, SHIM_GRAIN_R };
     for (int h = 0; h < 2; h++) {
-        P->shim_inc[h] = (int32_t)((1.0f - RATIO[iv][h]) * (4294967296.0f / SHIM_GRAIN));
+        P->shim_inc[h] = (int32_t)((1.0f - RATIO[iv][h]) * (4294967296.0f / GRAIN[h]));
     }
     P->shim_iv = iv;
 }
@@ -256,11 +260,12 @@ COLD_TEXT void plate_setup(plate_t *P, int kind) {
 
 EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
                           const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
-                          float decay, float damping, float shimmer, uint8_t interval) {
+                          float decay, float damping, float shimmer, uint8_t interval, uint8_t mod_cc) {
     const float dec   = P->dec_lo + decay * P->dec_span;
     const float damp  = P->damp_lo + damping * P->damp_span;
     const float dd2   = (dec + 0.15f > 0.5f) ? 0.5f : ((dec + 0.15f < 0.25f) ? 0.25f : dec + 0.15f);
-    const float g1 = P->in_g1, g2 = P->in_g2, bw = P->bw, exc = P->mod_exc;
+    const float g1 = P->in_g1, g2 = P->in_g2, bw = P->bw;
+    const float exc = (mod_cc == 0u) ? P->mod_exc : (((float)((mod_cc & 0x7Fu) - 1u) * (1.0f / 126.0f)) * 16.0f);
     const float out_scale = 0.6f * P->out_g;
     float bw_lp = P->bw_lp, dl = P->damp_l, dr = P->damp_r;
     float tl = P->tail_l, tr = P->tail_r, pl = P->prev_l, pr = P->prev_r;
@@ -298,8 +303,8 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
         if (shim) {
             la0 += SHIM_LP * (tl - la0); lb0 += SHIM_LP * (la0 - lb0);
             la1 += SHIM_LP * (tr - la1); lb1 += SHIM_LP * (la1 - lb1);
-            const float sl = shim_step(ring_l, swr, &sph0, sinc0, lb0);
-            const float sr = shim_step(ring_r, swr, &sph1, sinc1, lb1);
+            const float sl = shim_step(ring_l, swr, &sph0, sinc0, SHIM_GRAIN, lb0);
+            const float sr = shim_step(ring_r, swr, &sph1, sinc1, SHIM_GRAIN_R, lb1);
             swr++;
             hy0 = SHIM_HP * (hy0 + sl - hx0); hx0 = sl;
             hy1 = SHIM_HP * (hy1 + sr - hx1); hx1 = sr;

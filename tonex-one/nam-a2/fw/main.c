@@ -235,7 +235,7 @@ COLD_TEXT static void send_meters_sysex(void) {
     float lim_min_g = dsp_take_out_lim_min_g();
     dsp_take_dyneq_meters(dq);
     dsp_take_dyneq_block_meters(dqb);
-    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + sizeof(dqb)] = {
+    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + sizeof(dqb) + 1u] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out)
     };
     fx_take_comp_meters(&msg[7], c_in, c_out);
@@ -274,6 +274,8 @@ COLD_TEXT static void send_meters_sysex(void) {
             msg[dyneq_off + i] = 64u;
         }
     }
+    msg[sizeof(msg) - 2u] = (tuner_state()->active && dsp_state()->tuner_mute)
+                          ? 0u : (cold_code_ready() ? (env_trig_take_meter_cc() & 0x7Fu) : 0u);
     msg[sizeof(msg) - 1u] = 0xF7;
     usb_midi_send_sysex(msg, sizeof(msg));
 }
@@ -2573,7 +2575,7 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     }
     uint8_t sub = p[0] & 0x7Fu;
     dsp_state_t *st = dsp_state();
-    uint8_t r[96];
+    uint8_t r[128];
     int n = 0;
     r[n++] = 0xF0u; r[n++] = 0x7Du; r[n++] = 0x4Eu; r[n++] = 0x32u;
     r[n++] = SYSEX_V16_REP;
@@ -2598,6 +2600,10 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
             dsp_get_fx_ext_p(slot_arg, (uint8_t)i, ep);
             for (int k = 0; k < 4; k++) r[n++] = ep[k] & 0x7Fu;
         }
+        env_trig_cfg_t et;
+        dsp_get_env_trig(slot_arg, &et);
+        const uint8_t *etb = (const uint8_t *)&et;
+        for (uint32_t k = 0u; k < ENV_TRIG_WIRE_LEN; k++) r[n++] = etb[k] & 0x7Fu;
         sysex_append_slot_hi(r, &n, slot_arg);
         r[n++] = 0xF7u;
         usb_midi_send_sysex(r, n);
@@ -2694,6 +2700,19 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
             dsp_set_looper_pos(slot_arg, p[3] & 1u);
         }
         r[n++] = dsp_get_looper_pos(slot_arg) & 1u;
+    } else if (sub == 0x08u) {
+        /* env_trig (v1.4.4): <0x08> <op> <slot_lo7> [11B env_trig_cfg_t] */
+        if (op == 1u) {
+            if (plen < (int)(3u + ENV_TRIG_WIRE_LEN)) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            env_trig_cfg_t et;
+            uint8_t *etb = (uint8_t *)&et;
+            for (uint32_t k = 0u; k < ENV_TRIG_WIRE_LEN; k++) etb[k] = p[3u + k] & 0x7Fu;
+            dsp_set_env_trig(slot_arg, &et);
+        }
+        env_trig_cfg_t et;
+        dsp_get_env_trig(slot_arg, &et);
+        const uint8_t *etb = (const uint8_t *)&et;
+        for (uint32_t k = 0u; k < ENV_TRIG_WIRE_LEN; k++) r[n++] = etb[k] & 0x7Fu;
     } else {
         proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
         return;

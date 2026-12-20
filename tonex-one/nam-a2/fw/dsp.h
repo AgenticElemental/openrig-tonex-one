@@ -9,6 +9,7 @@
 #include "dyneq.h"
 #include "amp_sim.h"
 #include "cab_ir.h"
+#include "env_trig.h"
 
 #define DSP_NUM_SLOTS       150
 #define DSP_CAP_POOL_SIZE   160
@@ -214,7 +215,8 @@ typedef struct {
     uint16_t   preset_flags;    /* v1.6: active preset's PRESET_V2_FLAG_* */
     uint8_t    looper_pos;      /* v1.6 Usability #3: 0 = Post-Chain (default), 1 = Pre-Chain */
     uint8_t    fx_out_vol[FX_NUM_BLOCKS];    /* v1.6 #93: 0/64=0dB, 1..63=-18..0dB, 65..127=0..+12dB */
-    uint8_t    fx_ext_p[FX_NUM_BLOCKS][4];   /* v1.6 #64/#77: per-block extended params */
+    uint8_t        fx_ext_p[FX_NUM_BLOCKS][4];   /* v1.6 #64/#77: per-block extended params */
+    env_trig_cfg_t env_trig;                     /* v1.4.4: per-preset Envelope / Level Trigger */
     uint8_t    fs_mode_mask;    /* v1.6 Usability #1: bits 0..4 enabled footswitch modes (default 0x1F) */
     uint8_t    fs_mode_order[5];/* v1.6 Usability #1: permutation of 0..4 (default {0,1,2,3,4}) */
     uint8_t    stomp_hold_arg;  /* v1.6 Usability #2: arg for hold action (e.g. block 0..13 for action 5) */
@@ -456,6 +458,8 @@ COLD_TEXT void dsp_set_fx_out_vol(int slot_or_live, int blk, uint8_t vol_cc);
 COLD_TEXT void dsp_get_fx_out_vol(int slot_or_live, uint8_t out[FX_NUM_BLOCKS]);
 COLD_TEXT void dsp_set_fx_ext_p(int slot_or_live, uint8_t blk, const uint8_t p[4]);
 COLD_TEXT void dsp_get_fx_ext_p(int slot_or_live, uint8_t blk, uint8_t out[4]);
+COLD_TEXT void dsp_set_env_trig(int slot_or_live, const env_trig_cfg_t *cfg);
+COLD_TEXT void dsp_get_env_trig(int slot_or_live, env_trig_cfg_t *out);
 COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);
 COLD_TEXT void dsp_set_fs_mode_cfg(uint8_t mask, const uint8_t order[5]);

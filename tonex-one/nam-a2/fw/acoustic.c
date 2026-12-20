@@ -1,5 +1,6 @@
 #include "acoustic.h"
 #include "dsp_math.h"
+#include "cold.h"
 
 #include <stddef.h>
 
@@ -60,7 +61,8 @@ typedef struct {
     float    snap_lp;
     /* Wood micro-chamber filter state (6-tap damped body-box matrix) */
     float    wood_lp[3];
-    uint8_t  ext_depth_cc; /* v1.6 (#77): fx_ext_p[blk][0]; 0 = default 50%, 1..127 = 0..100% */
+    uint8_t  ext_depth_cc;  /* v1.6 (#77): fx_ext_p[blk][0]; 0 = default 50%, 1..127 = 0..100% */
+    uint8_t  ext_attack_cc; /* v1.6 (#77): fx_ext_p[blk][1]; 0 = default 100%, 1..127 = 0..200% */
     /* 12-string low-course split & shimmer filter state */
     float    split_lp1;
     float    oct_lp;
@@ -246,7 +248,7 @@ static void design_one(ac_bq_t *bq, const ac_band_def_t *def, float db) {
     bq->a2 = a2 * inv;
 }
 
-__attribute__((noinline))
+COLD_TEXT __attribute__((noinline))
 static void acoustic_design(acoustic_slot_t *s, uint8_t voice, uint8_t tone, uint8_t piezo) {
     float t = ((float)tone - 64.0f) / 63.0f;
     float z = (float)piezo * (1.0f / 127.0f);
@@ -269,16 +271,19 @@ static void acoustic_clear_shared(int slot_idx) {
 void acoustic_reset_slot(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     uint8_t saved_depth = g_ac[slot_idx].ext_depth_cc;
+    uint8_t saved_attack = g_ac[slot_idx].ext_attack_cc;
     memset(&g_ac[slot_idx], 0, sizeof(g_ac[slot_idx]));
     g_ac[slot_idx].ext_depth_cc = saved_depth;
+    g_ac[slot_idx].ext_attack_cc = saved_attack;
     if (!g_ac_sh.inited || g_ac_sh.owner_slot == (int8_t)slot_idx) {
         acoustic_clear_shared(-1);
     }
 }
 
-void acoustic_set_ext_p(int slot_idx, uint8_t depth_cc) {
+void acoustic_set_ext_p(int slot_idx, uint8_t depth_cc, uint8_t attack_cc) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     g_ac[slot_idx].ext_depth_cc = depth_cc & 0x7Fu;
+    g_ac[slot_idx].ext_attack_cc = attack_cc & 0x7Fu;
 }
 
 static inline float tick(const ac_bq_t *b, float *z1, float *z2, float x) {
@@ -342,12 +347,15 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
             s->uni_hp_x = s->uni_hp_y = 0.0f;
             g_ac_sh.oct_v.inited = 0u;
         }
-        acoustic_design(s, voice, tone, piezo);
-        s->voice = voice;
-        s->tone = tone;
-        s->piezo = piezo;
-        s->designed = 1u;
+        if (cold_code_ready()) {
+            acoustic_design(s, voice, tone, piezo);
+            s->voice = voice;
+            s->tone = tone;
+            s->piezo = piezo;
+            s->designed = 1u;
+        }
     }
+    if (!s->designed) return;
 
     /* Body: dry electric at 0 -> full acoustic body early (default 110 ~ 95%). */
     float t = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
@@ -365,8 +373,10 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
     float wet_g = mix * lvl;
     float dry_g = dry * lvl;
 
-    /* Pick-attack transient snap amount: crisper on steel/12-string, gentle on nylon. */
-    float snap_amt = is_nylon ? (0.14f + 0.16f * z) : (0.30f + 0.36f * z);
+    /* Pick-attack transient snap amount: crisper on steel/12-string, gentle on nylon.
+     * Scaled by fx_ext_p[blk][1]: 0 = default 100%, 1..127 = 0..200%. */
+    const float atk_scale = (s->ext_attack_cc == 0u) ? 1.0f : ((float)(s->ext_attack_cc - 1u) * (2.0f / 126.0f));
+    float snap_amt = (is_nylon ? (0.14f + 0.16f * z) : (0.30f + 0.36f * z)) * atk_scale;
 
     /* 6-tap prime-spaced damped early-reflection body-box matrix (v1.6, #77).
      * Scaled by fx_ext_p[blk][0]: 0 = default 50%, 1..127 = 0..100%. */

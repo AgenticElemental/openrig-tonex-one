@@ -103,6 +103,7 @@ SOURCES = [
     ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
     ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
     ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
+    ("env_trig.c", os.path.join(SCRIPT_DIR, "env_trig.c"), ["-Os", "-mlong-calls", "-ffast-math"]),
     ("dyneq.c",   os.path.join(SCRIPT_DIR, "dyneq.c"),   ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),

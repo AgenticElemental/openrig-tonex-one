@@ -181,8 +181,8 @@ fn model_chips<'a>(
                 rig::unsaved::UNSAVED
             };
             ui.painter().circle_filled(
-                egui::pos2(resp.rect.right() - 5.5, resp.rect.top() + 5.5),
-                3.0,
+                egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
+                2.5,
                 dot_col,
             );
         }
@@ -195,6 +195,90 @@ fn model_chips<'a>(
 }
 
 const TYPE_UNSAVED_HOVER: &str = "Unsaved changes in this type";
+
+/// Category accent color, mapping extended reverb models under `FX_DYNEQ` to the Reverb color.
+fn block_accent_color(eff_blk: usize, sub_m: u8) -> Color32 {
+    if eff_blk == FX_DYNEQ
+        && matches!(
+            sub_m,
+            pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
+        )
+    {
+        return block_meta(FX_REVERB).2;
+    }
+    block_meta(eff_blk).2
+}
+
+/// Unified 2-group Reverb picker spanning classic `FX_REVERB` models and v1.6 extended reverbs.
+fn unified_reverb_picker(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    eff_blk: usize,
+    sub_m: u8,
+    out: &mut Vec<Intent>,
+) {
+    let draw_group = |ui: &mut egui::Ui,
+                      group_lbl: &str,
+                      target_eff: usize,
+                      items: &[(u8, &str)],
+                      out: &mut Vec<Intent>| {
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new(group_lbl).size(11.5).color(theme::MUTED));
+            let active_sub = if eff_blk == target_eff { sub_m } else { u8::MAX };
+            let mut m = active_sub;
+            for &(sub, nm) in items {
+                let model = fx_encode_model(blk, target_eff, sub);
+                let selected = sub == active_sub;
+                let is_dirty = unsaved::type_unsaved(ui.ctx(), blk, model);
+                let label: egui::WidgetText = if is_dirty && !selected {
+                    RichText::new(nm).color(rig::unsaved::UNSAVED).into()
+                } else {
+                    nm.into()
+                };
+                let resp = chip_value(ui, &mut m, sub, label, theme::CYAN);
+                if is_dirty {
+                    let dot_col = if selected {
+                        Color32::from_rgb(255, 160, 160)
+                    } else {
+                        rig::unsaved::UNSAVED
+                    };
+                    ui.painter().circle_filled(
+                        egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
+                        2.5,
+                        dot_col,
+                    );
+                }
+                let resp = if is_dirty {
+                    resp.on_hover_text(TYPE_UNSAVED_HOVER)
+                } else {
+                    resp
+                };
+                type_mapping_menu(ui, &resp, blk, model, out);
+            }
+            if m != active_sub && m != u8::MAX {
+                out.push(Intent::Tonex(TonexIntent::SetFxModel {
+                    block: blk,
+                    model: fx_encode_model(blk, target_eff, m),
+                }));
+            }
+        });
+    };
+
+    let classic: Vec<(u8, &str)> = tm::REVERB_MODELS
+        .iter()
+        .enumerate()
+        .map(|(i, &nm)| (i as u8, nm))
+        .collect();
+    draw_group(ui, "Classic & Studio:", FX_REVERB, &classic, out);
+    if tonex.supports_v16() {
+        const EXT_REVERBS: [(u8, &str); 2] = [
+            (pod_midi::tonex::FXEXT_AW_GALACTIC, "Airwindows Galactic"),
+            (pod_midi::tonex::FXEXT_LOFI_REVERB, "Lo-Fi Reverb"),
+        ];
+        draw_group(ui, "Extended (v1.6):", FX_DYNEQ, &EXT_REVERBS, out);
+    }
+}
 
 /// A type's name with a red `*` when its settings differ from the saved preset (it may not be the
 /// type playing: each type keeps its own settings). Not selected, the whole name is red, like a
@@ -2562,7 +2646,8 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
             let fb = tonex.fx[blk];
             let eff_blk = fx_effective_block(blk, fb.model);
             let sub_m = fx_sub_model(blk, fb.model);
-            let (base_cat, _, color) = block_meta(eff_blk);
+            let (base_cat, _, _) = block_meta(eff_blk);
+            let color = block_accent_color(eff_blk, sub_m);
             let cat = if eff_blk == FX_DYNEQ {
                 match sub_m {
                     pod_midi::tonex::FXEXT_AW_GALACTIC => "GALACTIC",
@@ -3312,7 +3397,8 @@ fn v16_ext_p0_row(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, label: &s
     }
 }
 
-fn v16_ext_p_slider(
+#[allow(clippy::too_many_arguments)]
+fn v16_ext_p_slider_gated(
     ui: &mut egui::Ui,
     tonex: &TonexManager,
     blk: usize,
@@ -3320,11 +3406,12 @@ fn v16_ext_p_slider(
     label: &str,
     help: &str,
     default_val: u8,
+    enabled: bool,
+    disabled_tip: &str,
     fmt: impl Fn(u8) -> String,
     out: &mut Vec<Intent>,
 ) {
-    let v16 = tonex.supports_v16();
-    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    let tip = if enabled { help } else { disabled_tip };
     let mut params = tonex.v16_extras.fx_ext_p[blk];
     let stored = params[idx].min(127);
     let min_val = if default_val > 0 { 1 } else { 0 };
@@ -3339,7 +3426,7 @@ fn v16_ext_p_slider(
                 let lbl_w = (ui.available_width() - 80.0).clamp(72.0, 124.0);
                 rig::unsaved::setting_label(ui, lbl_w, label, 12.0, saved.map(&fmt).as_deref());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if v16 {
+                    if enabled {
                         typed = rig::typable_u8(ui, ("v16_ext_p", blk, idx), 64.0, &mut val, min_val..=127, &fmt, |t: String| {
                             RichText::new(t).monospace().size(11.5).color(theme::TEXT)
                         });
@@ -3350,9 +3437,9 @@ fn v16_ext_p_slider(
             });
             ui.scope(|ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
-                ui.add_enabled_ui(v16, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
                     let mut r = ui.add(rig::primary_slider(ui, &mut val, min_val..=127).show_value(false)).on_hover_text(tip);
-                    if !v16 {
+                    if !enabled {
                         r = r.on_disabled_hover_text(tip);
                     } else {
                         if let Some(sv) = saved {
@@ -3372,9 +3459,9 @@ fn v16_ext_p_slider(
         adaptive::row(ui, |ui| {
             ui.add_space(4.0);
             rig::unsaved::setting_label(ui, 124.0, label, 12.0, saved.map(&fmt).as_deref());
-            ui.add_enabled_ui(v16, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
                 let mut r = ui.add(rig::primary_slider(ui, &mut val, min_val..=127).show_value(false)).on_hover_text(tip);
-                if !v16 {
+                if !enabled {
                     r = r.on_disabled_hover_text(tip);
                 } else {
                     if let Some(sv) = saved {
@@ -3386,7 +3473,7 @@ fn v16_ext_p_slider(
                         val = prev;
                     }
                 }
-                if v16 {
+                if enabled {
                     typed = rig::typable_u8(ui, ("v16_ext_p", blk, idx), 64.0, &mut val, min_val..=127, &fmt, |t: String| {
                         RichText::new(t).monospace().size(11.5).color(theme::TEXT)
                     });
@@ -3397,7 +3484,7 @@ fn v16_ext_p_slider(
             }).inner
         }).inner
     };
-    if typed || (val != prev && (!v16 || rig::slider_change_is_primary(ui, &r))) {
+    if enabled && (typed || (val != prev && rig::slider_change_is_primary(ui, &r))) {
         params[idx] = if default_val > 0 && val == default_val && tonex.baseline_v16_ext_p_is_zero(blk, idx) {
             0
         } else {
@@ -3405,6 +3492,59 @@ fn v16_ext_p_slider(
         };
         out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: blk, params }));
     }
+}
+
+fn v16_ext_p_slider(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    default_val: u8,
+    fmt: impl Fn(u8) -> String,
+    out: &mut Vec<Intent>,
+) {
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        idx,
+        label,
+        help,
+        default_val,
+        tonex.supports_v16(),
+        "Requires OpenRig firmware v1.4.0+ on the pedal.",
+        fmt,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v143_ext_p_slider(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    default_val: u8,
+    fmt: impl Fn(u8) -> String,
+    out: &mut Vec<Intent>,
+) {
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        idx,
+        label,
+        help,
+        default_val,
+        tonex.supports_v143(),
+        "Requires OpenRig firmware v1.4.3+ on the pedal.",
+        fmt,
+        out,
+    );
 }
 
 fn v16_ext_p_chips(
@@ -3892,7 +4032,18 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     }
 }
 
+fn merge_blend_fmt(v: u8) -> String {
+    if v == 64 {
+        "A + B".into()
+    } else if v < 64 {
+        format!("A + {}% B", (v as u32 * 100) / 64)
+    } else {
+        format!("{}% A + B", ((127 - v) as u32 * 100) / 63)
+    }
+}
+
 fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) -> egui::Response {
+    let first_intent = out.len();
     let color = Color32::from_rgb(75, 200, 220);
     let selected = tonex.selected_node == TonexSelection::Split;
     let mut sp = tonex.split;
@@ -3910,6 +4061,16 @@ fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
                     ui.label(RichText::new("PARALLEL ROUTING · SPLIT NODE").size(10.0).color(theme::MUTED));
                     card_title(ui, "Signal Split (Path A // Path B)", true, &unsaved::node_changes(ui.ctx(), tonex, NodeId::Split));
                 });
+                let et = tonex.v16_extras.env_trig;
+                if et.enabled() && et.target_kind == pod_midi::tonex::ENV_TGT_SPLIT_BLEND {
+                    if ui
+                        .small_button(RichText::new("Level Trigger ->").size(11.0).color(theme::CYAN))
+                        .on_hover_text("Jump to Input card to edit Level Trigger")
+                        .clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Input)));
+                    }
+                }
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -3936,7 +4097,8 @@ fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
     if sp != prev {
         out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
     }
-    if resp.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) {
+    let jumped = out[first_intent..].iter().any(|i| matches!(i, Intent::Tonex(TonexIntent::SelectNode(_))));
+    if resp.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) && !jumped {
         out.push(Intent::Tonex(TonexIntent::FocusCard(TonexSelection::Split)));
     }
     resp
@@ -4009,15 +4171,7 @@ fn merge_inspector_card(
                 }
             });
             ui.add_space(6.0);
-            let blend_fmt = |v: u8| -> String {
-                if v == 64 {
-                    "A + B".into()
-                } else if v < 64 {
-                    format!("A + {}% B", (v as u32 * 100) / 64)
-                } else {
-                    format!("{}% A + B", ((127 - v) as u32 * 100) / 63)
-                }
-            };
+            let blend_fmt = merge_blend_fmt;
             adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("A / B Blend").size(12.0));
                 let mut br = ui
@@ -4348,6 +4502,8 @@ fn input_inspector_card(
                     }
                 });
             }
+
+            show_env_trig_section(ui, tonex, in_peak, out);
         })
         .response;
 
@@ -4355,6 +4511,335 @@ fn input_inspector_card(
         out.push(Intent::Tonex(TonexIntent::FocusCard(TonexSelection::Input)));
     }
     resp
+}
+
+fn env_trig_slider(
+    ui: &mut egui::Ui,
+    id_salt: (&str, &'static str),
+    label: &str,
+    help: &str,
+    enabled: bool,
+    disabled_tip: &str,
+    val: &mut u8,
+    default_val: u8,
+    saved: Option<u8>,
+    fmt: impl Fn(u8) -> String,
+) {
+    let tip = if enabled { help } else { disabled_tip };
+    let prev = *val;
+    let mut typed = false;
+    let r = if ui.available_width() < 430.0 {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let lbl_w = (ui.available_width() - 80.0).clamp(72.0, 124.0);
+                rig::unsaved::setting_label(ui, lbl_w, label, 12.0, saved.map(&fmt).as_deref());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if enabled {
+                        typed = rig::typable_u8(ui, id_salt, 64.0, val, 0..=127, &fmt, |t: String| {
+                            RichText::new(t).monospace().size(11.5).color(theme::TEXT)
+                        });
+                    } else {
+                        ui.label(RichText::new(fmt(*val)).monospace().size(11.5).color(theme::TEXT));
+                    }
+                });
+            });
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                ui.add_enabled_ui(enabled, |ui| {
+                    let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false)).on_hover_text(tip);
+                    if !enabled {
+                        r = r.on_disabled_hover_text(tip);
+                    } else {
+                        if let Some(sv) = saved {
+                            rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+                        }
+                        rig::reset_on_double_click(ui, &mut r, val, default_val);
+                        apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, &fmt);
+                        if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+                            *val = prev;
+                        }
+                    }
+                    r
+                }).inner
+            }).inner
+        }).inner
+    } else {
+        adaptive::row(ui, |ui| {
+            ui.add_space(4.0);
+            rig::unsaved::setting_label(ui, 124.0, label, 12.0, saved.map(&fmt).as_deref());
+            ui.add_enabled_ui(enabled, |ui| {
+                let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false)).on_hover_text(tip);
+                if !enabled {
+                    r = r.on_disabled_hover_text(tip);
+                } else {
+                    if let Some(sv) = saved {
+                        rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+                    }
+                    rig::reset_on_double_click(ui, &mut r, val, default_val);
+                    apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, &fmt);
+                    if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+                        *val = prev;
+                    }
+                }
+                if enabled {
+                    typed = rig::typable_u8(ui, id_salt, 64.0, val, 0..=127, &fmt, |t: String| {
+                        RichText::new(t).monospace().size(11.5).color(theme::TEXT)
+                    });
+                } else {
+                    ui.label(RichText::new(fmt(*val)).monospace().size(11.5).color(theme::TEXT));
+                }
+                r
+            }).inner
+        }).inner
+    };
+    if !enabled || (!typed && *val != prev && !rig::slider_change_is_primary(ui, &r)) {
+        *val = prev;
+    }
+}
+
+fn show_env_trig_section(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    in_peak: f32,
+    out: &mut Vec<Intent>,
+) {
+    use pod_midi::tonex::{
+        ENV_FLAG_ENABLED, ENV_FLAG_INVERT, ENV_FLAG_LATCH, ENV_FLAG_SRC_POST,
+        ENV_TGT_BLOCK_ENABLE, ENV_TGT_BLOCK_PARAM, ENV_TGT_SPLIT_BLEND, FX_NUM_BLOCKS,
+        TonexEnvTrigCfg,
+    };
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    let v144 = tonex.supports_v144();
+    let disabled_tip = "Requires OpenRig firmware v1.4.4+ on the pedal.";
+    let mut cfg = tonex.v16_extras.env_trig;
+    let prev = cfg;
+    let saved = unsaved::saved_env_trig(ui.ctx(), &cfg);
+
+    let mut en = cfg.enabled();
+    let hdr_text = if saved.is_some_and(|s| s.enabled() != en) {
+        RichText::new("Level Trigger (Envelope)").size(13.0).strong().color(rig::unsaved::UNSAVED)
+    } else {
+        RichText::new("Level Trigger (Envelope)").size(13.0).strong().color(theme::TEXT)
+    };
+    ui.horizontal_wrapped(|ui| {
+        let cb = ui.add_enabled(v144, egui::Checkbox::new(&mut en, hdr_text));
+        let cb = if v144 {
+            cb.on_hover_text("Trigger a block, parameter, or A/B Split crossfade dynamically from your playing level (per preset, FW v1.4.4+).")
+        } else {
+            cb.on_disabled_hover_text(disabled_tip)
+        };
+        if cb.changed() {
+            if en && cfg.is_uninitialized() {
+                cfg = TonexEnvTrigCfg::with_musical_defaults(tonex.selected_block_or_drive());
+            } else {
+                cfg.set_flag(ENV_FLAG_ENABLED, en);
+            }
+        }
+        if !v144 {
+            ui.label(RichText::new("(FW v1.4.4+)").size(11.0).color(theme::MUTED));
+        }
+    });
+
+    if !cfg.enabled() {
+        if cfg != prev {
+            out.push(Intent::Tonex(TonexIntent::SetV16EnvTrig(cfg)));
+        }
+        return;
+    }
+
+    ui.add_enabled_ui(v144, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new("Action:").size(11.5).color(theme::MUTED));
+            chip_value(ui, &mut cfg.target_kind, ENV_TGT_BLOCK_ENABLE, "Block On / Off", theme::CYAN);
+            chip_value(ui, &mut cfg.target_kind, ENV_TGT_BLOCK_PARAM, "Block Parameter", theme::CYAN);
+            chip_value(ui, &mut cfg.target_kind, ENV_TGT_SPLIT_BLEND, "Dynamic Split (A/B)", theme::CYAN);
+        });
+
+        if cfg.target_kind == ENV_TGT_BLOCK_ENABLE || cfg.target_kind == ENV_TGT_BLOCK_PARAM {
+            ui.horizontal_wrapped(|ui| {
+                inline_label(ui, RichText::new("Target:").size(11.5).color(theme::MUTED));
+                let cur_blk = (cfg.target_blk as usize).min(FX_NUM_BLOCKS - 1);
+                let cur_eff = fx_effective_block(cur_blk, tonex.fx[cur_blk].model);
+                let cur_name = block_category_title(cur_eff);
+                egui::ComboBox::from_id_salt("env_trig_target_blk")
+                    .selected_text(cur_name)
+                    .fit_width(ui, 180.0)
+                    .height(260.0)
+                    .show_ui(ui, |ui| {
+                        for b in 0..FX_NUM_BLOCKS {
+                            let eff = fx_effective_block(b, tonex.fx[b].model);
+                            let label = format!("{}: {}", b + 1, block_category_title(eff));
+                            ui.selectable_value(&mut cfg.target_blk, b as u8, label);
+                        }
+                    });
+            });
+        }
+
+        if cfg.target_kind == ENV_TGT_BLOCK_PARAM {
+            let blk = (cfg.target_blk as usize).min(FX_NUM_BLOCKS - 1);
+            ui.horizontal_wrapped(|ui| {
+                inline_label(ui, RichText::new("Param:").size(11.5).color(theme::MUTED));
+                for p in 0u8..4 {
+                    let lbl = knob_menu::setting_name(ui.ctx(), blk, p as usize)
+                        .unwrap_or_else(|| format!("Param {}", p + 1));
+                    chip_value(ui, &mut cfg.target_param, p, lbl, theme::CYAN);
+                }
+            });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new("Mode:").size(11.5).color(theme::MUTED));
+            if cfg.target_kind == ENV_TGT_BLOCK_ENABLE {
+                let mut latch = cfg.latch();
+                chip_value(ui, &mut latch, false, "Momentary", theme::CYAN);
+                chip_value(ui, &mut latch, true, "Latch", theme::CYAN);
+                cfg.set_flag(ENV_FLAG_LATCH, latch);
+            }
+            let mut inv = cfg.invert();
+            let (norm_lbl, inv_lbl) = if cfg.target_kind == ENV_TGT_BLOCK_ENABLE {
+                ("Normal (Loud -> ON)", "Inverse (Loud -> OFF)")
+            } else {
+                ("Normal (Loud -> Max)", "Inverse (Loud -> Min)")
+            };
+            chip_value(ui, &mut inv, false, norm_lbl, theme::CYAN);
+            chip_value(ui, &mut inv, true, inv_lbl, theme::CYAN);
+            cfg.set_flag(ENV_FLAG_INVERT, inv);
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new("Key Source:").size(11.5).color(theme::MUTED));
+            let mut post = cfg.src_post();
+            chip_value(ui, &mut post, false, "Guitar In", theme::CYAN);
+            chip_value(ui, &mut post, true, "Post-Trim / Pre-Loop", theme::CYAN);
+            cfg.set_flag(ENV_FLAG_SRC_POST, post);
+        });
+
+        let thr_fmt = |v: u8| format!("{:.0} dB", -60.0 + v as f32 * (60.0 / 127.0));
+        let atk_fmt = |v: u8| {
+            let ms = 2.0_f32.powf(v as f32 * (7.965784 / 127.0));
+            if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
+        };
+        let rel_fmt = |v: u8| {
+            let ms = 20.0 * 2.0_f32.powf(v as f32 * (6.643856 / 127.0));
+            if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+        };
+
+        env_trig_slider(
+            ui,
+            ("env_trig", "thresh"),
+            "Threshold",
+            "Trigger threshold (-60..0 dBFS).",
+            v144,
+            disabled_tip,
+            &mut cfg.thresh_cc,
+            64,
+            saved.map(|s| s.thresh_cc).filter(|&s| s != prev.thresh_cc),
+            thr_fmt,
+        );
+        if cfg.target_kind == ENV_TGT_BLOCK_ENABLE && !cfg.latch() {
+            env_trig_slider(
+                ui,
+                ("env_trig", "hold"),
+                "Hold",
+                "Minimum hold time before releasing (0..500 ms).",
+                v144,
+                disabled_tip,
+                &mut cfg.sens_cc,
+                38,
+                saved.map(|s| s.sens_cc).filter(|&s| s != prev.sens_cc),
+                |v| format!("{:.0} ms", v as f32 * (500.0 / 127.0)),
+            );
+        } else if cfg.target_kind != ENV_TGT_BLOCK_ENABLE {
+            env_trig_slider(
+                ui,
+                ("env_trig", "range"),
+                "Range",
+                "Dynamic envelope span above threshold (6..36 dB).",
+                v144,
+                disabled_tip,
+                &mut cfg.sens_cc,
+                38,
+                saved.map(|s| s.sens_cc).filter(|&s| s != prev.sens_cc),
+                |v| format!("{:.0} dB", 6.0 + v as f32 * (30.0 / 127.0)),
+            );
+        }
+        env_trig_slider(
+            ui,
+            ("env_trig", "attack"),
+            "Attack",
+            "Envelope rise time (1..250 ms).",
+            v144,
+            disabled_tip,
+            &mut cfg.attack_cc,
+            20,
+            saved.map(|s| s.attack_cc).filter(|&s| s != prev.attack_cc),
+            atk_fmt,
+        );
+        env_trig_slider(
+            ui,
+            ("env_trig", "release"),
+            "Release",
+            "Envelope decay time (20..2000 ms).",
+            v144,
+            disabled_tip,
+            &mut cfg.release_cc,
+            55,
+            saved.map(|s| s.release_cc).filter(|&s| s != prev.release_cc),
+            rel_fmt,
+        );
+        if cfg.target_kind != ENV_TGT_BLOCK_ENABLE {
+            let range_fmt = |v: u8| {
+                if cfg.target_kind == ENV_TGT_SPLIT_BLEND {
+                    merge_blend_fmt(v)
+                } else {
+                    pct_fmt(v)
+                }
+            };
+            env_trig_slider(
+                ui,
+                ("env_trig", "min"),
+                "Min",
+                "Output value when quiet.",
+                v144,
+                disabled_tip,
+                &mut cfg.min_cc,
+                0,
+                saved.map(|s| s.min_cc).filter(|&s| s != prev.min_cc),
+                range_fmt,
+            );
+            env_trig_slider(
+                ui,
+                ("env_trig", "max"),
+                "Max",
+                "Output value at peak level.",
+                v144,
+                disabled_tip,
+                &mut cfg.max_cc,
+                127,
+                saved.map(|s| s.max_cc).filter(|&s| s != prev.max_cc),
+                range_fmt,
+            );
+        }
+
+        if tonex.fw_ver.is_some_and(|v| v >= (1, 4, 4)) {
+            ui.add_space(4.0);
+            let out_frac = Some(tonex.env_trig_meter_cc as f32 / 127.0);
+            let key_db = (in_peak > 1e-5).then(|| 20.0 * in_peak.log10());
+            let thresh_db = -60.0 + cfg.thresh_cc as f32 * (60.0 / 127.0);
+            openrig_core::meters::env_trig_meter(ui, out_frac, key_db, thresh_db);
+            if tonex.env_trig_meter_cc > 0 || key_db.is_some() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+            }
+        }
+    });
+
+    if cfg != prev {
+        out.push(Intent::Tonex(TonexIntent::SetV16EnvTrig(cfg)));
+    }
 }
 
 /// The OS volume slider of the ToneX One's output. The loop is played through the OS mixer,
@@ -4966,7 +5451,8 @@ fn block_inspector_card(
     let fb = tonex.fx[blk];
     let eff_blk = fx_effective_block(blk, fb.model);
     let sub_m = fx_sub_model(blk, fb.model);
-    let (_cat, _title, raw_color) = block_meta(eff_blk);
+    let (_cat, _title, _) = block_meta(eff_blk);
+    let raw_color = block_accent_color(eff_blk, sub_m);
     let color = if is_empty { theme::CYAN } else { raw_color };
     let selected = tonex.selected_node == TonexSelection::Block(blk);
     let slot = tonex.selected_slot;
@@ -4994,12 +5480,22 @@ fn block_inspector_card(
                 let changes = unsaved::node_changes(ui.ctx(), tonex, NodeId::Block(blk));
                 let unsaved_line = if is_empty { None } else { rig::unsaved::hover_line(&changes) };
                 if let Some(ref line) = unsaved_line {
-                    ui.painter().circle_filled(
-                        egui::pos2(bar.right() + 1.0, bar.top() + 2.0),
-                        3.5,
-                        rig::unsaved::UNSAVED,
-                    );
                     let _ = bar_resp.on_hover_text(line);
+                }
+
+                let et = tonex.v16_extras.env_trig;
+                if et.enabled()
+                    && (et.target_kind == pod_midi::tonex::ENV_TGT_BLOCK_ENABLE
+                        || et.target_kind == pod_midi::tonex::ENV_TGT_BLOCK_PARAM)
+                    && et.target_blk as usize == blk
+                {
+                    if ui
+                        .small_button(RichText::new("Level Trigger ->").size(10.5).color(theme::CYAN))
+                        .on_hover_text("Jump to Input card to edit Level Trigger")
+                        .clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Input)));
+                    }
                 }
 
                 if is_empty {
@@ -5249,27 +5745,73 @@ fn block_inspector_card(
                             out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                         }
                     });
+                    let v143 = tonex.supports_v143();
+                    let gate_thr_fmt = |v: u8| {
+                        if v143 {
+                            format!("{:.0} dB", pod_midi::tonex::gate_thresh_db(v))
+                        } else {
+                            format!("{:.0} dB", -80.0 + v as f32 * (60.0 / 127.0))
+                        }
+                    };
                     if sub_m == 2 {
-                        fx_slider(ui, blk, 0, "Threshold", fb.p[0], |v| format!("{:.0} dB", -80.0 + v as f32 * (60.0 / 127.0)), out);
+                        fx_slider(ui, blk, 0, "Threshold", fb.p[0], gate_thr_fmt, out);
                         fx_slider(ui, blk, 1, "Ratio", fb.p[1], |v| {
                             if v >= 127 {
                                 "∞:1".into()
                             } else {
                                 let n = v as f32 / 126.0;
-                                let r = 1.5 + n * n * 18.5;
+                                let r = if v143 { 1.2 + n * n * 18.8 } else { 1.5 + n * n * 18.5 };
                                 format!("{r:.1}:1")
                             }
                         }, out);
-                        fx_slider(ui, blk, 2, "Soft Knee", fb.p[2], |v| format!("{:.1} dB", v as f32 * (20.0 / 127.0)), out);
+                        fx_slider(ui, blk, 2, "Soft Knee", fb.p[2], |v| {
+                            let max_db = if v143 { 30.0 } else { 20.0 };
+                            format!("{:.1} dB", v as f32 * (max_db / 127.0))
+                        }, out);
                         fx_slider(ui, blk, 3, "Release (0.2ms Atk)", fb.p[3], |v| {
-                            let ms = 2.0_f32.powf(v as f32 * (6.90689 / 127.0));
+                            let exp = if v143 { 8.96578 } else { 6.90689 };
+                            let ms = 2.0_f32.powf(v as f32 * (exp / 127.0));
                             if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
                         }, out);
+                        v143_ext_p_slider(
+                            ui,
+                            tonex,
+                            blk,
+                            0,
+                            "Max Reduction",
+                            "Caps expander attenuation for smoother low-gain / rolled-back volume sustain (0 = unlimited). Requires FW v1.4.3+.",
+                            0,
+                            |v| {
+                                if v == 0 {
+                                    "Unlimited".into()
+                                } else {
+                                    format!("-{:.0} dB", 60.0 - (v - 1) as f32 * (54.0 / 126.0))
+                                }
+                            },
+                            out,
+                        );
                     } else {
-                        fx_slider(ui, blk, 0, "Threshold", fb.p[0], |v| format!("{:.0} dB", -80.0 + v as f32 * (60.0 / 127.0)), out);
+                        fx_slider(ui, blk, 0, "Threshold", fb.p[0], gate_thr_fmt, out);
                         fx_slider(ui, blk, 1, "Release",   fb.p[1], |v| format!("{:.0} ms", 20.0 + v as f32 * (480.0 / 127.0)), out);
                         fx_slider(ui, blk, 2, "Hold",      fb.p[2], |v| format!("{:.0} ms", v as f32 * (148.0 / 127.0)), out);
                         fx_slider(ui, blk, 3, "Floor",     fb.p[3], |v| if v == 0 { "Mute".into() } else { format!("{}%", v as u32 * 100 / 127) }, out);
+                    }
+                    if tonex.fw_ver.is_some_and(|v| v >= (1, 4, 3)) {
+                        ui.add_space(4.0);
+                        let m = if fb.enabled {
+                            tonex.comp_meter(blk)
+                        } else {
+                            pod_midi::tonex_comp::CompMeter::default()
+                        };
+                        openrig_core::meters::gate_meter(
+                            ui,
+                            fb.enabled.then_some(m.gain_db),
+                            if fb.enabled { m.in_db } else { None },
+                            pod_midi::tonex::gate_thresh_db(fb.p[0]),
+                        );
+                        if fb.enabled && (m.gain_db != 0.0 || m.in_db.is_some()) {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                        }
                     }
                 }
                 FX_COMP => {
@@ -5459,6 +6001,23 @@ fn block_inspector_card(
                     fx_slider(ui, blk, 2, sparkle_lbl, fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Level", fb.p[3], centered_12db_fmt, out);
                     v16_ext_p0_row(ui, tonex, blk, "Body Chamber", "AcuSim body chamber resonance size (#77)", pct_fmt, out);
+                    v143_ext_p_slider(
+                        ui,
+                        tonex,
+                        blk,
+                        1,
+                        "Pick Attack",
+                        "Velocity-sensitive pick-attack transient snap (0%..200%, default 100%). Requires FW v1.4.3+.",
+                        64,
+                        |v| {
+                            if v == 0 {
+                                "100%".into()
+                            } else {
+                                format!("{}%", ((v - 1) as u32 * 200 + 63) / 126)
+                            }
+                        },
+                        out,
+                    );
                 }
                 FX_FREEZE => {
                     let v16 = tonex.supports_v16();
@@ -5687,6 +6246,23 @@ fn block_inspector_card(
                                 &[(0, "Voltage Sag"), (1, "Env Filter"), (2, "Blowup Fuzz/Gate")],
                                 out,
                             );
+                            v143_ext_p_slider(
+                                ui,
+                                tonex,
+                                blk,
+                                1,
+                                "Volume Collapse",
+                                "Dynamic Shields-Blender-style volume drop & recovery on hard attacks (0% = tonal sag only, 100% = extreme brownout). Requires FW v1.4.3+.",
+                                77,
+                                |v| {
+                                    if v == 0 {
+                                        "60%".into()
+                                    } else {
+                                        format!("{}%", ((v - 1) as u32 * 100 + 63) / 126)
+                                    }
+                                },
+                                out,
+                            );
                             v16_out_vol_row(ui, tonex, blk, out);
                         }
                         _ => {
@@ -5783,7 +6359,36 @@ fn block_inspector_card(
                     let v16 = tonex.supports_v16();
                     let ext_models = if v16 { &tm::EXT_MODELS[..] } else { &tm::EXT_MODELS[..1] };
                     let shown_sub = if v16 { sub_m.min(6) } else { 0 };
-                    model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
+                    if matches!(
+                        sub_m,
+                        pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
+                    ) {
+                        unified_reverb_picker(ui, tonex, blk, eff_blk, sub_m, out);
+                        if v16 {
+                            const OTHER_EXT: [u8; 5] = [
+                                pod_midi::tonex::FXEXT_DYNEQ,
+                                pod_midi::tonex::FXEXT_AW_CYBERCITY,
+                                pod_midi::tonex::FXEXT_LOFI_DELAY,
+                                pod_midi::tonex::FXEXT_RESONATOR,
+                                pod_midi::tonex::FXEXT_FB_LOOPER,
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                inline_label(ui, RichText::new("Extended FX:").size(11.5).color(theme::MUTED));
+                                model_chips(
+                                    ui,
+                                    blk,
+                                    eff_blk,
+                                    sub_m,
+                                    OTHER_EXT
+                                        .iter()
+                                        .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
+                                    out,
+                                );
+                            });
+                        }
+                    } else {
+                        model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
+                    }
                     match sub_m {
                         pod_midi::tonex::FXEXT_AW_GALACTIC => {
                             fx_slider(ui, blk, 0, "Replace / Decay", fb.p[0], pct_fmt, out);
@@ -6625,24 +7230,42 @@ fn block_inspector_card(
                     );
                 }
                 FX_REVERB => {
-                    model_picker(
-                        ui,
-                        blk,
-                        eff_blk,
-                        "Type:",
-                        sub_m,
-                        &tm::REVERB_MODELS,
-                        out,
-                    );
+                    unified_reverb_picker(ui, tonex, blk, eff_blk, sub_m, out);
                     fx_slider(ui, blk, 0, "Decay",   fb.p[0], pct_fmt, out);
                     fx_slider(ui, blk, 1, "Damping", fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Mix",     fb.p[2], pct_fmt, out);
+                    if fb.p[2] > 64 {
+                        ui.label(
+                            RichText::new("100% = full wet (0% dry, ideal for parallel routing on FW v1.4.3+)")
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                    }
                     let p3 = match sub_m {
                         4 => "Shimmer Amount",
                         7 => "Shimmer",
                         _ => "Stereo Width",
                     };
                     fx_slider(ui, blk, 3, p3, fb.p[3], pct_fmt, out);
+                    if sub_m == 2 || sub_m >= 5 {
+                        v143_ext_p_slider(
+                            ui,
+                            tonex,
+                            blk,
+                            0,
+                            "Modulation",
+                            "Reverb tank modulation depth (0 = factory default). Requires FW v1.4.3+.",
+                            0,
+                            |v| {
+                                if v == 0 {
+                                    "Default".into()
+                                } else {
+                                    format!("{}%", ((v - 1) as u32 * 100 + 63) / 126)
+                                }
+                            },
+                            out,
+                        );
+                    }
                     let mut tone = tonex.fx_tone;
                     let prev_tone = tone;
                     if sub_m == 7 && !tonex.shimmer_plate_supported() {
@@ -6674,6 +7297,14 @@ fn block_inspector_card(
 
     // A click in the card focuses it, unless that click was on a link that selects another card
     // (NAM's "EQ block ->"): focusing this card again would undo the jump and scroll back here.
+    if !is_empty && rig::unsaved::hover_line(&unsaved::node_changes(ui.ctx(), tonex, NodeId::Block(blk))).is_some() {
+        ui.painter().circle_filled(
+            egui::pos2(resp.rect.right() - 8.0, resp.rect.top() + 8.0),
+            3.0,
+            rig::unsaved::UNSAVED,
+        );
+    }
+
     let jumped = out[first_intent..].iter().any(|i| matches!(i, Intent::Tonex(TonexIntent::SelectNode(_))));
     if resp.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) && !jumped {
         out.push(Intent::Tonex(TonexIntent::FocusCard(TonexSelection::Block(blk))));
@@ -7543,25 +8174,34 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
     let eff = fx_effective_block(blk, model);
     let sub_m = fx_sub_model(blk, model);
     match eff {
-        FX_GATE => match pidx {
-            0 => format!("{:.0} dB", -80.0 + v as f32 * (60.0 / 127.0)),
-            1 if sub_m == 2 => {
-                if v >= 127 {
-                    "inf:1".into()
-                } else {
-                    let n = v as f32 / 126.0;
-                    format!("{:.1}:1", 1.5 + n * n * 18.5)
+        FX_GATE => {
+            let v143 = tonex.supports_v143();
+            match pidx {
+                0 if v143 => format!("{:.0} dB", pod_midi::tonex::gate_thresh_db(v)),
+                0 => format!("{:.0} dB", -80.0 + v as f32 * (60.0 / 127.0)),
+                1 if sub_m == 2 => {
+                    if v >= 127 {
+                        "inf:1".into()
+                    } else {
+                        let n = v as f32 / 126.0;
+                        let r = if v143 { 1.2 + n * n * 18.8 } else { 1.5 + n * n * 18.5 };
+                        format!("{r:.1}:1")
+                    }
                 }
+                1 => format!("{:.0} ms", 20.0 + v as f32 * (480.0 / 127.0)),
+                2 if sub_m == 2 => {
+                    let max_db = if v143 { 30.0 } else { 20.0 };
+                    format!("{:.1} dB", v as f32 * (max_db / 127.0))
+                }
+                2 => format!("{:.0} ms", v as f32 * (148.0 / 127.0)),
+                3 if sub_m == 2 => {
+                    let exp = if v143 { 8.96578 } else { 6.90689 };
+                    let ms = 2.0_f32.powf(v as f32 * (exp / 127.0));
+                    if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
+                }
+                3 => if v == 0 { "Mute".into() } else { format!("{}%", pct(v)) },
+                _ => pct_fmt(v),
             }
-            1 => format!("{:.0} ms", 20.0 + v as f32 * (480.0 / 127.0)),
-            2 if sub_m == 2 => format!("{:.1} dB", v as f32 * (20.0 / 127.0)),
-            2 => format!("{:.0} ms", v as f32 * (148.0 / 127.0)),
-            3 if sub_m == 2 => {
-                let ms = 2.0_f32.powf(v as f32 * (6.90689 / 127.0));
-                if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
-            }
-            3 => if v == 0 { "Mute".into() } else { format!("{}%", pct(v)) },
-            _ => pct_fmt(v),
         },
         FX_COMP => pod_midi::tonex_comp::comp_readout(sub_m, pidx, v),
         FX_NAM1 | FX_NAM2 => match (pidx, model) {
@@ -9010,6 +9650,45 @@ mod tests {
             let worst = card_right.max(min_rect_right);
             if worst > max_allowed {
                 overflows.push(format!("{name}: width={worst:.1}px (card={card_right:.1}, min_rect={min_rect_right:.1})"));
+            }
+        }
+        for (mode_name, kind) in [
+            ("Input Level Trigger Block", pod_midi::tonex::ENV_TGT_BLOCK_ENABLE),
+            ("Input Level Trigger Param", pod_midi::tonex::ENV_TGT_BLOCK_PARAM),
+            ("Input Level Trigger Split", pod_midi::tonex::ENV_TGT_SPLIT_BLEND),
+        ] {
+            let ctx = egui::Context::default();
+            openrig_core::theme::apply(&ctx);
+            openrig_core::theme::apply_touch(&ctx);
+            let lay = openrig_core::layout::Layout::classify(egui::vec2(screen_w, screen_h), true);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
+            let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some((1, 4, 4));
+            let mut et = pod_midi::tonex::TonexEnvTrigCfg::with_musical_defaults(FX_DRIVE as u8);
+            et.target_kind = kind;
+            tonex.v16_extras.env_trig = et;
+            let mut out = Vec::new();
+            let mut card_right = 0.0_f32;
+            let mut min_rect_right = 0.0_f32;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let resp = ui.vertical(|ui| {
+                                    input_inspector_card(ui, &mut tonex, 0.25, true, None, &mut out);
+                                });
+                                card_right = resp.response.rect.right();
+                                min_rect_right = ui.min_rect().right();
+                            });
+                        });
+                    },
+                );
+            }
+            let worst = card_right.max(min_rect_right);
+            if worst > max_allowed {
+                overflows.push(format!("{mode_name}: width={worst:.1}px (card={card_right:.1}, min_rect={min_rect_right:.1})"));
             }
         }
         assert!(

@@ -35,10 +35,11 @@ typedef struct {
 /* Clear state and the slice of `mem` (SPRING_MEM_NEED floats). */
 COLD_TEXT void spring_reset(spring_state_t *s, float *mem);
 
-/* Process 48 mono input samples into stereo wet output buffers (before mix/width).
- * decay_n, tone_n, dwell_n are normalized 0..1. */
+/* Process DSP_BLOCK_SIZE mono input samples into stereo wet output buffers (before mix/width).
+ * decay_n, tone_n, dwell_n are normalized 0..1; mod_cc is 0 (default 8.5 smp excursion) or
+ * 1..127 (0.0..18.7 smp excursion, clamped strictly below SP_MOD_PAD = 32). */
 EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
                            float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
-                           float decay_n, float tone_n, float dwell_n);
+                           float decay_n, float tone_n, float dwell_n, uint8_t mod_cc);
 
 #endif /* FX_SPRING_H */

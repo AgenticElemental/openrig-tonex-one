@@ -699,6 +699,7 @@ struct AutoPushCaps {
     tempo_fw: bool,
     eq_per_block: bool,
     v16_fw: bool,
+    v144_fw: bool,
     dyneq_fw: bool,
     dyneq_block_fw: bool,
     nam_cal_fw: bool,
@@ -1011,6 +1012,11 @@ impl AutoPushJob {
                             }
                         }
                     }
+                    if caps.v144_fw {
+                        if let Err(e) = dev.set_v16_env_trig(Some(slot), &p.v16_extras.env_trig) {
+                            record_err(slot, &mut slot_ok, &mut first_error, format!("env trig: {e}"));
+                        }
+                    }
                 }
                 if let Err(e) = dev.set_knob_map_opt(
                     Some(slot),
@@ -1183,6 +1189,7 @@ pub fn v16_extras_semantically_eq(a: &TonexV16PresetExtras, b: &TonexV16PresetEx
     a.flags == b.flags
         && a.looper_pos == b.looper_pos
         && a.fx_ext_p == b.fx_ext_p
+        && a.env_trig == b.env_trig
         && (0..FX_NUM_BLOCKS).all(|i| norm_fx_out_vol(a.fx_out_vol[i]) == norm_fx_out_vol(b.fx_out_vol[i]))
 }
 
@@ -1780,6 +1787,7 @@ pub enum TonexIntent {
     SetV16FxExtP { block: usize, params: [u8; 4] },
     /// Firmware v1.6 per-preset looper position (`0` = post, `1` = pre).
     SetV16LooperPos(u8),
+    SetV16EnvTrig(pod_midi::tonex::TonexEnvTrigCfg),
     /// Firmware v1.6 global footswitch mode rotation config.
     SetV16FsModeCfg(TonexFsModeCfg),
     /// Firmware v1.6 global footswitch hold action config.
@@ -2566,6 +2574,8 @@ pub struct TonexManager {
     pub out_lim_ceil_cc: u8,
     /// Live smoothed Output Limiter gain reduction in dB (>= 0.0).
     pub out_lim_gr_db: f32,
+    /// Live Envelope / Level Trigger output meter (0..127; FW v1.4.4+).
+    pub env_trig_meter_cc: u8,
     /// The pedal's internal test riff as the guitar (live only; was route 2).
     pub test_riff: bool,
     pub color_idx: u8,
@@ -3000,6 +3010,7 @@ impl TonexManager {
             out_lim_en: false,
             out_lim_ceil_cc: tonex_out::DEFAULT_OUT_LIM_CEIL_CC,
             out_lim_gr_db: 0.0,
+            env_trig_meter_cc: 0,
             test_riff: false,
             color_idx: 0,
             vol_follow_knob: bank.vol_follow_knob,
@@ -3952,6 +3963,9 @@ impl TonexManager {
                         let _ = dev.set_v16_fx_ext_p(Some(slot), b as u8, snap.v16_extras.fx_ext_p[b]);
                     }
                 }
+                if self.fw_ver.is_some_and(|v| v >= (1, 4, 4)) {
+                    let _ = dev.set_v16_env_trig(Some(slot), &snap.v16_extras.env_trig);
+                }
             }
             let _ = dev.set_knob_map_opt(Some(slot), &knobs);
             let _ = dev.set_slot_draft(slot, false);
@@ -4084,6 +4098,9 @@ impl TonexManager {
                     if fx_is_assignable(b) {
                         let _ = dev.set_v16_fx_ext_p(None, b as u8, snap.v16_extras.fx_ext_p[b]);
                     }
+                }
+                if self.fw_ver.is_some_and(|v| v >= (1, 4, 4)) {
+                    let _ = dev.set_v16_env_trig(None, &snap.v16_extras.env_trig);
                 }
             }
             let knob_wire = snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire();
@@ -4238,6 +4255,24 @@ impl TonexManager {
 
     pub fn supports_v16(&self) -> bool {
         self.fw_ver.is_some_and(|v| v >= (1, 4, 0))
+    }
+
+    /// True offline or when connected to OpenRig firmware v1.4.3+.
+    pub fn supports_v143(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= (1, 4, 3))
+    }
+
+    /// True offline or when connected to OpenRig firmware v1.4.4+.
+    pub fn supports_v144(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= (1, 4, 4))
+    }
+
+    /// The currently selected chain block id (or `FX_DRIVE` if no block is selected).
+    pub fn selected_block_or_drive(&self) -> u8 {
+        match self.selected_node {
+            TonexSelection::Block(b) if b < FX_NUM_BLOCKS => b as u8,
+            _ => FX_DRIVE as u8,
+        }
     }
 
     /// True when the active slot's saved baseline stores raw `0` for `fx_out_vol[blk]`.
@@ -4463,6 +4498,36 @@ impl TonexManager {
                     self.v16_extras = extras;
                 }
             }
+            TonexEvent::V16EnvTrig { target, cfg } => {
+                if other {
+                    return;
+                }
+                if let Some(slot) = target {
+                    let idx = self.clamp_slot(slot) as usize;
+                    if save_suppressed_for(self, slot) {
+                        return;
+                    }
+                    let prev_stored = prev_stored_extras(self, idx);
+                    let write_pc = can_write_pc(self, slot, idx, prev_stored);
+                    let write_live = allow_live(self, slot, idx);
+                    if let Some(stored) = self.pedal_stored.get_mut(idx).and_then(Option::as_mut) {
+                        stored.v16_extras.env_trig = cfg;
+                    }
+                    if write_pc {
+                        if let Some(p) = self.setlists.get_mut(self.active_setlist).and_then(|sl| sl.slots.get_mut(idx)) {
+                            p.v16_extras.env_trig = cfg;
+                        }
+                    }
+                    if write_live {
+                        self.v16_extras.env_trig = cfg;
+                        if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
+                            b.v16_extras.env_trig = cfg;
+                        }
+                    }
+                } else if allow_live(self, active_slot, active_idx) {
+                    self.v16_extras.env_trig = cfg;
+                }
+            }
             _ => {}
         }
     }
@@ -4530,6 +4595,7 @@ impl TonexManager {
             tempo_fw: self.pedal_fw().tempo(),
             eq_per_block: self.eq_per_block(),
             v16_fw: self.supports_v16(),
+            v144_fw: self.fw_ver.is_some_and(|v| v >= (1, 4, 4)),
             dyneq_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW),
             dyneq_block_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_BLOCK_FW),
             nam_cal_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW),
@@ -5556,7 +5622,13 @@ impl TonexManager {
                     out_lim_gr_half_db,
                     dyneq_gain_half_db,
                     dyneq_block_half_db,
+                    env_trig_cc,
                 } => {
+                    self.env_trig_meter_cc = if !self.bypass && self.v16_extras.env_trig.enabled() {
+                        env_trig_cc
+                    } else {
+                        0
+                    };
                     for (m, &[g, i, o]) in self.comp_meter.iter_mut().zip(comp.iter()) {
                         m.follow(&pod_midi::tonex_comp::CompMeter::from_wire(g, i, o));
                     }
@@ -5644,6 +5716,9 @@ impl TonexManager {
                 }
                 TonexEvent::V16BulkExtras { target, extras } => {
                     self.apply_v16_event(TonexEvent::V16BulkExtras { target, extras });
+                }
+                TonexEvent::V16EnvTrig { target, cfg } => {
+                    self.apply_v16_event(TonexEvent::V16EnvTrig { target, cfg });
                 }
                 TonexEvent::Tuner { active, note, cents, locked } => {
                     self.tuner_active = active;
@@ -5868,6 +5943,7 @@ impl TonexManager {
         self.usb_audio = None;
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
+        self.env_trig_meter_cc = 0;
         self.presets_page_discovery.reset();
     }
 
@@ -5956,6 +6032,9 @@ impl TonexManager {
         }
         self.valid_mask = t.valid_mask;
         self.bypass = t.bypass;
+        if self.bypass {
+            self.env_trig_meter_cc = 0;
+        }
         // Skip overwriting live preset scalars while browsing another setlist or while a draft
         // replay / slot switch is in flight so an older `ping()` telemetry packet can never
         // clobber Gain/EQ/Volume/Route/Color!
@@ -6956,7 +7035,12 @@ impl TonexManager {
                 self.fx[FX_EQ].p[2] = value;
             }
             CC_VOLUME => self.volume = value,
-            CC_BYPASS => self.bypass = value >= 64,
+            CC_BYPASS => {
+                self.bypass = value >= 64;
+                if self.bypass {
+                    self.env_trig_meter_cc = 0;
+                }
+            }
             CC_ROUTE => {
                 // As the pedal does: >= 96 test riff on; below, riff off, else (already off) the
                 // old one-route-for-both value, by the Global / Per preset rule.
@@ -8084,6 +8168,7 @@ impl TonexManager {
             TonexIntent::SetV16FxOutVol { block, .. } => record("Block output level".into(), Some(format!("v16vol:{block}"))),
             TonexIntent::SetV16FxExtP { block, .. } => record("Block extra param".into(), Some(format!("v16ext:{block}"))),
             TonexIntent::SetV16LooperPos(_) => record("Looper position".into(), Some("v16lp".into())),
+            TonexIntent::SetV16EnvTrig(_) => record("Level Trigger".into(), Some("v16et".into())),
             TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
@@ -8858,6 +8943,9 @@ impl TonexManager {
                                 if fx_is_assignable(b) {
                                     let _ = dev.set_v16_fx_ext_p(None, b as u8, snap.v16_extras.fx_ext_p[b]);
                                 }
+                            }
+                            if self.fw_ver.is_some_and(|v| v >= (1, 4, 4)) {
+                                let _ = dev.set_v16_env_trig(None, &snap.v16_extras.env_trig);
                             }
                         }
                         let _ = dev.set_knob_map(0x7F, &snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire());
@@ -9733,6 +9821,18 @@ impl TonexManager {
                     self.arm_readback_suppression(350);
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_looper_pos(None, p_val).is_err() {
+                            self.handle_disconnect();
+                        }
+                    }
+                }
+            }
+            TonexIntent::SetV16EnvTrig(mut cfg) => {
+                cfg.sanitize();
+                self.v16_extras.env_trig = cfg;
+                if self.fw_ver.is_some_and(|v| v >= (1, 4, 4)) {
+                    self.arm_readback_suppression(350);
+                    if let Some(dev) = self.live_device() {
+                        if dev.set_v16_env_trig(None, &cfg).is_err() {
                             self.handle_disconnect();
                         }
                     }
@@ -11232,7 +11332,29 @@ impl TonexManager {
         if self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW) {
             types.push(FX_DYNEQ);
         }
-        types.sort_by_cached_key(|&t| block_category_title(t).to_lowercase());
+        const SIGNAL_CHAIN_ORDER: [usize; 15] = [
+            FX_GATE,
+            FX_COMP,
+            FX_FILTER,
+            FX_PITCH,
+            FX_ACOUSTIC,
+            FX_DRIVE,
+            FX_DRIVE2,
+            FX_FEEDBACK,
+            FX_EQ,
+            FX_DYNEQ,
+            FX_MOD,
+            FX_MOD2,
+            FX_DELAY,
+            FX_REVERB,
+            FX_FREEZE,
+        ];
+        types.sort_by_key(|t| {
+            SIGNAL_CHAIN_ORDER
+                .iter()
+                .position(|c| c == t)
+                .unwrap_or(usize::MAX)
+        });
         types
     }
 
@@ -13230,6 +13352,31 @@ mod preset_data_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn offered_effect_types_follow_signal_chain_order() {
+        let offered = TonexManager::new(egui::Context::default()).offered_effect_types();
+        assert_eq!(
+            offered,
+            vec![
+                FX_GATE,
+                FX_COMP,
+                FX_FILTER,
+                FX_PITCH,
+                FX_ACOUSTIC,
+                FX_DRIVE,
+                FX_DRIVE2,
+                FX_FEEDBACK,
+                FX_EQ,
+                FX_DYNEQ,
+                FX_MOD,
+                FX_MOD2,
+                FX_DELAY,
+                FX_REVERB,
+                FX_FREEZE,
+            ]
+        );
     }
 
     #[test]

@@ -80,7 +80,7 @@ COLD_TEXT void spring_reset(spring_state_t *s, float *mem) {
 
 EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
                            float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
-                           float decay_n, float tone_n, float dwell_n) {
+                           float decay_n, float tone_n, float dwell_n, uint8_t mod_cc) {
     if (!s || !mem) return;
     if (decay_n < 0.0f) decay_n = 0.0f;
     if (decay_n > 1.0f) decay_n = 1.0f;
@@ -89,8 +89,11 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     if (dwell_n < 0.0f) dwell_n = 0.0f;
     if (dwell_n > 1.0f) dwell_n = 1.0f;
 
-    /* Per-spring feedback bounded strictly below unity even at 100% Decay for full stability. */
-    float fb = 0.42f + 0.44f * decay_n; /* 0.42 .. 0.86 */
+    /* Per-spring feedback bounded strictly below unity even at 100% Decay (max 0.945 < 0.95). */
+    float fb = 0.44f + 0.505f * (0.65f * decay_n + 0.35f * (2.0f * decay_n - decay_n * decay_n));
+    /* Modulation excursion: 0 = default 8.5 smp, 1..127 = 0.0..18.7 smp (< SP_MOD_PAD = 32). */
+    float mod_exc = (mod_cc == 0u) ? 8.5f : (((float)((mod_cc & 0x7Fu) - 1u) * (1.0f / 126.0f)) * 18.7f);
+    if (mod_exc > 28.0f) mod_exc = 28.0f;
     /* Metallic tank LP: tone_n = 0 bright (4.2 kHz), tone_n = 1 darker/warmer (1.6 kHz). */
     float lp_c = 0.42f - 0.24f * tone_n;
     /* ~180 Hz 1-pole HP keeps low-end mud out of the spring tank. */
@@ -129,7 +132,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
             uint32_t ph = s->lfo_ph[k] + k_lfo_inc[k];
             s->lfo_ph[k] = ph;
 
-            float dly = (float)k_line_len[k] + 8.5f * sp_lfo_sin(ph);
+            float dly = (float)k_line_len[k] + mod_exc * sp_lfo_sin(ph);
             uint32_t di = (uint32_t)dly;
             float fr = dly - (float)di;
             uint32_t r0 = (idx >= di) ? (idx - di) : (idx + cap - di);

@@ -86,6 +86,15 @@ pub fn saved_v16_ext_p(ctx: &egui::Context, blk: usize, idx: usize, default_val:
     (saved != live).then_some(saved)
 }
 
+/// Saved v1.4.4 Envelope / Level Trigger config, when it differs from `live`.
+pub fn saved_env_trig(
+    ctx: &egui::Context,
+    live: &pod_midi::tonex::TonexEnvTrigCfg,
+) -> Option<pod_midi::tonex::TonexEnvTrigCfg> {
+    let saved = current(ctx)?.v16_extras?.env_trig;
+    (saved != *live).then_some(saved)
+}
+
 /// Type `model` of block `block` has settings that differ from the saved preset (whether it plays
 /// now or not).
 pub fn type_unsaved(ctx: &egui::Context, block: usize, model: u8) -> bool {
@@ -106,6 +115,13 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
     let Some(c) = current(ctx) else { return Vec::new() };
     let mut out = Vec::new();
     match node {
+        NodeId::Input => {
+            if let Some(saved) = &c.v16_extras {
+                if saved.env_trig != tonex.v16_extras.env_trig {
+                    out.push("Level Trigger".to_string());
+                }
+            }
+        }
         NodeId::Block(b) if b < FX_NUM_BLOCKS => {
             if let Some(saved) = c.fx[b] {
                 let live = tonex.fx[b];

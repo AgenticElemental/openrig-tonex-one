@@ -906,6 +906,18 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
     if let Some(&val) = env.get("SYSEX_V16_REP") {
         assert_eq!(val as u8, tonex::SYSEX_V16_REP, "SYSEX_V16_REP mismatch");
     }
+    // 8. Firmware v1.4.4 Envelope / Level Trigger contract constants (env_trig.h).
+    if fw.join("fw/env_trig.h").is_file() {
+        let et_env = parse_headers(&fw, &["env_trig.h"]);
+        assert_eq!(c_usize(&et_env, "ENV_TRIG_WIRE_LEN"), tonex::ENV_TRIG_WIRE_LEN);
+        assert_eq!(c_u8(&et_env, "ENV_FLAG_ENABLED"), tonex::ENV_FLAG_ENABLED);
+        assert_eq!(c_u8(&et_env, "ENV_FLAG_INVERT"), tonex::ENV_FLAG_INVERT);
+        assert_eq!(c_u8(&et_env, "ENV_FLAG_LATCH"), tonex::ENV_FLAG_LATCH);
+        assert_eq!(c_u8(&et_env, "ENV_FLAG_SRC_POST"), tonex::ENV_FLAG_SRC_POST);
+        assert_eq!(c_u8(&et_env, "ENV_TGT_BLOCK_ENABLE"), tonex::ENV_TGT_BLOCK_ENABLE);
+        assert_eq!(c_u8(&et_env, "ENV_TGT_BLOCK_PARAM"), tonex::ENV_TGT_BLOCK_PARAM);
+        assert_eq!(c_u8(&et_env, "ENV_TGT_SPLIT_BLEND"), tonex::ENV_TGT_SPLIT_BLEND);
+    }
 }
 
 fn parse_dyneq_presets(

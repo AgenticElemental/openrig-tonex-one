@@ -207,6 +207,7 @@ typedef struct {
     float         lo_z[2][2];  /* Wet Low Cut 2nd-order Butterworth HPF state (L/R x z1/z2) */
     float         hi_z[2][2];  /* Wet High Cut 2nd-order Butterworth LPF state (L/R x z1/z2) */
     float         mix_slew;
+    float         dry_cut_slew; /* 0.0 = full dry, 1.0 = 100% wet (zero-init BSS safe) */
 #ifdef FX_CLICKLESS_BLOCKS
     float         in_slew;     /* input into the tank, 0..1 */
 #endif
@@ -214,6 +215,7 @@ typedef struct {
     uint32_t      trails_age;
     uint8_t       clear_req;
     uint8_t       last_mode;
+    uint8_t       mod_cc;      /* v1.6 (#122): Plate/Spring mod depth, preserved across rev_clear_inst */
     plate_t       pl;          /* Studio Plate / Cloud tank layout and state (pl.mode 0: Freeverb) */
     spring_state_t sp;         /* v1.6 (#76): clean-room MIT Spring Reverb state (uses t->plate_fast) */
 } rev_inst_t;
@@ -271,7 +273,7 @@ void fx_set_ext_p(int slot_idx, const uint8_t p[4]) {
     g_fx_ext_p[slot_idx][1] = p[1] & 0x7Fu;
     g_fx_ext_p[slot_idx][2] = p[2] & 0x7Fu;
     g_fx_ext_p[slot_idx][3] = p[3] & 0x7Fu;
-    acoustic_set_ext_p(slot_idx, p[0] & 0x7Fu);
+    acoustic_set_ext_p(slot_idx, p[0] & 0x7Fu, p[1] & 0x7Fu);
 #if defined(__arm__)
     if (cold_code_ready()) fx_v16_set_ext_p(slot_idx, g_fx_ext_p[slot_idx]);
 #endif
@@ -376,10 +378,17 @@ void fx_begin_block(void) {
 #endif
 }
 
+typedef struct {
+    float gain_db, in_pk, out_pk;
+    uint8_t has_gain;
+} comp_meter_t;
+static comp_meter_t g_comp_meter[FX_ASSIGNABLE_SLOTS];
+
 void fx_reset_slot_state(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     memset(&g_slot_fx[slot_idx], 0, sizeof(fx_slot_state_t));
     g_slot_fx[slot_idx].gate_gain = 1.0f;
+    g_comp_meter[slot_idx] = (comp_meter_t){ 0 };
     comp_reset(&g_slot_fx[slot_idx].comp);
     acoustic_reset_slot(slot_idx);
     feedback_reset_slot(slot_idx);
@@ -1057,24 +1066,31 @@ void fx_init(void) {
  *      p0=Threshold -80..-20 dB, p1=Ratio 1.5:1..inf:1, p2=Soft Knee 0..20 dB,
  *      p3=Release 1.0..120 ms (with fixed ultra-fast 0.2 ms Attack)
  * ---------------------------------------------------------------------------- */
+__attribute__((optimize("Os")))
 void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t sub = fx_sub_model(b->model);
-    float thresh_db = -80.0f + ((float)b->p[0] * (60.0f / 127.0f));
+    float thresh_db = fx_curve_gate_thresh_db(b->p[0]);
+    float blk_in_pk = 0.0f, blk_out_pk = 0.0f, min_gn = 1.0f;
 
     if (sub == 2u) {
         /* Downward Expander: smooth soft-knee C1 gain curve in dB domain + 0.2 ms attack */
         float r_norm = (float)b->p[1] * (1.0f / 126.0f);
-        float ratio  = (b->p[1] >= 127u) ? 40.0f : (1.5f + r_norm * r_norm * 18.5f);
+        float ratio  = (b->p[1] >= 127u) ? 40.0f : (1.2f + r_norm * r_norm * 18.8f);
         float slope  = ratio - 1.0f;
         if (slope > 30.0f) slope = 30.0f;
-        float knee_db = (float)b->p[2] * (20.0f / 127.0f);
+        float knee_db = (float)b->p[2] * (30.0f / 127.0f);
         float half_k  = 0.5f * knee_db;
-        /* Exponential release 1.0 ms .. 120 ms: p3=0..30 gives tight 1.0..3.1 ms Zuul/Sentry feel */
-        float rel_ms  = fast_exp2((float)b->p[3] * (6.90689f / 127.0f)); /* 2^6.90689 = 120 ms */
+        /* Exponential release 1.0 ms .. 500 ms */
+        float rel_ms  = fast_exp2((float)b->p[3] * (8.96578f / 127.0f));
         float rel_c   = 1.0f / (rel_ms * 48.0f);
         if (rel_c > 0.35f) rel_c = 0.35f;
+        float env_rel = (rel_ms <= 15.0f) ? 0.004f : (0.06f / rel_ms);
+        if (env_rel < 0.0004f) env_rel = 0.0004f;
+        if (env_rel > 0.004f)  env_rel = 0.004f;
         const float atk_c = 0.10f; /* ~0.2 ms attack @ 48 kHz: opens fast with zero transient chop */
+        uint8_t ext0 = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? (g_fx_ext_p[slot_idx][0] & 0x7Fu) : 0u;
+        float max_att = (ext0 == 0u) ? 78.0f : (60.0f - ((float)(ext0 - 1u) * (54.0f / 126.0f)));
 
         float env = st->gate_env;
         float gn  = st->gate_gain;
@@ -1088,9 +1104,10 @@ void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
                 float ar = f_abs(r[i]);
                 pk = (al > ar) ? al : ar;
             }
+            if (pk > blk_in_pk) blk_in_pk = pk;
             /* Ultra-fast peak detector so pick attacks open the expander in <0.2 ms */
             if (pk > env) env += 0.50f * (pk - env);
-            else          env += 0.004f * (pk - env);
+            else          env += env_rel * (pk - env);
 
             float env_db = 6.0206f * fast_log2(env + 1e-6f);
             float under  = thresh_db - env_db;
@@ -1103,6 +1120,7 @@ void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
             } else {
                 att_db = slope * under;
             }
+            if (ext0 != 0u && att_db > max_att) att_db = max_att;
 
             float tgt_g;
             if (att_db <= 0.01f)      tgt_g = 1.0f;
@@ -1111,55 +1129,78 @@ void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
 
             float c = (tgt_g > gn) ? atk_c : rel_c;
             gn += c * (tgt_g - gn);
+            if (gn < min_gn) min_gn = gn;
             l[i] *= gn;
             r[i] *= gn;
+            float ol = f_abs(l[i]);
+            float or_ = f_abs(r[i]);
+            float opk = (ol > or_) ? ol : or_;
+            if (opk > blk_out_pk) blk_out_pk = opk;
         }
         st->gate_env  = env;
         st->gate_gain = gn;
         st->gate_hold_cnt = 0u;
-        return;
+    } else {
+        int hard = (sub == 1u) ? 1 : 0;
+        float thresh       = db_to_lin_approx(thresh_db);
+        float close_thresh = hard ? thresh : (thresh * 0.708f); /* Classic: 3 dB close hysteresis */
+        float rel_ms       = (hard ? 8.0f : 20.0f) + ((float)b->p[1] * ((hard ? 180.0f : 480.0f) / 127.0f));
+        float rel_coef     = 1.0f / (rel_ms * 48.0f);
+        uint32_t hold_n    = (uint32_t)b->p[2] * (hard ? 24u : 56u);
+        float floor_g      = hard ? 0.0f : ((float)b->p[3] * (0.35f / 127.0f));
+        float atk_c        = hard ? 0.25f : 0.08f;
+
+        float env = st->gate_env;
+        float gn  = st->gate_gain;
+        uint32_t hc = st->gate_hold_cnt;
+        const float *sc = ((g_fx_tone.flags & FX_TONE_FLAG_GATE_SC) != 0u) ? g_gate_sc : NULL;
+
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float pk;
+            if (sc) {
+                pk = f_abs(sc[i]);
+            } else {
+                float al = f_abs(l[i]);
+                float ar = f_abs(r[i]);
+                pk = (al > ar) ? al : ar;
+            }
+            if (pk > blk_in_pk) blk_in_pk = pk;
+            if (pk > env) env += (hard ? 0.45f : 0.25f) * (pk - env);
+            else          env += (hard ? 0.008f : 0.002f) * (pk - env);
+
+            float thr = (!hard && (gn >= 0.5f || hc > 0u)) ? close_thresh : thresh;
+            if (env >= thr) {
+                hc = hold_n;
+                gn += atk_c * (1.0f - gn);
+            } else if (hc > 0u) {
+                hc--;
+                gn += 0.06f * (1.0f - gn);
+            } else {
+                gn += rel_coef * (floor_g - gn);
+            }
+            if (gn < min_gn) min_gn = gn;
+            l[i] *= gn;
+            r[i] *= gn;
+            float ol = f_abs(l[i]);
+            float or_ = f_abs(r[i]);
+            float opk = (ol > or_) ? ol : or_;
+            if (opk > blk_out_pk) blk_out_pk = opk;
+        }
+        st->gate_env = env;
+        st->gate_gain = gn;
+        st->gate_hold_cnt = hc;
     }
 
-    int hard = (sub == 1u) ? 1 : 0;
-    float thresh    = db_to_lin_approx(thresh_db);
-    float rel_ms    = (hard ? 8.0f : 20.0f) + ((float)b->p[1] * ((hard ? 180.0f : 480.0f) / 127.0f));
-    float rel_coef  = 1.0f / (rel_ms * 48.0f);
-    uint32_t hold_n = (uint32_t)b->p[2] * (hard ? 24u : 56u);
-    float floor_g   = hard ? 0.0f : ((float)b->p[3] * (0.35f / 127.0f));
-    float atk_c     = hard ? 0.25f : 0.08f;
-
-    float env = st->gate_env;
-    float gn  = st->gate_gain;
-    uint32_t hc = st->gate_hold_cnt;
-    const float *sc = ((g_fx_tone.flags & FX_TONE_FLAG_GATE_SC) != 0u) ? g_gate_sc : NULL;
-
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        float pk;
-        if (sc) {
-            pk = f_abs(sc[i]);
-        } else {
-            float al = f_abs(l[i]);
-            float ar = f_abs(r[i]);
-            pk = (al > ar) ? al : ar;
-        }
-        if (pk > env) env += (hard ? 0.45f : 0.25f) * (pk - env);
-        else          env += (hard ? 0.008f : 0.002f) * (pk - env);
-
-        if (env >= thresh) {
-            hc = hold_n;
-            gn += atk_c * (1.0f - gn);
-        } else if (hc > 0u) {
-            hc--;
-            gn += 0.06f * (1.0f - gn);
-        } else {
-            gn += rel_coef * (floor_g - gn);
-        }
-        l[i] *= gn;
-        r[i] *= gn;
+    comp_meter_t *m = &g_comp_meter[(slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0];
+    if (blk_in_pk > m->in_pk) m->in_pk = blk_in_pk;
+    if (blk_out_pk > m->out_pk) m->out_pk = blk_out_pk;
+    float g_db = (min_gn <= 0.025f) ? -32.0f : (6.0206f * fast_log2(min_gn));
+    if (g_db < -32.0f) g_db = -32.0f;
+    if (g_db > 0.0f)   g_db = 0.0f;
+    if (!m->has_gain || g_db < m->gain_db) {
+        m->gain_db = g_db;
+        m->has_gain = 1u;
     }
-    st->gate_env = env;
-    st->gate_gain = gn;
-    st->gate_hold_cnt = hc;
 }
 
 /* ----------------------------------------------------------------------------
@@ -1167,12 +1208,6 @@ void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
  * ---------------------------------------------------------------------------- */
 /* Meter holds per slot since the last fx_take_comp_meters: the block gain (out vs in, dB) with
  * the largest magnitude, and the In / Out peaks. Blocks quieter than -70 dBFS in don't count. */
-typedef struct {
-    float gain_db, in_pk, out_pk;
-    uint8_t has_gain;
-} comp_meter_t;
-static comp_meter_t g_comp_meter[FX_ASSIGNABLE_SLOTS];
-
 #define COMP_METER_MIN_E (1e-7f * (float)DSP_BLOCK_SIZE) /* -70 dBFS mean square over a block */
 
 void fx_process_comp(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
@@ -2984,24 +3019,48 @@ void fx_reverb_request_clear(int inst) {
     g_rev[inst & (FX_TIME_INSTANCES - 1)].clear_req = 1u;
 }
 
+void fx_reverb_set_ext_p(int inst, uint8_t mod_cc) {
+    g_rev[inst & (FX_TIME_INSTANCES - 1)].mod_cc = mod_cc & 0x7Fu;
+}
+
 static void rev_clear_inst(rev_inst_t *R) {
     rev_tank_t *t = R->t;
     float *pm = R->plate_mem;
+    float dry_cut = R->dry_cut_slew;
+    uint8_t mod_cc = R->mod_cc;
     if (t) memset(t, 0, sizeof(*t));
     if (pm && R->pl.mode != 0u) memset(pm, 0, PLATE_SLOW_SAMPLES * sizeof(float));
     memset(R, 0, sizeof(*R));
     R->t = t;
     R->plate_mem = pm;
+    R->dry_cut_slew = dry_cut;
+    R->mod_cc = mod_cc;
+}
+
+/* Reverb Mix -> wet target + dry cut (0..1): p2 <= 64 keeps 100% dry, p2 > 64 blends to true 100%
+ * wet at p2=127 (while input_en is 1; Trails draining keeps full dry pass-through). */
+static inline void rev_mix_params(uint8_t p2, int input_en, float *mix_tgt, float *dry_cut_tgt) {
+    if (p2 <= 64u) {
+        *mix_tgt = fx_time_mix_tgt(p2, 0.72f);
+        *dry_cut_tgt = 0.0f;
+    } else {
+        float t = (float)(p2 - 64u) * (1.0f / 63.0f);
+        float scale = 0.72f + 0.28f * t;
+        *mix_tgt = fx_time_mix_tgt(p2, scale);
+        *dry_cut_tgt = input_en ? t : 0.0f;
+    }
 }
 
 /* What every reverb type does with its wet signal (mix already in): true 12 dB/oct Butterworth
- * Low / High Cuts, adding it to the dry signal, and keeping track of whether a tail still rings. */
+ * Low / High Cuts, adding it to the dry signal (with slewed dry cut), and keeping track of whether
+ * a tail still rings. */
 __attribute__((section(".itcm"), noinline, optimize("Os")))
 static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], float wbl[DSP_BLOCK_SIZE], float wbr[DSP_BLOCK_SIZE],
-                       float in_pk, int input_en) {
+                       float in_pk, int input_en, float dry_cut_tgt) {
     const eq_biquad_t rlo = g_rev_lo_bq;
     const eq_biquad_t rhi = g_rev_hi_bq;
     float wet_pk = 0.0f;
+    float dc = R->dry_cut_slew;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float wl = wbl[i], wr = wbr[i];
         if (rlo.active) {
@@ -3015,9 +3074,17 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
         float al = f_abs(wl), ar = f_abs(wr);
         if (al > wet_pk) wet_pk = al;
         if (ar > wet_pk) wet_pk = ar;
-        l[i] = l[i] + wl;
-        r[i] = r[i] + wr;
+        /* Smooth 6 ms cubic S-curve dry cut: zero corner clicks on block toggle, exact 0/1 endpoints. */
+        const float dc_step = 1.0f / (6.0f * 48.0f);
+        if (dc < dry_cut_tgt) { dc += dc_step; if (dc > dry_cut_tgt) dc = dry_cut_tgt; }
+        else if (dc > dry_cut_tgt) { dc -= dc_step; if (dc < dry_cut_tgt) dc = dry_cut_tgt; }
+        if (dry_cut_tgt == 0.0f && dc < 1e-5f) dc = 0.0f;
+        else if (dry_cut_tgt == 1.0f && dc > 1.0f - 1e-5f) dc = 1.0f;
+        float dry_g = 1.0f - sw_fade_shape(dc);
+        l[i] = l[i] * dry_g + wl;
+        r[i] = r[i] * dry_g + wr;
     }
+    R->dry_cut_slew = dc;
 
     if (input_en) {
         R->trails_age = 0u;
@@ -3065,9 +3132,11 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
 #endif
     plate_block(&R->pl, R->t->plate_fast, R->plate_mem, in, wl, wr,
                 (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f),
-                shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f, g_rev_ext & REV_EXT_SHIM_MASK);
+                shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f,
+                g_rev_ext & REV_EXT_SHIM_MASK, R->mod_cc);
 
-    const float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
+    float mix_tgt, dry_cut_tgt;
+    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
     const float width   = shimmer ? 1.0f : (0.5f + (float)b->p[3] * (0.5f / 127.0f));
     float mix = R->mix_slew;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -3078,7 +3147,7 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
         wr[i] = yr * w1 + yl * w2;
     }
     R->mix_slew = mix;
-    rev_finish(R, l, r, wl, wr, in_pk, input_en);
+    rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
 }
 
 __attribute__((section(".itcm"), optimize("Os")))
@@ -3086,11 +3155,23 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
     if (R->clear_req) rev_clear_inst(R);
     rev_tank_t *T = R->t;
+    if (!input_en && R->drain_blocks == 0u) {
 #ifdef FX_CLICKLESS_BLOCKS
-    if (!input_en && R->drain_blocks == 0u) { R->in_slew = 0.0f; return; }
-#else
-    if (!input_en && R->drain_blocks == 0u) return;
+        R->in_slew = 0.0f;
 #endif
+        if (R->dry_cut_slew <= 0.0f) return;
+        float dc = R->dry_cut_slew;
+        const float dc_step = 1.0f / (6.0f * 48.0f);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            dc -= dc_step;
+            if (dc < 1e-5f) dc = 0.0f;
+            float dry_g = 1.0f - sw_fade_shape(dc);
+            l[i] *= dry_g;
+            r[i] *= dry_g;
+        }
+        R->dry_cut_slew = dc;
+        return;
+    }
 
     uint8_t mode = fx_sub_model(b->model);
     if (mode >= 5u) { /* 5 Studio Plate, 6 Cloud, 7 Shimmer Plate: the float tank */
@@ -3128,8 +3209,10 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         spring_block(&R->sp, T->plate_fast, in, wl, wr,
                      (float)b->p[0] * (1.0f / 127.0f),
                      (float)b->p[1] * (1.0f / 127.0f),
-                     (float)b->p[3] * (1.0f / 127.0f));
-        const float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
+                     (float)b->p[3] * (1.0f / 127.0f),
+                     R->mod_cc);
+        float mix_tgt, dry_cut_tgt;
+        rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
         const float width = 0.5f + (float)b->p[3] * (0.5f / 127.0f);
         float mix = R->mix_slew;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -3140,7 +3223,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
             wr[i] = yr * w1 + yl * w2;
         }
         R->mix_slew = mix;
-        rev_finish(R, l, r, wl, wr, in_pk, input_en);
+        rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
         return;
     }
     if (R->pl.mode || R->sp.active) rev_clear_inst(R); /* back from plate/cloud/spring: start combs clean */
@@ -3172,17 +3255,18 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         c0l = 540u; c1l = 620u; c2l = 710u; c3l = 810u;
         c0r = 563u; c1r = 643u; c2r = 733u; c3r = 833u;
         pre_smp = 480u; /* 10 ms */
-        fb_min = 0.42f; fb_span = 0.36f;
+        fb_min = 0.48f; fb_span = 0.45f;
     } else if (mode == 4u) { /* Ambient Shimmer: lush long hall + unconditionally stable +1 Oct shimmer! */
         pre_smp = 0u; /* uses shim_buf for pitch ring; combs start at 25.3 ms */
-        fb_min = 0.72f; fb_span = 0.24f; damp_off = 0.10f;
+        fb_min = 0.72f; fb_span = 0.26f; damp_off = 0.10f;
     }
 
     float fb      = fb_min + ((float)b->p[0] * (fb_span / 127.0f));
     float damp1   = damp_off + ((float)b->p[1] * (0.68f / 127.0f));
     if (damp1 > 0.88f) damp1 = 0.88f;
     float damp2   = 1.0f - damp1;
-    float mix_tgt = fx_time_mix_tgt(b->p[2], 0.72f);
+    float mix_tgt, dry_cut_tgt;
+    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     float width   = (mode == 4u) ? 0.90f : (0.5f + p3 * 0.5f);
     float shim_amt = (mode == 4u) ? (0.15f + p3 * 0.85f) : 0.0f;
@@ -3220,7 +3304,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         float oct_out = 0.0f;
         if (mode == 4u) {
             /* Pitch-shift normalized reverb tail +1 Octave (SOLA phase-locked), DC-block + warm LPF */
-            float raw_oct = pitch_voice_step(T->shim_buf, SHIM_BUF_MASK, swr, &R->shim_v, 1024.0f, 2.0f);
+            float raw_oct = pitch_voice_step(T->shim_buf, SHIM_BUF_MASK, swr, &R->shim_v, 1328.0f, 2.0f);
             float hp = 0.985f * (sdy + raw_oct - sdx);
             sdx = raw_oct; sdy = hp;
             slp += 0.36f * (hp - slp);
@@ -3259,5 +3343,5 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
 #endif
     R->shim_wr = swr;
     R->shim_lp = slp; R->shim_dc_x = sdx; R->shim_dc_y = sdy;
-    rev_finish(R, l, r, wbl, wbr, in_pk, input_en);
+    rev_finish(R, l, r, wbl, wbr, in_pk, input_en, dry_cut_tgt);
 }

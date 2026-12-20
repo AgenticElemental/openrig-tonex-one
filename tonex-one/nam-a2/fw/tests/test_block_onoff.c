@@ -76,7 +76,7 @@ int main(void) {
     CHECK(db < 4.0f);
     g_fx_tone.flags &= (uint8_t)~FX_TONE_FLAG_KILL_DRY;
 
-    fx_block_t rev = { 1, 0u, { 100, 60, 120, 96 } }; /* Hall */
+    fx_block_t rev = { 1, 0u, { 100, 60, 64, 96 } }; /* Hall, Mix 50% (dry stays 100% on/off) */
     db = run(fx_process_reverb_trails, &rev);
     printf("reverb off and on: %+.1f dB\n", db);
     CHECK(db < 4.0f);

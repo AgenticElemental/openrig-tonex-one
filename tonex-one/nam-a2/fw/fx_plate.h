@@ -19,7 +19,7 @@
  *   slow_mem: 8,674 floats (d1..d3 + 20 ms pre-delay in SDRAM per reverb instance), then from
  *             PLATE_SHIM_OFF the Shimmer Plate's two pitch-shifter rings (2 x PLATE_SHIM_N) */
 #define PLATE_FAST_SAMPLES 6900u
-#define PLATE_SHIM_N       2048u
+#define PLATE_SHIM_N       4096u
 #define PLATE_SHIM_OFF     8704u
 #define PLATE_SLOW_SAMPLES (PLATE_SHIM_OFF + 2u * PLATE_SHIM_N)
 
@@ -62,11 +62,12 @@ typedef struct {
  * slow_mem (old contents mean nothing in the new layout). */
 COLD_TEXT void plate_setup(plate_t *P, int kind);
 
-/* One 48-sample block: mono in at 48 kHz, stereo wet out at 48 kHz (before mix and width).
+/* One DSP_BLOCK_SIZE block: mono in at 48 kHz, stereo wet out at 48 kHz (before mix and width).
  * decay, damping and shimmer are the knob positions, 0..1; shimmer (how much of the feedback is
- * pitch-shifted) and interval (REV_SHIM_*) only count for the Shimmer Plate. */
+ * pitch-shifted) and interval (REV_SHIM_*) only count for the Shimmer Plate. mod_cc is 0 (factory
+ * P->mod_exc) or 1..127 (0.0..16.0 smp excursion, strictly < 0.5 * MODX = 20.0). */
 void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
                  const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
-                 float decay, float damping, float shimmer, uint8_t interval);
+                 float decay, float damping, float shimmer, uint8_t interval, uint8_t mod_cc);
 
 #endif /* TONEX_FX_PLATE_H */

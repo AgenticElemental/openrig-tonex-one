@@ -418,7 +418,7 @@ impl Job {
             return (None, false);
         };
         match read_record(&dir) {
-            Some(r) if r.version_code <= installed.version_code() => {
+            Some(r) if apk::is_cached_already_installed(r.version_code, self.installed_raw().0, installed) => {
                 *self
                     .inner()
                     .notice
@@ -531,14 +531,23 @@ impl Job {
             ));
         }
         let installed = self.installed();
-        if apk.version_code <= installed.version_code() {
+        let installed_raw_code = self.installed_raw().0;
+        if !apk::is_apk_version_code_newer(apk.version_code, installed_raw_code, installed) {
+            let apk_label = if super::is_prerelease_version(&info.tag) {
+                info.tag.clone()
+            } else {
+                AndroidVersion::from_version_code(apk.version_code)
+                    .map_or_else(|| apk.version_code.to_string(), |v| v.label())
+            };
+            let installed_label = if super::is_prerelease_version(&self.config.current_version_str) {
+                self.config.current_version_tag()
+            } else {
+                installed.label()
+            };
             return reject(failed(
                 "This update isn't newer",
                 format!(
-                    "The APK is build {} and the installed app is {}. Nothing was installed.",
-                    AndroidVersion::from_version_code(apk.version_code)
-                        .map_or_else(|| apk.version_code.to_string(), |v| v.label()),
-                    installed.label()
+                    "The APK is build {apk_label} and the installed app is {installed_label}. Nothing was installed."
                 ),
             ));
         }
