@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <string.h>
+#include "../dsp_block.h"
 #include "../spectrum.c"
 
 static int g_fail;
@@ -19,19 +21,19 @@ static int g_fail;
 
 static int band_of(float hz) { return (int)floorf(64.0f * log10f(hz / 20.0f) / 3.0f); }
 
-/* Feeds in = sine(hz, amp), out = in * out_gain for `samples` samples, 48 at a time. */
+/* Feeds in = sine(hz, amp), out = in * out_gain for `samples` samples, DSP_BLOCK_SIZE at a time. */
 static void feed(float hz, float amp, float out_gain, int samples) {
     static double ph;
-    float l[48], r[48], ol[48], orr[48];
-    for (int done = 0; done < samples; done += 48) {
-        for (int i = 0; i < 48; i++) {
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], ol[DSP_BLOCK_SIZE], orr[DSP_BLOCK_SIZE];
+    for (int done = 0; done < samples; done += DSP_BLOCK_SIZE) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float x = amp * (float)sin(ph);
             ph += 6.283185307179586 * hz / 48000.0;
             l[i] = r[i] = x;
             ol[i] = orr[i] = x * out_gain;
         }
-        spectrum_capture(0, l, r, 48);
-        spectrum_capture(1, ol, orr, 48);
+        spectrum_capture(0, l, r, DSP_BLOCK_SIZE);
+        spectrum_capture(1, ol, orr, DSP_BLOCK_SIZE);
     }
 }
 
@@ -88,7 +90,62 @@ int main(void) {
     CHECK(spectrum_db_to_byte(0.0f) == 127u && spectrum_db_to_byte(-96.0f) == 0u && spectrum_db_to_byte(5.0f) == 127u,
           "byte scale: 0 dBFS = 127, -96 dBFS = 0, clipped above");
 
+    /* Incremental spectrum_step() matches single-shot spectrum_analyse() bit-for-bit on multi-tone. */
+    spectrum_reset();
+    {
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], ol[DSP_BLOCK_SIZE], orr[DSP_BLOCK_SIZE];
+        for (int done = 0; done < 2400; done += DSP_BLOCK_SIZE) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                int n = done + i;
+                float x = 0.35f * sinf(6.2831853f * 110.0f * (float)n / 48000.0f)
+                        + 0.25f * sinf(6.2831853f * 1000.0f * (float)n / 48000.0f)
+                        + 0.20f * sinf(6.2831853f * 6000.0f * (float)n / 48000.0f);
+                l[i] = r[i] = x;
+                ol[i] = orr[i] = x * 0.5f;
+            }
+            spectrum_capture(0, l, r, DSP_BLOCK_SIZE);
+            spectrum_capture(1, ol, orr, DSP_BLOCK_SIZE);
+        }
+    }
+    uint8_t in_inc[SPEC_BANDS], out_inc[SPEC_BANDS];
+    int steps = 0;
+    while (!spectrum_step(in_inc, out_inc)) {
+        steps++;
+        CHECK(steps < 200, "incremental spectrum_step converges");
+    }
+    CHECK(steps > 10, "incremental spectrum_step splits work across many steps (got %d)", steps);
+    CHECK(spectrum_analyse(in, out) == 1, "single-shot analyse after incremental");
+    CHECK(memcmp(in_inc, in, SPEC_BANDS) == 0 && memcmp(out_inc, out, SPEC_BANDS) == 0,
+          "incremental spectrum_step matches spectrum_analyse bit-for-bit");
+
+    /* Interleaved spectrum_capture() between spectrum_step() slices must keep both rings frozen
+     * and time-aligned, matching the pre-capture single-shot frame bit-for-bit. */
+    uint8_t in_ref[SPEC_BANDS], out_ref[SPEC_BANDS];
+    CHECK(spectrum_analyse(in_ref, out_ref) == 1, "reference frame before interleaved capture");
+    uint8_t in_frz[SPEC_BANDS], out_frz[SPEC_BANDS];
+    int hold_steps = 0;
+    while (!spectrum_step(in_frz, out_frz)) {
+        float junk_l[DSP_BLOCK_SIZE], junk_r[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) junk_l[i] = junk_r[i] = 0.99f;
+        spectrum_capture(0, junk_l, junk_r, DSP_BLOCK_SIZE);
+        spectrum_capture(1, junk_l, junk_r, DSP_BLOCK_SIZE);
+        hold_steps++;
+        CHECK(hold_steps < 200, "interleaved spectrum_step converges");
+    }
+    CHECK(memcmp(in_frz, in_ref, SPEC_BANDS) == 0 && memcmp(out_frz, out_ref, SPEC_BANDS) == 0,
+          "ring hold prevents tearing/skew between ring 0 and ring 1 during slicing");
+
+    /* Resetting mid-frame cleanly restarts without corrupting the next frame. */
+    for (int s = 0; s < 7; s++) (void)spectrum_step(in_inc, out_inc);
+    spectrum_reset();
+    CHECK(spectrum_step(in_inc, out_inc) == 0, "mid-frame reset returns 0 (needs fresh SPEC_N samples)");
+    feed(1000.0f, 0.5f, 0.25f, 2400);
+    while (!spectrum_step(in_inc, out_inc)) {}
+    CHECK(spectrum_analyse(in, out) == 1, "analyse after mid-frame reset");
+    CHECK(memcmp(in_inc, in, SPEC_BANDS) == 0 && memcmp(out_inc, out, SPEC_BANDS) == 0,
+          "post-reset incremental frame matches single-shot bit-for-bit");
+
     if (g_fail) { printf("test_spectrum: FAILED\n"); return 1; }
-    printf("test_spectrum: all passed\n");
+    printf("test_spectrum: all passed (%d steps/frame)\n", steps);
     return 0;
 }

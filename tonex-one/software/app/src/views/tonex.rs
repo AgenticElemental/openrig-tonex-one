@@ -6987,8 +6987,12 @@ fn block_inspector_card(
                             };
                             ui.add_space(4.0);
                             let live = tonex.pedal_fw().spectrum().then(|| tonex.spectrum_feed(blk as u8));
-                            if live.is_some() && eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
-                                tonex.want_spectrum(blk as u8);
+                            if live.is_some() {
+                                if eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
+                                    tonex.want_spectrum(blk as u8);
+                                } else {
+                                    tonex.clear_spectrum_want();
+                                }
                             }
                             if show_multiband_eq_panel_live(ui, ("tonex_eq_ext", blk), eq_mode, &mut eq_cfg, color, None, live) {
                                 let lo_cc = eq_cfg.low_cut_cc;

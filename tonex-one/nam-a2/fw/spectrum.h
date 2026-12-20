@@ -27,8 +27,13 @@ extern volatile uint8_t g_spec_block;
  * samples of each channel. The output call advances the rings. */
 void spectrum_capture(int out, const float *l, const float *r, int n);
 
+/* Main loop (audio-first): runs one small slice of the analysis (< 0.1 ms on Cortex-M7).
+ * Returns 1 only when a complete (in_bands, out_bands) frame has finished; 0 while working or
+ * waiting for SPEC_N samples. */
+int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
+
 /* Main loop: analyses the last SPEC_N samples of both rings into SPEC_BANDS bytes each.
- * Returns 0 (and writes nothing) until the rings hold SPEC_N samples since the last reset. */
+ * Thin wrapper around spectrum_step(). Returns 0 until the rings hold SPEC_N samples. */
 int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
 
 /* Forget the captured samples (a new block is analysed). */

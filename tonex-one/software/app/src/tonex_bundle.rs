@@ -620,4 +620,151 @@ mod tests {
         assert_eq!(files.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn full_non_default_preset_setlist_and_backup_round_trip() {
+        use crate::tonex::TonexEqExtSet;
+        use openrig_core::views::eq_panel::MultiBandEqCfg;
+        use pod_midi::tonex::{
+            TonexDynEqSet, TonexEnvTrigCfg, TonexEqCutExt, TonexKnobMap, TonexKnobTarget,
+            TonexMtapCfg, TonexNamCalCfg, TonexNamOutMode, TonexV16PresetExtras, TypeMemRecord,
+            FX_DELAY, FX_DRIVE, FX_MOD, FX_REVERB, LOOPER_POS_PRE,
+        };
+        use pod_midi::tonex_tempo::{TempoSubdiv, TonexTempoCfg};
+
+        let dir = scratch("full-rt");
+        let mut eq_ext = TonexEqExtSet::default();
+        eq_ext.preset.bands[0].gain_cc = 80;
+        let mut eq_b5 = MultiBandEqCfg::default();
+        eq_b5.bands[1].gain_cc = 90;
+        eq_ext.blocks.insert(5, eq_b5);
+        let mut eq_b9 = MultiBandEqCfg::default();
+        eq_b9.bands[2].gain_cc = 40;
+        eq_ext.blocks.insert(9, eq_b9);
+
+        let mut dyneq = TonexDynEqSet::default();
+        dyneq.preset.bands[0].gain_cc = 77;
+        dyneq.set_block(4, dyneq.preset);
+
+        let mut nam_cal = TonexNamCalCfg::default();
+        nam_cal.units[0].in_cal_on = true;
+        nam_cal.units[0].out_mode = TonexNamOutMode::Calibrated;
+
+        let mut eq_cut_ext = TonexEqCutExt::default();
+        eq_cut_ext.entries[0].blk = 5;
+        eq_cut_ext.entries[0].lo_cc = 24;
+        eq_cut_ext.entries[1].blk = 9;
+        eq_cut_ext.entries[1].hi_cc = 96;
+
+        let mut mtap = TonexMtapCfg::default();
+        mtap.units[0].block = FX_DELAY as u8;
+        mtap.units[0].taps[0].time = 55;
+
+        let mut tempo = TonexTempoCfg::default();
+        tempo.set(FX_DELAY, TempoSubdiv::Eighth);
+
+        let mut v16_extras = TonexV16PresetExtras::new_preset_default();
+        v16_extras.looper_pos = LOOPER_POS_PRE;
+        v16_extras.fx_out_vol[FX_REVERB] = 92;
+        v16_extras.fx_ext_p[FX_MOD][0] = 65;
+        v16_extras.env_trig = TonexEnvTrigCfg::with_musical_defaults(FX_DRIVE as u8);
+
+        let mut p = TonexPreset::default();
+        p.name = "All Fields".into();
+        p.notes = "Round trip check".into();
+        p.cab1_ir_long = true;
+        p.eq_ext = eq_ext;
+        p.dyneq = dyneq;
+        p.nam_cal = nam_cal;
+        p.eq_cut_ext = eq_cut_ext;
+        p.mtap = mtap;
+        p.tempo = tempo;
+        p.v16_extras = v16_extras;
+        p.type_mem.push(TypeMemRecord {
+            block: FX_DELAY as u8,
+            key: 2,
+            payload: vec![10, 20, 30, 40],
+        });
+        p.knobs.layers[0][0] = Some(TonexKnobTarget {
+            block: FX_DRIVE as u8,
+            pidx: 1,
+        });
+
+        // 1. .txpreset
+        let pf = dir.join("all.txpreset");
+        export_preset(&pf, p.clone()).unwrap();
+        let (pay, _) = import_bundle_into(&pf, &dir).unwrap();
+        let BundlePayload::Preset { preset: p_out } = pay else { panic!("expected preset") };
+        assert_eq!(p_out.eq_ext, p.eq_ext);
+        assert_eq!(p_out.dyneq, p.dyneq);
+        assert_eq!(p_out.nam_cal, p.nam_cal);
+        assert_eq!(p_out.eq_cut_ext, p.eq_cut_ext);
+        assert_eq!(p_out.mtap, p.mtap);
+        assert_eq!(p_out.tempo, p.tempo);
+        assert_eq!(p_out.v16_extras, p.v16_extras);
+        assert_eq!(p_out.type_mem, p.type_mem);
+        assert_eq!(p_out.notes, p.notes);
+        assert!(p_out.cab1_ir_long);
+
+        // 2. .txsetlist
+        let sl = TonexSetlist {
+            name: "All Setlist".into(),
+            slots: vec![p.clone()],
+            bank_names: vec!["Clean".into(), "Lead".into()],
+        };
+        let sf = dir.join("all.txsetlist");
+        export_setlist(&sf, sl.clone()).unwrap();
+        let (spay, _) = import_bundle_into(&sf, &dir).unwrap();
+        let BundlePayload::Setlist { setlist: sl_out } = spay else { panic!("expected setlist") };
+        assert_eq!(sl_out.bank_names, sl.bank_names);
+        assert_eq!(sl_out.slots[0].eq_ext, p.eq_ext);
+        assert_eq!(sl_out.slots[0].v16_extras, p.v16_extras);
+
+        // 3. .txbackup
+        let bf = dir.join("all.txbackup");
+        export_full_backup(
+            &bf,
+            BundlePayload::FullBackup {
+                setlists: vec![sl.clone()],
+                active_setlist: 0,
+                fx_favorites: Vec::new(),
+                vol_follow_knob: true,
+                hp_boost_cc: 64,
+                input_trim_cc: 64,
+                stomp_mode: 1,
+                ab_slot_a: 0,
+                ab_slot_b: 1,
+                ext_count: 1,
+                ext_led_mode: 0,
+                ext_bank_colors: [0, 1, 2, 3],
+                ext_slots: [0; 16],
+                trails_enabled: true,
+                tuner_hold_enabled: true,
+                tuner_mute: false,
+                auto_level_nam: false,
+                stomp_hold_action: 0,
+                stomp_lock_mask: 0,
+                global_knobs: TonexKnobMap::default(),
+            },
+        )
+        .unwrap();
+        let (bpay, _) = import_bundle_into(&bf, &dir).unwrap();
+        let BundlePayload::FullBackup { setlists, .. } = bpay else { panic!("expected backup") };
+        assert_eq!(setlists[0].slots[0].eq_ext, p.eq_ext);
+        assert_eq!(setlists[0].slots[0].v16_extras, p.v16_extras);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eq_blocks_deserializer_rejects_out_of_range_and_duplicate_keys() {
+        use crate::tonex::TonexEqExtSet;
+        let base_json = serde_json::to_string(&openrig_core::views::eq_panel::MultiBandEqCfg::default()).unwrap();
+        let out_of_range = format!(r#"{{"blocks":{{"14":{base_json}}}}}"#);
+        let err = serde_json::from_str::<TonexEqExtSet>(&out_of_range).unwrap_err();
+        assert!(err.to_string().contains("invalid EQ block index 14"), "got: {err}");
+
+        let dup = format!(r#"{{"blocks":{{"05":{base_json},"5":{base_json}}}}}"#);
+        let err = serde_json::from_str::<TonexEqExtSet>(&dup).unwrap_err();
+        assert!(err.to_string().contains("duplicate EQ block index 5"), "got: {err}");
+    }
 }

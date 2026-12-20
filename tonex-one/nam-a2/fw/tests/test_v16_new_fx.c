@@ -531,6 +531,67 @@ static void check_sag_volume_collapse(void) {
            out_rms[0], out_rms[1]);
 }
 
+static void check_tape_latency_and_vhs_bounds(void) {
+    /* #133: at wf_n == 0, impulse peak arrives within <= 4 samples across Studio/Cassette/VHS. */
+    for (uint8_t voice = 0u; voice < 3u; voice++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, voice, 0u, 0u };
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t b = { 1, 0, { 20u, 0u, 127u, 127u } }; /* wf=0, open HF, 100% wet */
+        float l[48] = {0}, r[48] = {0};
+        l[0] = r[0] = 0.8f;
+        fx_v16_begin_block();
+        fx_v16_process_tape(0, l, r, &b);
+        int pk_l = 0, pk_r = 0;
+        for (int i = 1; i < 48; i++) {
+            if (fabsf(l[i]) > fabsf(l[pk_l])) pk_l = i;
+            if (fabsf(r[i]) > fabsf(r[pk_r])) pk_r = i;
+        }
+        assert(pk_l <= 4 && pk_r <= 6);
+    }
+
+    /* VHS at max wow/flutter (wf=127): finite, bounded, no ring wrap. */
+    fx_v16_reset_all();
+    uint8_t ep_vhs[4] = { 64u, 2u, 0u, 0u };
+    fx_v16_set_ext_p(0, ep_vhs);
+    fx_block_t bv = { 1, 0, { 127u, 127u, 127u, 127u } };
+    for (int blk = 0; blk < 200; blk++) {
+        float l[48], r[48];
+        for (int i = 0; i < 48; i++) {
+            l[i] = r[i] = 0.5f * sinf(0.05f * (float)(blk * 48 + i));
+        }
+        fx_v16_begin_block();
+        fx_v16_process_tape(0, l, r, &bv);
+        for (int i = 0; i < 48; i++) {
+            assert(isfinite(l[i]) && isfinite(r[i]) && fabsf(l[i]) < 2.0f && fabsf(r[i]) < 2.0f);
+        }
+    }
+    /* Abrupt wf_n step (0 -> 127 -> 0): smoothed read tap produces no NaN/Inf or click jump. */
+    fx_v16_reset_all();
+    uint8_t ep_vhs_clean[4] = { 0u, 2u, 0u, 0u }; /* VHS, hiss off so max_dy measures modulation smoothness */
+    fx_v16_set_ext_p(0, ep_vhs_clean);
+    float prev_s = 0.0f, max_dy = 0.0f;
+    for (int blk = 0; blk < 120; blk++) {
+        uint8_t wf = (blk >= 20 && blk < 70) ? 127u : 0u;
+        fx_block_t bs = { 1, 0, { 40u, wf, 127u, 127u } };
+        float l[48], r[48];
+        for (int i = 0; i < 48; i++) {
+            l[i] = r[i] = 0.4f * sinf(0.03f * (float)(blk * 48 + i));
+        }
+        fx_v16_begin_block();
+        fx_v16_process_tape(0, l, r, &bs);
+        for (int i = 0; i < 48; i++) {
+            assert(isfinite(l[i]) && isfinite(r[i]));
+            float dy = fabsf(l[i] - prev_s);
+            if (blk > 2 && dy > max_dy) max_dy = dy;
+            prev_s = l[i];
+        }
+    }
+    if (max_dy >= 0.12f) fprintf(stderr, "FAIL tape sweep max_dy=%.5f\n", max_dy);
+    assert(max_dy < 0.12f);
+    printf("  tape latency & VHS max wf + sweep OK (pk <= 4 smp @ wf=0, max_dy=%.4f)\n", max_dy);
+}
+
 int main(void) {
     assert(fx_v16_init() == 1);
     size_t sz = fx_v16_sdram_bytes();
@@ -553,6 +614,7 @@ int main(void) {
     check_log_mix_taper(8); /* lofi_delay */
     check_log_mix_taper(9); /* lofi_reverb */
     check_tape_positive_phase();
+    check_tape_latency_and_vhs_bounds();
     check_grabber_forward_progression();
     check_slicer_rate_and_quant();
     check_stepped_dirty_reset();

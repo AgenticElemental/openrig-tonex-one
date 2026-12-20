@@ -2011,33 +2011,42 @@ COLD_TEXT static void tempo_tap_now(void) {
  * F0 7D 4E 32 7A <block> <64 input bands> <64 output bands> F7 about 25 times a second, sent only
  * when the USB MIDI line is idle. Anyone else, or no request for 3 s, turns it off. */
 static uint32_t g_spec_until;
+static uint32_t g_spec_next_tick;
 
 COLD_TEXT static void spectrum_request(uint8_t blk) {
     if (blk >= FX_NUM_BLOCKS) {
         g_spec_block = SPEC_OFF;
+        spectrum_reset();
         return;
     }
     if (g_spec_block != blk) {
         g_spec_block = SPEC_OFF; /* the audio thread stops writing before the rings restart */
         spectrum_reset();
         g_spec_block = blk;
+        g_spec_next_tick = g_ui_tick;
     }
     g_spec_until = g_ui_tick + 300u;
 }
 
-COLD_TEXT static void spectrum_tick(uint32_t now) {
+COLD_TEXT static void spectrum_check_timeout(uint32_t now) {
     if (g_spec_block == SPEC_OFF) return;
     if ((int32_t)(now - g_spec_until) >= 0 || g_proto.role != PROTO_ROLE_EDITOR) {
         g_spec_block = SPEC_OFF;
-        return;
+        spectrum_reset();
     }
-    if ((now & 3u) != 2u || !usb_midi_tx_idle() || !ext_itcm_ready()) return;
+}
+
+COLD_TEXT static void spectrum_tick(uint32_t now) {
+    spectrum_check_timeout(now);
+    if (g_spec_block == SPEC_OFF) return;
+    if ((int32_t)(now - g_spec_next_tick) < 0 || !usb_midi_tx_idle() || !ext_itcm_ready()) return;
     uint8_t msg[6u + 2u * SPEC_BANDS + 1u];
     msg[0] = 0xF0u; msg[1] = 0x7Du; msg[2] = 0x4Eu; msg[3] = 0x32u; msg[4] = 0x7Au;
     msg[5] = g_spec_block;
-    if (!spectrum_analyse(&msg[6], &msg[6u + SPEC_BANDS])) return;
+    if (!spectrum_step(&msg[6], &msg[6u + SPEC_BANDS])) return;
     msg[sizeof msg - 1u] = 0xF7u;
     usb_midi_send_sysex(msg, (int)sizeof msg);
+    g_spec_next_tick = now + 4u; /* max 25 fps */
 }
 
 /* 100 Hz. Re-derives the synced blocks every tick, so a model change or the SDRAM delays coming up
@@ -4983,6 +4992,12 @@ void fw_main(void) {
                 dsp_background_step();
                 (void)pump_audio_if_ready();
             }
+            if (g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
+                !g_pending_reboot && !g_usb_reattach && codec_rx_available() <= bg_max_rx &&
+                !pump_audio_if_ready()) {
+                spectrum_tick(g_ui_tick);
+                (void)pump_audio_if_ready();
+            }
         }
 
         /* 100 Hz (every 10 ms = 6,000,000 cycles @ 600 MHz) control & LED update */
@@ -4998,7 +5013,7 @@ void fw_main(void) {
             if (cold_code_ready()) {
                 tempmon_tick(tick_count);
                 tempo_tick();
-                if (!g_pending_reboot && !g_usb_reattach) spectrum_tick(tick_count);
+                spectrum_check_timeout(tick_count);
             }
             (void)pump_audio_if_ready();
             {

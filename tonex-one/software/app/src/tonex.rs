@@ -199,11 +199,33 @@ where
 /// firmware before v1.3.77 plays on every Multi-Band EQ block) and each block's own (`blocks`, by
 /// `FX_*` index). Serialized flat (`MultiBandEqCfg` fields + `blocks`), so old presets keep
 /// loading and older apps read the preset's settings.
+fn deserialize_eq_blocks<'de, D>(de: D) -> Result<BTreeMap<usize, MultiBandEqCfg>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: BTreeMap<String, MultiBandEqCfg> = Deserialize::deserialize(de)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let blk = k.parse::<usize>().map_err(serde::de::Error::custom)?;
+        if blk >= FX_NUM_BLOCKS {
+            return Err(serde::de::Error::custom(format!("invalid EQ block index {blk}")));
+        }
+        if out.insert(blk, v).is_some() {
+            return Err(serde::de::Error::custom(format!("duplicate EQ block index {blk}")));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TonexEqExtSet {
     #[serde(flatten)]
     pub preset: MultiBandEqCfg,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_eq_blocks"
+    )]
     pub blocks: BTreeMap<usize, MultiBandEqCfg>,
 }
 
@@ -1919,6 +1941,7 @@ pub struct CopiedFxBlock {
     pub meta_note: String,
     pub ir_path: Option<String>,
     pub ir_name: String,
+    pub cab1_ir_long: bool,
     /// The block's other types as they were set (FW v1.3.55+): they come with it.
     pub type_mem: Vec<TypeMemRecord>,
 }
@@ -3920,7 +3943,7 @@ impl TonexManager {
         let out_modes = self.pedal_fw().out_modes();
         let tempo_fw = self.pedal_fw().tempo();
         let eq_per_block = self.eq_per_block();
-        let v16_fw = self.supports_v16();
+        let v16_fw = self.hw_supports_v16();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -4253,7 +4276,13 @@ impl TonexManager {
         }
     }
 
+    /// True offline or when connected to OpenRig firmware v1.4.0+ (controls UI visibility).
     pub fn supports_v16(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= (1, 4, 0))
+    }
+
+    /// True only when connected to OpenRig firmware v1.4.0+ (gates hardware SysEx sends/jobs).
+    pub fn hw_supports_v16(&self) -> bool {
         self.fw_ver.is_some_and(|v| v >= (1, 4, 0))
     }
 
@@ -4594,7 +4623,7 @@ impl TonexManager {
             out_modes: self.pedal_fw().out_modes(),
             tempo_fw: self.pedal_fw().tempo(),
             eq_per_block: self.eq_per_block(),
-            v16_fw: self.supports_v16(),
+            v16_fw: self.hw_supports_v16(),
             v144_fw: self.fw_ver.is_some_and(|v| v >= (1, 4, 4)),
             dyneq_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW),
             dyneq_block_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_BLOCK_FW),
@@ -6355,7 +6384,7 @@ impl TonexManager {
             return;
         };
         self.pedal_pull = Some(PedalPullState { dest, pulled_presets: 0, pulled_captures: 0, pulled_irs: 0 });
-        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.supports_v16(), self.ctx.clone()));
+        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.hw_supports_v16(), self.ctx.clone()));
         self.status = Some(status);
     }
 
@@ -6810,11 +6839,14 @@ impl TonexManager {
                 // Re-upload any unsaved custom IR or capture swap silently into live DSP if it differs
                 // from saved (after a restart, or a power cycle, the pedal plays the saved one).
                 let saved_p = self.preset_snapshot(slot);
+                let shortened_cab1 = saved_p.cab1_ir_long && !draft.cab1_ir_long;
                 for u in 0..2u8 {
-                    if draft.cab_ir[u as usize] != saved_p.cab_ir[u as usize] {
+                    let len_changed = (u == 0 && draft.cab1_ir_long != saved_p.cab1_ir_long)
+                        || (u == 1 && shortened_cab1);
+                    if draft.cab_ir[u as usize] != saved_p.cab_ir[u as usize] || len_changed {
                         if let Some(path) = draft.cab_ir[u as usize].as_deref() {
                             if Path::new(path).exists() {
-                                let _ = self.upload_ir_file_ex(slot, u, path, true);
+                                let _ = self.upload_ir_file_with_len(slot, u, path, draft.cab1_ir_long, true);
                             }
                         }
                     }
@@ -7746,7 +7778,7 @@ impl TonexManager {
         let out_modes = self.pedal_fw().out_modes();
         let tempo_fw = self.pedal_fw().tempo();
         let eq_per_block = self.eq_per_block();
-        let v16_fw = self.supports_v16();
+        let v16_fw = self.hw_supports_v16();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -8214,7 +8246,7 @@ impl TonexManager {
             TonexIntent::SetAutoLevelNam(_) | TonexIntent::PasteFxBlock(_) => UndoKind::ForgetSlot(self.selected_slot),
             TonexIntent::IrPromptAnswer(IrPromptChoice::Cancel) => UndoKind::Keep,
             TonexIntent::IrPromptAnswer(_) => match &self.ir_prompt {
-                Some(IrPrompt::LongIr { slot, .. } | IrPrompt::MemoryFull { slot, .. }) => UndoKind::ForgetSlot(*slot),
+                Some(IrPrompt::LongIr { slot, .. } | IrPrompt::MemoryFull { slot, .. }) => UndoKind::ForgetIfChanged(Some(*slot)),
                 None => UndoKind::Keep,
             },
             // The dialogs only ask (`PickCaptureFile`…: nothing changes); the file picked changes things.
@@ -9777,7 +9809,7 @@ impl TonexManager {
             }
             TonexIntent::SetV16PresetFlags(flags) => {
                 self.v16_extras.flags = flags;
-                if self.supports_v16() {
+                if self.hw_supports_v16() {
                     self.arm_readback_suppression(350);
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_preset_flags(None, flags).is_err() {
@@ -9790,7 +9822,7 @@ impl TonexManager {
                 if block < FX_NUM_BLOCKS {
                     let v = vol.min(127);
                     self.v16_extras.fx_out_vol[block] = v;
-                    if self.supports_v16() {
+                    if self.hw_supports_v16() {
                         self.arm_readback_suppression(350);
                         if let Some(dev) = self.live_device() {
                             if dev.set_v16_fx_out_vol(None, block as u8, v).is_err() {
@@ -9804,7 +9836,7 @@ impl TonexManager {
                 if block < FX_NUM_BLOCKS {
                     let clean = params.map(|x| x.min(127));
                     self.v16_extras.fx_ext_p[block] = clean;
-                    if self.supports_v16() {
+                    if self.hw_supports_v16() {
                         self.arm_readback_suppression(350);
                         if let Some(dev) = self.live_device() {
                             if dev.set_v16_fx_ext_p(None, block as u8, clean).is_err() {
@@ -9817,7 +9849,7 @@ impl TonexManager {
             TonexIntent::SetV16LooperPos(pos) => {
                 let p_val = pos & 1;
                 self.v16_extras.looper_pos = p_val;
-                if self.supports_v16() {
+                if self.hw_supports_v16() {
                     self.arm_readback_suppression(350);
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_looper_pos(None, p_val).is_err() {
@@ -9841,7 +9873,7 @@ impl TonexManager {
             TonexIntent::SetV16FsModeCfg(cfg) => {
                 let clean = TonexFsModeCfg { mask: (cfg.mask & 0x1F).max(1), order: cfg.order };
                 self.fs_mode_cfg = clean;
-                if self.supports_v16() {
+                if self.hw_supports_v16() {
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_fs_mode_cfg(&clean).is_err() {
                             self.handle_disconnect();
@@ -9852,7 +9884,7 @@ impl TonexManager {
             TonexIntent::SetV16FsHoldCfg(cfg) => {
                 let clean = TonexFsHoldCfg { action: cfg.action.min(7), arg0: cfg.arg0 & 0x7F };
                 self.fs_hold_cfg = clean;
-                if self.supports_v16() {
+                if self.hw_supports_v16() {
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_fs_hold_cfg(&clean).is_err() {
                             self.handle_disconnect();
@@ -10537,11 +10569,11 @@ impl TonexManager {
                         }
                         _ => (None, String::new(), String::new()),
                     };
-                    let (ir_path, ir_name) = match block {
+                    let (ir_path, ir_name, cab1_ir_long) = match block {
                         // The IR playing, like the mics (the saved one may differ until Save).
-                        FX_CAB1 => (self.live_cab_ir[0].clone(), self.live_cab_ir_name[0].clone()),
-                        FX_CAB2 => (self.live_cab_ir[1].clone(), self.live_cab_ir_name[1].clone()),
-                        _ => (None, String::new()),
+                        FX_CAB1 => (self.live_cab_ir[0].clone(), self.live_cab_ir_name[0].clone(), self.live_cab1_ir_long),
+                        FX_CAB2 => (self.live_cab_ir[1].clone(), self.live_cab_ir_name[1].clone(), false),
+                        _ => (None, String::new(), false),
                     };
                     let label = block_category_title(eff_block).to_string();
                     self.copied_fx = Some(CopiedFxBlock {
@@ -10555,6 +10587,7 @@ impl TonexManager {
                         meta_note,
                         ir_path,
                         ir_name,
+                        cab1_ir_long,
                         type_mem: self.block_type_mem(block),
                     });
                     self.status = Some(format!(
@@ -10617,27 +10650,45 @@ impl TonexManager {
                         let dst_unit = if dst_block == FX_CAB1 { 0usize } else { 1usize };
                         let fb = copied.fx;
                         self.fx[dst_block] = fb;
-                        {
-                            let p = &mut self.presets_mut()[slot as usize];
-                            if dst_unit == 0 {
-                                p.cab1_ir_path = copied.ir_path.clone();
-                                p.cab1_ir_name = copied.ir_name.clone();
-                            } else {
-                                p.cab2_ir_path = copied.ir_path.clone();
-                                p.cab2_ir_name = copied.ir_name.clone();
-                            }
-                        }
                         let loading = fb.model == 0
                             && copied.ir_path.as_deref().is_some_and(|path| Path::new(path).exists())
                             && live;
                         if loading {
                             // Its load puts the IR in the live preset too.
                             self.request_ir_load(slot, dst_unit as u8, copied.ir_path.clone().unwrap_or_default());
-                        } else if fb.model == 0 && !live && slot == self.active_slot {
-                            // A custom IR not sent now (no pedal, or another setlist): the live preset
-                            // still takes it, or a Save would put the old one back.
-                            self.live_cab_ir[dst_unit] = copied.ir_path.clone();
-                            self.live_cab_ir_name[dst_unit] = copied.ir_name.clone();
+                        } else if !live && slot == self.active_slot {
+                            // Offline or browsing another setlist: stage on live state only so the
+                            // saved preset is untouched until Save, and keep long-IR / Cab 2 invariant.
+                            if fb.model == 0 {
+                                self.live_cab_ir[dst_unit] = copied.ir_path.clone();
+                                self.live_cab_ir_name[dst_unit] = copied.ir_name.clone();
+                                if dst_unit == 0 {
+                                    self.live_cab1_ir_long = copied.cab1_ir_long;
+                                    if copied.cab1_ir_long {
+                                        self.fx[FX_CAB2].enabled = false;
+                                    }
+                                } else if fb.enabled || copied.ir_path.is_some() {
+                                    self.live_cab1_ir_long = false;
+                                }
+                            } else if dst_unit == 1 && fb.enabled {
+                                self.live_cab1_ir_long = false;
+                            }
+                        } else {
+                            let p = &mut self.presets_mut()[slot as usize];
+                            if dst_unit == 0 {
+                                p.cab1_ir_path = copied.ir_path.clone();
+                                p.cab1_ir_name = copied.ir_name.clone();
+                                p.cab1_ir_long = copied.cab1_ir_long;
+                                if copied.cab1_ir_long {
+                                    p.fx[FX_CAB2].enabled = false;
+                                }
+                            } else {
+                                p.cab2_ir_path = copied.ir_path.clone();
+                                p.cab2_ir_name = copied.ir_name.clone();
+                                if fb.enabled || copied.ir_path.is_some() {
+                                    p.cab1_ir_long = false;
+                                }
+                            }
                         }
                         if let Some(dev) = self.live_device() {
                             let _ = dev.set_fx_enable(dst_block as u8, fb.enabled);
@@ -10784,7 +10835,6 @@ impl TonexManager {
             None => self.set_from_snapshot(&base),
         }
         self.baseline = Some(base);
-        self.sync_live_ir_from_preset(slot);
     }
 
     /// Waits for the bank write queued, if any (closing).
@@ -11502,7 +11552,7 @@ impl TonexManager {
                         ));
                     }
                     Ok(_) => self.error = Some("That file is a Setlist or Backup, not a single Preset — use Share/Backup -> Import instead.".into()),
-                    Err(e) => self.error = Some(format!("Import preset failed: {e}")),
+                    Err(e) => self.error = Some(format!("Import preset failed: {e:#}")),
                 }
             }
             PickedFile::ExportSetlist(path) => {
@@ -11540,7 +11590,7 @@ impl TonexManager {
                         ));
                     }
                     Ok(_) => self.error = Some("That file is not a Setlist bundle (try Import Preset or Import Full Backup).".into()),
-                    Err(e) => self.error = Some(format!("Import setlist failed: {e}")),
+                    Err(e) => self.error = Some(format!("Import setlist failed: {e:#}")),
                 }
             }
             PickedFile::ExportFullBackup(path) => {
@@ -11630,7 +11680,7 @@ impl TonexManager {
                         ));
                     }
                     Ok(_) => self.error = Some("That file is not a Full Backup bundle.".into()),
-                    Err(e) => self.error = Some(format!("Import backup failed: {e}")),
+                    Err(e) => self.error = Some(format!("Import backup failed: {e:#}")),
                 }
             }
             PickedFile::Capture { slot, nam_unit, path } => {
@@ -11860,8 +11910,10 @@ impl TonexManager {
 
     pub fn cab1_long(&self, slot: u8) -> bool {
         let slot = self.clamp_slot(slot) as usize;
-        let cab1_model = if slot == self.active_slot as usize { self.fx[FX_CAB1].model } else { self.presets()[slot].fx[FX_CAB1].model };
-        self.presets()[slot].cab1_ir_long && cab1_model == 0
+        let is_active = slot == self.active_slot as usize;
+        let cab1_model = if is_active { self.fx[FX_CAB1].model } else { self.presets()[slot].fx[FX_CAB1].model };
+        let long = if is_active { self.live_cab1_ir_long } else { self.presets()[slot].cab1_ir_long };
+        long && cab1_model == 0
     }
 
     fn cab2_enabled(&self, slot: u8) -> bool {
@@ -11916,14 +11968,18 @@ impl TonexManager {
                 }
             }
             (IrPrompt::MemoryFull { slot, then }, IrPromptChoice::ShortenCab1) => {
-                // Re-load Cab 1's IR at 1024 samples (with its fade-out), which frees Cab 2's memory.
-                if let Some(path1) = self.presets()[slot as usize].cab1_ir_path.clone() {
-                    if let Some(ir) = read(self, &path1) {
-                        self.load_ir(slot, 0, &path1, &ir, false, false);
-                    }
+                // Re-load Cab 1's live IR at 1024 samples (with its fade-out), which frees Cab 2's memory.
+                let Some(path1) = self.file_in(slot as usize, 0, true).map(str::to_string) else {
+                    self.error = Some("Cannot shorten Cab 1 IR: no Cab 1 IR file is loaded.".into());
+                    return;
+                };
+                let Some(ir1) = read(self, &path1) else {
+                    return;
+                };
+                let ok = self.load_ir(slot, 0, &path1, &ir1, false, false);
+                if !ok && self.device.is_some() {
+                    return;
                 }
-                self.presets_mut()[slot as usize].cab1_ir_long = false;
-                self.save_bank();
                 match then {
                     Cab2Action::LoadIr(path) => {
                         if let Some(ir) = read(self, &path) {
@@ -11940,8 +11996,22 @@ impl TonexManager {
     /// Re-sends a preset's IR file to the pedal (preset push, block paste): at the length the
     /// preset uses. Cab 2's IR is skipped while Cab 1 plays a long IR (its slot holds the second half).
     pub fn upload_ir_file_ex(&mut self, slot: u8, cab_unit: u8, path_str: &str, silent: bool) -> bool {
-        let (slot, unit) = (self.clamp_slot(slot), cab_unit & 1);
+        let slot = self.clamp_slot(slot);
         let long_wanted = self.presets()[slot as usize].cab1_ir_long;
+        self.upload_ir_file_with_len(slot, cab_unit, path_str, long_wanted, silent)
+    }
+
+    /// Re-sends an IR file to the pedal with an explicit `long_wanted` length (used by draft
+    /// replay so unsaved length changes are preserved without reading the saved preset).
+    pub fn upload_ir_file_with_len(
+        &mut self,
+        slot: u8,
+        cab_unit: u8,
+        path_str: &str,
+        long_wanted: bool,
+        silent: bool,
+    ) -> bool {
+        let (slot, unit) = (self.clamp_slot(slot), cab_unit & 1);
         if unit == 1 && long_wanted {
             return false;
         }
@@ -12065,6 +12135,11 @@ impl TonexManager {
         self.spectrum_wanted.set(Some((block, Instant::now())));
     }
 
+    /// Clears the spectrum demand so `pump_spectrum` sends the stop command on the next frame.
+    pub fn clear_spectrum_want(&self) {
+        self.spectrum_wanted.set(None);
+    }
+
     /// The newest spectrum frame of `block`, for the EQ panel; `None` until one came.
     pub fn spectrum_feed(&self, block: u8) -> Option<SpectrumFeed<'_>> {
         (self.spectrum_of == Some(block) && self.spectrum_seq > 0).then_some(SpectrumFeed { frame: &self.spectrum, seq: self.spectrum_seq })
@@ -12073,7 +12148,9 @@ impl TonexManager {
     /// Keeps the pedal's spectrum going while a panel wants it (renewed every second: the pedal
     /// stops by itself 3 s after the last request), and stops it when none does.
     fn pump_spectrum(&mut self, now: Instant) {
-        let want = (!openrig_core::ui_prefs::live_meters_paused(&self.ctx))
+        let show_on = openrig_core::views::eq_spectrum::show(&self.ctx)
+            != openrig_core::views::eq_spectrum::SpectrumShow::Off;
+        let want = (show_on && !openrig_core::ui_prefs::live_meters_paused(&self.ctx))
             .then(|| {
                 self.spectrum_wanted
                     .get()
@@ -15431,6 +15508,7 @@ mod undo_tests {
         let mut m = mgr();
         let slot = m.active_slot as usize;
         m.presets_mut()[slot].cab1_ir_long = true;
+        m.live_cab1_ir_long = true;
         m.fx[FX_CAB1].model = 0;
         m.fx[FX_CAB2].enabled = false;
         m.empty_blocks[FX_CAB2] = true;
@@ -16031,11 +16109,118 @@ mod undo_tests {
     }
 
     #[test]
+    fn cab1_long_reflects_live_unsaved_ir_on_active_slot() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        let active = mgr.active_slot;
+        mgr.setlists[mgr.active_setlist].slots[active as usize].cab1_ir_long = false;
+        mgr.fx[FX_CAB1].model = 0;
+        mgr.live_cab1_ir_long = true;
+        assert!(mgr.cab1_long(active));
+
+        mgr.fx[FX_CAB1].model = 1;
+        assert!(!mgr.cab1_long(active));
+
+        mgr.fx[FX_CAB1].model = 0;
+        mgr.live_cab1_ir_long = false;
+        assert!(!mgr.cab1_long(active));
+    }
+
+    #[test]
+    fn offline_cab1_copy_paste_preserves_cab1_ir_long() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fx[FX_CAB1].model = 0;
+        mgr.live_cab_ir[0] = Some("long_cab.wav".into());
+        mgr.live_cab_ir_name[0] = "long_cab".into();
+        mgr.live_cab1_ir_long = true;
+
+        mgr.apply_intent(TonexIntent::CopyFxBlock(FX_CAB1));
+        assert!(mgr.copied_fx.as_ref().is_some_and(|c| c.cab1_ir_long));
+
+        mgr.live_cab1_ir_long = false;
+        mgr.fx[FX_CAB2].enabled = true;
+        let saved_path_before = mgr.presets()[mgr.active_slot as usize].cab1_ir_path.clone();
+        mgr.apply_intent(TonexIntent::PasteFxBlock(FX_CAB1));
+        assert!(mgr.live_cab1_ir_long);
+        assert!(!mgr.fx[FX_CAB2].enabled, "pasting long Cab 1 offline must disable Cab 2");
+        assert_eq!(
+            mgr.presets()[mgr.active_slot as usize].cab1_ir_path,
+            saved_path_before,
+            "offline Cab 1 paste must not mutate saved preset"
+        );
+
+        // Pasting enabled Cab 2 while Cab 1 is long clears live_cab1_ir_long.
+        mgr.fx[FX_CAB2].enabled = true;
+        mgr.apply_intent(TonexIntent::CopyFxBlock(FX_CAB2));
+        mgr.fx[FX_CAB2].enabled = false;
+        mgr.live_cab1_ir_long = true;
+        mgr.apply_intent(TonexIntent::PasteFxBlock(FX_CAB2));
+        assert!(!mgr.live_cab1_ir_long, "pasting enabled Cab 2 must clear live_cab1_ir_long");
+    }
+
+    #[test]
+    fn ir_prompt_abort_preserves_undo_history() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        let slot = mgr.active_slot;
+        mgr.apply(TonexIntent::SetCc { cc: CC_GAIN, value: 80 });
+        let before = mgr.undo[slot as usize].past.len();
+        assert!(before > 0);
+        mgr.live_cab_ir[0] = None;
+        mgr.live_cab1_ir_long = true;
+        mgr.ir_prompt = Some(IrPrompt::MemoryFull { slot, then: Cab2Action::Enable });
+        mgr.apply(TonexIntent::IrPromptAnswer(IrPromptChoice::ShortenCab1));
+        assert_eq!(mgr.undo[slot as usize].past.len(), before, "aborted IrPromptAnswer must preserve undo history");
+    }
+
+    #[test]
+    fn shorten_cab1_aborts_on_missing_live_path_without_touching_saved() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        let slot = mgr.active_slot;
+        mgr.presets_mut()[slot as usize].cab1_ir_long = true;
+        mgr.presets_mut()[slot as usize].cab1_ir_path = Some("saved_ir.wav".into());
+        mgr.live_cab_ir[0] = None;
+        mgr.live_cab1_ir_long = true;
+        mgr.fx[FX_CAB1].model = 0;
+        mgr.fx[FX_CAB2].enabled = false;
+        mgr.ir_prompt = Some(IrPrompt::MemoryFull { slot, then: Cab2Action::Enable });
+        mgr.answer_ir_prompt(IrPromptChoice::ShortenCab1);
+        assert!(mgr.presets()[slot as usize].cab1_ir_long, "saved preset must stay untouched");
+        assert!(mgr.live_cab1_ir_long, "live flag must stay untouched on abort");
+        assert!(!mgr.fx[FX_CAB2].enabled, "Cab 2 must not be enabled on abort");
+        assert!(mgr.error.is_some());
+    }
+
+    #[test]
+    fn pump_spectrum_stops_immediately_when_show_is_off() {
+        let ctx = egui::Context::default();
+        let mut mgr = TonexManager::new(ctx.clone());
+        mgr.fw_ver = Some((1, 4, 5));
+        let now = Instant::now();
+        mgr.spectrum_wanted.set(Some((FX_EQ as u8, now)));
+        mgr.spectrum_asked = Some((FX_EQ as u8, now));
+        openrig_core::views::eq_spectrum::set_show(
+            &ctx,
+            openrig_core::views::eq_spectrum::SpectrumShow::Off,
+        );
+        mgr.pump_spectrum(now);
+        assert_eq!(mgr.spectrum_asked, None);
+    }
+
+    #[test]
     fn v16_events_update_manager_and_preset() {
         let mut mgr = TonexManager::new(egui::Context::default());
         mgr.fw_ver = Some((1, 4, 0));
         mgr.active_slot = 2;
         assert!(mgr.supports_v16());
+        assert!(mgr.hw_supports_v16());
+
+        // Offline shows v1.6 UI while gating hardware sends; legacy FW hides both.
+        mgr.fw_ver = None;
+        assert!(mgr.supports_v16());
+        assert!(!mgr.hw_supports_v16());
+        mgr.fw_ver = Some((1, 3, 83));
+        assert!(!mgr.supports_v16());
+        assert!(!mgr.hw_supports_v16());
+        mgr.fw_ver = Some((1, 4, 0));
 
         let mut extras = TonexV16PresetExtras::new_preset_default();
         extras.looper_pos = pod_midi::tonex::LOOPER_POS_PRE;

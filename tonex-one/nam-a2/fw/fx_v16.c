@@ -200,6 +200,7 @@ typedef struct {
     float    slew_l, slew_r;
     float    hf_l, hf_r;
     float    wow_ph, flt_ph;
+    float    wow_d_sm, flt_d_sm;
     float    gate_env;
     uint32_t wr;
     uint32_t rng;
@@ -922,6 +923,8 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
     float hf_c = v16_clamp(V16_TWO_PI * hf_hz * V16_INV_SR, 0.05f, 0.85f);
     float wow_depth = wf_n * ((voice == 0u) ? 14.0f : (voice == 1u) ? 32.0f : 56.0f);
     float flt_depth = wf_n * ((voice == 0u) ? 4.5f  : (voice == 1u) ? 11.0f : 22.0f);
+    float wow_d_sm  = (st->wow_d_sm >= 0.0f && st->wow_d_sm <= 64.0f) ? st->wow_d_sm : 0.0f;
+    float flt_d_sm  = (st->flt_d_sm >= 0.0f && st->flt_d_sm <= 32.0f) ? st->flt_d_sm : 0.0f;
     float wow_inc = 0.6f * V16_INV_SR;
     float flt_inc = 5.5f * V16_INV_SR;
     float comp = (1.0f / (0.65f + 0.35f * drive)) * 1.35f;
@@ -967,8 +970,12 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
         if (wow_ph >= 1.0f) wow_ph -= 1.0f;
         flt_ph += flt_inc;
         if (flt_ph >= 1.0f) flt_ph -= 1.0f;
-        float mod_d = 96.0f + wow_depth * v16_sin01(wow_ph)
-                            + flt_depth * v16_sin01(flt_ph);
+        wow_d_sm += (wow_depth - wow_d_sm) * 0.005f;
+        flt_d_sm += (flt_depth - flt_d_sm) * 0.005f;
+        float base_d = wow_d_sm + flt_d_sm + 2.0f;
+        float mod_d = base_d + wow_d_sm * v16_sin01(wow_ph)
+                             + flt_d_sm * v16_sin01(flt_ph);
+        mod_d = v16_clamp(mod_d, 2.0f, (float)(V16_TAPE_MASK - 3u));
         float wl = v16_read_ring_pow2_lin(st->buf_l, V16_TAPE_MASK, wr, mod_d);
         float wr_s = v16_read_ring_pow2_lin(st->buf_r, V16_TAPE_MASK, wr, mod_d + 2.0f);
 
@@ -992,6 +999,7 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
     st->slew_l = slew_l; st->slew_r = slew_r;
     st->hf_l = hf_l; st->hf_r = hf_r;
     st->wow_ph = wow_ph; st->flt_ph = flt_ph;
+    st->wow_d_sm = wow_d_sm; st->flt_d_sm = flt_d_sm;
     st->wr = wr;
     st->rng = rng;
     st->gate_env = gate_env;
