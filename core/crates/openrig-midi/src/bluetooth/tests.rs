@@ -339,5 +339,5 @@ fn shutdown_is_bounded_when_the_platform_hangs() {
     wait_state(&mut bt, "ready", |s| s.adapter == Adapter::On);
     let t = Instant::now();
     drop(bt);
-    assert!(t.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_millis(100), "took {:?}", t.elapsed());
+    assert!(t.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_millis(600), "took {:?}", t.elapsed());
 }

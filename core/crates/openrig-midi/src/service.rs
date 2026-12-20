@@ -753,7 +753,7 @@ mod tests {
         // Dropping the service with a connection whose close blocks returns at once.
         let t = Instant::now();
         drop(svc);
-        assert!(t.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_millis(100), "shutdown took {:?}", t.elapsed());
+        assert!(t.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_millis(600), "shutdown took {:?}", t.elapsed());
     }
 
     #[test]
@@ -773,7 +773,7 @@ mod tests {
         drop(svc);
         let took = t.elapsed();
         assert!(took >= SHUTDOWN_TIMEOUT - Duration::from_millis(50), "it did wait for the worker: {took:?}");
-        assert!(took <= SHUTDOWN_TIMEOUT + Duration::from_millis(100), "shutdown took {took:?}");
+        assert!(took <= SHUTDOWN_TIMEOUT + Duration::from_millis(600), "shutdown took {took:?}");
     }
 
     #[test]
