@@ -82,7 +82,7 @@ SPEC_INLINE float spec_cos_q(float x) {
            x2 * (-1.0f / 3628800.0f + x2 * (1.0f / 479001600.0f + x2 * (-1.0f / 87178291200.0f)))))));
 }
 
-EXT_ITCM static void spec_build_tables(void) {
+COLD_TEXT static void spec_build_tables(void) {
     for (uint32_t k = 0; k <= SPEC_Q; k++) g_spec_cos[k] = spec_cos_q((float)k * (6.28318531f / (float)SPEC_N));
     g_spec_cos[SPEC_Q] = 0.0f;
     g_spec_tables_ok = 1u;
@@ -119,7 +119,7 @@ SPEC_INLINE float spec_bin_power(float ar, float ai, float br, float bi, uint32_
     return xr * xr + xi * xi;
 }
 
-EXT_ITCM int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
+COLD_TEXT int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
     float *z = g_spec_work;
 
     switch (g_spec_state) {
@@ -283,7 +283,7 @@ EXT_ITCM int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_
     }
 }
 
-EXT_ITCM int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
+COLD_TEXT int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
     if (g_spec_filled < SPEC_N) return 0;
     g_spec_state = SPEC_ST_IDLE;
     while (!spectrum_step(in_bands, out_bands)) {

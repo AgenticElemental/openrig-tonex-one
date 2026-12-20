@@ -1,5 +1,7 @@
 #include "pedal_ui.h"
+#include "knob_pickup.h"
 #include "param_sysex.h"
+#include <string.h>
 #include "looper.h"
 #include "freeze.h"
 #include "tuner.h"
@@ -17,6 +19,10 @@ static pedal_ui_host_t  g_host;
 static board_controls_t g_prev_ctrl;
 static uint8_t          g_knob_active[4];
 static uint8_t          g_flash_ticks[4];
+static knob_pickup_slot_t g_pickup[4];
+static knob_pickup_ctx_t  g_pickup_ctx;
+static knob_map_t         g_last_knobs;
+static uint8_t          g_pickup_cue_ticks[4];
 
 static int              g_prev_stomp;
 static uint32_t         g_stomp_hold_ticks;
@@ -98,6 +104,7 @@ COLD_TEXT static void pedal_lock_filter(dsp_state_t *st, const board_controls_t 
             g_prev_ctrl.treble = cur->treble;
             g_prev_ctrl.volume = cur->volume;
             g_knob_active[0] = g_knob_active[1] = g_knob_active[2] = g_knob_active[3] = 0u;
+            knob_pickup_unlatch_all(g_pickup, 4u);
         }
         /* Show the change (also the saved lock at power-up: g_lock_was starts at 0) */
         lock_cue(lock ? 0u : 1u);
@@ -135,7 +142,11 @@ void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_
     for (int i = 0; i < 4; i++) {
         g_knob_active[i] = 0u;
         g_flash_ticks[i] = 0u;
+        g_pickup_cue_ticks[i] = 0u;
     }
+    memset(g_pickup, 0, sizeof(g_pickup));
+    memset(&g_pickup_ctx, 0, sizeof(g_pickup_ctx));
+    memset(&g_last_knobs, 0, sizeof(g_last_knobs));
     g_prev_stomp = initial_ctrl->stomp_pressed;
     g_stomp_hold_ticks = 0u;
     g_stomp_mode_press = 0;
@@ -364,6 +375,8 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
             uint8_t lcol = (st->ext_led_mode == 4u && l == LED_ALT) ? st->color_idx : col;
             if (g_flash_ticks[l]) {
                 board_led_set(l, (l == LED_ALT) ? 1 : 0, 1, 1);
+            } else if (g_pickup_cue_ticks[l]) {
+                board_led_set(l, 1, 1, 0);
             } else if (st->bypass) {
                 board_led_set(l, 0, 0, 0);
             } else if (st->alt_layer && l == LED_ALT) {
@@ -396,6 +409,8 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
 
         if (g_flash_ticks[LED_ALT]) {
             board_led_set(LED_ALT, 1, 1, 1);
+        } else if (g_pickup_cue_ticks[LED_ALT]) {
+            board_led_set(LED_ALT, 1, 1, 0);
         } else if (st->bypass) {
             board_led_set(LED_ALT, 0, 0, 0);
         } else if (!st->fx[cur_blk].enabled && ((tick_count / 24u) & 1u)) {
@@ -407,12 +422,15 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
         for (int i = 0; i < 3; i++) {
             int led = POS_LEDS[i];
             if (g_flash_ticks[led]) board_led_set(led, 0, 1, 1);
+            else if (g_pickup_cue_ticks[led]) board_led_set(led, 1, 1, 0);
             else if (((pos_lit >> i) & 1u) && !off_blink) board_led_color_idx(led, pos_col);
             else board_led_set(led, 0, 0, 0);
         }
     } else {
         if (g_flash_ticks[LED_ALT]) {
             board_led_set(LED_ALT, 1, 1, 1);
+        } else if (g_pickup_cue_ticks[LED_ALT]) {
+            board_led_set(LED_ALT, 1, 1, 0);
         } else if (st->bypass) {
             board_led_set(LED_ALT, 0, 0, 0);
         } else if (st->alt_layer && ((tick_count / 20u) & 1u)) {
@@ -424,13 +442,48 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
         }
 
         if (g_flash_ticks[LED_BASS]) board_led_set(LED_BASS, 0, 1, 1);
+        else if (g_pickup_cue_ticks[LED_BASS]) board_led_set(LED_BASS, 1, 1, 0);
         else board_led_set(LED_BASS, 0, (st->out_peak > 0.03f) ? 1 : 0, 0);
 
         if (g_flash_ticks[LED_MID]) board_led_set(LED_MID, 0, 1, 1);
+        else if (g_pickup_cue_ticks[LED_MID]) board_led_set(LED_MID, 1, 1, 0);
         else board_led_set(LED_MID, (st->out_peak > 0.25f) ? 1 : 0, (st->out_peak > 0.25f) ? 1 : 0, 0);
 
         if (g_flash_ticks[LED_TREB]) board_led_set(LED_TREB, 0, 1, 1);
+        else if (g_pickup_cue_ticks[LED_TREB]) board_led_set(LED_TREB, 1, 1, 0);
         else board_led_set(LED_TREB, (st->out_peak > 0.85f) ? 1 : 0, 0, 0);
+    }
+}
+
+COLD_TEXT static void ui_knob_dispatch(dsp_state_t *st, uint8_t ui_knob, int led,
+                                      float old_pos, float pos, int fresh, int alt_pressed) {
+    if (st->stomp_mode == 3u) {
+        if (ui_knob < 3u) looper_tone_knob((int)ui_knob, pos);
+        else looper_sel_knob(pos);
+        g_flash_ticks[led] = 10u;
+    } else {
+        float target = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : -1.0f;
+        int pk = knob_pickup_step(&g_pickup[ui_knob], st->knob_pickup, old_pos, pos, target);
+        if (pk == KNOB_PICKUP_TURN_UP || pk == KNOB_PICKUP_TURN_DOWN) {
+            g_pickup_cue_ticks[led] = 10u;
+            g_flash_ticks[led] = 0u;
+        } else {
+            g_host.knob_turned(st, ui_knob, pos, fresh);
+            float after = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : pos;
+            knob_pickup_commit(&g_pickup[ui_knob], after);
+            g_pickup_cue_ticks[led] = 0u;
+            g_flash_ticks[led] = 10u;
+        }
+    }
+    if (alt_pressed) g_alt_knob_used = 1u;
+}
+
+COLD_TEXT static void ui_sync_pickup(const dsp_state_t *st) {
+    knob_pickup_sync_ctx(&g_pickup_ctx, g_pickup, 4u,
+                         st->active_slot, st->alt_layer, st->stomp_mode, st->pb_focus, st->knob_pickup);
+    if (memcmp(&g_last_knobs, &st->knobs, sizeof(g_last_knobs)) != 0) {
+        g_last_knobs = st->knobs;
+        knob_pickup_unlatch_all(g_pickup, 4u);
     }
 }
 
@@ -439,6 +492,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
     board_controls_t eff = *raw;
     if (st->pedal_lock || g_lock_was) pedal_lock_filter(st, raw, &eff);
     const board_controls_t *cur = &eff;
+    ui_sync_pickup(st);
 
     /* Physical ALT button */
     g_alt_held = (uint8_t)(cur->alt_pressed ? 1u : 0u);
@@ -471,6 +525,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
             else st->alt_layer ^= 1u;
             g_prev_ctrl = *cur;
             g_knob_active[0] = g_knob_active[1] = g_knob_active[2] = g_knob_active[3] = 0u;
+            knob_pickup_unlatch_all(g_pickup, 4u);
             g_flash_ticks[LED_ALT] = 10u;
             g_alt_taps = run ? (uint8_t)(g_alt_taps + 1u) : 1u;
             g_alt_last_tap = tick_count;
@@ -512,33 +567,25 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
         g_prev_ctrl.bass = cur->bass;
         g_prev_ctrl.mid = cur->mid;
     }
+    float old0 = g_prev_ctrl.bass;
     int fresh0 = (g_knob_active[0] == 0u);
     if (knob_moved(cur->bass, &g_prev_ctrl.bass, &g_knob_active[0])) {
-        if (st->stomp_mode == 3u) looper_tone_knob(0, cur->bass);
-        else g_host.knob_turned(st, 0u, cur->bass, fresh0);
-        g_flash_ticks[LED_BASS] = 10u;
-        if (cur->alt_pressed) g_alt_knob_used = 1u;
+        ui_knob_dispatch(st, 0u, LED_BASS, old0, cur->bass, fresh0, cur->alt_pressed);
     }
+    float old1 = g_prev_ctrl.mid;
     int fresh1 = (g_knob_active[1] == 0u);
     if (knob_moved(cur->mid, &g_prev_ctrl.mid, &g_knob_active[1])) {
-        if (st->stomp_mode == 3u) looper_tone_knob(1, cur->mid);
-        else g_host.knob_turned(st, 1u, cur->mid, fresh1);
-        g_flash_ticks[LED_MID] = 10u;
-        if (cur->alt_pressed) g_alt_knob_used = 1u;
+        ui_knob_dispatch(st, 1u, LED_MID, old1, cur->mid, fresh1, cur->alt_pressed);
     }
+    float old2 = g_prev_ctrl.treble;
     int fresh2 = (g_knob_active[2] == 0u);
     if (knob_moved(cur->treble, &g_prev_ctrl.treble, &g_knob_active[2])) {
-        if (st->stomp_mode == 3u) looper_tone_knob(2, cur->treble);
-        else g_host.knob_turned(st, 2u, cur->treble, fresh2);
-        g_flash_ticks[LED_TREB] = 10u;
-        if (cur->alt_pressed) g_alt_knob_used = 1u;
+        ui_knob_dispatch(st, 2u, LED_TREB, old2, cur->treble, fresh2, cur->alt_pressed);
     }
+    float old3 = g_prev_ctrl.volume;
     int fresh3 = (g_knob_active[3] == 0u);
     if (knob_moved(cur->volume, &g_prev_ctrl.volume, &g_knob_active[3])) {
-        if (st->stomp_mode == 3u) looper_sel_knob(cur->volume);
-        else g_host.knob_turned(st, 3u, cur->volume, fresh3);
-        g_flash_ticks[LED_ALT] = 10u;
-        if (cur->alt_pressed) g_alt_knob_used = 1u;
+        ui_knob_dispatch(st, 3u, LED_ALT, old3, cur->volume, fresh3, cur->alt_pressed);
     }
 
     /* Configurable Stomp Footswitch */
@@ -683,6 +730,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
     /* Countdown flash timers & render LEDs */
     for (int l = 0; l < 4; l++) {
         if (g_flash_ticks[l] > 0u) g_flash_ticks[l]--;
+        if (g_pickup_cue_ticks[l] > 0u) g_pickup_cue_ticks[l]--;
     }
     if (!skip_leds) {
         draw_normal_leds(st, tick_count);

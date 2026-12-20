@@ -1833,6 +1833,8 @@ pub enum TonexIntent {
     ToggleAbCompare,
     ClearAbCompare,
     TapTempo,
+    /// Reset the pedal's exact beat clock to Beat 1 (`0x4F 04 01`, Firmware v1.4.7+).
+    BeatOne,
     SetBpm(f32),
     SetTempoSync { block: usize, subdiv: TempoSubdiv },
     PushAllSaved,
@@ -2624,6 +2626,12 @@ pub struct TonexManager {
     /// Pedal Lock as the pedal last reported it (CC 44). The pedal's own setting: never in the
     /// bank, a bundle or the auto-backup, and never sent on connect.
     pub pedal_lock: tonex::PedalLock,
+    /// Global knob pickup / soft takeover as the pedal last reported it (CC 45). The pedal's own
+    /// setting: never in the bank, a bundle or the auto-backup, and never sent on connect.
+    pub knob_pickup: bool,
+    /// Global pre-ADC hardware analog input pad as the pedal last reported it (CC 46). The pedal's
+    /// own setting: never in the bank, a bundle or the auto-backup, and never sent on connect.
+    pub input_pad: bool,
     pub tuner_active: bool,
     pub tuner_locked: bool,
     pub tuner_note: u8,
@@ -3053,6 +3061,8 @@ impl TonexManager {
             pb_focus: FX_DRIVE as u8,
             tuner_mute: bank.tuner_mute,
             pedal_lock: tonex::PedalLock::Off,
+            knob_pickup: false,
+            input_pad: false,
             tuner_active: false,
             tuner_locked: false,
             tuner_note: 0,
@@ -5973,6 +5983,8 @@ impl TonexManager {
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
         self.env_trig_meter_cc = 0;
+        self.knob_pickup = false;
+        self.input_pad = false;
         self.presets_page_discovery.reset();
     }
 
@@ -7037,6 +7049,12 @@ impl TonexManager {
         if let Some(l) = get(tonex::CC_PEDAL_LOCK) {
             self.pedal_lock = tonex::PedalLock::from_value(l);
         }
+        if let Some(p) = get(tonex::CC_KNOB_PICKUP) {
+            self.knob_pickup = p >= 64;
+        }
+        if let Some(p) = get(tonex::CC_INPUT_PAD) {
+            self.input_pad = p >= 64;
+        }
     }
 
     /// What an output plays for the live preset.
@@ -7138,6 +7156,8 @@ impl TonexManager {
             }
             CC_TUNER_MUTE => self.tuner_mute = value >= 64,
             tonex::CC_PEDAL_LOCK => self.pedal_lock = tonex::PedalLock::from_value(value),
+            tonex::CC_KNOB_PICKUP => self.knob_pickup = value >= 64,
+            tonex::CC_INPUT_PAD => self.input_pad = value >= 64,
             _ => {}
         }
     }
@@ -7331,6 +7351,7 @@ impl TonexManager {
             }
             TonexAction::AbCompare => self.apply(TonexIntent::ToggleAbCompare),
             TonexAction::TapTempo => self.apply(TonexIntent::TapTempo),
+            TonexAction::BeatOne => self.apply(TonexIntent::BeatOne),
             // On/off stays; an edit like any type switch (the pedal's own mapping does the same).
             TonexAction::SetBlockType { block, model } => self.apply(TonexIntent::SetFxModel { block, model }),
             TonexAction::ToggleSplit => {
@@ -8201,7 +8222,7 @@ impl TonexManager {
             TonexIntent::SetV16FxExtP { block, .. } => record("Block extra param".into(), Some(format!("v16ext:{block}"))),
             TonexIntent::SetV16LooperPos(_) => record("Looper position".into(), Some("v16lp".into())),
             TonexIntent::SetV16EnvTrig(_) => record("Level Trigger".into(), Some("v16et".into())),
-            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) => UndoKind::Keep,
+            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::BeatOne => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
@@ -8867,6 +8888,11 @@ impl TonexManager {
                 }
             }
             TonexIntent::SetCc { cc, value } => {
+                if (cc == tonex::CC_KNOB_PICKUP && !self.pedal_fw().knob_pickup())
+                    || (cc == tonex::CC_INPUT_PAD && !self.pedal_fw().input_pad())
+                {
+                    return;
+                }
                 self.apply_cc_local(cc, value);
                 if matches!(cc, CC_VOL_FOLLOW | CC_HP_BOOST | CC_INPUT_TRIM | CC_STOMP_MODE | CC_AB_SLOT_A | CC_AB_SLOT_B | CC_TRAILS | CC_TUNER_HOLD | CC_STOMP_HOLD_ACT | CC_TUNER_MUTE) {
                     self.save_bank();
@@ -10282,6 +10308,18 @@ impl TonexManager {
                     self.apply_tempo(false);
                     self.tap_free_delays();
                     self.status = Some(format!("Tap Tempo: {:.0} BPM", self.bpm));
+                }
+            }
+            TonexIntent::BeatOne => {
+                if self.pedal_fw().beat_clock() {
+                    if let Some(dev) = self.device.as_mut() {
+                        match dev.beat_one() {
+                            Ok(()) => self.status = Some("Beat 1 synced".into()),
+                            Err(e) => self.error = Some(format!("MIDI error: {e}")),
+                        }
+                    } else {
+                        self.status = Some("Beat 1 requires a connected pedal on firmware v1.4.7+".into());
+                    }
                 }
             }
             TonexIntent::SetBpm(bpm) => {
@@ -15966,6 +16004,85 @@ mod undo_tests {
         mgr.apply_params_report(14, &vals, 0x03);
         assert_eq!(mgr.ab_slot_a, 149);
         assert_eq!(mgr.ab_slot_b, 128);
+    }
+
+    #[test]
+    fn params_report_and_local_cc_round_trip_knob_pickup_and_input_pad() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 6));
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        // Legacy 23-value and 31-value reports leave both false.
+        let legacy23 = vec![127u8; 23];
+        mgr.apply_params_report(14, &legacy23, 0);
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        let legacy31 = vec![0u8; 31];
+        mgr.apply_params_report(14, &legacy31, 0);
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        // 33-value report (CC 14..=46): idx 31 = CC_KNOB_PICKUP (45), idx 32 = CC_INPUT_PAD (46).
+        let mut vals33 = vec![0u8; 33];
+        vals33[(tonex::CC_KNOB_PICKUP - 14) as usize] = 64;
+        vals33[(tonex::CC_INPUT_PAD - 14) as usize] = 127;
+        mgr.apply_params_report(14, &vals33, 0);
+        assert!(mgr.knob_pickup);
+        assert!(mgr.input_pad);
+
+        // Local CC echo round-trip.
+        mgr.apply_cc_local(tonex::CC_KNOB_PICKUP, 63);
+        mgr.apply_cc_local(tonex::CC_INPUT_PAD, 0);
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+        mgr.apply_cc_local(tonex::CC_KNOB_PICKUP, 127);
+        mgr.apply_cc_local(tonex::CC_INPUT_PAD, 64);
+        assert!(mgr.knob_pickup);
+        assert!(mgr.input_pad);
+
+        // clear_fw_status() resets both global v1.4.6 flags.
+        mgr.clear_fw_status();
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        // SetCc is ignored when fw_ver is unknown (None) or < (1, 4, 6).
+        mgr.fw_ver = None;
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_KNOB_PICKUP, value: 127 });
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_INPUT_PAD, value: 127 });
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        mgr.fw_ver = Some((1, 4, 5));
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_KNOB_PICKUP, value: 127 });
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_INPUT_PAD, value: 127 });
+        assert!(!mgr.knob_pickup);
+        assert!(!mgr.input_pad);
+
+        // SetCc succeeds once firmware >= (1, 4, 6) is confirmed.
+        mgr.fw_ver = Some((1, 4, 6));
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_KNOB_PICKUP, value: 127 });
+        mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_INPUT_PAD, value: 127 });
+        assert!(mgr.knob_pickup);
+        assert!(mgr.input_pad);
+    }
+
+    #[test]
+    fn beat_one_intent_is_gated_on_confirmed_v147() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.status = None;
+        mgr.fw_ver = None;
+        mgr.apply_intent(TonexIntent::BeatOne);
+        assert_eq!(mgr.status, None);
+
+        mgr.fw_ver = Some((1, 4, 6));
+        mgr.apply_intent(TonexIntent::BeatOne);
+        assert_eq!(mgr.status, None);
+
+        mgr.fw_ver = Some((1, 4, 7));
+        mgr.apply_intent(TonexIntent::BeatOne);
+        assert_eq!(mgr.status.as_deref(), Some("Beat 1 requires a connected pedal on firmware v1.4.7+"));
     }
 
     #[test]

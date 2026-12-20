@@ -119,11 +119,31 @@ static void test_mismatch_keeps_low_gain(void) {
     }
 }
 
+static void test_holdoff_after_calibration(void) {
+    printf("holdoff after calibration: stays on low-gain channel while holdoff > 0\n");
+    ik129_dualgain_t s;
+    ik129_dualgain_reset(&s);
+    s.gain = 10.0f;
+    s.inv_gain = 0.1f;
+    s.holdoff = 4u;
+    s.hdr.r_prev = 0.0f;
+    float expected[4] = { 0.0f, 0.1f, 0.2f, 0.3f };
+    for (int i = 0; i < 4; i++) {
+        float lo = (i + 1) * 0.1f;
+        float hi = 0.5f; /* deliberately mismatched high-gain sample */
+        float y = ik129_dualgain_step(&s, lo, hi);
+        CHECK(y == expected[i]);
+        CHECK(s.hdr.env == HDR_ADC_ENV_CAP);
+    }
+    CHECK(s.holdoff == 0u);
+}
+
 int main(void) {
     run(10.949f);   /* +20.8 dB, measured on a Pedal without 0x2C */
     run(6.683f);    /* +16.5 dB */
     test_hard_playing_calibrates_too();
     test_mismatch_keeps_low_gain();
+    test_holdoff_after_calibration();
     if (g_failed) return 1;
     printf("test_ik129_dualgain: OK\n");
     return 0;

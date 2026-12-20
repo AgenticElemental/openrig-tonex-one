@@ -2144,6 +2144,18 @@ pub fn show_workspace(
                     out.push(Intent::Tonex(TonexIntent::TapTempo));
                 }
                 midi_menu::attach(&tap_btn, Target::TonexTapTempo, midi, out);
+                let beat_supported = tonex.pedal_fw().beat_clock();
+                let beat_btn = ui
+                    .add_enabled(
+                        beat_supported,
+                        egui::Button::new(RichText::new("Beat 1").strong().size(11.5).color(theme::TEXT)),
+                    )
+                    .on_hover_text("Reset the pedal's exact beat clock to Beat 1 (downbeat sync) for tempo-synced Tremolo and Slicer · right-click: Map Key / MIDI")
+                    .on_disabled_hover_text("Beat One needs a connected pedal on firmware v1.4.7 or newer.");
+                if beat_btn.clicked() {
+                    out.push(Intent::Tonex(TonexIntent::BeatOne));
+                }
+                midi_menu::attach(&beat_btn, Target::TonexBeatOne, midi, out);
                 let mut bpm_val = tonex.bpm;
                 let mut bpm_resp = drag_value(ui, &mut bpm_val, 40.0..=240.0, "Tempo (BPM)", |d| d.speed(0.5).max_decimals(0).suffix(" BPM"))
                     .on_hover_text("Drag, scroll wheel (±1 BPM), or double-click to type exact BPM (40–240)");
@@ -4320,6 +4332,35 @@ fn input_inspector_card(
                     .size(11.0)
                     .color(theme::MUTED),
             );
+
+            ui.add_space(4.0);
+            let pad_supported = tonex.pedal_fw().input_pad();
+            let is_pedal = tonex.board == Some(pod_midi::tonex::Board::ToneXPedal);
+            let pad_db = if is_pedal { "-12 dB" } else { "-6 dB" };
+            ui.horizontal_wrapped(|ui| {
+                left_label(ui, 128.0, RichText::new("Input Pad").size(12.0));
+                let btn_lbl = if tonex.input_pad {
+                    RichText::new(format!("{pad_db} Active")).strong().size(11.5).color(theme::WARN)
+                } else {
+                    RichText::new("OFF").size(11.5).color(theme::MUTED)
+                };
+                let hover = "Global pre-ADC hardware codec analog PGA attenuation (-12 dB PCM1863 on TONEX Pedal, -6 dB AK4619VN on ToneX One). Persists globally on the pedal; OFF leaves gain staging completely unchanged.";
+                let resp = ui.add_enabled(pad_supported, egui::Button::new(btn_lbl));
+                if resp
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text("Input Pad needs a connected pedal on firmware v1.4.6 or newer.")
+                    .clicked()
+                {
+                    let next = if tonex.input_pad { 0 } else { 127 };
+                    out.push(Intent::Tonex(TonexIntent::SetCc { cc: pod_midi::tonex::CC_INPUT_PAD, value: next }));
+                }
+                inline_label(
+                    ui,
+                    RichText::new(format!("(Pre-ADC hardware analog pad · {pad_db})"))
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            });
 
             // PC Dry DI Riff Looper (record your own guitar DI, loop it hands-free while tweaking amps/IRs/FX!)
             ui.add_space(8.0);

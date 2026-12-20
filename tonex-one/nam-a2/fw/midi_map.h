@@ -50,7 +50,8 @@ enum {
     MM_ACT_TAP_TEMPO       = 24, /* a tap: the pedal's BPM, which synced Delay / Mod blocks follow (tempo.h, v1.3.52) */
     MM_ACT_SET_BLOCK_TYPE  = 25, /* arg0 = model, arg1 bits 3..6 = block: switches the block to that type, its on / off
                                   * stays (ptype.h, v1.3.55); the low arg1 bits are BY_VALUE / press as for every action */
-    MM_ACT_TOGGLE_KNOB_LOCK = 26 /* the knob lock (Pedal Lock, PARAM_PEDAL_LOCK) on / off (v1.3.74) */
+    MM_ACT_TOGGLE_KNOB_LOCK = 26, /* the knob lock (Pedal Lock, PARAM_PEDAL_LOCK) on / off (v1.3.74) */
+    MM_ACT_BEAT_ONE         = 27  /* v1.4.7 (#141): reset exact beat clock to Beat One */
 };
 typedef struct {
     uint8_t msg_type; /* 1=Note, 2=CC, 3=PC, 4=MMC */

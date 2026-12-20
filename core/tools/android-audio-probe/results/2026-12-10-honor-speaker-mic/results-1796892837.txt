@@ -1,0 +1,7 @@
+OpenRig audio probe 0.1.0.2 · HONOR HEY-W09 · Android 12 (API 31)
+
+Loop: plays on Speaker (built-in), records Microphone (built-in, bottom)
+Low-Latency (AAudio): round trip 65.7 – 65.8 ms (median 65.7) over 2 runs · output leg 17.4 – 18.9 ms (median 18.2) · input leg 4.2 – 4.6 ms (median 4.3) · granted out SharedLowLatency / in SharedLowLatency, burst 96 frames · error: found 3 of 4 clicks (recording peak -2.2 dBFS): is the loop on?
+Exclusive (AAudio MMAP): round trip 55.4 – 62.0 ms (median 55.6) over 3 runs · output leg 11.1 – 17.1 ms (median 11.5) · input leg 1.5 – 4.2 ms (median 3.8) · granted out Exclusive / in Exclusive, burst 96 frames
+Standard (AAudio): round trip 350.8 – 361.7 ms (median 356.3) over 2 runs · output leg 229.1 – 266.3 ms (median 262.5) · input leg 1.4 – 4.0 ms (median 1.4) · granted out SharedStandard / in SharedStandard, burst 1922 frames · error: found 3 of 4 clicks (recording peak -9.2 dBFS): is the loop on?
+Monitor route Microphone (built-in, bottom) → Speaker (built-in): openrig-audio's estimate 11.0 – 11.0 ms (median 11.0) (its buffers only, not the speaker's own delay) · 1 xruns in 15 s · burst in 96 / out 96 frames

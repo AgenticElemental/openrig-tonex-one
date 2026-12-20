@@ -19,6 +19,7 @@
 
 #include "fx_v16.h"
 #include "fx_curves.h"
+#include "tempo.h"
 #include "dsp_math.h"
 #include "sdram.h"
 #include <stddef.h>
@@ -181,6 +182,7 @@ COLD_RODATA static const uint32_t k_lfr_dlen_l[4] = {
 
 typedef struct {
     float    phase;
+    uint32_t phase_u32;
     float    env_l;
     float    env_r;
 } v16_slicer_st_t;
@@ -810,16 +812,23 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
     float shape = (shape_cc == 0u) ? 0.5f : ((float)shape_cc * (1.0f / 127.0f));
     float sm_ms = 0.4f + (1.0f - shape) * 14.0f;
     float env_c = v16_coef_ms(sm_ms);
-    /* 16 steps per 4 quarter-note beats: at hz=2.0 (120 BPM quarter), 1 bar = 2.0 s (8 steps/s) */
-    float step_inc = hz * 0.25f * V16_INV_SR;
-
-    float ph = st->phase;
+    const uint32_t cycles = g_fx_beat_cycles[sidx];
+    uint32_t dph;
+    uint32_t ph;
+    if (cycles != 0u) {
+        dph = beat_u64_div_u32((uint64_t)g_beat_inc * (uint64_t)(cycles / 4u) + (uint64_t)(DSP_BLOCK_SIZE / 2u),
+                               (uint32_t)DSP_BLOCK_SIZE);
+        ph = g_beat_held ? (g_beat_phase * (cycles / 4u)) : st->phase_u32;
+    } else {
+        dph = (uint32_t)(hz * 0.25f * V16_INV_SR * 4294967296.0f);
+        ph = st->phase_u32;
+    }
     float el = v16_san(st->env_l);
     float er = v16_san(st->env_r);
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
-        int step = ((int)(ph * 16.0f)) & 15;
+        int step = (int)(ph >> 28) & 15;
         float tl = (float)k_slicer_pat_l[pat][step] * 0.01f;
         float tr = (float)k_slicer_pat_r[pat][step] * 0.01f;
         el += (tl - el) * env_c;
@@ -828,10 +837,10 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
         float gr = 1.0f - depth * (1.0f - er);
         l[i] = xl * (1.0f - mix + mix * gl);
         r[i] = xr * (1.0f - mix + mix * gr);
-        ph += step_inc;
-        if (ph >= 1.0f) ph -= 1.0f;
+        ph += dph;
     }
-    st->phase = ph;
+    st->phase_u32 = ph;
+    st->phase = (float)(ph >> 8) * (1.0f / 16777216.0f);
     st->env_l = el;
     st->env_r = er;
 }

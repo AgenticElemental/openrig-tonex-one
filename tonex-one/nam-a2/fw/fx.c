@@ -2,6 +2,7 @@
 #include "fx_v16.h"
 #include "sw_fade.h"
 #include "fx_curves.h"
+#include "tempo.h"
 #include "acoustic.h"
 #include "feedback.h"
 #include "dyneq.h"
@@ -1045,7 +1046,34 @@ typedef struct {
 static eq_slot_cache_t  g_eq_fallback __attribute__((section(".dtcm")));
 static eq_slot_cache_t *g_eq_slots;
 
+/* Exact beat clock (v1.4.7, #141) */
+volatile uint32_t g_beat_phase __attribute__((section(".dtcm")));
+volatile uint32_t g_beat_inc   __attribute__((section(".dtcm")));
+volatile uint8_t  g_beat_held  __attribute__((section(".dtcm")));
+uint8_t           g_fx_beat_cycles[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
+
+COLD_TEXT void fx_beat_one(void) {
+    g_beat_phase = 0u;
+    g_beat_held  = 1u;
+}
+
+COLD_TEXT void fx_beat_free(void) {
+    g_beat_held = 0u;
+}
+
+COLD_TEXT static uint32_t beat_lfo(int slot_idx, uint32_t *trem_ph) {
+    uint32_t cycles = g_fx_beat_cycles[slot_idx];
+    if (trem_ph && g_beat_held) {
+        *trem_ph = g_beat_phase * cycles + beat_clock_trem_offset(g_fx_ext_p[slot_idx][0]);
+    }
+    return beat_u64_div_u32((uint64_t)g_beat_inc * (uint64_t)cycles + (uint64_t)(DSP_BLOCK_SIZE / 2u), (uint32_t)DSP_BLOCK_SIZE);
+}
+
 void fx_init(void) {
+    g_beat_inc = beat_clock_inc(TEMPO_X10_DEFAULT);
+    g_beat_phase = 0u;
+    g_beat_held = 0u;
+    memset(g_fx_beat_cycles, 0, sizeof(g_fx_beat_cycles));
     if (!g_dly_sdram_ok && sdram_ok()) g_dly_sdram_ok = dly_sdram_claim() ? 1u : 0u;
     if (sdram_ok()) plate_sdram_claim();
     if (!g_eq_slots && sdram_ok()) {
@@ -2299,6 +2327,9 @@ void fx_process_mod(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZ
     uint8_t mode  = fx_sub_model(b->model);
     float rate_hz = fx_curve_mod_hz(mode, b->p[0]);
     uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
+    if (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS && g_fx_beat_cycles[slot_idx] && cold_code_ready()) {
+        dph = beat_lfo(slot_idx, NULL);
+    }
     float depth   = (float)b->p[1] * (1.0f / 127.0f);
     float mix     = (float)b->p[2] * (1.0f / 127.0f);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
@@ -2424,13 +2455,15 @@ __attribute__((section(".itcm")))
 void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t mode  = fx_sub_model(b->model);
-    float rate_hz = fx_curve_mod2_lfo_hz(mode, b->p[0]);
+    float rate_hz = fx_curve_mod2_hz(mode, b->p[0]);
     uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
+    uint32_t ph = st->mod2_phase;
+    if (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS && g_fx_beat_cycles[slot_idx] && cold_code_ready()) {
+        dph = beat_lfo(slot_idx, (mode == 3u || mode == 4u) ? &ph : NULL);
+    }
     float depth   = (float)b->p[1] * (1.0f / 127.0f);
     float mix     = (float)b->p[2] * (1.0f / 127.0f);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
-
-    uint32_t ph = st->mod2_phase;
 
     if (mode <= 2u) {
         /* 0: 4-Stage Phaser, 1: 8-Stage Deep Phaser, 2: Uni-Vibe (asymmetric optical stages!) */
@@ -2514,8 +2547,7 @@ void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
         if (g_rotary_pool_idx < 1u) g_rotary_pool_idx++;
         uint32_t wr = st->mod2_wr;
         uint32_t ph2 = st->mod2_phase2;
-        uint32_t dph_horn = (uint32_t)(fx_curve_rotary_horn_hz(b->p[0]) * 89478.485f);
-        uint32_t dph_drum = (uint32_t)(dph_horn * 0.72f);
+        uint32_t dph_drum = (uint32_t)(dph * 0.72f);
         float lpl = st->htrem_lp_l, lpr = st->htrem_lp_r;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float sl = lfo_sin_approx(ph);
@@ -2544,7 +2576,7 @@ void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
 
             l[i] = l[i] * (1.0f - mix) + (horn_l + drum_l) * mix;
             r[i] = r[i] * (1.0f - mix) + (horn_r + drum_r) * mix;
-            wr++; ph += dph_horn; ph2 += dph_drum;
+            wr++; ph += dph; ph2 += dph_drum;
         }
         st->mod2_wr = wr;
         st->mod2_phase2 = ph2;

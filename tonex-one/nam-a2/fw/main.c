@@ -820,14 +820,80 @@ COLD_TEXT static void apply_ext_knob(dsp_state_t *st, uint8_t pidx, uint8_t v, f
     default:
         if (pidx >= 23u && pidx < 33u) {
             uint8_t bi = (uint8_t)(pidx - 23u);
-            eq_ext_cfg_t cfg = st->eq_ext;
+            eq_ext_cfg_t cfg;
+            dsp_get_eq_ext(-1, FX_EQ, &cfg);
             cfg.bands[bi].gain_cc = v;
-            dsp_set_eq_ext(-1, &cfg);
+            dsp_set_eq_ext_block(-1, FX_EQ, &cfg);
             autosave_note_edit(st->active_slot);
             send_fx_state_reply();
         }
         break;
     }
+}
+
+COLD_TEXT static float knob_current_pos(const dsp_state_t *st, uint8_t knob) {
+    if (knob >= 4u) return -1.0f;
+    if (st->stomp_mode == 4u) {
+        if (knob == 3u && st->alt_layer) {
+            return st->volume;
+        }
+        uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+        return (float)st->fx[blk].p[knob] / 127.0f;
+    }
+    knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, knob);
+    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+        switch (t.pidx) {
+        case 0u:  return st->volume;
+        case 1u:  return (float)st->input_trim_cc / 127.0f;
+        case 2u:  return (float)st->hp_boost_cc / 127.0f;
+        case 3u:  return (float)st->split.blend_cc / 127.0f;
+        case 4u:  return (float)st->split.xover_cc / 127.0f;
+        case 5u:  return (float)st->split.level_a / 127.0f;
+        case 6u:  return (float)st->split.level_b / 127.0f;
+        case 7u:  return (float)st->split.pan_a / 127.0f;
+        case 8u:  return (float)st->split.pan_b / 127.0f;
+        case 9u:  return (float)st->eq_cut.lo_cc / 127.0f;
+        case 10u: return (float)st->eq_cut.hi_cc / 127.0f;
+        case 11u: case 12u: case 13u: case 14u: case 15u: case 16u:
+        case 17u: case 18u: case 19u: case 20u: case 21u: case 22u: {
+            int unit = (t.pidx >= 17u) ? 1 : 0;
+            uint8_t field = (uint8_t)(unit ? (t.pidx - 17u) : (t.pidx - 11u));
+            const cab_mic_cfg_t *cfg = &st->cab_mic[unit];
+            switch (field) {
+            case 0u: return (float)cfg->mic1_pos / 127.0f;
+            case 1u: return (float)cfg->mic1_dist / 127.0f;
+            case 2u: return (float)cfg->mic2_pos / 127.0f;
+            case 3u: return (float)cfg->mic2_dist / 127.0f;
+            case 4u: return (float)cfg->mic_blend / 127.0f;
+            default: return (float)cfg->room_mix / 127.0f;
+            }
+        }
+        default:
+            if (t.pidx >= 23u && t.pidx < 33u) {
+                eq_ext_cfg_t cfg;
+                dsp_get_eq_ext(-1, FX_EQ, &cfg);
+                return (float)cfg.bands[t.pidx - 23u].gain_cc / 127.0f;
+            }
+            return -1.0f;
+        }
+    }
+    if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
+        return (float)st->fx[t.block].p[t.pidx] / 127.0f;
+    }
+    if (knob == 3u) {
+        return (!st->alt_layer) ? st->volume : st->gain;
+    }
+    if (!st->alt_layer) {
+        uint8_t m = fx_sub_model(st->fx[FX_EQ].model);
+        if (m == 4u) return dsp_eq_knob_current(knob);
+        if (m == 5u || m == 6u) return -1.0f; /* relative 10-band tilt */
+        if (knob == 0u) return st->bass;
+        if (knob == 1u) return st->mid;
+        return st->treble;
+    }
+    static const uint8_t ALT_BLOCK[KNOB_COUNT] = { FX_GATE, FX_COMP, FX_REVERB };
+    static const uint8_t ALT_PIDX[KNOB_COUNT]  = { 0u, 0u, 2u };
+    return (float)st->fx[ALT_BLOCK[knob]].p[ALT_PIDX[knob]] / 127.0f;
 }
 
 static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
@@ -1401,10 +1467,12 @@ COLD_TEXT static void persist_led_load(const openrig_persist_led_t *l) {
     g_led_order_saved = 1u;
 }
 
+static uint16_t g_saved_bpm_x10 = TEMPO_X10_DEFAULT;
+
 COLD_TEXT static void persist_tmp_fill(openrig_persist_tmp_t *t) {
     memset(t, 0, sizeof(*t));
     t->magic = PERSIST_TMP_MAGIC;
-    t->bpm_x10 = dsp_state()->bpm_x10;
+    t->bpm_x10 = g_saved_bpm_x10;
     t->crc32 = qspi_crc32((const uint8_t *)t, (uint32_t)offsetof(openrig_persist_tmp_t, crc32));
 }
 
@@ -1414,11 +1482,12 @@ COLD_TEXT static int persist_tmp_valid(const openrig_persist_tmp_t *t) {
 }
 
 COLD_TEXT static int persist_tmp_same(const openrig_persist_tmp_t *t) {
-    return persist_tmp_valid(t) && t->bpm_x10 == dsp_state()->bpm_x10;
+    return persist_tmp_valid(t) && t->bpm_x10 == g_saved_bpm_x10;
 }
 
 COLD_TEXT static void persist_tmp_load(const openrig_persist_tmp_t *t) {
     if (persist_tmp_valid(t)) dsp_set_bpm(t->bpm_x10); /* else dsp_init's 120 BPM */
+    g_saved_bpm_x10 = dsp_state()->bpm_x10;
 }
 
 COLD_TEXT static void persist_out_fill(openrig_persist_out_t *o) {
@@ -1455,7 +1524,10 @@ COLD_TEXT static void persist_out_load(const openrig_persist_out_t *o) {
 /* ext.reserved[0]: bit 0 the 3-second hold's action, bits 1-2 Pedal Lock (v1.3.70; v1.3.74 the knob
  * lock, 0 / 1; older firmware reads bit 0 only and writes the rest as 0, i.e. unlocked). */
 static uint8_t persist_ext_flags(const dsp_state_t *st) {
-    return (uint8_t)((st->stomp_hold_action & 1u) | ((st->pedal_lock & 3u) << 1));
+    return (uint8_t)((st->stomp_hold_action & 1u) |
+                     ((st->pedal_lock & 3u) << 1) |
+                     ((st->knob_pickup ? 1u : 0u) << 3) |
+                     ((st->input_pad ? 1u : 0u) << 4));
 }
 
 COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
@@ -1689,6 +1761,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             st->stomp_hold_action = ext->reserved[0] & 1u;
         }
         st->pedal_lock = (uint8_t)(((ext->reserved[0] >> 1) & 3u) != 0u); /* v1.3.70-73 level 2: locked */
+        st->knob_pickup = (uint8_t)((ext->reserved[0] >> 3) & 1u);
+        st->input_pad   = (uint8_t)((ext->reserved[0] >> 4) & 1u);
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
@@ -1973,6 +2047,17 @@ static tempo_tap_t g_tap;
 static uint32_t g_ms_now, g_ms_cyc;     /* free-running ms clock from the cycle counter */
 static uint32_t g_bpm_save_tick;
 static uint8_t  g_bpm_save_due;
+static uint32_t g_ext_flags_save_tick;
+static uint8_t  g_ext_flags_save_due;
+static uint32_t g_input_pad_sync_tick;
+static uint8_t  g_input_pad_sync_due;
+
+COLD_TEXT static void persist_ext_flags_request_save(void) {
+    if (persist_save_header_settings() == 3u) {
+        g_ext_flags_save_due = 1u;
+        g_ext_flags_save_tick = g_ui_tick + 50u;
+    }
+}
 
 /* ms since power-up. Called at least every 10 ms (tempo_tick), well inside the counter's 7 s wrap. */
 COLD_TEXT static uint32_t tempo_clock_ms(void) {
@@ -1985,6 +2070,7 @@ COLD_TEXT static uint32_t tempo_clock_ms(void) {
 /* The BPM changed: synced blocks follow, the editor hears it, and it goes to flash once it has
  * been left alone for 2 s (a run of taps would otherwise write flash on every tap). */
 COLD_TEXT static void tempo_bpm_changed(void) {
+    g_saved_bpm_x10 = dsp_state()->bpm_x10;
     (void)dsp_tempo_apply();
     send_fx_state_reply();
     g_bpm_save_tick = g_ui_tick + 200u;
@@ -2061,6 +2147,22 @@ COLD_TEXT static void tempo_tick(void) {
             g_bpm_save_due = 0u;
         } else {
             g_bpm_save_tick = g_ui_tick + 100u;
+        }
+    }
+    if (g_input_pad_sync_due && (int32_t)(g_ui_tick - g_input_pad_sync_tick) >= 0) {
+        if (dsp_set_input_pad(dsp_state()->input_pad)) {
+            g_input_pad_sync_due = 0u;
+        } else {
+            g_input_pad_sync_tick = g_ui_tick + 50u;
+        }
+    }
+    if (g_ext_flags_save_due && (int32_t)(g_ui_tick - g_ext_flags_save_tick) >= 0) {
+        if (flash_owner_is_busy(&g_flash_owner)) return;
+        uint8_t r = persist_save_header_settings();
+        if (r != 3u || !g_booted_from_flash) {
+            g_ext_flags_save_due = 0u;
+        } else {
+            g_ext_flags_save_tick = g_ui_tick + 50u;
         }
     }
 }
@@ -2193,7 +2295,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.fw_patch    = FW_VERSION_PATCH;
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
-                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -2236,6 +2338,8 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_OUT_LIM_EN)       = ONOFF(st->out_lim_en);
     PV(PARAM_OUT_LIM_CEIL)     = st->out_lim_ceil_cc & 0x7Fu;
     PV(PARAM_PEDAL_LOCK)       = param_pedal_lock_value(st->pedal_lock);
+    PV(PARAM_KNOB_PICKUP)      = ONOFF(st->knob_pickup);
+    PV(PARAM_INPUT_PAD)        = ONOFF(st->input_pad);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN + 1u];
@@ -3396,6 +3500,22 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 dsp_set_tempo_div(slot_arg, b, p[2 + b] & 0x7Fu);
             (void)dsp_tempo_apply();
             send_fx_state_reply();
+        } else if (op == 4u && plen >= 2) {
+            /* Optional BPM in 0x4F 04 is intentionally volatile (not persisted to QSPI flash)
+             * so live controllers can update song tempo without flash wear (#141). */
+            uint8_t what = p[1] & 0x7Fu;
+            if (what <= 2u && (plen == 2 || plen == 4)) {
+                if (what == 1u) { fx_beat_one(); pedal_ui_flash_all(10u); }
+                else if (what == 2u) { fx_beat_free(); }
+                uint16_t was = dsp_state()->bpm_x10;
+                if (plen == 4) {
+                    dsp_set_bpm((uint16_t)(((uint16_t)(p[2] & 0x7Fu) << 7) | (p[3] & 0x7Fu)));
+                }
+                if (was != dsp_state()->bpm_x10) {
+                    (void)dsp_tempo_apply();
+                    send_fx_state_reply();
+                }
+            }
         }
     } else if (cmd == 0x53u && plen >= 1) { /* SPECTRUM (v1.3.54): <block | 0x7F off>, see spectrum_tick */
         spectrum_request(p[0] & 0x7Fu);
@@ -4397,6 +4517,28 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
         }
         break;
     }
+    case PARAM_KNOB_PICKUP: {
+        uint8_t pk = (val >= 64u) ? 1u : 0u;
+        if (pk != st->knob_pickup) {
+            st->knob_pickup = pk;
+            persist_ext_flags_request_save();
+        }
+        break;
+    }
+    case PARAM_INPUT_PAD: {
+        uint8_t pad = (val >= 64u) ? 1u : 0u;
+        int changed = (pad != st->input_pad);
+        if (!dsp_set_input_pad(pad)) {
+            g_input_pad_sync_due = 1u;
+            g_input_pad_sync_tick = g_ui_tick + 50u;
+        } else {
+            g_input_pad_sync_due = 0u;
+        }
+        if (changed) {
+            persist_ext_flags_request_save();
+        }
+        break;
+    }
     default: break;
     }
 }
@@ -4548,6 +4690,10 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         return;
     case MM_ACT_TAP_TEMPO:
         tempo_tap_now();
+        return;
+    case MM_ACT_BEAT_ONE:
+        fx_beat_one();
+        pedal_ui_flash_all(10u);
         return;
     case MM_ACT_TOGGLE_KNOB_LOCK: /* the lights show it (pedal_ui.c) */
         st->pedal_lock = st->pedal_lock ? 0u : 1u;
@@ -4939,6 +5085,10 @@ void fw_main(void) {
             uint8_t steps = (uint8_t)(((uint32_t)st->hp_boost_cc * 24u + 63u) / 127u);
             codec_set_hp_boost_steps(steps);
         }
+        if (!dsp_set_input_pad(st->input_pad)) {
+            g_input_pad_sync_due = 1u;
+            g_input_pad_sync_tick = g_ui_tick + 50u;
+        }
         if (st->input_trim_cc != 64u) {
             dsp_set_input_trim_cc(st->input_trim_cc);
         }
@@ -4956,6 +5106,7 @@ void fw_main(void) {
         .select_next_valid_slot       = select_next_valid_slot,
         .select_prev_valid_slot       = select_prev_valid_slot,
         .knob_turned                  = knob_turned,
+        .knob_current_pos             = knob_current_pos,
         .persist_save_header_settings = persist_save_header_settings,
         .controller_ready             = controller_ready,
         .autosave_toggle_on_pedal     = autosave_toggle_on_pedal,
@@ -4987,13 +5138,16 @@ void fw_main(void) {
             /* Run a preset-switch background slice only when ample runway remains before the next
              * audio block, or after 4 blocks so switching never starves on heavy rigs. */
             const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
+            const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
+            int bg_ran = 0;
             if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
                 g_bg_last_blk = g_audio_blocks;
-                dsp_background_step();
+                bg_ran = dsp_background_step();
                 (void)pump_audio_if_ready();
             }
-            if (g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
-                !g_pending_reboot && !g_usb_reattach && codec_rx_available() <= bg_max_rx &&
+            if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
+                !g_pending_reboot && !g_usb_reattach &&
+                codec_rx_available() <= bg_max_rx && codec_tx_buffered() >= spec_min_tx &&
                 !pump_audio_if_ready()) {
                 spectrum_tick(g_ui_tick);
                 (void)pump_audio_if_ready();

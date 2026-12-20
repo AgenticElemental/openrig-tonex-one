@@ -13,6 +13,7 @@
 #define TEMPO_H
 
 #include <stdint.h>
+#include "dsp_block.h"
 #include "fx_curves.h"
 
 /* Beat divisions, numbered as OpenRig's app numbers them (TempoSubdiv). */
@@ -91,6 +92,51 @@ static inline float tempo_div_ms(uint8_t div, uint16_t bpm_x10) {
 /* An LFO cycling once per `div`, in Hz. */
 static inline float tempo_div_hz(uint8_t div, uint16_t bpm_x10) {
     return 1000.0f / tempo_div_ms(div, bpm_x10);
+}
+
+/* ---- Exact beat clock (v1.4.7, #141) ----
+ * Phase wraps once every 24 quarter notes (divisible by 1, 2, 3, 4, 8), so every supported beat
+ * division completes an exact whole number of cycles per clock turn. Safe at any DSP_BLOCK_SIZE. */
+#define BEAT_CLOCK_QUARTERS 24u
+
+static inline uint32_t beat_u64_div_u32(uint64_t num, uint32_t den) {
+    uint64_t rem = 0u;
+    uint32_t q = 0u;
+    for (int i = 63; i >= 0; i--) {
+        rem = (rem << 1) | ((num >> i) & 1u);
+        q <<= 1;
+        if (rem >= (uint64_t)den) {
+            rem -= (uint64_t)den;
+            q |= 1u;
+        }
+    }
+    return q;
+}
+
+static inline uint32_t beat_clock_inc_n(uint16_t bpm_x10, uint32_t block_samples) {
+    uint64_t num = ((uint64_t)tempo_clamp_x10(bpm_x10) * (uint64_t)block_samples) << 32;
+    return beat_u64_div_u32(num + 345600000ULL, 691200000u);
+}
+
+static inline uint32_t beat_clock_inc(uint16_t bpm_x10) {
+    return beat_clock_inc_n(bpm_x10, (uint32_t)DSP_BLOCK_SIZE);
+}
+
+static inline uint8_t beat_clock_cycles(uint8_t div) {
+    switch (div) {
+    case TEMPO_QUARTER:   return 24u;
+    case TEMPO_DOTTED8:   return 32u;
+    case TEMPO_EIGHTH:    return 48u;
+    case TEMPO_TRIPLET8:  return 72u;
+    case TEMPO_HALF:      return 12u;
+    case TEMPO_SIXTEENTH: return 96u;
+    default:              return 0u;
+    }
+}
+
+static inline uint32_t beat_clock_trem_offset(uint8_t shape_cc) {
+    if (shape_cc <= 64u) return 0x40000000u;
+    return (uint32_t)(127u - (shape_cc & 0x7Fu)) * (0x40000000u / 63u);
 }
 
 /* ---- Which p0 gives that time or rate ---- */

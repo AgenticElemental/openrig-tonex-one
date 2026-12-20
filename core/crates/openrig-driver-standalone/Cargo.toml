@@ -1,0 +1,14 @@
+[package]
+name = "openrig-driver-standalone"
+description = "OpenRig Standalone fallback device driver (openrig-device over openrig-fx and openrig-audio, zero UI dependencies)"
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+
+[dependencies]
+openrig-device.workspace = true
+openrig-fx.workspace = true
+openrig-audio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

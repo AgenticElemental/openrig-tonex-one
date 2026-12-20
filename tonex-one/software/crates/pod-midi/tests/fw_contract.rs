@@ -13,7 +13,7 @@ use pod_midi::tonex_flash::{
 use pod_midi::tonex_models::{CAT_AMP, CAT_CAB};
 use pod_midi::tonex_out;
 use pod_midi::tonex_proto;
-use pod_midi::tonex_tempo::PEDAL_ACT_TAP_TEMPO;
+use pod_midi::tonex_tempo::{PEDAL_ACT_BEAT_ONE, PEDAL_ACT_TAP_TEMPO};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -605,6 +605,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_BLOCKS", tonex_proto::FEATURE_BLOCKS),
         ("PROTO_FEAT_CHAIN", tonex_proto::FEATURE_CHAIN),
         ("PROTO_FEAT_SLOTS_150", tonex_proto::FEATURE_SLOTS_150),
+        ("PROTO_FEAT_BEAT", tonex_proto::FEATURE_BEAT),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -655,6 +656,8 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PARAM_OUT_LIM_EN", tonex_out::PARAM_OUT_LIM_EN),
         ("PARAM_OUT_LIM_CEIL", tonex_out::PARAM_OUT_LIM_CEIL),
         ("PARAM_PEDAL_LOCK", tonex::CC_PEDAL_LOCK),
+        ("PARAM_KNOB_PICKUP", tonex::CC_KNOB_PICKUP),
+        ("PARAM_INPUT_PAD", tonex::CC_INPUT_PAD),
     ];
     let c_params: BTreeSet<&str> = env
         .keys()
@@ -807,6 +810,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_TAP_TEMPO", Some(PEDAL_ACT_TAP_TEMPO)),
         ("MM_ACT_SET_BLOCK_TYPE", Some(tonex::PEDAL_ACT_SET_BLOCK_TYPE)),
         ("MM_ACT_TOGGLE_KNOB_LOCK", Some(tonex::PEDAL_ACT_KNOB_LOCK)),
+        ("MM_ACT_BEAT_ONE", tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()
@@ -815,6 +819,11 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         .collect();
     let mapped_acts: BTreeSet<&str> = act_checks.iter().map(|&(k, _)| k).collect();
     assert_eq!(c_acts, mapped_acts, "MM_ACT_* set drifted");
+    assert_eq!(
+        tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0),
+        Some(PEDAL_ACT_BEAT_ONE),
+        "Target::TonexBeatOne action ID drifted from PEDAL_ACT_BEAT_ONE"
+    );
     let mut seen_acts = BTreeSet::new();
     for &(c_name, rust_opt) in act_checks {
         let c_val = c_u8(&env, c_name);

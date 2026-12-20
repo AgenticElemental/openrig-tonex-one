@@ -269,7 +269,7 @@ static __attribute__((noinline)) void codec_reset_rings(void) {
 }
 
 static uint8_t g_last_dac_reg  = 0x18u; /* default 0.0 dB */
-static uint8_t g_last_adc_reg  = 0x22u; /* default 0.0 dB (step 2) */
+static uint8_t g_last_adc_reg  = 0xFFu; /* unknown until startup PGA writes succeed */
 static uint8_t g_codec_unmuted = 0u;    /* 0 while muted during boot so HP boost ramps in */
 
 static void codec_write_dac_vol(uint8_t reg_val) {
@@ -285,6 +285,7 @@ int codec_init(void) {
     g_hw_tx_wr = g_hw_tx_rd = 0;
     g_tx_r_prev = 0;
     g_dc_xl1 = g_dc_yl1 = g_dc_xr1 = g_dc_yr1 = 0.0f;
+    g_last_adc_reg = 0xFFu;
 
     /* 1. Hold 1/4" Output Anti-Pop Mute ON (GPIO_AD_B0_03 = HIGH -> TP19 muted) and
      *    AK4619VN PDN LOW (GPIO_B1_04 = LOW), while enabling the analog split-rail power
@@ -396,8 +397,10 @@ int codec_init(void) {
     ok &= i2c_write_reg(0x10, 0x01, 0xAC); /* TDM128 I2S compatible (TDM=1, DCF=010), 32-bit slot, BCKP=0 */
     ok &= i2c_write_reg(0x10, 0x02, 0x1C); /* SLOT=1 (slot-length basis for TDM128), 32-bit DAC, 24-bit ADC */
     ok &= i2c_write_reg(0x10, 0x03, 0x00); /* 256fs = 12.288 MHz @ 48 kHz */
-    ok &= i2c_write_reg(0x10, 0x04, 0x22); /* ADC1 (Slot 2, high-headroom) 0 dB analog PGA (full +12.3 dBu headroom, unclipped!) */
-    ok &= i2c_write_reg(0x10, 0x05, 0x22); /* ADC2 (Slot 0, high-gain +21.54 dB) 0 dB analog PGA (never clips early) */
+    int adc1_ok = i2c_write_reg(0x10, 0x04, 0x22); /* ADC1 (Slot 2, high-headroom) 0 dB analog PGA (full +12.3 dBu headroom, unclipped!) */
+    int adc2_ok = i2c_write_reg(0x10, 0x05, 0x22); /* ADC2 (Slot 0, high-gain +21.54 dB) 0 dB analog PGA (never clips early) */
+    if (adc1_ok && adc2_ok) g_last_adc_reg = 0x22u;
+    ok &= (adc1_ok && adc2_ok);
     ok &= i2c_write_reg(0x10, 0x06, 0x30); /* ADC1L 0 dB digital vol */
     ok &= i2c_write_reg(0x10, 0x07, 0x30); /* ADC1R 0 dB digital vol */
     ok &= i2c_write_reg(0x10, 0x0A, 0x22); /* ADC1 & ADC2 Short-Delay Sharp Roll-off (-14 samples / -0.29 ms latency, no pre-ring) */
@@ -588,16 +591,29 @@ void codec_set_hp_boost_steps(uint8_t steps) {
     }
 }
 
+int codec_set_input_pad(uint8_t pad) {
+    /* Hardware analog input pad on AK4619VN:
+     *   pad == 0: 0x22 = 0 dB default analog PGA on L&R of ADC1 (0x04) and ADC2 (0x05).
+     *   pad != 0: 0x00 = -6 dB analog PGA on L&R of ADC1 (0x04) and ADC2 (0x05).
+     * Returns 1 when already matching or both writes succeed; 0 if deferred or failed. */
+    uint8_t reg_val = pad ? 0x00u : 0x22u;
+    if (reg_val == g_last_adc_reg) return 1;
+    if (g_flash_op_lock != 0u) return 0;
+    int ok1 = i2c_write_reg(0x10u, 0x04u, reg_val);
+    int ok2 = i2c_write_reg(0x10u, 0x05u, reg_val);
+    if (ok1 && ok2) {
+        g_last_adc_reg = reg_val;
+        return 1;
+    }
+    if (ok1 || ok2) g_last_adc_reg = 0xFFu; /* partial write: force full retry */
+    return 0;
+}
+
 void codec_set_adc_gain_step(uint8_t step) {
-    /* Dual-ADC HDR mode locks both AK4619VN analog PGAs at 0 dB:
-     *   ADC1 (Reg 0x04, Slot 2) = 0 dB (0x22): full ~+12.3 dBu unclipped analog headroom.
-     *   ADC2 (Reg 0x05, Slot 0) = 0 dB (0x22): +21.545 dB external low-noise preamp (quiet passages).
+    /* Dual-ADC HDR mode locks both AK4619VN analog PGAs at 0 dB (or -6 dB when input pad is ON).
      * Input Trim is applied in float relative to 0 dB (HDR_ADC_REF_DB = 0.0 dB). */
     (void)step;
-    if (g_last_adc_reg == 0x22u) return;
-    g_last_adc_reg = 0x22u;
-    (void)i2c_write_reg(0x10u, 0x04u, 0x22u);
-    (void)i2c_write_reg(0x10u, 0x05u, 0x22u);
+    (void)codec_set_input_pad((g_last_adc_reg == 0x00u) ? 1u : 0u);
 }
 
 int codec_i2c_write(uint8_t reg, uint8_t val) {

@@ -1333,6 +1333,21 @@ COLD_TEXT static sw_keep_t switch_keep(void) {
     in.split = g_dsp.split.enabled ? 1u : 0u;
     return sw_keep(&in);
 }
+COLD_TEXT static uint8_t tempo_kind(uint8_t cat, uint8_t sub);
+
+COLD_TEXT __attribute__((noinline)) static void dsp_tempo_sync_beat_cycles(void) {
+    for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
+        int sidx = fx_slot_index(b);
+        if (sidx < 0) continue;
+        uint8_t div = g_dsp.tempo.div[b];
+        uint8_t model = g_dsp.fx[b].model;
+        uint8_t sub = fx_sub_model(model);
+        uint8_t kind = tempo_kind(fx_effective_cat(b, model), sub);
+        g_fx_beat_cycles[sidx] = (kind == TEMPO_KIND_MOD || kind == TEMPO_KIND_MOD2)
+            ? beat_clock_cycles(div) : 0u;
+    }
+}
+
 COLD_TEXT static int commit_step(void) {
     switch (g_cs_step++) {
     case CS_NAM1:
@@ -1434,6 +1449,7 @@ COLD_TEXT static int commit_step(void) {
     blk_changes_snap(g_dsp.fx);
 #endif
     if (late_arm()) g_cs_hold = 1u;
+    if (cold_code_ready()) dsp_tempo_sync_beat_cycles();
     g_sw_state    = g_cs_hold ? SW_HOLDZERO : SW_FADEIN;
     g_sw_fade_pos = 0u;
     return 1;
@@ -1559,14 +1575,15 @@ int dsp_background_step(void) {
     uint32_t t0 = board_cycles();
     if (g_sw_state == SW_COMMIT) {
         commit_run(t0);
+        return 1;
     } else if (g_sw_state == SW_PREWARM) {
         prewarm_run(t0);
+        return 1;
     } else if (late_run(t0)) {
         return 1;
     } else {
         return fx_background_step(SW_DLY_TIDY_SAMPLES);
     }
-    return (g_sw_state == SW_COMMIT || g_sw_state == SW_PREWARM);
 }
 
 COLD_TEXT static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, uint32_t h, int full_prewarm) {
@@ -1629,8 +1646,13 @@ void dsp_set_input_trim_cc(uint8_t cc_val) {
      * headroom simultaneously (~123 dB float DR). Moving the PGA to +9 dB clips ADC2 early and
      * robs ADC1 of headroom. Apply Input Trim + HDR_ADC_REF_DB (+10 dB -> ~+12 dBu 0 dBFS) in
      * lossless 32-bit float after hdr_adc_step()! */
-    codec_set_adc_gain_step(2u);
+    codec_set_input_pad(g_dsp.input_pad);
     g_dsp.in_trim_lin = db_to_lin_fast(db + HDR_ADC_REF_DB);
+}
+
+int dsp_set_input_pad(uint8_t pad) {
+    g_dsp.input_pad = pad ? 1u : 0u;
+    return codec_set_input_pad(g_dsp.input_pad);
 }
 
 /* The NAM block `blk` plays in a chain: on, and the NAM model (not the amp sim). */
@@ -2809,6 +2831,9 @@ COLD_TEXT static uint8_t tempo_kind(uint8_t cat, uint8_t sub) {
 COLD_TEXT int dsp_tempo_apply(void) {
     int changed = 0;
     const int sdram = fx_delay_sdram_ready();
+    const int use_old = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT);
+    g_beat_inc = beat_clock_inc(g_dsp.bpm_x10);
+    if (!use_old) dsp_tempo_sync_beat_cycles();
     for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
         uint8_t div = g_dsp.tempo.div[b];
         if (div == TEMPO_FREE) continue;
@@ -2964,6 +2989,21 @@ COLD_TEXT void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
  * gain (fully left -12 dB, noon 0 dB, fully right +12 dB); on the 10-band graphic / parametric each knob
  * moves its group of bands (lowest 3, middle 4, highest 3 by frequency) together from where they were
  * when the turn started, so the curve keeps its shape. Only while a knob turns: SDRAM code. */
+COLD_TEXT float dsp_eq_knob_current(uint8_t knob) {
+    uint8_t m = fx_sub_model(g_dsp.fx[FX_EQ].model);
+    if (m != 4u || knob > 2u) return -1.0f;
+    eq_ext_cfg_t cfg;
+    dsp_get_eq_ext(-1, FX_EQ, &cfg);
+    uint8_t idx[3] = { 0u, 1u, 2u };
+    for (int i = 1; i < 3; i++) {
+        uint8_t v = idx[i];
+        int j = i - 1;
+        while (j >= 0 && cfg.bands[idx[j]].freq_cc > cfg.bands[v].freq_cc) { idx[j + 1] = idx[j]; j--; }
+        idx[j + 1] = v;
+    }
+    return (float)cfg.bands[idx[knob]].gain_cc / 127.0f;
+}
+
 COLD_TEXT int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
     uint8_t m = fx_sub_model(g_dsp.fx[FX_EQ].model);
     if (m < 4u || m > 6u || knob > 2u) return 0;
@@ -3382,6 +3422,7 @@ void dsp_sync_store_ptrs(void) {
 
 void dsp_init(void) {
     memset(&g_dsp, 0, sizeof(g_dsp));
+    g_beat_inc = beat_clock_inc(TEMPO_X10_DEFAULT);
     if (cold_code_ready()) {
         if (!preset_store_ready()) (void)preset_store_init();
         g_ps_slots = preset_store_slots_base();
@@ -4501,6 +4542,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
             out_r[i] *= hold_env[i];
         }
     }
+    fx_beat_tick();
 }
 
 void dsp_set_output_hold(int hold) { g_out_hold_req = hold ? 1u : 0u; }

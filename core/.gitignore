@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.tmp
+# Android signing: the release key and its passwords never enter git.
+packaging/android/keystore.properties
+*.jks
+*.keystore

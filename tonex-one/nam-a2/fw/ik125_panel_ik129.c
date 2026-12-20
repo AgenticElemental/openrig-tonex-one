@@ -4,6 +4,7 @@
 #include "cold.h"
 #include "dsp.h"
 #include "ik125_tuner_text.h"
+#include "knob_pickup.h"
 #include "looper.h"
 #include "param_sysex.h"
 #include "tuner.h"
@@ -51,6 +52,9 @@ static uint8_t             g_knobs_seeded      = 0u;
 static uint8_t             g_knob_settle_t     = 0u;
 static float               g_prev_knobs[IK125_NUM_KNOBS];
 static uint8_t             g_knob_active[IK125_NUM_KNOBS];
+static knob_pickup_slot_t  g_pickup[IK125_NUM_KNOBS];
+static knob_pickup_ctx_t   g_pickup_ctx;
+static knob_map_t          g_last_knobs;
 static uint8_t             g_prev_btns[IK125_NUM_BTNS];
 static uint16_t            g_btn_hold[IK125_NUM_BTNS];
 static uint8_t             g_btn_consumed[IK125_NUM_BTNS];
@@ -360,6 +364,7 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     case FXCAT_GATE:     return "GATE";
     case FXCAT_COMP:     return "COMP";
     case FXCAT_DRIVE:    return "DRV ";
+    case FXCAT_DRIVE2:   return "DRV2";
     case FXCAT_EQ:       return "EQ  ";
     case FXCAT_FILTER:   return "FILT";
     case FXCAT_MOD:      return "MOD1";
@@ -369,6 +374,7 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     case FXCAT_REVERB:   return "REV ";
     case FXCAT_ACOUSTIC: return "ACOU";
     case FXCAT_FREEZE:   return "FRZ ";
+    case FXCAT_FEEDBACK: return "FDBK";
     case FXCAT_EXT:
         switch (fx_sub_model(st->fx[blk].model)) {
         case FXEXT_DYNEQ:        return "DYNE";
@@ -420,11 +426,97 @@ COLD_TEXT static void fmt_knob_0_10(const char *lbl4, float pos, uint16_t ticks)
     set_overlay(buf, ticks);
 }
 
+COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t blk, char out3[4]) {
+    const char *p = "FXP";
+    if (blk == FX_NAM1) p = "A1P";
+    else if (blk == FX_NAM2) p = "A2P";
+    else if (blk == FX_CAB1) p = "C1P";
+    else if (blk == FX_CAB2) p = "C2P";
+    else {
+        uint8_t cat = fx_effective_cat(blk, st->fx[blk].model);
+        switch (cat) {
+        case FXCAT_GATE:     p = "GAT"; break;
+        case FXCAT_COMP:     p = "CMP"; break;
+        case FXCAT_DRIVE:    p = "DRV"; break;
+        case FXCAT_DRIVE2:   p = "DR2"; break;
+        case FXCAT_EQ:       p = "EQP"; break;
+        case FXCAT_FILTER:   p = "FLT"; break;
+        case FXCAT_MOD:      p = "M1P"; break;
+        case FXCAT_MOD2:     p = "M2P"; break;
+        case FXCAT_PITCH:    p = "PTC"; break;
+        case FXCAT_DELAY:    p = "DLY"; break;
+        case FXCAT_REVERB:   p = "REV"; break;
+        case FXCAT_ACOUSTIC: p = "ACU"; break;
+        case FXCAT_FREEZE:   p = "FRZ"; break;
+        case FXCAT_FEEDBACK: p = "FBK"; break;
+        case FXCAT_EXT:
+            switch (fx_sub_model(st->fx[blk].model)) {
+            case FXEXT_DYNEQ:        p = "DYN"; break;
+            case FXEXT_AW_GALACTIC:  p = "GAL"; break;
+            case FXEXT_AW_CYBERCITY: p = "CYB"; break;
+            case FXEXT_LOFI_DELAY:   p = "LFD"; break;
+            case FXEXT_LOFI_REVERB:  p = "LFR"; break;
+            case FXEXT_RESONATOR:    p = "RES"; break;
+            case FXEXT_FB_LOOPER:    p = "FBL"; break;
+            default:                 p = "EXT"; break;
+            }
+            break;
+        default: p = "FXP"; break;
+        }
+    }
+    out3[0] = p[0];
+    out3[1] = p[1];
+    out3[2] = p[2];
+    out3[3] = '\0';
+}
+
+COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, char lbl4[5]) {
+    if (st->stomp_mode == 4u) {
+        if (ui_knob == 3u && st->alt_layer) {
+            memcpy(lbl4, "VOL ", 5u);
+            return 0;
+        }
+        uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+        char pfx[4];
+        ik125_block_param_prefix3(st, blk, pfx);
+        lbl4[0] = pfx[0];
+        lbl4[1] = pfx[1];
+        lbl4[2] = pfx[2];
+        lbl4[3] = (char)('1' + (ui_knob & 3u));
+        lbl4[4] = '\0';
+        return 0;
+    }
+    knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, ui_knob);
+    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+        COLD_RODATA static const char k_ext_lbl[33][5] = {
+            "VOL ", "IN  ", "HP  ", "BLND", "XOVR", "LVLA", "LVLB", "PANA", "PANB",
+            "LCUT", "HCUT",
+            "C1M1", "C1D1", "C1M2", "C1D2", "C1BL", "C1RM",
+            "C2M1", "C2D1", "C2M2", "C2D2", "C2BL", "C2RM",
+            "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10"
+        };
+        memcpy(lbl4, k_ext_lbl[t.pidx], 5u);
+        return (t.pidx == 1u) ? 1 : 0;
+    }
+    if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
+        char pfx[4];
+        ik125_block_param_prefix3(st, t.block, pfx);
+        lbl4[0] = pfx[0];
+        lbl4[1] = pfx[1];
+        lbl4[2] = pfx[2];
+        lbl4[3] = (char)('1' + t.pidx);
+        lbl4[4] = '\0';
+        return 0;
+    }
+    COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "VOL " };
+    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "VOL " };
+    memcpy(lbl4, st->alt_layer ? k_alt_lbl[ui_knob & 3u] : k_main_lbl[ui_knob & 3u], 5u);
+    return 0;
+}
+
 COLD_TEXT static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
-    int db10 = ((int)cc - 64) * 150 / 63;
     char sign = '+';
-    if (db10 < 0) { sign = '-'; db10 = -db10; }
-    if (db10 > 150) db10 = 150;
+    int db10 = knob_trim_cc_to_db10(cc, &sign);
     char buf[9];
     buf[0] = 'I'; buf[1] = 'N'; buf[2] = ' ';
     buf[3] = sign;
@@ -559,6 +651,9 @@ COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
         g_prev_knobs[i]  = 0.5f;
         g_knob_active[i] = 0u;
     }
+    memset(g_pickup, 0, sizeof(g_pickup));
+    memset(&g_pickup_ctx, 0, sizeof(g_pickup_ctx));
+    memset(&g_last_knobs, 0, sizeof(g_last_knobs));
     for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
         g_prev_btns[i]    = 1u;
         g_btn_hold[i]     = 0u;
@@ -774,6 +869,13 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         return;
     }
 
+    knob_pickup_sync_ctx(&g_pickup_ctx, g_pickup, IK125_NUM_KNOBS,
+                         st->active_slot, st->alt_layer, st->stomp_mode, st->pb_focus, st->knob_pickup);
+    if (memcmp(&g_last_knobs, &st->knobs, sizeof(g_last_knobs)) != 0) {
+        g_last_knobs = st->knobs;
+        knob_pickup_unlatch_all(g_pickup, IK125_NUM_KNOBS);
+    }
+
     if (st->pedal_lock != g_lock_was) {
         g_lock_was = st->pedal_lock;
         /* Unlocked: the knobs act from where they are now, nothing jumps */
@@ -781,6 +883,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
             g_prev_knobs[i]  = g_panel.knobs[i];
             g_knob_active[i] = 0u;
         }
+        knob_pickup_unlatch_all(g_pickup, IK125_NUM_KNOBS);
         set_overlay(g_lock_was ? "LOCK ON " : "LOCK OFF", 150u);
     }
 
@@ -788,9 +891,14 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
     if (g_panel.knobs_valid == 0x1Fu) {
         if (!g_knobs_seeded) {
             for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) g_prev_knobs[i] = g_panel.knobs[i];
-            if (++g_knob_settle_t >= 15u) g_knobs_seeded = 1u;
+            if (++g_knob_settle_t >= 15u) {
+                g_knobs_seeded = 1u;
+                g_last_knobs = st->knobs;
+                knob_pickup_unlatch_all(g_pickup, IK125_NUM_KNOBS);
+            }
         } else {
             for (unsigned k = 0u; k < IK125_NUM_KNOBS; k++) {
+                float old_pos = g_prev_knobs[k];
                 int fresh = (g_knob_active[k] == 0u);
                 if (!knob_moved_ik129(g_panel.knobs[k], &g_prev_knobs[k], &g_knob_active[k])) continue;
                 if (st->pedal_lock) {
@@ -801,12 +909,56 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                 uint8_t v = (uint8_t)(pos * 127.0f + 0.5f);
                 if (v > 127u) v = 127u;
 
+                /* Determine target value & real label for pickup takeover */
+                float target = -1.0f;
+                char lbl4[5] = "    ";
+                int is_trim = 0;
+                uint8_t ui_knob = (k > 0u) ? (uint8_t)(k - 1u) : 0u;
+                if (st->stomp_mode == 3u) {
+                    if (k == IK125_KNOB_GAIN) {
+                        target = st->gain;
+                        memcpy(lbl4, "GAIN", 5u);
+                    }
+                } else if (k == IK125_KNOB_GAIN) {
+                    if (!st->alt_layer) {
+                        target = st->gain;
+                        memcpy(lbl4, "GAIN", 5u);
+                    } else {
+                        target = (float)st->input_trim_cc / 127.0f;
+                        memcpy(lbl4, "IN  ", 5u);
+                        is_trim = 1;
+                    }
+                } else if (k == IK125_KNOB_VOLUME && st->alt_layer && st->stomp_mode != 4u &&
+                           knob_map_get(&st->knobs, 1u, 3u).block == KNOB_BUILTIN) {
+                    target = (float)st->fx[FX_DELAY].p[2] / 127.0f;
+                    memcpy(lbl4, "DLY ", 5u);
+                } else {
+                    target = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : -1.0f;
+                    is_trim = ik125_knob_label(st, ui_knob, lbl4);
+                }
+
+                int pk = knob_pickup_step(&g_pickup[k], st->knob_pickup, old_pos, pos, target);
+                if (pk == KNOB_PICKUP_TURN_UP || pk == KNOB_PICKUP_TURN_DOWN) {
+                    char buf[9];
+                    int turn_up = (pk == KNOB_PICKUP_TURN_UP);
+                    if (is_trim) {
+                        uint8_t tcc = (uint8_t)(knob_pickup_clamp01(target) * 127.0f + 0.5f);
+                        if (tcc > 127u) tcc = 127u;
+                        fmt_trim_pickup_db_text(buf, tcc, turn_up);
+                    } else {
+                        fmt_knob_pickup_0_10_text(buf, lbl4, target, turn_up);
+                    }
+                    set_overlay(buf, 150u);
+                    continue;
+                }
+
                 if (st->stomp_mode == 3u) {
                     if (k == IK125_KNOB_GAIN) {
                         st->gain = pos;
                         autosave_note_edit(st->active_slot);
                         dsp_sync_legacy_knobs_to_fx();
                         g_host.send_param_report(PARAM_GAIN, v);
+                        knob_pickup_commit(&g_pickup[k], st->gain);
                         fmt_knob_0_10("GAIN", pos, 150u);
                     } else if (k >= IK125_KNOB_BASS && k <= IK125_KNOB_TREBLE) {
                         looper_tone_knob((int)(k - IK125_KNOB_BASS), pos);
@@ -825,10 +977,12 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                         autosave_note_edit(st->active_slot);
                         dsp_sync_legacy_knobs_to_fx();
                         g_host.send_param_report(PARAM_GAIN, v);
+                        knob_pickup_commit(&g_pickup[k], st->gain);
                         fmt_knob_0_10("GAIN", pos, 150u);
                     } else {
                         dsp_set_input_trim_cc(v);
                         g_host.send_param_report(PARAM_INPUT_TRIM, v);
+                        knob_pickup_commit(&g_pickup[k], (float)st->input_trim_cc / 127.0f);
                         fmt_trim_db(v, 150u);
                     }
                 } else if (k == IK125_KNOB_VOLUME && st->alt_layer && st->stomp_mode != 4u &&
@@ -837,13 +991,14 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                     dsp_set_fx_enable(FX_DELAY, (v > 2u) ? 1u : 0u);
                     dsp_set_fx_param(FX_DELAY, 2u, v);
                     g_host.send_fx_state_reply();
+                    knob_pickup_commit(&g_pickup[k], (float)st->fx[FX_DELAY].p[2] / 127.0f);
                     fmt_knob_0_10("DLY ", pos, 150u);
                 } else {
-                    uint8_t ui_knob = (uint8_t)(k - 1u); /* 0=Bass, 1=Mid, 2=Treble, 3=Volume */
                     g_host.knob_turned(st, ui_knob, pos, fresh);
-                    COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "VOL " };
-                    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "VOL " };
-                    fmt_knob_0_10(st->alt_layer ? k_alt_lbl[ui_knob] : k_main_lbl[ui_knob], pos, 150u);
+                    float after = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : pos;
+                    knob_pickup_commit(&g_pickup[k], after);
+                    if (is_trim) fmt_trim_db(v, 150u);
+                    else fmt_knob_0_10(lbl4, pos, 150u);
                 }
             }
         }

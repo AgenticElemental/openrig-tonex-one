@@ -1045,6 +1045,24 @@ impl PedalFw {
         self.at_least(1, 3, 77)
     }
 
+    /// Global knob pickup / soft takeover ([`CC_KNOB_PICKUP`], [`V146_FW`]).
+    /// Requires confirmed firmware >= v1.4.6 (returns `false` when offline / unknown).
+    pub fn knob_pickup(self) -> bool {
+        matches!(self.0, Some(v) if v >= V146_FW)
+    }
+
+    /// Global pre-ADC hardware analog input pad ([`CC_INPUT_PAD`], [`V146_FW`]).
+    /// Requires confirmed firmware >= v1.4.6 (returns `false` when offline / unknown).
+    pub fn input_pad(self) -> bool {
+        matches!(self.0, Some(v) if v >= V146_FW)
+    }
+
+    /// Exact beat-clock downbeat sync (`0x4F 04` Beat One, [`crate::tonex_tempo::BEAT_CLOCK_FW`]).
+    /// Requires confirmed firmware >= v1.4.7 (returns `false` when offline / unknown).
+    pub fn beat_clock(self) -> bool {
+        matches!(self.0, Some(v) if v >= crate::tonex_tempo::BEAT_CLOCK_FW)
+    }
+
     /// Separate Multi-Band EQ settings per EQ block (SysEx 0x3B trailing block byte, #92).
     pub fn eq_per_block(self) -> bool {
         self.at_least(1, 3, 77)
@@ -2402,6 +2420,16 @@ pub const PARAM_IDS: std::ops::RangeInclusive<u8> = CC_GAIN..=CC_KILL_DRY;
 /// 86-127, so the app sends 64 for on: the knob level on every firmware.
 /// Not in the classic chart ([`PARAM_IDS`]): that chart is CC 14..=36.
 pub const CC_PEDAL_LOCK: u8 = 44;
+/// Global knob soft takeover (pickup mode, Firmware v1.4.6+): 0-63 jump immediately, 64-127 pickup
+/// (a knob must cross its target parameter value before it begins adjusting). Persisted globally on
+/// the pedal (pedal is source of truth; not in [`PARAM_IDS`]).
+pub const CC_KNOB_PICKUP: u8 = 45;
+/// Global pre-ADC hardware codec analog input pad (Firmware v1.4.6+): 0-63 off (0 dB), 64-127 on
+/// (`-12 dB` on TONEX Pedal PCM1863, `-6 dB` on ToneX One AK4619VN). Persisted globally on the pedal
+/// (pedal is source of truth; not in [`PARAM_IDS`]).
+pub const CC_INPUT_PAD: u8 = 46;
+/// First firmware with [`CC_KNOB_PICKUP`] and [`CC_INPUT_PAD`].
+pub const V146_FW: (u8, u8, u8) = (1, 4, 6);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
@@ -2446,7 +2474,7 @@ impl PedalLock {
 }
 
 /// What pedal parameter `id` sets, and how its value 0..127 reads, as the release notes and the
-/// "Restore the classic CC chart" list say it. `None` outside [`PARAM_IDS`] and [`CC_PEDAL_LOCK`].
+/// "Restore the classic CC chart" list say it. `None` outside [`PARAM_IDS`] and global v1.3.70+/v1.4.6+ params.
 pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
     Some(match id {
         CC_GAIN => ("Gain", "0-127"),
@@ -2473,6 +2501,8 @@ pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
         CC_PB_FOCUS => ("Pedalboard focus", "block 0-13"),
         CC_KILL_DRY => ("Delay Kill Dry", "64-127 on"),
         CC_PEDAL_LOCK => ("Knob lock", "0-42 off, 43-127 the 4 knobs do nothing"),
+        CC_KNOB_PICKUP => ("Knob pickup", "0-63 jump, 64-127 soft takeover"),
+        CC_INPUT_PAD => ("Input pad", "0-63 off, 64-127 analog pad on"),
         _ => return None,
     })
 }
@@ -4407,6 +4437,16 @@ impl TonexMidi {
     /// One tap: the pedal counts it (`0x4F` 01, Firmware v1.3.52+).
     pub fn tap_tempo(&mut self) -> Result<()> {
         self.output.send(&crate::tonex_tempo::msg_tap()).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Exact SysEx message for Beat One downbeat reset (`0x4F 04`, Firmware v1.4.7+).
+    pub fn beat_one_msg() -> [u8; 8] {
+        [0xF0, 0x7D, 0x4E, 0x32, 0x4F, 0x04, 0x01, 0xF7]
+    }
+
+    /// Resets the pedal's beat clock to Beat 1 (`0x4F` 04 01, Firmware v1.4.7+).
+    pub fn beat_one(&mut self) -> Result<()> {
+        self.output.send(&Self::beat_one_msg()).map_err(|e| anyhow!("{e}"))
     }
 
     /// Builds the `0x3B` Multi-Band EQ SysEx message for `Some(slot)` (`0..=149`) or `None` (live).
@@ -6616,6 +6656,7 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexLoopReverse { index } => Some((22, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopHalf { index } => Some((23, (*index).min(ALL_LOOPS), 0)),
         Target::TonexTapTempo => Some((crate::tonex_tempo::PEDAL_ACT_TAP_TEMPO, 0, 0)),
+        Target::TonexBeatOne => Some((crate::tonex_tempo::PEDAL_ACT_BEAT_ONE, 0, 0)),
         Target::TonexSetBlockType { block, model } if *block < FX_NUM_BLOCKS => {
             Some((PEDAL_ACT_SET_BLOCK_TYPE, model & 0x7F, ((*block as u8) & 0x0F) << PEDAL_MAP_BLOCK_SHIFT))
         }
@@ -6674,6 +6715,7 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         22 => Target::TonexLoopReverse { index: e.arg0.min(ALL_LOOPS) },
         23 => Target::TonexLoopHalf { index: e.arg0.min(ALL_LOOPS) },
         crate::tonex_tempo::PEDAL_ACT_TAP_TEMPO => Target::TonexTapTempo,
+        crate::tonex_tempo::PEDAL_ACT_BEAT_ONE => Target::TonexBeatOne,
         PEDAL_ACT_SET_BLOCK_TYPE if ((e.arg1 >> PEDAL_MAP_BLOCK_SHIFT) as usize) < FX_NUM_BLOCKS => {
             Target::TonexSetBlockType { block: (e.arg1 >> PEDAL_MAP_BLOCK_SHIFT) as usize, model: e.arg0 & 0x7F }
         }
@@ -6796,6 +6838,7 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
     pedal_map_entry(&m.target).is_some()
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
+        && (fw.beat_clock() || m.target != crate::map::Target::TonexBeatOne)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
         && (fw.knob_lock() || m.target != crate::map::Target::TonexKnobLock)
         && !pedal_reserved(m.control, fw)
@@ -7928,6 +7971,27 @@ mod tests {
         assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 64 }, Target::TonexTapTempo)));
     }
 
+    #[test]
+    fn beat_one_is_stored_on_the_pedal_from_v1_4_7() {
+        use crate::map::{Control, Mapping, MidiMap, Target};
+        assert_eq!(TonexMidi::beat_one_msg(), [0xF0, 0x7D, 0x4E, 0x32, 0x4F, 0x04, 0x01, 0xF7]);
+        assert!(!PedalFw(None).beat_clock());
+        assert!(!PedalFw(Some((1, 4, 6))).beat_clock());
+        assert!(PedalFw(Some((1, 4, 7))).beat_clock());
+
+        let mut map = MidiMap::default();
+        map.assign(Control::Cc { channel: 0, cc: 65 }, Target::TonexBeatOne);
+        assert_eq!(pedal_stored(&map, PedalFw(None)), vec![false]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 4, 6)))), vec![false]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 4, 7)))), vec![true]);
+
+        let (action, arg0, arg1) = pedal_map_entry(&Target::TonexBeatOne).unwrap();
+        assert_eq!((action, arg0, arg1), (crate::tonex_tempo::PEDAL_ACT_BEAT_ONE, 0, 0));
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 65, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 65 }, Target::TonexBeatOne)));
+        assert_eq!(crate::router::press_action(&Target::TonexBeatOne), Some(crate::router::TonexAction::BeatOne));
+    }
+
     /// v1.4.87: a button for a type is stored on the pedal as action 25 (fw v1.3.55).
     #[test]
     fn a_type_button_is_stored_on_the_pedal_from_v1_3_55() {
@@ -8713,6 +8777,23 @@ mod tests {
         assert!(!PARAM_IDS.contains(&CC_PEDAL_LOCK), "not in the classic CC chart");
         assert!(PedalFw(Some(PEDAL_LOCK_FW)).pedal_lock() && !PedalFw(Some((1, 3, 69))).pedal_lock());
         assert!(PedalFw(Some(KNOB_LOCK_FW)).knob_lock() && !PedalFw(Some((1, 3, 73))).knob_lock());
+    }
+
+    #[test]
+    fn v146_global_knob_pickup_and_input_pad_constants_and_gates() {
+        assert_eq!(CC_KNOB_PICKUP, 45);
+        assert_eq!(CC_INPUT_PAD, 46);
+        assert_eq!(V146_FW, (1, 4, 6));
+        assert_eq!(param_name(CC_KNOB_PICKUP).unwrap().0, "Knob pickup");
+        assert_eq!(param_name(CC_INPUT_PAD).unwrap().0, "Input pad");
+        assert!(!PARAM_IDS.contains(&CC_KNOB_PICKUP), "not in the classic CC chart");
+        assert!(!PARAM_IDS.contains(&CC_INPUT_PAD), "not in the classic CC chart");
+        assert!(!PedalFw(Some((1, 4, 5))).knob_pickup());
+        assert!(!PedalFw(Some((1, 4, 5))).input_pad());
+        assert!(PedalFw(Some((1, 4, 6))).knob_pickup());
+        assert!(PedalFw(Some((1, 4, 6))).input_pad());
+        assert!(!PedalFw(None).knob_pickup());
+        assert!(!PedalFw(None).input_pad());
     }
 
     #[test]

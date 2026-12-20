@@ -70,6 +70,15 @@ static inline float ik129_dualgain_step(ik129_dualgain_t *s, float lo, float hi)
         ik129_dualgain_calibrate(s, lo, hi);
         return lo_d;
     }
+    if (s->holdoff > 0u) {
+        /* Stay strictly on the low-gain channel during a PGA transition holdoff and
+         * fade back smoothly afterward with zero crossover glitch. */
+        float lo_d = s->hdr.r_prev;
+        s->hdr.r_prev = lo;
+        s->hdr.env = HDR_ADC_ENV_CAP;
+        s->holdoff--;
+        return lo_d;
+    }
     return hdr_adc_step_cfg(&s->hdr, hi_d, lo, s->gain, s->inv_gain, 1.0f);
 }
 

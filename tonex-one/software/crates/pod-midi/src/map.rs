@@ -131,6 +131,7 @@ pub enum Target {
     TonexStompMode { mode: u8 },
     TonexAbCompare,
     TonexTapTempo,
+    TonexBeatOne,
     TonexSplitToggle,
     TonexSplitBlend,
     TonexFreezeTrigger,
@@ -225,6 +226,7 @@ impl Target {
                 | Target::TonexStompMode { .. }
                 | Target::TonexAbCompare
                 | Target::TonexTapTempo
+                | Target::TonexBeatOne
                 | Target::TonexSplitToggle
                 | Target::TonexSplitBlend
                 | Target::TonexFreezeTrigger
@@ -315,6 +317,7 @@ impl Target {
             }
             Target::TonexAbCompare => "ToneX A/B compare".into(),
             Target::TonexTapTempo => "ToneX tap tempo".into(),
+            Target::TonexBeatOne => "ToneX beat one".into(),
             Target::TonexSplitToggle => "ToneX Split A/B on/off".into(),
             Target::TonexSplitBlend => "ToneX Split A/B blend".into(),
             Target::TonexFreezeTrigger => "ToneX Audio Freeze hold/latch".into(),

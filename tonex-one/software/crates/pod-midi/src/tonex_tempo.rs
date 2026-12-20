@@ -26,6 +26,12 @@ pub const SIXTEENTH_FW: (u8, u8, u8) = (1, 3, 69);
 /// The pedal's MIDI map action for a tap (`fw/midi_map.h` `MM_ACT_TAP_TEMPO`).
 pub const PEDAL_ACT_TAP_TEMPO: u8 = 24;
 
+/// First firmware with exact beat-clock downbeat sync (`0x4F 04` Beat One, #141).
+pub const BEAT_CLOCK_FW: (u8, u8, u8) = (1, 4, 7);
+
+/// The pedal's MIDI map action for Beat One downbeat reset (`fw/midi_map.h` `MM_ACT_BEAT_ONE`).
+pub const PEDAL_ACT_BEAT_ONE: u8 = 27;
+
 /// BPM range (the pedal keeps it x10).
 pub const BPM_MIN: f32 = 40.0;
 pub const BPM_MAX: f32 = 240.0;

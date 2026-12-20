@@ -1,0 +1,29 @@
+[package]
+name = "openrig-audio-probe"
+description = "OpenRig audio probe (by askit.fun): measures openrig-audio on Android with a USB audio interface in a loop (round trip per latency mode, each leg, callback sizes, a long glitch run, the monitor route). A dev tool, not shipped."
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+publish = false
+
+# The APK's native library (libopenrig_audio_probe.so), loaded by android.app.NativeActivity. Built
+# by build.ps1; on other OSes it builds as a plain library so the workspace checks and tests it.
+[lib]
+name = "openrig_audio_probe"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+openrig-audio.workspace = true
+openrig-core.workspace = true
+openrig-midi.workspace = true
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+anyhow.workspace = true
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+android_logger = "0.14"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }

@@ -331,6 +331,14 @@ int  fx_delay_sdram_ready(void); /* 1 when each delay instance owns its own 2000
 /* Gain already applied to the signal reaching Delay / Reverb (see dsp.c volume_before_time_fx). */
 void fx_set_time_fx_level(float g);
 void fx_begin_block(void); /* Reset per-48-sample dynamic buffer pool counters (Mod1 / Rotary dual-instance) */
+
+/* Exact beat clock (v1.4.7, #141) */
+extern volatile uint32_t g_beat_phase, g_beat_inc;
+extern volatile uint8_t  g_beat_held;
+extern uint8_t           g_fx_beat_cycles[FX_ASSIGNABLE_SLOTS];
+static inline void fx_beat_tick(void) { g_beat_phase += g_beat_inc; }
+COLD_TEXT void fx_beat_one(void);
+COLD_TEXT void fx_beat_free(void);
 void fx_eq_ext_default(eq_ext_cfg_t *cfg);
 void fx_set_eq_ext_block(int sidx, const eq_ext_cfg_t *cfg);
 void fx_set_eq_ext(const eq_ext_cfg_t *cfg);

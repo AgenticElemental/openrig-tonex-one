@@ -1,0 +1,7 @@
+OpenRig audio probe 0.1.0.2 · HONOR HEY-W09 · Android 12 (API 31)
+
+Loop: plays on soundcore Liberty 4 Pro (Bluetooth), records Microphone (built-in, bottom)
+Low-Latency (AAudio): round trip — over 0 runs · output leg 532.8 – 550.1 ms (median 544.3) · input leg 4.8 – 5.1 ms (median 5.1) · granted out SharedStandard / in SharedLowLatency, burst 960 frames; output: Android didn't give this device its low-latency path · error: found 12 of 4 clicks (recording peak -35.1 dBFS): is the loop on?
+Exclusive (AAudio MMAP): round trip — over 0 runs · output leg 529.5 – 560.6 ms (median 553.0) · input leg 2.7 – 4.6 ms (median 3.7) · granted out SharedStandard / in Exclusive, burst 960 frames; output: Android shares this device (no exclusive MMAP path for it); Android didn't give this device its low-latency path · error: found 10 of 4 clicks (recording peak -27.4 dBFS): is the loop on?
+Standard (AAudio): round trip — over 0 runs · error: output: bt:soundcore Liberty 4 Pro isn't connected
+Monitor route Microphone (built-in, bottom) → Speaker (built-in): openrig-audio's estimate 11.0 – 11.0 ms (median 11.0) (its buffers only, not the speaker's own delay) · 3 xruns in 15 s · burst in 96 / out 96 frames

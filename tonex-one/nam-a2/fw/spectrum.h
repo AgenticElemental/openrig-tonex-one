@@ -7,8 +7,9 @@
  * reads flat). Each band goes out as one byte: 0 = -96 dBFS or less, 127 = 0 dBFS, where 0 dBFS is
  * a full-scale sine. Nothing runs, and nothing is sent, while no one asks.
  *
- * The capture and the analysis run from ITCM (EXT_ITCM: callers check ext_itcm_ready()); the rings
- * and the FFT workspace live in .noinit_itcm. The analysis itself is pure, so the host tests run it.
+ * The capture runs from ITCM (EXT_ITCM: callers check ext_itcm_ready()); the incremental analysis
+ * runs from L1 I-cached SDRAM (COLD_TEXT: callers check cold_code_ready()); the rings and the FFT
+ * workspace live in .noinit_itcm. The analysis itself is pure, so the host tests run it.
  */
 #ifndef SPECTRUM_H
 #define SPECTRUM_H

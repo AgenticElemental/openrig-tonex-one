@@ -1,0 +1,15 @@
+[package]
+name = "openrig"
+description = "Unified OpenRig desktop app over openrig-device drivers with automatic Standalone fallback"
+edition.workspace = true
+version = "0.2.0"
+license.workspace = true
+
+[[bin]]
+name = "openrig"
+path = "src/main.rs"
+
+[dependencies]
+openrig-core = { path = "../../crates/openrig-core", features = ["device", "fx"] }
+openrig-device.workspace = true
+openrig-driver-standalone.workspace = true

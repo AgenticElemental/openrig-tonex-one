@@ -504,3 +504,15 @@ Flag bits (`preset_v2_flags`):
 Hold actions (`0x06`): `0`=Tuner (3 s), `1`=Bypass (3 s), `2`=Clear Looper (3 s), `3`=Freeze
 momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..13`, >=250 ms),
 `6`=Momentary Stutter Looper (>=250 ms, 100-500 ms BPM-synced slice), `7`=Off.
+
+## 6. Exact Beat Clock and Beat One (`v1.4.7`, `#141`)
+
+- `HELLO_REPLY` advertises `PROTO_FEAT_BEAT` (`0x80`, bit 7) when the firmware supports the exact
+  beat clock.
+- `TEMPO` (`0x4F`) sub-op `0x04` (editor-only): `F0 7D 4E 32 4F 04 <what> [<bpm_x10 hi7> <bpm_x10 lo7>] F7`
+  - `<what>`: `0` = tempo only, `1` = reset beat clock to Beat One (holds phase locked for synced Tremolo and Slicer
+    and flashes all LEDs briefly), `2` = release Beat One lock (free-running exact tempo speed).
+  - Optional `<bpm_x10 hi7> <bpm_x10 lo7>` updates the BPM live/volatile only (not saved to QSPI
+    flash) so controllers can update tempo per song without flash wear; when BPM changes, synced
+    blocks update and the pedal sends `0x73` FX state.
+- MIDI map action `MM_ACT_BEAT_ONE` (`27`) triggers Beat One directly from a mapped controller.

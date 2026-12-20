@@ -1,0 +1,30 @@
+[package]
+name = "openrig-bt-midi"
+description = "OpenRig BT Midi (by askit.fun): a phone or tablet as a Bluetooth LE MIDI controller you design: pads, faders, knobs, XY pads and tilt, placed, sized, labelled and coloured as you like, for any BLE MIDI host"
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+publish = false
+
+# The APK's native library (libopenrig_bt_midi.so), loaded by fun.askit.openrig.core.OpenRigActivity
+# (a NativeActivity). Built by core/packaging/android/build-apk.ps1 (see android/app.psd1). The
+# `bt-midi-preview` binary runs the same UI in a desktop window (no Bluetooth) for layout work.
+[lib]
+name = "openrig_bt_midi"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bt-midi-preview"
+path = "src/preview.rs"
+
+[dependencies]
+openrig-core = { workspace = true, features = ["files"] }
+openrig-midi.workspace = true
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }

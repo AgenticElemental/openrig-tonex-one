@@ -21,6 +21,7 @@ typedef struct {
     void (*select_next_valid_slot)(void);
     void (*select_prev_valid_slot)(void);
     void (*knob_turned)(dsp_state_t *st, uint8_t knob, float pos, int fresh);
+    float (*knob_current_pos)(const dsp_state_t *st, uint8_t knob);
     uint8_t (*persist_save_header_settings)(void);
     int  (*controller_ready)(void);
     void (*autosave_toggle_on_pedal)(void);

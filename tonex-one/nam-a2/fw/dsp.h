@@ -220,6 +220,8 @@ typedef struct {
     uint8_t    fs_mode_mask;    /* v1.6 Usability #1: bits 0..4 enabled footswitch modes (default 0x1F) */
     uint8_t    fs_mode_order[5];/* v1.6 Usability #1: permutation of 0..4 (default {0,1,2,3,4}) */
     uint8_t    stomp_hold_arg;  /* v1.6 Usability #2: arg for hold action (e.g. block 0..13 for action 5) */
+    uint8_t    knob_pickup;     /* v1.4.6 (#202): 1 = opt-in Soft Parameter Takeover / Pickup mode */
+    uint8_t    input_pad;       /* v1.4.6 (#209): 1 = opt-in Hardware Analog Input Pad ON */
 } dsp_state_t;
 
 /* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */
@@ -388,6 +390,7 @@ void dsp_set_knob_map(int slot_or_live, const knob_map_t *m);
  * gain; 10-band: its group of bands, moved together; `fresh` = a new turn of the knob). 0 = the EQ block
  * isn't multi-band (the knob keeps its tone-stack job). */
 int  dsp_eq_knob(uint8_t knob, float pos, int fresh);
+COLD_TEXT float dsp_eq_knob_current(uint8_t knob);
 
 /* Live or per-slot 10-Band Graphic / 3- & 10-Band Parametric EQ config (slot_or_live: 0..15 or 0x7F = live) */
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);
@@ -413,6 +416,7 @@ void dsp_sync_legacy_knobs_to_fx(void);
 /* Set Global Guitar Input Trim (CC 25: 0..127 -> -15.0..+15.0 dB, 64 = 0.0 dB).
  * Splits gain cleanly between AK4619VN analog preamp (-6..+9 dB in 3 dB steps) & float32 fine trim! */
 void dsp_set_input_trim_cc(uint8_t cc_val);
+int  dsp_set_input_pad(uint8_t pad);
 
 /* Get valid-slot bitmask (bit i = slot i has valid preset; legacy slots 0..15) */
 uint16_t dsp_valid_slot_mask(void);

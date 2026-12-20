@@ -53,7 +53,7 @@ static const float k_ik129_boost_lin[25] = {
     3.162278f, 3.349654f, 3.548134f, 3.758374f, 3.981072f
 };
 static float g_ik129_boost_gain = 1.0f;
-static uint8_t g_ik129_adc_step = 2u;
+static uint8_t g_ik129_adc_pad  = 0xFFu; /* unknown until startup PGA writes succeed */
 /* Set once the PCM1863 answered on LPI2C2: this build runs on a TONEX Pedal (codec_board_confirmed). */
 static uint8_t g_board_confirmed = 0u;
 /* codec_board_variant: 1 = no MCP4451 at 0x2C (it NACKs), 2 = it answered; 0 until the board check. */
@@ -268,7 +268,7 @@ int codec_init(void) {
     ik129_dualgain_reset(&g_dualgain);
     g_tx_vol_q15 = 0x8000;
     g_ik129_boost_gain = 1.0f;
-    g_ik129_adc_step = 2u;
+    g_ik129_adc_pad  = 0xFFu;
 
     /* GPIO_B0_00 (Main Out / PCM1789 reset) stays undriven here: its board pull-down keeps it muted
      * until codec_unmute, which drives it only on a confirmed TONEX Pedal. */
@@ -352,8 +352,10 @@ int codec_init(void) {
             ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, k_pcm_init[i][0], k_pcm_init[i][1]);
         }
     }
-    ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, 0x00u);
-    ok &= ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, 0x00u);
+    int pga1_ok = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, 0x00u);
+    int pga2_ok = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, 0x00u);
+    if (pga1_ok && pga2_ok) g_ik129_adc_pad = 0u;
+    ok &= (pga1_ok && pga2_ok);
 
     /* Board check: the PCM1863 reads back its page register (0) at 0x4A. The hardware LPI2C reports a
      * NACK or a stuck bus as a failed transfer, so on any other pedal this stays 0: no unmute, no
@@ -536,14 +538,31 @@ void codec_set_hp_boost_steps(uint8_t steps) {
     g_ik129_boost_gain = k_ik129_boost_lin[steps];
 }
 
+int codec_set_input_pad(uint8_t pad) {
+    /* Hardware analog input pad on TI PCM1863 (signed 7.1 two's complement PGA gain):
+     *   pad == 0: 0x00 = 0.0 dB default.
+     *   pad != 0: 0xE8 = -12.0 dB.
+     * Returns 1 when already matching or both writes succeed; 0 on failure. */
+    uint8_t p = pad ? 1u : 0u;
+    if (p == g_ik129_adc_pad) return 1;
+    uint8_t reg_val = p ? 0xE8u : 0x00u;
+    int ok1 = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, reg_val);
+    int ok2 = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, reg_val);
+    if (ok1 && ok2) {
+        g_ik129_adc_pad = p;
+        g_dualgain.s_ll = g_dualgain.s_lh = g_dualgain.s_hh = 0.0f;
+        g_dualgain.cal_n = 0u;
+        g_dualgain.holdoff = IK129_DG_CAL_HOLDOFF;
+        return 1;
+    }
+    if (ok1 || ok2) g_ik129_adc_pad = 0xFFu; /* partial write: force full retry */
+    return 0;
+}
+
 void codec_set_adc_gain_step(uint8_t step) {
-    /* OpenRig 0..5 (-6..+9 dB in 3 dB steps) -> PCM186x signed 7.1 PGA gain. */
-    static const uint8_t k_pcm_pga[6] = { 0xF4u, 0xFAu, 0x00u, 0x06u, 0x0Cu, 0x12u };
-    if (step > 5u) step = 5u;
-    if (step == g_ik129_adc_step) return;
-    g_ik129_adc_step = step;
-    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, k_pcm_pga[step]);
-    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, k_pcm_pga[step]);
+    /* Delegate to codec_set_input_pad so no stale caller can overwrite active pad state. */
+    (void)step;
+    (void)codec_set_input_pad((g_ik129_adc_pad == 1u) ? 1u : 0u);
 }
 
 int codec_i2c_write(uint8_t reg, uint8_t val) {

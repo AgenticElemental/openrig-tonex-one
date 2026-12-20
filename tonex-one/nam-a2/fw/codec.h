@@ -60,6 +60,7 @@ void     codec_set_test_tone(uint8_t mode); /* 0=off, 1=440Hz@0.125, 2=440Hz@0.7
 void     codec_set_tx_volume(float v);      /* 0.0–1.0 software amplitude scalar on test-tone TX samples */
 void     codec_set_hp_boost_steps(uint8_t steps); /* 0..24 half-dB steps (0=0.0 dB, 12=+6.0 dB, 24=+12.0 dB) */
 void     codec_set_adc_gain_step(uint8_t step);   /* 0..5 -> AK4619VN analog preamp -6, -3, 0, +3, +6, +9 dB */
+int      codec_set_input_pad(uint8_t pad);        /* 0 = 0 dB default, 1 = pad ON; returns 1 on success/match, 0 if deferred/failed */
 int      codec_i2c_write(uint8_t reg, uint8_t val);
 int      codec_i2c_read(uint8_t reg, uint8_t *val_out);
 void     codec_reset_adc_peaks(void);

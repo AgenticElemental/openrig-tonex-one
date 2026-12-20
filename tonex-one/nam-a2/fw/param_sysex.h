@@ -64,7 +64,10 @@ enum {
     /* v1.3.70 Pedal Lock (chadt927), v1.3.74 a knob lock: the 4 knobs do nothing (ALT and the
      * footswitch work), for a pedal run from MIDI; hold ALT 3 s on the pedal toggles it */
     PARAM_PEDAL_LOCK = 44,      /* < 43 off, else knobs locked (persisted); reported 0 / 64 */
-    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_PEDAL_LOCK
+    /* v1.4.6 (#202, #209): opt-in soft parameter takeover and hardware analog input pad */
+    PARAM_KNOB_PICKUP = 45,     /* >= 64: Soft Takeover / Pickup mode ON, < 64: Jump mode OFF (default 0) */
+    PARAM_INPUT_PAD = 46,       /* >= 64: Hardware Analog Input Pad ON, < 64: OFF (default 0) */
+    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_INPUT_PAD
 };
 
 /* Knob lock 0 / 1 <-> PARAM_PEDAL_LOCK value. v1.3.70-73 had a third level at 86-127 (the footswitch

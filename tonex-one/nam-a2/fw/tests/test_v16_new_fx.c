@@ -8,6 +8,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Exact beat clock globals (normally defined in fx.c) */
+#include "../fx.h"
+volatile uint32_t g_beat_phase = 0u;
+volatile uint32_t g_beat_inc = 0u;
+volatile uint8_t  g_beat_held = 0u;
+uint8_t           g_fx_beat_cycles[FX_ASSIGNABLE_SLOTS];
+
 #include "../fx_v16.c"
 
 /* Minimal mock SDRAM allocator for host testing */

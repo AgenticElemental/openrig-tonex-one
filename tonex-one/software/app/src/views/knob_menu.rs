@@ -247,10 +247,15 @@ pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
     let arrow = if tonex.show_knob_drawer { "▴" } else { "▾" };
     let hover = "What the pedal's Main / Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers";
     let unsaved = super::unsaved::knobs_changed(ui.ctx());
-    let label = if unsaved {
-        RichText::new(format!("Pedal knobs: {} * {arrow}", tonex.knob_mode.label())).color(openrig_core::rig::unsaved::UNSAVED)
+    let mode_txt = if tonex.knob_pickup {
+        format!("{} · Pickup", tonex.knob_mode.label())
     } else {
-        RichText::new(format!("Pedal knobs: {} {arrow}", tonex.knob_mode.label()))
+        tonex.knob_mode.label().to_string()
+    };
+    let label = if unsaved {
+        RichText::new(format!("Pedal knobs: {mode_txt} * {arrow}")).color(openrig_core::rig::unsaved::UNSAVED)
+    } else {
+        RichText::new(format!("Pedal knobs: {mode_txt} {arrow}"))
     };
     if openrig_core::widgets::choice_chip(
         ui,
@@ -351,6 +356,25 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
             .on_hover_text("Knobs of this preset only");
         if mode != tonex.knob_mode {
             out.push(Intent::Tonex(TonexIntent::SetKnobMode(mode)));
+        }
+    });
+    let pickup_supported = tonex.pedal_fw().knob_pickup();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Knob takeover (global):").size(12.0).color(theme::MUTED));
+        let mut pickup = tonex.knob_pickup;
+        ui.add_enabled_ui(pickup_supported, |ui| {
+            openrig_core::widgets::choice(ui, &mut pickup, false, "Jump")
+                .on_hover_text("Knobs immediately jump the parameter to the physical knob position as soon as turned.")
+                .on_disabled_hover_text("Soft Takeover (Pickup) needs a connected pedal on firmware v1.4.6 or newer.");
+            openrig_core::widgets::choice(ui, &mut pickup, true, "Pickup (Soft Takeover)")
+                .on_hover_text("Knobs wait until they cross the current parameter value before taking over, preventing sudden jumps after preset changes.")
+                .on_disabled_hover_text("Soft Takeover (Pickup) needs a connected pedal on firmware v1.4.6 or newer.");
+        });
+        if pickup != tonex.knob_pickup {
+            out.push(Intent::Tonex(TonexIntent::SetCc {
+                cc: pod_midi::tonex::CC_KNOB_PICKUP,
+                value: if pickup { 127 } else { 0 },
+            }));
         }
     });
     let hint = match tonex.knob_mode {
