@@ -33,9 +33,16 @@ fn pan_colour(pan: u8) -> Color32 {
 pub fn pan_text(v: u8) -> String {
     match v {
         64 => "C".to_string(),
-        v if v < 64 => format!("L {}", 64 - v),
-        v => format!("R {}", v - 64),
+        v if v < 64 => format!("L {}", (((64 - v) as u32 * 100) + 32) / 64),
+        v => format!("R {}", (((v - 64) as u32 * 100) + 31) / 63),
     }
+}
+
+/// Builds the 2-tap stereo Dual Delay unit, adopting `MTAP_FLAG_LOUD` when running v1.6+ firmware.
+fn dual_delay_unit(block: u8, supports_v16: bool) -> (TonexMtapUnit, bool) {
+    let mut u = TonexMtapUnit::dual_delay(block);
+    let adopted = supports_v16 && u.adopt_loud();
+    (u, adopted)
 }
 
 fn level_text(v: u8, max_gain: f32) -> String {
@@ -86,7 +93,12 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
             .on_hover_text("2 active stereo taps (75% L, 100% R); taps 3 & 4 muted for lower CPU")
             .clicked()
         {
-            out.push(Intent::Tonex(TonexIntent::SetMtap(with_unit(tonex, block, Some(TonexMtapUnit::dual_delay(block))))));
+            let (u, adopted) = dual_delay_unit(block, tonex.supports_v16());
+            if adopted {
+                let flags = tonex.v16_extras.flags | pod_midi::tonex::PRESET_V2_FLAG_MTAP_LOUD;
+                out.push(Intent::Tonex(TonexIntent::SetV16PresetFlags(flags)));
+            }
+            out.push(Intent::Tonex(TonexIntent::SetMtap(with_unit(tonex, block, Some(u)))));
             return;
         }
         if own.is_some() {
@@ -401,10 +413,20 @@ mod tests {
     #[test]
     fn pan_reads_left_centre_right() {
         assert_eq!(pan_text(64), "C");
-        assert_eq!(pan_text(0), "L 64");
-        assert_eq!(pan_text(127), "R 63");
+        assert_eq!(pan_text(0), "L 100");
+        assert_eq!(pan_text(32), "L 50");
+        assert_eq!(pan_text(127), "R 100");
         assert_eq!(pan_colour(64), Color32::from_rgb(230, 232, 236));
         assert_eq!(pan_colour(0), LEFT);
+    }
+
+    #[test]
+    fn dual_delay_adopts_loud_flag_on_v16() {
+        let (u_v16, adopted_v16) = dual_delay_unit(7, true);
+        assert!(adopted_v16 || u_v16.is_loud(), "Dual Delay on v1.6 must use loud tap scaling");
+        let (u_legacy, adopted_legacy) = dual_delay_unit(7, false);
+        assert!(!adopted_legacy);
+        assert!(!u_legacy.is_loud());
     }
 
     #[test]

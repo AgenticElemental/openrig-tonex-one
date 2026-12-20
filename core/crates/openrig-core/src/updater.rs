@@ -1221,6 +1221,102 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
     release_info_from_gh(rel, slug)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_semver_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_strict_semver(s: &str) -> Option<((u32, u32, u32), Option<Vec<String>>)> {
+    if s.is_empty() {
+        return None;
+    }
+    let (without_build, build_opt) = match s.split_once('+') {
+        Some((main, build)) => (main, Some(build)),
+        None => (s, None),
+    };
+    if let Some(build) = build_opt {
+        if build.is_empty() || build.contains('+') {
+            return None;
+        }
+        for id in build.split('.') {
+            if id.is_empty() || !id.bytes().all(is_semver_ident_char) {
+                return None;
+            }
+        }
+    }
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, Some(pre)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let parse_num = |p: &str| -> Option<u32> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if p.len() > 1 && p.starts_with('0') {
+            return None;
+        }
+        p.parse::<u32>().ok()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = parse_num(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre_idents = if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for id in pre.split('.') {
+            if id.is_empty() || !id.bytes().all(is_semver_ident_char) {
+                return None;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                return None;
+            }
+            ids.push(id.to_string());
+        }
+        Some(ids)
+    } else {
+        None
+    };
+    Some(((major, minor, patch), pre_idents))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn verify_macos_bundle_version(
+    found: &str,
+    info_tag: &str,
+    info_version: (u32, u32, u32),
+) -> Result<(), String> {
+    let raw_tag = info_tag.trim();
+    let stripped = raw_tag
+        .strip_prefix('v')
+        .or_else(|| raw_tag.strip_prefix('V'))
+        .unwrap_or(raw_tag);
+    let fallback = format!("{}.{}.{}", info_version.0, info_version.1, info_version.2);
+    let (expected_label, expected_parsed) = match parse_strict_semver(stripped) {
+        Some(parsed) => (stripped, parsed),
+        None => {
+            let parsed = parse_strict_semver(&fallback).ok_or_else(|| {
+                format!("Invalid expected version {fallback}; not installed.")
+            })?;
+            (fallback.as_str(), parsed)
+        }
+    };
+    let found_trimmed = found.trim();
+    if parse_strict_semver(found_trimmed) == Some(expected_parsed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "The update package holds version {found_trimmed}, not {expected_label}; not installed."
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,6 +1330,24 @@ mod tests {
         assert_eq!(parse_semver("bad"), None);
         assert_eq!(parse_semver("1.2.3.4"), None);
         assert!(parse_semver("v1.2.1") > parse_semver("v1.2.0"));
+    }
+
+    #[test]
+    fn macos_bundle_version_check_handles_stable_and_prerelease() {
+        assert_eq!(verify_macos_bundle_version("1.5.20", "v1.5.20", (1, 5, 20)), Ok(()));
+        assert_eq!(verify_macos_bundle_version("1.6.0-rc.4", "v1.6.0-rc.4", (1, 6, 0)), Ok(()));
+        assert_eq!(verify_macos_bundle_version("1.6.0-rc.4+build.1", "v1.6.0-rc.4", (1, 6, 0)), Ok(()));
+        assert!(verify_macos_bundle_version("1.6.0-rc.2", "v1.6.0-rc.4", (1, 6, 0)).is_err());
+        assert!(verify_macos_bundle_version("1.6.0-RC.4", "v1.6.0-rc.4", (1, 6, 0)).is_err());
+        assert!(verify_macos_bundle_version("1.6.0-rc.4", "v1.6.0", (1, 6, 0)).is_err());
+        assert!(verify_macos_bundle_version("1.6.0", "v1.6.0-rc.4", (1, 6, 0)).is_err());
+        for bad in ["", "not-a-version", "1.6", "01.6.0", "1.6.0+", "1.6.0-", "1.6.0-rc.04", "1.6.0-rc..4", "v1.6.0"] {
+            assert!(verify_macos_bundle_version(bad, "v1.6.0", (1, 6, 0)).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(verify_macos_bundle_version("1.6.0", "v1.6.0-rc.04", (1, 6, 0)), Ok(()));
+        assert!(verify_macos_bundle_version("1.6.0-rc.04", "v1.6.0-rc.04", (1, 6, 0)).is_err());
+        assert_eq!(verify_macos_bundle_version("1.5.20", "nightly", (1, 5, 20)), Ok(()));
+        assert!(verify_macos_bundle_version("1.5.19", "nightly", (1, 5, 20)).is_err());
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -68,6 +68,7 @@ static void test_fx_setup(void) {
     g_dly[0].buf_l = g_fake_fxram.dly_l;
     g_dly[0].buf_r = g_fake_fxram.dly_r;
     g_dly[0].len   = DELAY_MAX_SAMPLES;
+    g_dly[0].max_len = DELAY_MAX_SAMPLES;
     g_dly[0].dir   = 1;
     g_rev[0].t = &g_rev_ram.rev_a;
     g_rev[1].t = &g_fake_fxram.rev_b;
@@ -113,13 +114,13 @@ static void test_84_drive_unity(void) {
     /* Verify Drive & Drive2 both run cleanly with UNITY_DRIVE flag set. */
     fx_set_preset_flags(0x02u);
     fx_block_t b = { .enabled = 1u, .model = 0u, .p = { 64u, 64u, 64u, 0u } };
-    float l[48], r[48];
-    for (int i = 0; i < 48; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
     fx_process_drive(2, l, r, &b);
-    for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive finite");
-    for (int i = 0; i < 48; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive finite");
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
     fx_process_drive2(2, l, r, &b);
-    for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive2 finite");
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive2 finite");
     fx_set_preset_flags(0u);
     printf("  #84 drive unity: cc=64 -> %.4f, cc=127 -> %.4f\n", g64, g127);
 }
@@ -135,12 +136,13 @@ static void test_90_mtap_loud(void) {
     fx_set_mtap(0, &u);
     fx_block_t b = { .enabled = 1u, .model = (FXCAT_DELAY << 3) | 6u, .p = { 40u, 120u, 100u, 20u } };
     fx_set_delay_needs(fx_delay_need(&b, 0), 0u);
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     float peak = 0.0f;
-    for (int blk = 0; blk < 200; blk++) {
-        float l[48] = {0}, r[48] = {0};
+    for (int blk = 0; blk < 200 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
         if (blk == 0) l[0] = r[0] = 0.8f;
         fx_process_delay_trails(0, l, r, &b, 1);
-        for (int i = 0; i < 48; i++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(l[i]) && isfinite(r[i]), "#90 mtap loud finite");
             float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
             if (a > peak) peak = a;
@@ -148,6 +150,62 @@ static void test_90_mtap_loud(void) {
     }
     CHECK(peak < 8.0f, "#90 mtap loud normalized feedback must not run away");
     printf("  #90 mtap loud: peak=%.4f (no runaway)\n", peak);
+
+    /* Verify MTAP_FLAG_LOUD survives dsp_set_mtap() flag masking and check unity/hard-pan tap gains. */
+    uint8_t masked = mtap_sanitize_flags((uint8_t)(MTAP_FLAG_FREE | MTAP_FLAG_LOUD | 0xFCu));
+    CHECK((masked & MTAP_FLAG_LOUD) != 0u, "#90 MTAP_FLAG_LOUD survives mtap_sanitize_flags()");
+    CHECK((masked & MTAP_FLAG_FREE) != 0u, "#90 MTAP_FLAG_FREE survives mtap_sanitize_flags()");
+    CHECK((masked & 0xFCu) == 0u, "#90 unknown flag bits stripped by mtap_sanitize_flags()");
+
+    const uint8_t pans[3] = { 64u, 0u, 127u };
+    for (int p = 0; p < 3; p++) {
+        test_fx_setup();
+        mtap_unit_t ug;
+        mtap_unit_default(&ug, FX_DELAY);
+        ug.flags = MTAP_FLAG_LOUD;
+        for (int t = 0; t < 4; t++) {
+            ug.tap[t].lvl_cc = (t == 0) ? 127u : 0u;
+            ug.tap[t].fb_cc = 0u;
+            ug.tap[t].pan_cc = pans[p];
+            /* ~12.21 ms free-mode tap time (code 100 * 2000 / 16383 ms ~= 586 samples) */
+            uint32_t code = 100u;
+            ug.flags = (uint8_t)(MTAP_FLAG_LOUD | MTAP_FLAG_FREE);
+            ug.tap[t].time_hi = (uint8_t)((code >> 7) & 0x7Fu);
+            ug.tap[t].time_lo = (uint8_t)(code & 0x7Fu);
+        }
+        fx_set_mtap(0, &ug);
+        fx_block_t bg = { .enabled = 1u, .model = (FXCAT_DELAY << 3) | 6u,
+                          .p = { 40u, 0u, 127u, 0u } }; /* fb=0, mix=127, mod=0 */
+        fx_set_delay_needs(fx_delay_need(&bg, 0), 0u);
+        float pk_l = 0.0f, pk_r = 0.0f;
+        const float amp = 0.25f;
+        const int bpm = 48 / DSP_BLOCK_SIZE;
+        for (int blk = 0; blk < 40 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = (blk < 6 * bpm) ? amp : 0.0f;
+            fx_process_delay_trails(0, l, r, &bg, 1);
+            if (blk >= 13 * bpm && blk < 18 * bpm) { /* steady-state echo after dry pulse ends */
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    if (fabsf(l[i]) > pk_l) pk_l = fabsf(l[i]);
+                    if (fabsf(r[i]) > pk_r) pk_r = fabsf(r[i]);
+                }
+            }
+        }
+        float gl = pk_l / amp, gr = pk_r / amp;
+        if (pans[p] == 64u) {
+            CHECK(gl > 0.85f && gl < 1.15f && gr > 0.85f && gr < 1.15f,
+                  "#90 centered loud tap outputs ~1.0 unity per side");
+            printf("  #90 centered (pan=64): gain_l=%.3f, gain_r=%.3f\n", gl, gr);
+        } else if (pans[p] == 0u) {
+            CHECK(gl > 1.70f && gl < 2.30f && gr < 0.05f,
+                  "#90 hard-left loud tap outputs ~2.0 (+6 dB) on L");
+            printf("  #90 hard-left (pan=0): gain_l=%.3f, gain_r=%.3f\n", gl, gr);
+        } else {
+            CHECK(gr > 1.70f && gr < 2.30f && gl < 0.05f,
+                  "#90 hard-right loud tap outputs ~2.0 (+6 dB) on R");
+            printf("  #90 hard-right (pan=127): gain_l=%.3f, gain_r=%.3f\n", gl, gr);
+        }
+    }
 }
 
 static void test_64_trem_shape(void) {
@@ -156,14 +214,15 @@ static void test_64_trem_shape(void) {
         uint8_t sh[4] = { (shape_idx == 0) ? 1u : ((shape_idx == 1) ? 64u : 127u), 0u, 0u, 0u };
         fx_set_ext_p(fx_slot_index(FX_MOD2), sh);
         float max_step = 0.0f, prev = 0.5f;
-        for (int blk = 0; blk < 30; blk++) {
-            float l[48], r[48];
-            for (int i = 0; i < 48; i++) l[i] = r[i] = 0.5f;
+        const int bpm = 48 / DSP_BLOCK_SIZE;
+        for (int blk = 0; blk < 30 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.5f;
             fx_process_mod2(fx_slot_index(FX_MOD2), l, r, &b);
-            for (int i = 0; i < 48; i++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 CHECK(isfinite(l[i]) && fabsf(l[i]) <= 1.01f, "#64 optical trem finite");
                 float d = fabsf(l[i] - prev);
-                if (blk > 0 && d > max_step) max_step = d;
+                if (blk >= bpm && d > max_step) max_step = d;
                 prev = l[i];
             }
         }
@@ -174,27 +233,29 @@ static void test_64_trem_shape(void) {
     b.model = (FXCAT_MOD2 << 3) | 4u;
     uint8_t sq[4] = { 127u, 0u, 0u, 0u };
     fx_set_ext_p(fx_slot_index(FX_MOD2), sq);
-    for (int blk = 0; blk < 20; blk++) {
-        float l[48], r[48];
-        for (int i = 0; i < 48; i++) l[i] = r[i] = 0.3f * sinf(0.1f * (float)(blk * 48 + i));
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+    for (int blk = 0; blk < 20 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.3f * sinf(0.1f * (float)(blk * DSP_BLOCK_SIZE + i));
         fx_process_mod2(fx_slot_index(FX_MOD2), l, r, &b);
-        for (int i = 0; i < 48; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 2.0f, "#64 harm trem finite");
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 2.0f, "#64 harm trem finite");
     }
 }
 
 static void test_76_spring_reverb(void) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     test_fx_setup();
     fx_block_t b = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 64u, 100u, 127u } };
     float peak = 0.0f, tail_energy = 0.0f;
-    for (int blk = 0; blk < 600; blk++) {
-        float l[48] = {0}, r[48] = {0};
+    for (int blk = 0; blk < 600 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
         if (blk == 0) l[0] = r[0] = 1.0f;
         fx_process_reverb_trails(0, l, r, &b, 1);
-        for (int i = 0; i < 48; i++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(l[i]) && isfinite(r[i]), "#76 spring finite");
             float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
             if (a > peak) peak = a;
-            if (blk >= 20 && blk < 300) tail_energy += l[i] * l[i] + r[i] * r[i];
+            if (blk >= 20 * bpm && blk < 300 * bpm) tail_energy += l[i] * l[i] + r[i] * r[i];
         }
     }
     CHECK(tail_energy > 0.001f, "#76 spring produces audible reverb tail");
@@ -205,18 +266,18 @@ static void test_76_spring_reverb(void) {
     test_fx_setup();
     fx_block_t bw = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 0u, 127u, 127u } };
     float w_peak = 0.0f, e_early = 0.0f, e_late = 0.0f;
-    for (int blk = 0; blk < 1200; blk++) {
-        float l[48] = {0}, r[48] = {0};
-        if (blk < 20) {
-            for (int i = 0; i < 48; i++) l[i] = r[i] = 0.8f * sinf(0.274889f * (float)(blk * 48 + i)); /* ~2.1 kHz */
+    for (int blk = 0; blk < 1200 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+        if (blk < 20 * bpm) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.8f * sinf(0.274889f * (float)(blk * DSP_BLOCK_SIZE + i)); /* ~2.1 kHz */
         }
         fx_process_reverb_trails(0, l, r, &bw, 1);
-        for (int i = 0; i < 48; i++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(l[i]) && isfinite(r[i]), "#76 spring worst-case finite");
             float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
             if (a > w_peak) w_peak = a;
-            if (blk >= 40 && blk < 140) e_early += l[i] * l[i] + r[i] * r[i];
-            if (blk >= 1000 && blk < 1100) e_late += l[i] * l[i] + r[i] * r[i];
+            if (blk >= 40 * bpm && blk < 140 * bpm) e_early += l[i] * l[i] + r[i] * r[i];
+            if (blk >= 1000 * bpm && blk < 1100 * bpm) e_late += l[i] * l[i] + r[i] * r[i];
         }
     }
     CHECK(w_peak < 6.0f, "#76 spring worst-case stays bounded (no self-oscillation)");
@@ -226,19 +287,20 @@ static void test_76_spring_reverb(void) {
 }
 
 static void test_77_acusim(void) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     for (uint8_t v = 0u; v < 6u; v++) {
         acoustic_reset_slot(2);
         acoustic_set_ext_p(2, (v & 1u) ? 127u : 0u);
         fx_block_t b = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | v, .p = { 110u, 64u, 80u, 64u } };
         float peak = 0.0f;
-        for (int blk = 0; blk < 80; blk++) {
-            float l[48], r[48];
-            for (int i = 0; i < 48; i++) {
-                float t = (float)(blk * 48 + i) * (1.0f / 48000.0f);
+        for (int blk = 0; blk < 80 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float t = (float)(blk * DSP_BLOCK_SIZE + i) * (1.0f / 48000.0f);
                 l[i] = r[i] = 0.35f * sinf(6.2831853f * 196.0f * t);
             }
             acoustic_process(2, l, r, &b);
-            for (int i = 0; i < 48; i++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 CHECK(isfinite(l[i]) && isfinite(r[i]), "#77 acusim finite");
                 float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
                 if (a > peak) peak = a;
@@ -266,29 +328,30 @@ static void test_usability_1_2_3(void) {
     CHECK(fs_mode_next(0u, custom_mask, custom_ord) == 4u, "0 -> 4 wraps in custom order/mask");
 
     /* Usability #2: momentary stutter looper */
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     g_sdram_off = 0u;
     looper_init();
-    for (int blk = 0; blk < 400; blk++) {
-        float l[48], r[48];
-        for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(0.05f * (float)(blk * 48 + i));
-        looper_stutter_process_block(l, r, 48);
+    for (int blk = 0; blk < 400 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.4f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+        looper_stutter_process_block(l, r, DSP_BLOCK_SIZE);
     }
     looper_stutter_set(1, 1200u); /* 120 BPM -> 250 ms slice */
     CHECK(looper_stutter_active() == 1, "stutter active after press");
     float st_energy = 0.0f;
-    for (int blk = 0; blk < 100; blk++) {
-        float l[48] = {0}, r[48] = {0};
-        looper_stutter_process_block(l, r, 48);
-        for (int i = 0; i < 48; i++) {
+    for (int blk = 0; blk < 100 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+        looper_stutter_process_block(l, r, DSP_BLOCK_SIZE);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(l[i]) && isfinite(r[i]), "stutter finite");
             st_energy += l[i] * l[i];
         }
     }
     CHECK(st_energy > 1.0f, "stutter replays captured audio");
     looper_stutter_set(0, 1200u);
-    for (int blk = 0; blk < 20; blk++) {
-        float l[48] = {0}, r[48] = {0};
-        looper_stutter_process_block(l, r, 48);
+    for (int blk = 0; blk < 20 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+        looper_stutter_process_block(l, r, DSP_BLOCK_SIZE);
     }
     CHECK(looper_stutter_active() == 0, "stutter fades out cleanly after release");
     printf("  usability #1/#2/#3: passed (stutter energy=%.2f)\n", st_energy);
@@ -300,6 +363,7 @@ static void test_116_ambient_shimmer(void) {
         { 127u, 0u,   127u, 127u },
         { 127u, 127u, 127u, 127u }
     };
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     for (int c = 0; c < 2; c++) {
         test_fx_setup();
         fx_block_t b = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 4u,
@@ -307,20 +371,20 @@ static void test_116_ambient_shimmer(void) {
         float peak = 0.0f;
         double sum_late = 0.0;
         int n_late = 0;
-        for (int blk = 0; blk < 6000; blk++) {
-            float l[48] = {0}, r[48] = {0};
-            if (blk < 50) {
-                for (int i = 0; i < 48; i++) {
-                    float s = 0.6f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+        for (int blk = 0; blk < 6000 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+            if (blk < 50 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    float s = 0.6f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f);
                     l[i] = r[i] = s;
                 }
             }
             fx_process_reverb_trails(0, l, r, &b, 1);
-            for (int i = 0; i < 48; i++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 CHECK(isfinite(l[i]) && isfinite(r[i]), "#116 shimmer finite");
                 float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
                 if (a > peak) peak = a;
-                if (blk >= 5000) { sum_late += (double)(l[i] + r[i]) * 0.5; n_late++; }
+                if (blk >= 5000 * bpm) { sum_late += (double)(l[i] + r[i]) * 0.5; n_late++; }
             }
         }
         float dc_late = (float)fabs(sum_late / (double)n_late);
@@ -330,28 +394,28 @@ static void test_116_ambient_shimmer(void) {
                cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3], peak, dc_late);
     }
 
-    /* 2. Multi-second decay: 50 ms note burst tail RMS at t = 2.0 s (blk 2000..2100) with p={115,32,100,100}. */
+    /* 2. Multi-second decay: 50 ms note burst tail RMS at t = 2.0 s with p={115,32,100,100}. */
     test_fx_setup();
     fx_block_t bd = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 4u, .p = { 115u, 32u, 100u, 100u } };
     double sq_05s = 0.0, sq_2s = 0.0;
     int n_05s = 0, n_2s = 0;
-    for (int blk = 0; blk < 2200; blk++) {
-        float l[48] = {0}, r[48] = {0};
-        if (blk < 50) {
-            for (int i = 0; i < 48; i++) {
-                float s = 0.5f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+    for (int blk = 0; blk < 2200 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+        if (blk < 50 * bpm) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float s = 0.5f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f);
                 l[i] = r[i] = s;
             }
         }
         fx_process_reverb_trails(0, l, r, &bd, 1);
-        if (blk >= 500 && blk < 600) {
-            for (int i = 0; i < 48; i++) {
+        if (blk >= 500 * bpm && blk < 600 * bpm) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 sq_05s += (double)l[i] * l[i] + (double)r[i] * r[i];
                 n_05s += 2;
             }
         }
-        if (blk >= 2000 && blk < 2100) {
-            for (int i = 0; i < 48; i++) {
+        if (blk >= 2000 * bpm && blk < 2100 * bpm) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 sq_2s += (double)l[i] * l[i] + (double)r[i] * r[i];
                 n_2s += 2;
             }
@@ -371,16 +435,16 @@ static void test_116_ambient_shimmer(void) {
                           .p = { 110u, 20u, 127u, p3_vals[k] } };
         double re = 0.0, im = 0.0;
         int n_dft = 0;
-        for (int blk = 0; blk < 1200; blk++) {
-            float l[48], r[48];
-            for (int i = 0; i < 48; i++) {
-                float s = 0.35f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * 48 + i) / 48000.0f);
+        for (int blk = 0; blk < 1200 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float s = 0.35f * sinf(2.0f * 3.14159265f * 220.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f);
                 l[i] = r[i] = s;
             }
             fx_process_reverb_trails(0, l, r, &bo, 1);
-            if (blk >= 600) {
-                for (int i = 0; i < 48; i++) {
-                    int idx = blk * 48 + i;
+            if (blk >= 600 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    int idx = blk * DSP_BLOCK_SIZE + i;
                     double ang = 2.0 * 3.14159265358979323846 * 440.0 * (double)idx / 48000.0;
                     double y = 0.5 * (double)(l[i] + r[i]);
                     re += y * cos(ang);

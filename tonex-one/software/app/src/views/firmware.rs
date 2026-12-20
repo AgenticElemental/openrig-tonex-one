@@ -861,7 +861,11 @@ pub fn show(
                     let prompt = if fw.sdp_present { "Pedal in loader mode:" } else { "Your pedal:" };
                     ui.label(RichText::new(prompt).size(12.0).color(theme::MUTED));
                     for b in crate::sdp::LOADER_BOARDS {
-                        ui.radio_value(&mut fw.loader_board, b, b.usb_name());
+                        let mut picked = fw.loader_board;
+                        let resp = ui.radio_value(&mut picked, b, b.usb_name());
+                        if resp.changed() || (resp.clicked() && !fw.last_board_persisted) {
+                            fw.select_loader_board(picked);
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -941,6 +945,62 @@ pub fn show(
                     );
                 } else if let Some(err) = &prog.last_err {
                     inline_callout(ui, theme::ERR, err);
+                }
+
+                ui.add_space(4.0);
+                let mut prefs_changed = false;
+                let auto_cb = ui
+                    .checkbox(
+                        &mut fw.prefs.auto_boot_on_connect,
+                        RichText::new("Auto-boot OpenRig to RAM when pedal connects (Loader / Stock mode)")
+                            .size(11.5)
+                            .color(theme::TEXT),
+                    )
+                    .on_hover_text(
+                        "Strictly RAM-only (zero flash writes). Automatically boots the bundled OpenRig firmware when a pedal connects in NXP SDP loader or IK stock mode.",
+                    );
+                if auto_cb.changed() {
+                    prefs_changed = true;
+                }
+                if fw.prefs.auto_boot_on_connect {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new("Auto-push setlist after RAM boot:")
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        let selected_label = match fw.prefs.auto_push_setlist.as_ref() {
+                            None => "Off".to_string(),
+                            Some(crate::sdp::AutoPushTarget::Active) => "Active Setlist".to_string(),
+                            Some(crate::sdp::AutoPushTarget::Named(name)) => name.clone(),
+                        };
+                        let prev = fw.prefs.auto_push_setlist.clone();
+                        egui::ComboBox::from_id_salt("fw_auto_push_setlist")
+                            .selected_text(selected_label)
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut fw.prefs.auto_push_setlist, None, "Off");
+                                ui.selectable_value(
+                                    &mut fw.prefs.auto_push_setlist,
+                                    Some(crate::sdp::AutoPushTarget::Active),
+                                    "Active Setlist",
+                                );
+                                for sl in &tonex.setlists {
+                                    ui.selectable_value(
+                                        &mut fw.prefs.auto_push_setlist,
+                                        Some(crate::sdp::AutoPushTarget::Named(sl.name.clone())),
+                                        &sl.name,
+                                    );
+                                }
+                            });
+                        if fw.prefs.auto_push_setlist != prev {
+                            prefs_changed = true;
+                        }
+                    });
+                }
+                if prefs_changed {
+                    fw.prefs.save_async();
                 }
 
                 // Running from RAM: the way back to what is installed, without a replug.

@@ -72,6 +72,20 @@ pub fn saved_fx_tone(ctx: &egui::Context) -> Option<pod_midi::tonex::TonexFxTone
     current(ctx)?.fx_tone
 }
 
+/// Saved v1.6 per-block output level trim, when it differs from `live` (treating 0 as 64 unity).
+pub fn saved_v16_out_vol(ctx: &egui::Context, blk: usize, live: u8) -> Option<u8> {
+    let raw = current(ctx)?.v16_extras?.fx_out_vol.get(blk).copied()?.min(127);
+    let saved = if raw == 0 { 64 } else { raw };
+    (saved != live).then_some(saved)
+}
+
+/// Saved v1.6 per-block extra parameter `idx`, when it differs from `live`.
+pub fn saved_v16_ext_p(ctx: &egui::Context, blk: usize, idx: usize, default_val: u8, live: u8) -> Option<u8> {
+    let raw = current(ctx)?.v16_extras?.fx_ext_p.get(blk)?.get(idx).copied()?.min(127);
+    let saved = if raw == 0 && default_val > 0 { default_val } else { raw };
+    (saved != live).then_some(saved)
+}
+
 /// Type `model` of block `block` has settings that differ from the saved preset (whether it plays
 /// now or not).
 pub fn type_unsaved(ctx: &egui::Context, block: usize, model: u8) -> bool {
@@ -139,6 +153,16 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             }
             if c.tempo[b].is_some() {
                 out.push("Tempo Sync".to_string());
+            }
+            if let Some(saved) = &c.v16_extras {
+                if crate::tonex::norm_fx_out_vol(saved.fx_out_vol[b])
+                    != crate::tonex::norm_fx_out_vol(tonex.v16_extras.fx_out_vol[b])
+                {
+                    out.push("Output Level".to_string());
+                }
+                if saved.fx_ext_p[b] != tonex.v16_extras.fx_ext_p[b] {
+                    out.push("Extra params".to_string());
+                }
             }
         }
         NodeId::Output => {

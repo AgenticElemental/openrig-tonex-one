@@ -3367,10 +3367,12 @@ mod tests {
             crate::tonex::TonexSetlist {
                 name: "Main Setlist".into(),
                 slots: vec![crate::tonex::TonexPreset::default(); NUM_SLOTS],
+                bank_names: Vec::new(),
             },
             crate::tonex::TonexSetlist {
                 name: "Arena Tour".into(),
                 slots: vec![crate::tonex::TonexPreset::default(); NUM_SLOTS],
+                bank_names: Vec::new(),
             },
         ];
         m2.active_setlist = 0;

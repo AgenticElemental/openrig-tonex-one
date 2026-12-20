@@ -180,14 +180,8 @@ fn stage(
             ))
         }
     }
-    let (major, minor, patch) = info.version;
-    let expected = format!("{major}.{minor}.{patch}");
     let found = plist_value(&new_app, "CFBundleShortVersionString").unwrap_or_default();
-    if found != expected {
-        return Err(format!(
-            "The update package holds version {found}, not {expected}; not installed."
-        ));
-    }
+    super::verify_macos_bundle_version(&found, &info.tag, info.version)?;
     run(
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])

@@ -1,10 +1,13 @@
 //! What a preset costs in ToneX One DSP CPU, estimated without the pedal (r/tonex request #114).
 //!
 //! The pedal measures its CPU itself (the ping reply), so the app only knows it while connected.
-//! This table holds what each block costs on the pedal, measured on firmware v1.3.46 with
+//! This table holds what each block costs on the pedal, measured on firmware v1.4.2
+//! (`cpu_v142_tonex_one.json`, post-PR #81 L1 D-cache and PR #118/#119/#120) with
 //! `nam-a2/fw/cpu_cost_probe.py` (one block at a time, minus the empty chain) and the NAM capture
-//! by switching it off in a real preset. Adding them up gave 53 % for a preset the pedal read at
-//! 54 %. Percent of the 1 ms audio block.
+//! by switching it off in a real preset. Adding them up gave 56.9 % for a reference preset the
+//! pedal read at 55.08 % (min 55, max 56). Harmonizer (Pitch sub 6), triggered Freeze (subs
+//! 0/1/4..7), and Feedbacker retain conservative active-playing values because a silent probe
+//! skips pitch/feedback tracking. Percent of the 1 ms audio block.
 
 use crate::tonex::{
     fx_effective_block, fx_sub_model, TonexFxBlock, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
@@ -15,16 +18,16 @@ use crate::tonex::{
 /// The empty chain: input, output, meters, the switch fade.
 pub const BASE: f32 = 3.0;
 /// One NAM A2 Lite capture.
-pub const NAM_CAPTURE: f32 = 30.0;
+pub const NAM_CAPTURE: f32 = 30.9;
 /// One cab (built-in or a 1024-sample IR: the same convolution).
-pub const CAB: f32 = 8.0;
-/// A 2048-sample IR: twice the partitions, the same FFTs (not measured: from the 1024 cost).
-pub const CAB_LONG: f32 = 14.0;
+pub const CAB: f32 = 6.0;
+/// A 2048-sample IR: twice the partitions, the same FFTs (scaled 1.75x from the 1024 cost).
+pub const CAB_LONG: f32 = 10.5;
 /// Delay, Reverb and Pitch each have memory for two blocks; a third one doesn't run.
 const TIME_INSTANCES: usize = 2;
 
 /// Built-in amps (NAM block model 1..=16).
-const AMP_BUILTIN: [f32; 16] = [5.0, 6.0, 5.0, 8.0, 6.0, 8.0, 8.0, 8.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 6.0, 8.0];
+const AMP_BUILTIN: [f32; 16] = [5.0, 6.0, 4.4, 7.0, 6.0, 7.0, 7.0, 7.0, 9.0, 8.0, 8.0, 9.0, 9.0, 8.0, 6.0, 7.0];
 
 /// An effect block by its type and sub-model (the firmware's sub-models 0..=7).
 fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
@@ -32,28 +35,28 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
     let row: [f32; 8] = match eff_blk {
         FX_GATE => [1.0; 8],
         FX_COMP => [2.0; 8],
-        FX_DRIVE => [1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
-        // 3-band stacks 1 %; the multi-band EQs measured with their bands set in a real preset
-        FX_EQ => [1.0; 8],
+        FX_DRIVE => [1.0; 8],
+        // 3-band stacks ~1.1 %; multi-band EQs measured on FW v1.4.2
+        FX_EQ => [1.1, 1.2, 1.1, 1.1, 1.0, 3.0, 3.0, 2.0],
         FX_FILTER => [2.0; 8],
-        FX_MOD => [2.0; 8],
-        // 6 = Slicer (v16 live hardware delta: measured +0.0%, tiny conservative floor)
-        FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 2.0, 0.5, 2.0],
-        // 6 = Harmonizer with guitar playing (its pitch tracker; silent it reads 3.5), 7 = Pitch Glide
-        FX_PITCH => [3.0, 3.0, 6.0, 6.0, 3.0, 3.0, 5.5, 3.0],
-        FX_DELAY => [6.0, 3.0, 3.0, 4.0, 5.5, 3.0, 17.0, 5.0], // 6 = 4-Tap Modulated, 7 = Reverse (measured)
-        // 5, 6 = Studio Plate, Cloud (measured); 7 = Shimmer Plate (fw v1.3.71: 1.5 x Cloud on the pedal)
-        FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 3.0, 3.0, 4.5],
-        FX_ACOUSTIC => [4.0, 4.0, 4.0, 4.0, 7.0, 7.0, 4.0, 4.0], // 4, 5 = 12-string
-        // 2 = Auto Swell, 3 = Grabber (v16 live hardware deltas)
-        FX_FREEZE => [5.0, 5.0, 1.0, 2.0, 5.0, 5.0, 5.0, 5.0],
-        // 3 = Bitcrush, 4 = Tape, 5 = Sag (v16 live hardware deltas)
-        FX_DRIVE2 => [1.0, 1.0, 1.0, 1.0, 4.0, 2.0, 1.0, 1.0],
-        // with guitar playing (fw v1.3.53; silent it costs ~0): its pitch tracking, peaks ~+13 %
+        FX_MOD => [1.0; 8],
+        // 6 = Slicer (FW v1.4.2 live probe)
+        FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        // 6 = Harmonizer retains 5.5 % active-playing value (silent probe read 2.38 without pitch tracking)
+        FX_PITCH => [2.0, 2.0, 3.8, 4.0, 2.0, 2.0, 5.5, 2.0],
+        FX_DELAY => [5.0, 3.0, 3.0, 4.0, 3.0, 2.8, 5.1, 3.1], // 6 = 4-Tap Modulated (5.1 % on v1.4.2), 7 = Reverse
+        // 4 = Ambient Shimmer (10.1 % with #116 longer/fuller shimmer); 5, 6 = Studio Plate, Cloud; 7 = Shimmer Plate
+        FX_REVERB => [7.0, 7.0, 7.0, 7.0, 10.1, 3.0, 3.4, 4.9],
+        FX_ACOUSTIC => [4.9, 4.8, 4.9, 4.9, 8.0, 8.0, 4.9, 4.9], // 4, 5 = 12-string
+        // 2 = Auto Swell (1.0 %), 3 = Grabber (3.0 %); triggered freeze subs 0/1/4..7 retain 5.0 %
+        FX_FREEZE => [5.0, 5.0, 1.0, 3.0, 5.0, 5.0, 5.0, 5.0],
+        // 3 = Bitcrush, 4 = Tape, 5 = Sag (FW v1.4.2 live probe)
+        FX_DRIVE2 => [1.0, 1.0, 1.0, 1.0, 4.1, 3.0, 1.0, 1.0],
+        // Retains active-playing values (silent probe read ~1.0 because Feedbacker only tracks when guitar plays)
         FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
-        // FXCAT_EXT: 0 = DynEQ (4 parallel stereo RBJ biquads + 4 envelope followers, fw v1.3.61),
-        // 1 = Galactic, 2 = CyberCity, 3 = LoFi Delay, 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper (v16 deltas)
-        FX_DYNEQ => [2.0, 20.3, 14.0, 5.0, 9.3, 12.1, 5.0, 2.0],
+        // FXCAT_EXT: 0 = DynEQ (1.0 % on v1.4.2), 1 = Galactic, 2 = CyberCity, 3 = LoFi Delay,
+        // 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper
+        FX_DYNEQ => [1.0, 20.0, 14.1, 6.0, 10.0, 12.0, 5.1, 0.0],
         _ => [0.0; 8],
     };
     row[s]
@@ -133,7 +136,7 @@ mod tests {
         TonexFxBlock { enabled, model, p: [64; 4] }
     }
 
-    /// The preset measured on the pedal (2026-12-08): 54 % live, the table adds up to 53-54.
+    /// The preset measured on the pedal (FW v1.4.2): 55.08 % live (55-56), table sums to 56.9 %.
     #[test]
     fn matches_the_preset_measured_on_the_pedal() {
         let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
@@ -146,7 +149,7 @@ mod tests {
         fx[FX_REVERB] = block(true, 0);
         fx[FX_CAB1] = block(true, 1);
         let e = estimate(&fx, [true, false], false);
-        assert!((53..=55).contains(&e.percent()), "{}", e.total);
+        assert!((54..=58).contains(&e.percent()), "{}", e.total);
         assert_eq!(e.parts[0].0, FX_NAM1, "the capture is the biggest part");
     }
 
@@ -182,7 +185,7 @@ mod tests {
     fn effect_types_in_other_slots_cost_what_they_are() {
         let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
         fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, FX_DELAY, 6)); // 4-Tap in Mod 2's slot
-        assert_eq!(estimate(&fx, [false, false], false).parts, vec![(FX_MOD2, FX_DELAY, 17.0)]);
+        assert_eq!(estimate(&fx, [false, false], false).parts, vec![(FX_MOD2, FX_DELAY, 5.1)]);
     }
 
     #[test]
@@ -197,18 +200,18 @@ mod tests {
             fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, eff, sub));
             estimate(&fx, [false, false], false).parts[0].2
         };
-        assert_eq!(cost(FX_MOD2, FXMOD2_SLICER), 0.5);
+        assert_eq!(cost(FX_MOD2, FXMOD2_SLICER), 1.0);
         assert_eq!(cost(FX_DRIVE2, FXDRV2_BITCRUSH), 1.0);
-        assert_eq!(cost(FX_DRIVE2, FXDRV2_TAPE), 4.0);
-        assert_eq!(cost(FX_DRIVE2, FXDRV2_SAG), 2.0);
+        assert_eq!(cost(FX_DRIVE2, FXDRV2_TAPE), 4.1);
+        assert_eq!(cost(FX_DRIVE2, FXDRV2_SAG), 3.0);
         assert_eq!(cost(FX_FREEZE, FXFRZ_AUTO_SWELL), 1.0);
-        assert_eq!(cost(FX_FREEZE, FXFRZ_GRABBER), 2.0);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_DYNEQ), 2.0);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_GALACTIC), 20.3);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_CYBERCITY), 14.0);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_DELAY), 5.0);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_REVERB), 9.3);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.1);
-        assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.0);
+        assert_eq!(cost(FX_FREEZE, FXFRZ_GRABBER), 3.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_DYNEQ), 1.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_GALACTIC), 20.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_AW_CYBERCITY), 14.1);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_DELAY), 6.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_REVERB), 10.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.0);
+        assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.1);
     }
 }

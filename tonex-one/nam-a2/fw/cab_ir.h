@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "fx.h"
+#include "cold.h"
 
 /* 1024-sample (21.33 ms @ 48 kHz) Zero-Latency Partitioned-FFT Cabinet IR + Dual-Mic Studio Engine!
  * Partition size B = 48 samples (matches DSP_BLOCK_SIZE), FFT size N = 128, 22 partitions = 1056 >= 1024.
@@ -115,7 +116,7 @@ void cab_ir_load_builtin(int unit, uint8_t model);
  * setup and queues the built-in cab it needs for block model `fx_model`, built in slices by
  * cab_ir_switch_step, so cab_ir_process finds it ready. Load the preset's custom IRs first, and
  * begin unit 0 before unit 1. */
-void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
+COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
 /* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
 int  cab_ir_switch_step(void);
 
@@ -125,6 +126,6 @@ int  cab_ir_switch_step(void);
  *   b->p[1]:  High Cut LPF (2.0..18.0 kHz)
  *   b->p[2]:  Level (-12..+12 dB, 64=0 dB)
  *   b->p[3]:  Align Delay (0.0..5.0 ms for dual-cab phase alignment / stereo width) */
-void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b);
+void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 
 #endif /* TONEX_CAB_IR_H */

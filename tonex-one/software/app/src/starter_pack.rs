@@ -308,7 +308,7 @@ impl Install {
                 self.items.len(),
                 t.before.name
             )),
-            _ => Decision::Commit(TonexSetlist { name: SETLIST_NAME.into(), slots }),
+            _ => Decision::Commit(TonexSetlist { name: SETLIST_NAME.into(), slots, bank_names: Vec::new() }),
         };
         if let Decision::Keep(why) = &decision {
             self.phase = Phase::Over(Outcome::Unchanged(why.clone()));
@@ -629,7 +629,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); NUM_SLOTS] } }
+        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); NUM_SLOTS], bank_names: Vec::new() } }
     }
 
     /// Stop (or a run that broke off) changes nothing, whatever came before it.

@@ -128,6 +128,7 @@ mod tests {
         let sl = TonexSetlist {
             name: "Live Rig".into(),
             slots,
+            bank_names: Vec::new(),
         };
         let mut gk = TonexKnobMap::default();
         gk.layers[0][0] = Some(TonexKnobTarget { block: 2, pidx: 0 });

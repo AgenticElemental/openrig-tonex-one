@@ -178,6 +178,75 @@ impl RigModule for TonexOneRig {
         // A screenshot scene pins the loader state it shows; polling the real USB would undo it.
         if !shell.demo_mode {
             self.fw_boot.poll_sdp(self.tonex.is_connected());
+            let busy_op = self.tonex.backup_running()
+                || self.tonex.flash_op_running()
+                || self.tonex.pedal_pull_progress().is_some();
+            let is_ble = self.tonex.is_ble_transport() || self.tonex.ble_pedal_port().is_some();
+            let board = self.fw_board();
+            let is_primary = crate::window_pedal::profile() == crate::window_pedal::Profile::Base;
+            let active_sl = self.tonex.active_setlist;
+            let active_sl_name = self
+                .tonex
+                .setlists
+                .get(active_sl)
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
+            if self.fw_boot.update_auto_boot_state(
+                std::time::Instant::now(),
+                self.tonex.is_connected(),
+                is_ble,
+                busy_op,
+                board,
+                is_primary,
+                active_sl,
+                active_sl_name,
+            ) {
+                self.trigger_ram_boot();
+            }
+            if let Some(pending) = self.fw_boot.take_auto_push_target(
+                self.tonex.is_connected(),
+                self.tonex.fw_from_flash,
+                self.tonex.board_confirmed,
+                self.tonex.board,
+                is_ble,
+                self.tonex.is_auto_push_busy(),
+            ) {
+                let names: Vec<&str> = self.tonex.setlists.iter().map(|s| s.name.as_str()).collect();
+                let resolved = match pending.target_name.as_deref() {
+                    Some(name) => crate::sdp::resolve_auto_push_setlist(
+                        &crate::sdp::AutoPushTarget::Named(name.to_string()),
+                        pending.fallback_idx,
+                        &names,
+                    ),
+                    None => crate::sdp::resolve_auto_push_setlist(
+                        &crate::sdp::AutoPushTarget::Active,
+                        pending.fallback_idx,
+                        &names,
+                    ),
+                };
+                match resolved {
+                    Ok(idx) => {
+                        if let Err(msg) = self.tonex.push_setlist_to_ram_direct(idx) {
+                            self.fw_boot.backup_notice = Some(msg.to_string());
+                            self.tonex.error = Some(msg.to_string());
+                        }
+                    }
+                    Err(crate::sdp::AutoPushResolveError::NotFound(name)) => {
+                        let msg = format!(
+                            "Auto-push skipped: saved setlist \"{name}\" was not found."
+                        );
+                        self.fw_boot.backup_notice = Some(msg.clone());
+                        self.tonex.error = Some(msg);
+                    }
+                    Err(crate::sdp::AutoPushResolveError::Ambiguous(name)) => {
+                        let msg = format!(
+                            "Auto-push skipped: multiple setlists are named \"{name}\"."
+                        );
+                        self.fw_boot.backup_notice = Some(msg.clone());
+                        self.tonex.error = Some(msg);
+                    }
+                }
+            }
         }
         self.fw_boot.note_board(self.tonex.board);
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -701,6 +770,40 @@ impl TonexOneRig {
         self.tonex.board.unwrap_or(self.fw_boot.loader_board)
     }
 
+    fn trigger_ram_boot(&mut self) {
+        if self.tonex.is_ble_transport() {
+            self.fw_boot.fail(
+                "Connect directly over USB-C to load, back up, restore, or install firmware."
+                    .to_string(),
+            );
+            return;
+        }
+        self.fw_boot.confirm_install = false;
+        self.fw_boot.confirm_restore = false;
+        let was_connected = self.tonex.is_connected();
+        // The connected pedal says which it is; one on IK's firmware too (its USB ID);
+        // in loader mode the user picked it.
+        let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
+        let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
+        let image = crate::sdp::bundled_image(board);
+        match image {
+            None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
+            Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {
+                let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());
+                self.fw_boot.fail(format!(
+                    "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
+                ));
+            }
+            Some(image) => {
+                self.tonex.create_auto_backup_async("pre-fw-boot");
+                if was_connected {
+                    self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                }
+                self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected, stock, image);
+            }
+        }
+    }
+
     fn connect_midi(&mut self) {
         self.midi = None;
         let ctx = self.ctx.clone();
@@ -1050,37 +1153,7 @@ impl TonexOneRig {
                 self.fw_boot.open = true;
             }
             Intent::FirmwareBootRam => {
-                if self.tonex.is_ble_transport() {
-                    self.fw_boot.fail(
-                        "Connect directly over USB-C to load, back up, restore, or install firmware."
-                            .to_string(),
-                    );
-                    return;
-                }
-                self.fw_boot.confirm_install = false;
-                self.fw_boot.confirm_restore = false;
-                let was_connected = self.tonex.is_connected();
-                // The connected pedal says which it is; one on IK's firmware too (its USB ID);
-                // in loader mode the user picked it.
-                let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
-                let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
-                let image = crate::sdp::bundled_image(board);
-                match image {
-                    None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
-                    Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {
-                        let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());
-                        self.fw_boot.fail(format!(
-                            "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
-                        ));
-                    }
-                    Some(image) => {
-                        self.tonex.create_auto_backup("pre-fw-boot");
-                        if was_connected {
-                            self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
-                        }
-                        self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected, stock, image);
-                    }
-                }
+                self.trigger_ram_boot();
             }
             Intent::FirmwareBackupStock => {
                 self.fw_boot.confirm_install = false;
@@ -1199,6 +1272,12 @@ fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::
             if let Some(slot) = views::stage::preset_step(tonex, forward) {
                 tonex.apply(crate::tonex::TonexIntent::SelectSlot(slot));
             }
+        }
+        pod_midi::router::TonexAction::StepBank { forward } => {
+            tonex.apply(crate::tonex::TonexIntent::StepBank { forward });
+        }
+        pod_midi::router::TonexAction::SelectBank { bank } => {
+            tonex.apply(crate::tonex::TonexIntent::SelectBank(bank as usize));
         }
         a => tonex.apply_midi_action(a),
     }

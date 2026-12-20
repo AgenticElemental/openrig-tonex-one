@@ -463,5 +463,5 @@ pub fn showcase_setlist() -> TonexSetlist {
         slots.push(p);
     }
 
-    TonexSetlist { name: SHOWCASE_SETLIST_NAME.into(), slots }
+    TonexSetlist { name: SHOWCASE_SETLIST_NAME.into(), slots, bank_names: Vec::new() }
 }

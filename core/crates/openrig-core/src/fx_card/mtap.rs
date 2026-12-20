@@ -33,8 +33,8 @@ pub(crate) fn pan_colour(pan: u8) -> Color32 {
 pub(crate) fn pan_text(v: u8) -> String {
     match v {
         64 => "C".to_string(),
-        v if v < 64 => format!("L {}", 64 - v),
-        v => format!("R {}", v - 64),
+        v if v < 64 => format!("L {}", (((64 - v) as u32 * 100) + 32) / 64),
+        v => format!("R {}", (((v - 64) as u32 * 100) + 31) / 63),
     }
 }
 

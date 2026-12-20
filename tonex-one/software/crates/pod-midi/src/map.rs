@@ -164,6 +164,11 @@ pub enum Target {
     /// ◀ / ▶). Run by the app: the pedal's own mapping table has no such function.
     TonexPreviousPreset,
     TonexNextPreset,
+    /// Step backward/forward across 15-slot preset banks (150-slot firmware). Run by the app.
+    TonexPreviousBank,
+    TonexNextBank,
+    /// Jump directly to 0-based preset bank `bank` (0..=9 for 150-slot firmware). Run by the app.
+    TonexBank { bank: u8 },
 }
 
 /// A block slot's name in mapping labels (the block it holds in the default chain).
@@ -241,6 +246,9 @@ impl Target {
                 | Target::TonexSetBlockType { .. }
                 | Target::TonexPreviousPreset
                 | Target::TonexNextPreset
+                | Target::TonexPreviousBank
+                | Target::TonexNextBank
+                | Target::TonexBank { .. }
         )
     }
 
@@ -340,6 +348,9 @@ impl Target {
             }
             Target::TonexPreviousPreset => "ToneX previous preset".into(),
             Target::TonexNextPreset => "ToneX next preset".into(),
+            Target::TonexPreviousBank => "ToneX previous bank".into(),
+            Target::TonexNextBank => "ToneX next bank".into(),
+            Target::TonexBank { bank } => format!("ToneX Bank {:02}", bank + 1),
             Target::TonexTogglePanel { panel } => {
                 let nm = match panel.as_str() {
                     "tonex_library" => "Setlists & Presets",

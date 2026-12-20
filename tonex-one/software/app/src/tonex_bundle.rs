@@ -528,7 +528,7 @@ mod tests {
         files.insert("aaaaaaaaaaaaaaa\u{e9}bbb_x".to_string(), ef("..\\..\\up.nam"));
         files.insert("00000000000000ff_x".to_string(), ef("CON"));
         let embedded = |k: &str| Some(format!("{EMBED_PREFIX}{k}"));
-        let mut setlist = TonexSetlist { name: "Evil".into(), slots: vec![TonexPreset::default(); 4] };
+        let mut setlist = TonexSetlist { name: "Evil".into(), slots: vec![TonexPreset::default(); 4], bank_names: Vec::new() };
         setlist.slots[0].capture_path = embedded("../../../.._x");
         setlist.slots[0].cab1_ir_path = embedded(&format!("{}_x", dir.join("abs").display()));
         setlist.slots[1].capture_path = embedded("aaaaaaaaaaaaaaa\u{e9}bbb_x");

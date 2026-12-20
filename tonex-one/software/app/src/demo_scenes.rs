@@ -215,6 +215,7 @@ pub fn apply(
                 src_slot: tonex.selected_slot,
                 dst_setlist: tonex.active_setlist,
                 name: "Lead Solo Boost".into(),
+                filter: String::new(),
             });
         }
         "fw-step1" => {

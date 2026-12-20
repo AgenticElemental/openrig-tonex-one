@@ -991,7 +991,7 @@ fn node_tile(
             .size(11.0)
             .color(tile.color)
     } else {
-        RichText::new(format!("{} *", tile.label))
+        RichText::new(&tile.label)
             .strong()
             .size(11.0)
             .color(super::unsaved::UNSAVED)
@@ -1003,6 +1003,13 @@ fn node_tile(
     let resp = ui
         .add(btn)
         .on_hover_text(super::unsaved::with_hover(&tile.hover, &changes));
+    if !changes.is_empty() {
+        ui.painter().circle_filled(
+            egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
+            3.5,
+            super::unsaved::UNSAVED,
+        );
+    }
     if resp.clicked() {
         host.event(RigEvent::Select(node));
     }

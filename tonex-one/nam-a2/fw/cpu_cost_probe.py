@@ -30,7 +30,7 @@ NATIVE = {  # category -> its own slot (no override needed)
     1: FX_GATE, 2: FX_COMP, 3: FX_DRIVE, 4: FX_EQ, 5: FX_FILTER, 6: FX_MOD, 7: FX_MOD2, 8: FX_PITCH,
     9: FX_DELAY, 10: FX_REVERB,
 }
-OVERRIDE = [11, 12, 13, 14]  # Acoustic, Freeze, Boost / Fuzz, Feedbacker: in the Drive slot
+OVERRIDE = [11, 12, 13, 14, 15]  # Acoustic, Freeze, Boost / Fuzz, Feedbacker, Ext (DynEQ + v1.6): in the Drive slot
 
 
 def stand_in(out, slot, blocks):

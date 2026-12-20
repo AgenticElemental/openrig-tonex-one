@@ -44,7 +44,7 @@ static int g_failed = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("  FAIL %s:%d ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); g_failed = 1; } } while (0)
 
 #define SR  48000
-#define BLK 48
+#define BLK DSP_BLOCK_SIZE
 #define PI2 6.283185307179586
 
 static fx_block_t make_freeze_blk(uint8_t mode, uint8_t lvl, uint8_t rise, uint8_t fall, uint8_t tone) {
@@ -114,7 +114,7 @@ static double rms(const float *x, int n) {
 }
 
 /* Strongest periodic amplitude modulation between 20 and 400 Hz, in dB over the median of that
- * band of the envelope's spectrum (plain DFT of the 1 ms RMS envelope). */
+ * band of the envelope's spectrum (plain DFT of the per-block RMS envelope). */
 static double envelope_mod_peak_db(const float *x, int n) {
     int ne = n / BLK;
     double *e = (double *)malloc(sizeof(double) * (size_t)ne);
@@ -127,14 +127,15 @@ static double envelope_mod_peak_db(const float *x, int n) {
     }
     mean /= ne;
     for (int k = 0; k < ne; k++) e[k] -= mean;
-    /* 1 ms envelope samples: bins 20..400 Hz at 1 Hz resolution needs ne >= 1000 */
+    /* Per-block RMS envelope rate: 1000 Hz at BLK=48, 2000 Hz at BLK=24. */
+    const double env_fs = (double)SR / (double)BLK;
     double mags[381];
     for (int f = 20; f <= 400; f++) {
         double re = 0.0, im = 0.0;
         for (int k = 0; k < ne; k++) {
             double w = 0.5 - 0.5 * cos(PI2 * k / (ne - 1));
-            re += e[k] * w * cos(PI2 * f * k / 1000.0);
-            im -= e[k] * w * sin(PI2 * f * k / 1000.0);
+            re += e[k] * w * cos(PI2 * f * k / env_fs);
+            im -= e[k] * w * sin(PI2 * f * k / env_fs);
         }
         mags[f - 20] = sqrt(re * re + im * im);
     }
@@ -323,7 +324,35 @@ static void every_block_stays_within_budget(int motion_pct, uint32_t limit) {
            motion_pct, max_sd, avg, ready_blk, g_frz_late);
     CHECK(max_sd <= limit, "motion %d: a block did %u SDRAM transactions (limit %u)", motion_pct, max_sd, limit);
     CHECK(motion_pct >= 55 || g_frz_late == 0u, "motion %d: %u grains started before their alignment", motion_pct, g_frz_late);
-    CHECK(ready_blk > 0 && ready_blk <= 8, "pad ready after %d blocks (limit 8)", ready_blk);
+    const int max_ready_blk = 8 * (48 / BLK);
+    CHECK(ready_blk > 0 && ready_blk <= max_ready_blk, "pad ready after %d blocks (limit %d)", ready_blk, max_ready_blk);
+}
+
+/* After 32-bit g_wr wraps past 0xFFFFFFFF (~24.9 h at 48 kHz), RMS history must still advance
+ * monotonically every 48 samples with no skipped or repeated block slots (#12). */
+static void rms_history_survives_wr_wrap(void) {
+    freeze_reset();
+    fx_block_t b = make_freeze_blk(0u, 85u, 15u, 40u, 100u);
+    g_wr = 0xFFFFFFF0u;
+    g_lvl_blk = 0u;
+    g_rms_pos = 0u;
+    g_rms_sq = 0.0f;
+    g_lvl_word = 0u;
+    uint32_t target_word = 0u;
+    memset(g_lvl[g_live_idx], 0, FRZ_LWORDS * sizeof(uint64_t));
+    const int nblk = 16 * (48 / BLK);
+    for (int blk = 0; blk < nblk; blk++) {
+        float l[BLK], r[BLK];
+        for (int j = 0; j < BLK; j++) l[j] = r[j] = 0.5f;
+        freeze_process(l, r, &b);
+    }
+    uint32_t expect_ms = (uint32_t)(((uint32_t)nblk * (uint32_t)BLK) / 48u);
+    CHECK(g_lvl_blk == expect_ms, "g_lvl_blk advanced to %u across wr wrap (expected %u)", g_lvl_blk, expect_ms);
+    CHECK(g_rms_pos == 0u, "g_rms_pos aligned at %u after wr wrap", g_rms_pos);
+    uint64_t w = g_lvl[g_live_idx][target_word];
+    CHECK(w != 0u, "RMS history word written across wr wrap");
+    printf("  wr_wrap       : g_wr=0x%08X, g_lvl_blk=%u, g_rms_pos=%u, word0=0x%016llX\n",
+           g_wr, g_lvl_blk, g_rms_pos, (unsigned long long)w);
 }
 
 int main(void) {
@@ -339,6 +368,7 @@ int main(void) {
     every_block_stays_within_budget(0, 200u);
     every_block_stays_within_budget(25, 200u);
     every_block_stays_within_budget(100, 280u);
+    rms_history_survives_wr_wrap();
     printf(g_failed ? "test_freeze: FAILED\n" : "test_freeze: all passed\n");
     return g_failed;
 }

@@ -77,7 +77,7 @@ static void init_base_rig(rig_t *r) {
     r->fx[FX_REVERB].model = (uint8_t)((FXCAT_MOD2  << 3) | 0u);
 }
 
-static void run_block(const rig_t *r, uint8_t trails_en, float l[48], float r_ch[48]) {
+static void run_block(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE], float r_ch[DSP_BLOCK_SIZE]) {
     spillover_assign_time_fx(r->fx, &r->mtap, trails_en, g_last_dly,
                              g_dly_pref, g_rev_pref, g_inst_map);
     uint8_t dly_ran_mask = 0u, rev_ran_mask = 0u;
@@ -89,26 +89,18 @@ static void run_block(const rig_t *r, uint8_t trails_en, float l[48], float r_ch
         uint8_t inst = g_inst_map[blk];
         if (cat != FXCAT_DELAY && cat != FXCAT_REVERB) continue;
         if (inst == TIME_INST_NONE) continue;
-        if (fb->enabled || (trails_en && ((cat == FXCAT_DELAY && fx_delay_has_tail(inst)) ||
-                                          (cat == FXCAT_REVERB && fx_reverb_has_tail(inst))))) {
-            if (cat == FXCAT_DELAY) dly_ran_mask |= (uint8_t)(1u << inst);
-            else                    rev_ran_mask |= (uint8_t)(1u << inst);
-        }
         if (fb->enabled) {
             if (cat == FXCAT_DELAY) {
+                dly_ran_mask |= (uint8_t)(1u << inst);
                 g_last_dly[inst] = *fb;
                 fx_process_delay_trails(inst, l, r_ch, fb, 1);
             } else {
+                rev_ran_mask |= (uint8_t)(1u << inst);
                 g_last_rev[inst] = *fb;
                 fx_process_reverb_trails(inst, l, r_ch, fb, 1);
             }
-        } else if (trails_en) {
-            if (cat == FXCAT_DELAY && fx_delay_has_tail(inst)) {
-                fx_process_delay_trails(inst, l, r_ch, &g_last_dly[inst], 0);
-            } else if (cat == FXCAT_REVERB && fx_reverb_has_tail(inst)) {
-                fx_process_reverb_trails(inst, l, r_ch, &g_last_rev[inst], 0);
-            }
         }
+        /* Bypassed Delay/Reverb trails drain post-chain in spillover_finish_tails() (#100). */
     }
     spillover_finish_tails(trails_en, dly_ran_mask, rev_ran_mask, l, r_ch, g_last_dly, g_last_rev);
 }
@@ -151,10 +143,11 @@ static void switch_preset(const rig_t *next, uint8_t trails_en) {
 }
 
 static void feed_burst(const rig_t *r, uint8_t trails_en, int blocks) {
-    for (int blk = 0; blk < blocks; blk++) {
-        float l[48], r_ch[48];
-        for (int i = 0; i < 48; i++) {
-            float x = (blk < 25) ? 0.35f * sinf(0.08f * (float)(blk * 48 + i)) : 0.0f;
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+    for (int blk = 0; blk < blocks * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE], r_ch[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float x = (blk < 25 * bpm) ? 0.35f * sinf(0.08f * (float)(blk * DSP_BLOCK_SIZE + i)) : 0.0f;
             l[i] = r_ch[i] = x;
         }
         run_block(r, trails_en, l, r_ch);
@@ -162,14 +155,15 @@ static void feed_burst(const rig_t *r, uint8_t trails_en, int blocks) {
 }
 
 static double run_silence_energy(const rig_t *r, uint8_t trails_en, int blocks, float *peak_out) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
     double e = 0.0;
     float pk = 0.0f;
-    for (int blk = 0; blk < blocks; blk++) {
-        float l[48], r_ch[48];
+    for (int blk = 0; blk < blocks * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE], r_ch[DSP_BLOCK_SIZE];
         memset(l, 0, sizeof(l));
         memset(r_ch, 0, sizeof(r_ch));
         run_block(r, trails_en, l, r_ch);
-        for (int i = 0; i < 48; i++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float a = fabsf(l[i]);
             if (a > pk) pk = a;
             e += (double)l[i] * (double)l[i] + (double)r_ch[i] * (double)r_ch[i];
@@ -377,6 +371,63 @@ static void test_h_rapid_abc_handoff(void) {
     CHECK(pk > 0.01f && e > 0.01, "Preset B tails drained cleanly on inst 1");
 }
 
+static void test_i_bypassed_delay_before_closed_gate(void) {
+    printf("(i) Bypassed Delay before active closed Noise Gate keeps tail post-gate (#100)\n");
+    setup_fx_mem();
+    rig_t a, b;
+    init_base_rig(&a);
+    a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+    init_base_rig(&b);
+    b.fx[FX_DELAY] = (fx_block_t){ 0u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 40u, 20u, 40u, 64u } };
+    /* Place FX_DELAY BEFORE FX_GATE in order. */
+    b.order[0] = FX_DELAY;
+    b.order[1] = FX_GATE;
+
+    feed_burst(&a, 1u, 30);
+    CHECK(fx_delay_has_tail(0), "preset A built active Delay tail");
+
+    switch_preset(&b, 1u);
+    CHECK(fx_delay_has_tail(0), "switch to bypassed Delay before gate kept tail");
+
+    /* Simulate Preset B block execution: bypassed Delay runs before closed Noise Gate
+     * (which zeros the buffer on silent guitar sidechain), then spillover_finish_tails()
+     * drains post-gate at the end of the chain. */
+    float pk = 0.0f;
+    double e = 0.0;
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+    for (int blk = 0; blk < 250 * bpm; blk++) {
+        float l[DSP_BLOCK_SIZE], r_ch[DSP_BLOCK_SIZE];
+        memset(l, 0, sizeof(l));
+        memset(r_ch, 0, sizeof(r_ch));
+        spillover_assign_time_fx(b.fx, &b.mtap, 1u, g_last_dly, g_dly_pref, g_rev_pref, g_inst_map);
+        uint8_t dly_ran_mask = 0u, rev_ran_mask = 0u;
+        for (int step = 0; step < FX_NUM_BLOCKS; step++) {
+            uint8_t blk_id = b.order[step];
+            const fx_block_t *fb = &b.fx[blk_id];
+            uint8_t cat = fx_effective_cat(blk_id, fb->model);
+            uint8_t inst = g_inst_map[blk_id];
+            if (blk_id == FX_GATE) {
+                /* Closed Noise Gate kills everything before it. */
+                memset(l, 0, sizeof(l));
+                memset(r_ch, 0, sizeof(r_ch));
+                continue;
+            }
+            if ((cat == FXCAT_DELAY || cat == FXCAT_REVERB) && inst != TIME_INST_NONE && fb->enabled) {
+                if (cat == FXCAT_DELAY) { dly_ran_mask |= (uint8_t)(1u << inst); fx_process_delay_trails(inst, l, r_ch, fb, 1); }
+                else                    { rev_ran_mask |= (uint8_t)(1u << inst); fx_process_reverb_trails(inst, l, r_ch, fb, 1); }
+            }
+        }
+        spillover_finish_tails(1u, dly_ran_mask, rev_ran_mask, l, r_ch, g_last_dly, g_last_rev);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float av = fabsf(l[i]);
+            if (av > pk) pk = av;
+            e += (double)l[i] * (double)l[i] + (double)r_ch[i] * (double)r_ch[i];
+        }
+    }
+    printf("  post-gate bypassed Delay tail peak=%.4f energy=%.4f\n", pk, e);
+    CHECK(pk > 0.01f && e > 0.01, "delay tail survived untouched after closed Noise Gate");
+}
+
 int main(void) {
     test_a_delay_reverb_to_dry_preset();
     test_b_delay_slot_x_to_slot_y();
@@ -386,6 +437,7 @@ int main(void) {
     test_f_delay_model_handoff();
     test_g_dual_instances_assign_0_and_1();
     test_h_rapid_abc_handoff();
+    test_i_bypassed_delay_before_closed_gate();
     printf(g_failed ? "test_spillover: FAILED\n" : "test_spillover: all passed\n");
     return g_failed;
 }

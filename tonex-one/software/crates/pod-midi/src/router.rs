@@ -41,6 +41,10 @@ pub enum TonexAction {
     /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
     /// out which slot that is (Stage view's ◀ / ▶).
     StepPreset { forward: bool },
+    /// Step backward (`forward: false`) or forward (`forward: true`) across preset banks (app-run).
+    StepBank { forward: bool },
+    /// Jump directly to 0-based preset bank `bank` (app-run).
+    SelectBank { bank: u8 },
     /// An on/off function set to on or off (a mapping with "On/Off by value").
     SetSwitch(Switch, bool),
 }
@@ -107,6 +111,9 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },
         Target::TonexPreviousPreset => TonexAction::StepPreset { forward: false },
         Target::TonexNextPreset => TonexAction::StepPreset { forward: true },
+        Target::TonexPreviousBank => TonexAction::StepBank { forward: false },
+        Target::TonexNextBank => TonexAction::StepBank { forward: true },
+        Target::TonexBank { bank } => TonexAction::SelectBank { bank: *bank },
         _ => return None,
     })
 }
@@ -530,6 +537,9 @@ mod tests {
             Target::TonexKnobLock,
             Target::TonexPreviousPreset,
             Target::TonexNextPreset,
+            Target::TonexPreviousBank,
+            Target::TonexNextBank,
+            Target::TonexBank { bank: 3 },
         ];
         for (i, t) in targets.iter().enumerate() {
             assert!(t.is_key_mappable() && t.is_tonex(), "{t:?}");
@@ -814,5 +824,25 @@ mod tests {
         r.handle_tonex(Message::Cc { channel: 0, cc: 7, value: 0 }, true);
         assert_eq!(r.learning(), None);
         assert_eq!(r.map().control_of(&Target::TonexParam { cc: 18 }), Some(Control::Cc { channel: 0, cc: 7 }));
+    }
+
+    #[test]
+    fn bank_targets_route_and_label_correctly() {
+        let prev = Target::TonexPreviousBank;
+        let next = Target::TonexNextBank;
+        let bank3 = Target::TonexBank { bank: 2 };
+
+        for t in [&prev, &next, &bank3] {
+            assert!(t.is_tonex());
+            assert!(!t.is_continuous());
+            assert!(t.is_key_mappable());
+        }
+        assert_eq!(prev.label(), "ToneX previous bank");
+        assert_eq!(next.label(), "ToneX next bank");
+        assert_eq!(bank3.label(), "ToneX Bank 03");
+
+        assert_eq!(press_action(&prev), Some(TonexAction::StepBank { forward: false }));
+        assert_eq!(press_action(&next), Some(TonexAction::StepBank { forward: true }));
+        assert_eq!(press_action(&bank3), Some(TonexAction::SelectBank { bank: 2 }));
     }
 }

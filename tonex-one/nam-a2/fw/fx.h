@@ -2,6 +2,7 @@
 #define TONEX_FX_H
 
 #include <stdint.h>
+#include "dsp_block.h"
 #include "cold.h"
 
 /* Modular onboard ToneX One Cortex-M7 DSP block IDs (14 freely reorderable slots in chain_order[14]!)
@@ -152,6 +153,9 @@ typedef struct {
 #define MTAP_BLOCK_NONE  0x7Fu  /* unit not in use */
 #define MTAP_FLAG_FREE   0x01u  /* tap times in ms (Free) instead of shares of Time (Sync) */
 #define MTAP_FLAG_LOUD   0x02u  /* v1.6 (#90): MTAP_LEVEL_MAX_LOUD + normalized feedback */
+static inline uint8_t mtap_sanitize_flags(uint8_t flags) {
+    return (uint8_t)(flags & (MTAP_FLAG_FREE | MTAP_FLAG_LOUD));
+}
 #define MTAP_SYNC_ONE    8192u  /* Sync: time14 / 8192 = share of Time (0 .. 2.0; 8192 = 100 %) */
 #define MTAP_FREE_MS_MAX 2000.0f /* Free: time14 * 2000 / 16383 ms */
 #define MTAP_LEVEL_MAX      0.6f /* tap gain at level 127 (the original taps sit at 0.58 / 0.60) */
@@ -332,8 +336,8 @@ void fx_set_eq_ext_block(int sidx, const eq_ext_cfg_t *cfg);
 void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
-void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_comp(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 /* Each assignable slot's compressor meters since the last call, in fx_slot_index order, then
  * clears them. gain: what the compressor does to the level (out vs in) as 64 + 2 x dB (0.5 dB
  * steps, -32..+31.5 dB; the one furthest from 0 dB; 64 when silent or not a compressor).
@@ -343,17 +347,17 @@ COLD_TEXT void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_p
 /* Pitch model 7 (Pitch Glide) glides to its interval while the block is on and back to unison
  * after it is switched off: call it for an Off Pitch Glide block too (at rest it only keeps its
  * ring fresh, so switching on starts at once). */
-void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b);
-void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t *b); /* FXCAT_DRIVE2 */
-void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_filter(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_drive(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_drive2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b); /* FXCAT_DRIVE2 */
+void fx_process_eq(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 #ifdef FX_CLICKLESS_BLOCKS
 void fx_mod_line_clear(void);
 #endif
-void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
+void fx_process_mod(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void fx_process_delay(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 /* Delay line memory a delay with these settings needs (its time + margin), in samples. */
 uint32_t fx_delay_need(const fx_block_t *b, int inst);
 /* What each delay instance needs now (0 = not playing): they share the delay line, A from the
@@ -361,8 +365,8 @@ uint32_t fx_delay_need(const fx_block_t *b, int inst);
 void fx_set_delay_needs(uint32_t n0, uint32_t n1);
 
 /* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
-void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
-void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
+void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
+void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);
 /* Request a tank / ring wipe on the next audio block (enable rising edge / model change). */
