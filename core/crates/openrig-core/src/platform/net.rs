@@ -352,6 +352,9 @@ mod imp {
             "-w",
             "\n%{http_code}",
         ]);
+        if url.starts_with("https://") {
+            cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+        }
         if let Some(limit) = max_bytes {
             cmd.args(["--max-filesize", &limit.to_string()]);
         }

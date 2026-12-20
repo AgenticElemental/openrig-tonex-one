@@ -5,11 +5,11 @@
 
 extern void *memset(void *dst, int c, size_t n);
 
-/* Chain A (input chirp): 20 stages x M=8 = 160 floats (f_c = 3.00 kHz @ 48 kHz). */
+/* Chain A (input chirp): 28 stages x M=8 = 224 floats (f_c = 3.00 kHz @ 48 kHz). */
 #define SP_DISP_A_OFF   0u
 #define SP_DISP_A_TOTAL (SPRING_DISP_A_N * SPRING_DISP_A_M)
 
-/* Chain B (in-loop tank dispersion): 16 stages x M=7 = 112 floats (f_c = 3.43 kHz @ 48 kHz). */
+/* Chain B (in-loop tank dispersion): 20 stages x M=7 = 140 floats (f_c = 3.43 kHz @ 48 kHz). */
 #define SP_DISP_B_OFF   SP_DISP_A_TOTAL
 #define SP_DISP_B_TOTAL (SPRING_DISP_B_N * SPRING_DISP_B_M)
 
@@ -89,6 +89,11 @@ COLD_TEXT void spring_reset(spring_state_t *s, float *mem) {
 #define SP_RES_A1 (-1.821882f)
 #define SP_RES_A2   0.892954f
 
+/* Feed-forward metallic 2.4 kHz bandpass resonator (RBJ BPF, Q=2.0 @ 48 kHz, unity peak gain). */
+#define SP_DRIP_B0   0.0717140347f
+#define SP_DRIP_A1 (-1.7657048325f)
+#define SP_DRIP_A2   0.8565719305f
+
 EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
                            float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
                            float decay_n, float tone_n, float dwell_n,
@@ -101,16 +106,15 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     if (dwell_n < 0.0f) dwell_n = 0.0f;
     if (dwell_n > 1.0f) dwell_n = 1.0f;
 
-    /* Drip normalized: 0 = default 75%, 1..127 = 0.0..1.0. */
-    float drip_n = (drip_cc == 0u) ? 0.75f : ((float)((drip_cc & 0x7Fu) - 1u) * (1.0f / 126.0f));
-    if (drip_n < 0.0f) drip_n = 0.0f;
-    if (drip_n > 1.0f) drip_n = 1.0f;
-
-    /* Allpass dispersion coefficients (capped strictly below 0.80 / 0.73). */
-    float a_in = 0.54f + 0.25f * drip_n;
-    if (a_in > 0.79f) a_in = 0.79f;
-    float a_loop = 0.48f + 0.24f * drip_n;
-    if (a_loop > 0.72f) a_loop = 0.72f;
+    /* Drip normalized target: 0 = default 75%, 1..127 = 0.0..1.0. */
+    float drip_tgt = (drip_cc == 0u) ? 0.75f : ((float)((drip_cc & 0x7Fu) - 1u) * (1.0f / 126.0f));
+    if (drip_tgt < 0.0f) drip_tgt = 0.0f;
+    if (drip_tgt > 1.0f) drip_tgt = 1.0f;
+    if (!s->drip_init) {
+        s->drip_slew = drip_tgt;
+        s->drip_init = 1u;
+    }
+    float drip_s = s->drip_slew;
 
     /* Smooth long-decay feedback curve: 0.60 (0.0) -> ~0.836 (0.5) -> 0.968 (1.0), strictly < 0.97. */
     float curved = 0.43f * decay_n + 0.57f * (2.0f * decay_n - decay_n * decay_n);
@@ -125,12 +129,13 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     float lp_c = 0.78f - 0.46f * tone_n;
     /* Gentle ~120 Hz 1-pole HP keeps sub mud out of the long tank. */
     const float hp_a = 0.9844f;
-    /* Subtle 2.1 kHz coil resonance on stereo output only. */
-    float res_mix = (0.12f + 0.18f * dwell_n) * (1.0f - 0.45f * tone_n);
     /* Transducer drive (subtle asymmetric splash). */
     float drv = 1.0f + 0.65f * dwell_n;
-    /* Direct early surf-splash tap from Chain A dispersed pick transient. */
-    float splash_g = (0.22f + 0.35f * drip_n) * (0.65f + 0.35f * dwell_n);
+    const float tone_res = 1.0f - 0.45f * tone_n;
+    const float splash_dt = (0.65f + 0.45f * dwell_n) * (1.0f - 0.30f * tone_n);
+
+    float prev_drip = -1.0f;
+    float a_in = 0.0f, a_loop = 0.0f, res_mix = 0.0f, splash_g = 0.0f;
 
     float *disp_a = mem + SP_DISP_A_OFF;
     float *disp_b = mem + SP_DISP_B_OFF;
@@ -138,21 +143,53 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     uint32_t idx_b = s->disp_b_idx;
     float sp_hx = s->splash_hp_x;
     float sp_hy = s->splash_hp_y;
+    float env_f = s->env_fast;
+    float env_s = s->env_slow;
+    float sp_bp_z1 = s->sp_bp_z1;
+    float sp_bp_z2 = s->sp_bp_z2;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        /* Per-sample ~5 ms Drip slew to avoid clicks when sweeping drip_cc. */
+        float dd = drip_tgt - drip_s;
+        if (dd < 1e-5f && dd > -1e-5f) drip_s = drip_tgt;
+        else drip_s += 0.00416f * dd;
+        if (drip_s != prev_drip) {
+            prev_drip = drip_s;
+            float dc = 0.65f * drip_s + 0.35f * (2.0f * drip_s - drip_s * drip_s);
+            a_in = 0.15f + 0.71f * dc;
+            if (a_in > 0.86f) a_in = 0.86f;
+            a_loop = 0.10f + 0.68f * dc;
+            if (a_loop > 0.78f) a_loop = 0.78f;
+            res_mix = (0.06f + 0.28f * drip_s + 0.18f * dwell_n) * tone_res;
+            splash_g = (0.03f + 0.90f * drip_s * (0.45f + 0.55f * drip_s)) * splash_dt;
+        }
+
+        /* Pick-attack transient accent (fast ~0.35ms atk / ~10ms rel vs slow ~42ms baseline). */
+        float ain = (in[i] < 0.0f) ? -in[i] : in[i];
+        env_f += ((ain > env_f) ? 0.058f : 0.00208f) * (ain - env_f);
+        env_s += 0.000496f * (ain - env_s);
+        float tr = (env_f - env_s) * 6.0f;
+        if (tr < 0.0f) tr = 0.0f;
+        if (tr > 1.0f) tr = 1.0f;
+        float drv_eff = drv * (1.0f + drip_s * (0.15f + 2.8f * tr));
+
         /* Asymmetric soft-clip transducer drive for pick splash. */
-        float xd = in[i] * drv;
+        float xd = in[i] * drv_eff;
         float x_drv = fast_tanh(xd + 0.12f * xd * xd * (xd >= 0.0f ? 1.0f : -0.5f));
 
-        /* Chain A: 20-stage stretched dispersive allpass chirp (M = 8, f_c = 3.00 kHz). */
+        /* Chain A: 28-stage stretched dispersive allpass chirp (M = 8, f_c = 3.00 kHz). */
         float x_disp = sp_disp_chain(disp_a, SPRING_DISP_A_N, idx_a, x_drv, a_in);
         idx_a = (idx_a + 1u) & (SPRING_DISP_A_M - 1u);
 
-        /* Mild HP on direct splash tap so low fundamentals stay clean. */
+        /* Mild HP + feed-forward metallic 2.4 kHz BPF resonator on direct splash tap. */
         float sp_hp = 0.96f * (sp_hy + x_disp - sp_hx);
         sp_hx = x_disp;
         sp_hy = sp_hp;
-        float splash = sp_hp * splash_g;
+        float sp_bp = SP_DRIP_B0 * sp_hp + sp_bp_z1;
+        sp_bp_z1 = -SP_DRIP_A1 * sp_bp + sp_bp_z2;
+        sp_bp_z2 = -SP_DRIP_B0 * sp_hp - SP_DRIP_A2 * sp_bp;
+        float tr_boost = 0.35f + 1.85f * tr;
+        float splash = sp_soft_limit((sp_hp * 0.40f + sp_bp * 1.45f) * splash_g * tr_boost);
 
         /* 3 modulated inharmonic long-tank spring delay lines. */
         float y_s[SPRING_N_LINES];
@@ -217,4 +254,9 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     s->disp_b_idx = (uint8_t)idx_b;
     s->splash_hp_x = sp_hx;
     s->splash_hp_y = sp_hy;
+    s->env_fast = env_f;
+    s->env_slow = env_s;
+    s->sp_bp_z1 = sp_bp_z1;
+    s->sp_bp_z2 = sp_bp_z2;
+    s->drip_slew = drip_s;
 }

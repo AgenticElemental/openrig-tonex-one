@@ -325,46 +325,130 @@ static void test_76_spring_reverb(void) {
     CHECK(dec_e1s[2] > dec_e1s[1] && dec_e1s[1] > dec_e1s[0], "#76 spring decay ordering 127 > 64 > 0 at 1s");
     printf("  #76 spring decay@1s: d0=%.4f, d64=%.4f, d127=%.4f\n", dec_e1s[0], dec_e1s[1], dec_e1s[2]);
 
-    /* Chirp / Drip dispersion proof: compare energy centroid arrival time of LP (<700 Hz)
-     * vs 3.0 kHz bandpass (Q=5, matching Chain A f_c=3.00 kHz) over the first 34 ms (pure
-     * Chain A surf-splash before the 35.4 ms tank bounce). */
+    /* Chirp / Drip dispersion & splash energy sweep across drip_cc = 1, 64, 127. */
+    {
+        const uint8_t drips[3] = { 1u, 64u, 127u };
+        double chirp_delta[3] = { 0.0, 0.0, 0.0 };
+        double splash_e[3] = { 0.0, 0.0, 0.0 };
+        const int n_win = 65 * 48; /* 65 ms window */
+        const int n_early = 34 * 48; /* 34 ms pure Chain A splash */
+        const double lp_a = 1.0 - exp(-2.0 * 3.14159265358979323846 * 700.0 / 48000.0);
+        const double w0_3k = 2.0 * 3.14159265358979323846 * 3000.0 / 48000.0;
+        const double alpha_3k = sin(w0_3k) / (2.0 * 5.0);
+        const double a0_3k = 1.0 + alpha_3k;
+        const double b0_3k = alpha_3k / a0_3k, a1_3k = (-2.0 * cos(w0_3k)) / a0_3k, a2_3k = (1.0 - alpha_3k) / a0_3k;
+        const double w0_sp = 2.0 * 3.14159265358979323846 * 2500.0 / 48000.0;
+        const double alpha_sp = sin(w0_sp) / (2.0 * 2.5);
+        const double a0_sp = 1.0 + alpha_sp;
+        const double b0_sp = alpha_sp / a0_sp, a1_sp = (-2.0 * cos(w0_sp)) / a0_sp, a2_sp = (1.0 - alpha_sp) / a0_sp;
+        for (int di = 0; di < 3; di++) {
+            spring_state_t sp;
+            static float smem[SPRING_MEM_NEED];
+            spring_reset(&sp, smem);
+            static float ir[80 * 48];
+            for (int blk = 0; blk < 80 * bpm; blk++) {
+                float in[DSP_BLOCK_SIZE] = {0}, ol[DSP_BLOCK_SIZE], or_[DSP_BLOCK_SIZE];
+                if (blk < 5 * bpm) {
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        int n = blk * DSP_BLOCK_SIZE + i;
+                        in[i] = 0.6f * sinf(2.0f * 3.14159265f * 1500.0f * (float)n / 48000.0f) * expf(-(float)n / 120.0f);
+                    }
+                }
+                spring_block(&sp, smem, in, ol, or_, 0.8f, 0.2f, 0.8f, 0u, drips[di]);
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) ir[blk * DSP_BLOCK_SIZE + i] = 0.5f * (ol[i] + or_[i]);
+            }
+            double lp_st = 0.0, lp_num = 0.0, lp_den = 0.0;
+            double bp_z1 = 0.0, bp_z2 = 0.0, bp_num = 0.0, bp_den = 0.0;
+            double sp_z1 = 0.0, sp_z2 = 0.0, sp_sum = 0.0;
+            /* Run Chain A directly for pure 65 ms dispersion chirp centroid (unmasked by 35.4 ms tank bounce). */
+            static float ap_mem[SPRING_DISP_A_N * SPRING_DISP_A_M];
+            memset(ap_mem, 0, sizeof(ap_mem));
+            uint32_t ap_idx = 0u;
+            float drip_n = (float)(drips[di] - 1u) * (1.0f / 126.0f);
+            float dc = 0.65f * drip_n + 0.35f * (2.0f * drip_n - drip_n * drip_n);
+            float a_in = 0.15f + 0.71f * dc;
+            if (a_in > 0.86f) a_in = 0.86f;
+            for (int i = 0; i < n_win; i++) {
+                double t_ms = (double)i * (1000.0 / 48000.0);
+                double xd_ap = (double)sp_disp_chain(ap_mem, SPRING_DISP_A_N, ap_idx, (i == 0) ? 1.0f : 0.0f, a_in);
+                ap_idx = (ap_idx + 1u) & (SPRING_DISP_A_M - 1u);
+                lp_st += lp_a * (xd_ap - lp_st);
+                double bp = b0_3k * xd_ap + bp_z1;
+                bp_z1 = -a1_3k * bp + bp_z2;
+                bp_z2 = -b0_3k * xd_ap - a2_3k * bp;
+                double el = lp_st * lp_st, eb = bp * bp;
+                lp_num += t_ms * el; lp_den += el;
+                bp_num += t_ms * eb; bp_den += eb;
+
+                if (i < n_early) {
+                    double x = (double)ir[i];
+                    double sbp = b0_sp * x + sp_z1;
+                    sp_z1 = -a1_sp * sbp + sp_z2;
+                    sp_z2 = -b0_sp * x - a2_sp * sbp;
+                    sp_sum += sbp * sbp;
+                }
+            }
+            double c_lp = (lp_den > 0.0) ? (lp_num / lp_den) : 0.0;
+            double c_bp = (bp_den > 0.0) ? (bp_num / bp_den) : 0.0;
+            chirp_delta[di] = c_bp - c_lp;
+            splash_e[di] = sp_sum;
+        }
+        CHECK(chirp_delta[2] >= 18.0, "#76 spring drip=127 3kHz chirp centroid delta >= 18 ms (65 ms window)");
+        CHECK((chirp_delta[2] - chirp_delta[0]) >= 10.0, "#76 spring drip=127 vs drip=1 delta >= +10 ms");
+        CHECK(splash_e[2] > splash_e[1] && splash_e[1] > splash_e[0], "#76 spring splash energy 127 > 64 > 1");
+        CHECK(splash_e[2] >= 5.0 * splash_e[0], "#76 spring splash energy drip=127 >= 5x drip=1");
+        printf("  #76 spring drip chirp delta (ms): d1=%.2f, d64=%.2f, d127=%.2f (span=+%.2f ms)\n",
+               chirp_delta[0], chirp_delta[1], chirp_delta[2], chirp_delta[2] - chirp_delta[0]);
+        printf("  #76 spring drip 2.5k splash E (0..34ms): d1=%.4f, d64=%.4f, d127=%.4f (ratio=%.1fx)\n",
+               splash_e[0], splash_e[1], splash_e[2], (splash_e[0] > 0.0) ? (splash_e[2] / splash_e[0]) : 999.0);
+    }
+
+    /* 2.4 kHz worst-case burst test (Decay=127, Tone=0, Mix=127, Dwell=127, Mod=127, Drip=127). */
+    {
+        test_fx_setup();
+        fx_reverb_set_ext_p(0, 127u, 127u);
+        fx_block_t b24 = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 0u, 127u, 127u } };
+        float pk24 = 0.0f, e24_early = 0.0f, e24_4s = 0.0f;
+        for (int blk = 0; blk < 4500 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+            if (blk < 20 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    int n = blk * DSP_BLOCK_SIZE + i;
+                    l[i] = r[i] = 0.8f * sinf(2.0f * 3.14159265f * 2400.0f * (float)n / 48000.0f);
+                }
+            }
+            fx_process_reverb_trails(0, l, r, &b24, 1);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                CHECK(isfinite(l[i]) && isfinite(r[i]), "#76 spring 2.4kHz worst-case finite");
+                float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+                if (a > pk24) pk24 = a;
+                if (blk >= 40 * bpm && blk < 140 * bpm) e24_early += l[i] * l[i] + r[i] * r[i];
+                if (blk >= 4000 * bpm && blk < 4100 * bpm) e24_4s += l[i] * l[i] + r[i] * r[i];
+            }
+        }
+        CHECK(pk24 < 6.0f, "#76 spring 2.4kHz worst-case peak < 6.0");
+        CHECK(e24_early > 0.01f && e24_4s < e24_early * 0.05f, "#76 spring 2.4kHz worst-case decays cleanly");
+        printf("  #76 spring 2.4kHz burst worst-case: peak=%.4f, e_early=%.4f, e_4s=%.4f\n", pk24, e24_early, e24_4s);
+    }
+
+    /* Drip 1 -> 127 mid-stream step test (drip_init snap + smooth finite slew). */
     {
         spring_state_t sp;
         static float smem[SPRING_MEM_NEED];
         spring_reset(&sp, smem);
-        const int n_smp = 34 * 48; /* 34 ms */
-        static float ir[80 * 48];
-        for (int blk = 0; blk < 80 * bpm; blk++) {
-            float in[DSP_BLOCK_SIZE] = {0}, ol[DSP_BLOCK_SIZE], or_[DSP_BLOCK_SIZE];
-            if (blk == 0) in[0] = 1.0f;
-            spring_block(&sp, smem, in, ol, or_, 0.8f, 0.2f, 0.8f, 0u, 127u);
-            for (int i = 0; i < DSP_BLOCK_SIZE; i++) ir[blk * DSP_BLOCK_SIZE + i] = 0.5f * (ol[i] + or_[i]);
+        float in[DSP_BLOCK_SIZE], ol[DSP_BLOCK_SIZE], or_[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) in[i] = 0.25f * sinf(0.2f * (float)i);
+        spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 1u);
+        CHECK(sp.drip_init == 1u && sp.drip_slew == 0.0f, "#76 drip_init snaps on first call");
+        spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
+        CHECK(sp.drip_slew > 0.05f && sp.drip_slew < 0.95f, "#76 drip_slew ramps smoothly on mid-stream step");
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            CHECK(isfinite(ol[i]) && isfinite(or_[i]), "#76 drip step finite");
         }
-        /* 1-pole LP (~700 Hz) and 2-pole BP (3.0 kHz, Q=5.0) */
-        double lp_st = 0.0, lp_num = 0.0, lp_den = 0.0;
-        double bp_z1 = 0.0, bp_z2 = 0.0, bp_num = 0.0, bp_den = 0.0;
-        const double lp_a = 1.0 - exp(-2.0 * 3.14159265358979323846 * 700.0 / 48000.0);
-        const double w0 = 2.0 * 3.14159265358979323846 * 3000.0 / 48000.0;
-        const double alpha = sin(w0) / (2.0 * 5.0);
-        const double a0 = 1.0 + alpha;
-        const double b0 = alpha / a0, a1 = (-2.0 * cos(w0)) / a0, a2 = (1.0 - alpha) / a0;
-        for (int i = 0; i < n_smp; i++) {
-            double x = (double)ir[i];
-            lp_st += lp_a * (x - lp_st);
-            double bp = b0 * x + bp_z1;
-            bp_z1 = -a1 * bp + bp_z2;
-            bp_z2 = -b0 * x - a2 * bp;
-            double t_ms = (double)i * (1000.0 / 48000.0);
-            double el = lp_st * lp_st;
-            double eb = bp * bp;
-            lp_num += t_ms * el; lp_den += el;
-            bp_num += t_ms * eb; bp_den += eb;
+        for (int blk = 0; blk < 60 * bpm; blk++) {
+            spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
         }
-        double c_lp = (lp_den > 0.0) ? (lp_num / lp_den) : 0.0;
-        double c_bp = (bp_den > 0.0) ? (bp_num / bp_den) : 0.0;
-        double delta_ms = c_bp - c_lp;
-        CHECK(delta_ms >= 10.0, "#76 spring drip chirp: 3 kHz centroid arrives >= 10 ms after LP");
-        printf("  #76 spring chirp centroid: LP=%.2f ms, BP3k=%.2f ms, delta=%.2f ms\n", c_lp, c_bp, delta_ms);
+        CHECK(sp.drip_slew > 0.999f, "#76 drip_slew converges to 1.0");
     }
 }
 

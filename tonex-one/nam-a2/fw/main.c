@@ -145,7 +145,9 @@ static volatile uint8_t  g_led_override_active = 0; /* 1 = override on, 0 = norm
 /* The main loop's 100 Hz tick, for handlers outside it (looper double taps). */
 static volatile uint32_t g_ui_tick;
 static uint32_t g_audio_blocks;
+#if DSP_BLOCK_SIZE <= 24
 static uint32_t g_bg_last_blk;
+#endif
 
 static inline uint8_t f_to_cc(float v) {
     if (v <= 0.0f) return 0u;
@@ -5180,11 +5182,18 @@ void fw_main(void) {
             const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
             const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
             int bg_ran = 0;
+#if DSP_BLOCK_SIZE <= 24
             if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
                 g_bg_last_blk = g_audio_blocks;
                 bg_ran = dsp_background_step();
                 (void)pump_audio_if_ready();
             }
+#else
+            /* ToneX One (48-frame block, 144-frame target ring): whenever rx_avail < 48 we have
+             * tx_used > 96, so run background switch slices without a 4-block throttle (#143). */
+            bg_ran = dsp_background_step();
+            (void)pump_audio_if_ready();
+#endif
             if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
                 !g_pending_reboot && !g_usb_reattach &&
                 codec_rx_available() <= bg_max_rx && codec_tx_buffered() >= spec_min_tx &&

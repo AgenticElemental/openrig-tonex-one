@@ -18,11 +18,11 @@
 #include "dsp_block.h"
 
 #define SPRING_N_LINES  3u
-#define SPRING_DISP_A_N 20u
+#define SPRING_DISP_A_N 28u
 #define SPRING_DISP_A_M 8u
-#define SPRING_DISP_B_N 16u
+#define SPRING_DISP_B_N 20u
 #define SPRING_DISP_B_M 7u
-#define SPRING_MEM_NEED 6771u /* 160 (A) + 112 (B) + (1699+32) + (2111+32) + (2593+32) <= 6900 */
+#define SPRING_MEM_NEED 6863u /* 224 (A) + 140 (B) + (1699+32) + (2111+32) + (2593+32) <= 6900 */
 
 typedef struct {
     uint16_t line_idx[SPRING_N_LINES];
@@ -34,10 +34,15 @@ typedef struct {
     float    res_z2[SPRING_N_LINES];
     float    splash_hp_x;
     float    splash_hp_y;
+    float    env_fast;
+    float    env_slow;
+    float    sp_bp_z1;
+    float    sp_bp_z2;
+    float    drip_slew;
     uint8_t  disp_a_idx;
     uint8_t  disp_b_idx;
     uint8_t  active;
-    uint8_t  pad;
+    uint8_t  drip_init;
 } spring_state_t;
 
 /* Clear state and the slice of `mem` (SPRING_MEM_NEED floats). */

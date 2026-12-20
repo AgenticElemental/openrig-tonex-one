@@ -19,7 +19,7 @@ extern void *memset(void *dst, int c, size_t n);
 #if DSP_BLOCK_SIZE == 24
 #define HW_TX_TARGET_FRAMES 48u
 #else
-#define HW_TX_TARGET_FRAMES 96u
+#define HW_TX_TARGET_FRAMES 144u
 #endif
 
 /* Lock-free SPSC hardware audio rings in DTCM */

@@ -115,6 +115,27 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
     imp::open_folder(path)
 }
 
+/// Fetches raw bytes over HTTPS from `url` on a worker thread.
+///
+/// Rejects non-HTTPS URLs, bounds the response to `max_bytes`, and returns `Ok(body)` only for
+/// HTTP 200 responses.
+pub fn fetch_https_bytes(
+    url: &str,
+    user_agent: &str,
+    timeout_ms: i32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("HTTPS is required for {}", url_for_log(url)));
+    }
+    let (status, body) = net::get_bytes(url, user_agent, &[], timeout_ms, Some(max_bytes))?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(format!("HTTP {status} from {}", url_for_log(url)))
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::path::Path;

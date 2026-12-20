@@ -156,6 +156,39 @@ int main(void) {
     sim_process_block(&r, 18u);
     assert(sim_pipe_depth(&r) == 88u);
 
-    printf("test_codec_ring_guard: all 8 scenarios passed.\n");
+    /* 9. ToneX One blk=48, tx_target=144 at 90% CPU (43 fr DSP) with continuous 12-fr (250 us)
+     *    preset-switch background slices repeated while rx_avail < 48 over 300 blocks (#143). */
+    sim_init(&r, 144u);
+    uint32_t bg_slices = 0u;
+    for (int b = 0; b < 300; b++) {
+        while ((r.rx_wr - r.rx_rd) < 48u) {
+            sim_advance_sai(&r, 12u); /* 250 us background switch slice */
+            bg_slices++;
+        }
+        sim_process_block(&r, 43u);
+        assert(sim_pipe_depth(&r) == 144u);
+    }
+    assert(r.underruns == 0u);
+    assert(r.pad_events == 0u);
+    assert(bg_slices >= 100u);
+
+    /* 10. ToneX One blk=48, tx_target=144 at 90% CPU with worst-case 38-fr (790 us) combined
+     *     commit slice + USB spike starting at rx_avail == 47, followed by 69 ms CODEC_DIAG
+     *     stall (3312 fr) with realistic 256-frame RX ring bound (HW_RING_FRAMES = 256u). */
+    sim_init(&r, 144u);
+    sim_advance_sai(&r, 47u); /* worst case: right before block dispatch */
+    sim_advance_sai(&r, 38u); /* 790 us commit slice + USB spike */
+    sim_process_block(&r, 43u);
+    assert(r.underruns == 0u);
+    assert(sim_pipe_depth(&r) == 144u);
+    for (uint32_t i = 0u; i < 3312u; i++) {
+        if ((uint32_t)(r.rx_wr - r.rx_rd) < 256u) r.rx_wr++;
+        if (r.tx_wr != r.tx_rd) r.tx_rd++;
+        else r.underruns++;
+    }
+    sim_process_block(&r, 18u);
+    assert(sim_pipe_depth(&r) == 144u);
+
+    printf("test_codec_ring_guard: all 10 scenarios passed (bg_slices=%u).\n", bg_slices);
     return 0;
 }
