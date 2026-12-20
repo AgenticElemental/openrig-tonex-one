@@ -867,6 +867,12 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
             let render_slots = |ui: &mut egui::Ui, tonex: &mut TonexManager, out: &mut Vec<Intent>, max_h: Option<f32>| {
                 let total_slots = tonex.slot_count().min(tonex.presets().len());
                 let num_banks = crate::tonex::num_banks_for_slots(total_slots);
+                // TONEX Pedal: slots by its banks of three (01A, 01B, 01C, 02A…), as its display
+                // numbers them; a page of 15 holds five.
+                // Every setlist alike, a short one (16 presets) too, and offline: the banks are
+                // the pedal's own (its display and footswitches), not the setlist's length.
+                let pedal_banks = tonex.pedal_banks();
+                let slot_num = |s: usize| if pedal_banks { crate::tonex::pedal_slot_label(s) } else { format!("{:02}", s + 1) };
                 if tonex.preset_bank >= num_banks {
                     tonex.preset_bank = 0;
                 }
@@ -874,7 +880,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     let cur = tonex.preset_bank;
                     let start_n = cur * crate::tonex::BANK_SIZE + 1;
                     let end_n = ((cur + 1) * crate::tonex::BANK_SIZE).min(total_slots);
-                    let cur_bank_label = tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots);
+                    let cur_bank_label = tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots, pedal_banks);
                     let cur_bank_custom = tonex.setlists[tonex.active_setlist]
                         .bank_names
                         .get(cur)
@@ -965,7 +971,11 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                             ui.memory_mut(|m| m.close_popup());
                                         }
                                         if ui
-                                            .button(format!("Map Bank {:02} to Key / MIDI…", cur + 1))
+                                            .button(if pedal_banks {
+                                                format!("Map {} to Key / MIDI…", tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots, true))
+                                            } else {
+                                                format!("Map Bank {:02} to Key / MIDI…", cur + 1)
+                                            })
                                             .clicked()
                                         {
                                             midi_menu::show_menu_open_for(
@@ -996,9 +1006,14 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 let bank_combo_w = (bank_row_w - 3.0 * btn_sq - 3.0 * row_gap).max(60.0);
                                 let bank_target = Target::TonexBank { bank: cur as u8 };
                                 let bank_info = midi_menu::info_published(ui.ctx(), &bank_target);
+                                let page = if pedal_banks {
+                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1)
+                                } else {
+                                    format!("Bank {:02}", cur + 1)
+                                };
                                 let bank_tip = match mapping_hint(&bank_info) {
-                                    Some(k) => format!("Bank {:02} (slots {start_n}-{end_n}) [{k}]", cur + 1),
-                                    None => format!("Bank {:02} (slots {start_n}-{end_n}) - right-click to map Key / MIDI", cur + 1),
+                                    Some(k) => format!("{page} (slots {start_n}-{end_n}) [{k}]"),
+                                    None => format!("{page} (slots {start_n}-{end_n}) - right-click to map Key / MIDI"),
                                 };
                                 let combo_resp = ui
                                     .allocate_ui_with_layout(
@@ -1014,15 +1029,17 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                                     for b in 0..num_banks {
                                                         let bs = b * crate::tonex::BANK_SIZE + 1;
                                                         let be = ((b + 1) * crate::tonex::BANK_SIZE).min(total_slots);
-                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots);
-                                                        let item_text = if tonex.setlists[tonex.active_setlist]
+                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots, pedal_banks);
+                                                        let named = tonex.setlists[tonex.active_setlist]
                                                             .bank_names
                                                             .get(b)
-                                                            .is_some_and(|s| !s.trim().is_empty())
-                                                        {
-                                                            format!("{b_lbl} ({bs}-{be})")
-                                                        } else {
-                                                            b_lbl
+                                                            .is_some_and(|s| !s.trim().is_empty());
+                                                        let base = if named { format!("{b_lbl} ({bs}-{be})") } else { b_lbl };
+                                                        // What the page holds: the used pages of 150 slots at a glance.
+                                                        let item_text = match tonex.setlists[tonex.active_setlist].page_used(b) {
+                                                            0 => format!("{base} · empty"),
+                                                            1 => format!("{base} · 1 preset"),
+                                                            u => format!("{base} · {u} presets"),
                                                         };
                                                         let b_target = Target::TonexBank { bank: b as u8 };
                                                         let b_info = midi_menu::info_published(ui.ctx(), &b_target);
@@ -1109,18 +1126,21 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         if !query.is_empty() {
                             let num_str = format!("{}", s + 1);
                             let name_lc = raw_name.to_ascii_lowercase();
-                            if !num_str.contains(&query) && !name_lc.contains(&query) {
+                            let bank_str = slot_num(s).to_ascii_lowercase();
+                            if !num_str.contains(&query) && !name_lc.contains(&query) && !(pedal_banks && bank_str.contains(&query)) {
                                 continue;
                             }
                         }
                         let notes = tonex.presets()[s].notes.trim().to_string();
+                        // On a TONEX Pedal the row already starts with 07A: no second, 1-based number.
+                        let what = if pedal_banks { String::new() } else { format!("Slot {} ", s + 1) };
                         let title = if raw_name.is_empty() {
                             if loaded_hw {
-                                format!("Slot {} (Loaded)", s + 1)
+                                format!("{what}(Loaded)")
                             } else if occupancy_unknown {
-                                format!("Slot {} (...)", s + 1)
+                                format!("{what}(...)")
                             } else {
-                                format!("Slot {} (Empty)", s + 1)
+                                format!("{what}(Empty)")
                             }
                         } else {
                             raw_name.clone()
@@ -1169,6 +1189,21 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
 
                         // Allocate exact fixed-width row rect and register click+drag UNDERNEATH
                         // the inline Save/Reset buttons & rename field so they receive input first.
+                        if pedal_banks && query.is_empty() && s % crate::tonex::PEDAL_BANK_SLOTS == 0 {
+                            // The pedal bank this row starts: its A/B/C follow under it.
+                            let (hr, _) = ui.allocate_exact_size(vec2(row_w, 16.0), Sense::hover());
+                            let p = ui.painter();
+                            let g = p.layout_no_wrap(
+                                format!("BANK {:02}", s / crate::tonex::PEDAL_BANK_SLOTS + 1),
+                                egui::FontId::proportional(10.0),
+                                theme::MUTED,
+                            );
+                            let ty = hr.bottom() - 2.0 - g.size().y;
+                            let gw = g.size().x;
+                            p.galley(pos2(hr.left() + 6.0, ty), g, theme::MUTED);
+                            let ly = ty + 6.0;
+                            p.hline(hr.left() + 12.0 + gw..=hr.right() - 4.0, ly, Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 64)));
+                        }
                         let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                         let row_id = ui.make_persistent_id(("tonex_slot_row", s));
                         let row_sense = if is_renaming {
@@ -1203,7 +1238,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             if let Some(ptr) = ui.ctx().pointer_interact_pos() {
                                 let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tonex_slot_drag_ghost"));
                                 let gp = ui.ctx().layer_painter(layer);
-                                let ghost_txt = format!("{:02}  {}", s + 1, display_title);
+                                let ghost_txt = format!("{}  {}", slot_num(s), display_title);
                                 let g = gp.layout_no_wrap(ghost_txt, egui::FontId::proportional(12.0), theme::TEXT);
                                 let grect = egui::Rect::from_min_size(ptr + vec2(12.0, 10.0), g.size() + vec2(16.0, 10.0));
                                 gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
@@ -1244,12 +1279,12 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         painter.text(
                             pos2(rect.left() + 24.0, top_cy),
                             egui::Align2::LEFT_CENTER,
-                            format!("{:02}", s + 1),
+                            slot_num(s),
                             egui::FontId::monospace(11.0),
                             if is_dirty { theme::ERR } else { theme::MUTED },
                         );
 
-                        let title_left = rect.left() + 44.0;
+                        let title_left = rect.left() + if pedal_banks { 50.0 } else { 44.0 };
                         if is_renaming {
                             let edit_rect = egui::Rect::from_min_max(
                                 pos2(title_left - 2.0, top_cy - 11.0),
@@ -1260,8 +1295,8 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             if let Some((_, draft, just_opened)) = tonex.renaming_slot.as_mut() {
                                 let edit_w = (edit_rect.width() - 8.0).max(20.0);
                                 let field = TextField::singleline(&mut *draft)
-                                    .title(format!("Slot {} name", s + 1))
-                                    .hint(format!("Slot {} name", s + 1))
+                                    .title(format!("{} name", if pedal_banks { slot_num(s) } else { format!("Slot {}", s + 1) }))
+                                    .hint(format!("{} name", if pedal_banks { slot_num(s) } else { format!("Slot {}", s + 1) }))
                                     .char_limit(48)
                                     .with(|te| te.font(egui::FontId::proportional(12.5)).desired_width(edit_w))
                                     .show_at(ui, edit_rect);
@@ -3554,6 +3589,33 @@ fn v143_ext_p_slider(
         default_val,
         tonex.supports_v143(),
         "Requires OpenRig firmware v1.4.3+ on the pedal.",
+        fmt,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v148_ext_p_slider(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    default_val: u8,
+    fmt: impl Fn(u8) -> String,
+    out: &mut Vec<Intent>,
+) {
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        idx,
+        label,
+        help,
+        default_val,
+        tonex.supports_v148(),
+        "Requires OpenRig firmware v1.4.8+ on the pedal.",
         fmt,
         out,
     );
@@ -7242,19 +7304,30 @@ fn block_inspector_card(
                         if ui.available_width() >= 430.0 {
                             ui.add_space(132.0);
                         }
-                        let mut kd = tone.dly_kill_dry();
-                        let saved_kd = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.dly_kill_dry()).filter(|&k| k != kd);
+                        let live_ext_p0 = tonex.v16_extras.fx_ext_p.get(blk).map_or(0, |p| p[0]);
+                        let mut kd = tonex.delay_kill_dry_for(blk);
+                        let saved_kd = unsaved::saved_delay_kill_dry(ui.ctx(), blk, &tone, live_ext_p0, tonex.supports_v148());
                         let kd_text = match saved_kd {
                             Some(_) => RichText::new("Kill Dry (100% Wet)").color(rig::unsaved::UNSAVED),
                             None => RichText::new("Kill Dry (100% Wet)"),
                         };
-                        let kd_hover = "Mute dry signal through Delay for parallel wet/dry routing · right-click: Map Key / MIDI";
+                        let kd_hover = "Mute dry signal through this Delay block for parallel wet/dry routing · right-click: Map Key / MIDI";
                         let kd_resp = ui.checkbox(&mut kd, kd_text).on_hover_text(match saved_kd {
                             Some(k) => format!("{kd_hover}\n\nSaved: {}", if k { "on" } else { "off" }),
                             None => kd_hover.to_string(),
                         });
                         if kd_resp.changed() {
-                            tone.set_dly_kill_dry(kd);
+                            if tonex.supports_v148() {
+                                let mut params = tonex.v16_extras.fx_ext_p[blk];
+                                params[0] = if kd {
+                                    pod_midi::tonex::DLY_KILL_DRY_ON
+                                } else {
+                                    pod_midi::tonex::DLY_KILL_DRY_OFF
+                                };
+                                out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: blk, params }));
+                            } else {
+                                tone.set_dly_kill_dry(kd);
+                            }
                         }
                         midi_menu::attach(&kd_resp, Target::TonexDelayKillDry, midi, out);
                     });
@@ -7287,11 +7360,31 @@ fn block_inspector_card(
                         );
                     }
                     let p3 = match sub_m {
+                        2 => "Dwell / Width",
                         4 => "Shimmer Amount",
                         7 => "Shimmer",
                         _ => "Stereo Width",
                     };
                     fx_slider(ui, blk, 3, p3, fb.p[3], pct_fmt, out);
+                    if sub_m == 2 {
+                        v148_ext_p_slider(
+                            ui,
+                            tonex,
+                            blk,
+                            1,
+                            "Drip",
+                            "Spring surf drip & dispersion intensity (0 = default 75%). Requires FW v1.4.8+.",
+                            0,
+                            |v| {
+                                if v == 0 {
+                                    "Default (75%)".into()
+                                } else {
+                                    format!("{}%", ((v - 1) as u32 * 100 + 63) / 126)
+                                }
+                            },
+                            out,
+                        );
+                    }
                     if sub_m == 2 || sub_m >= 5 {
                         v143_ext_p_slider(
                             ui,

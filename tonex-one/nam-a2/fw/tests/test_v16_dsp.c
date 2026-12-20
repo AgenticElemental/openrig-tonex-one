@@ -262,11 +262,27 @@ static void test_76_spring_reverb(void) {
     CHECK(peak < 4.0f, "#76 spring stays bounded at 100% decay + full-scale impulse");
     printf("  #76 spring: peak=%.4f, tail_energy=%.4f\n", peak, tail_energy);
 
-    /* Worst-case stability: max Decay (127), brightest Tone (0), max Mix (127), max Dwell (127). */
+    /* Soft-limiter C1 continuity across knee (x = 1.2f) and strict bound < 2.5f. */
+    {
+        float y0 = sp_soft_limit(1.199f);
+        float y1 = sp_soft_limit(1.200f);
+        float y2 = sp_soft_limit(1.201f);
+        CHECK(fabsf(y1 - y0) < 0.005f && fabsf(y2 - y1) < 0.005f, "#76 sp_soft_limit continuous at +1.2");
+        float n0 = sp_soft_limit(-1.199f);
+        float n1 = sp_soft_limit(-1.200f);
+        float n2 = sp_soft_limit(-1.201f);
+        CHECK(fabsf(n1 - n0) < 0.005f && fabsf(n2 - n1) < 0.005f, "#76 sp_soft_limit continuous at -1.2");
+        CHECK(sp_soft_limit(10.0f) < 2.5f && sp_soft_limit(100.0f) < 2.5f, "#76 sp_soft_limit < 2.5");
+        CHECK(sp_soft_limit(-10.0f) > -2.5f && sp_soft_limit(-100.0f) > -2.5f, "#76 sp_soft_limit > -2.5");
+    }
+
+    /* Worst-case stability: max Decay (127), brightest Tone (0), max Mix (127), max Dwell (127),
+     * plus max mod_cc=127 and max drip_cc=127. Run 4.5 s to verify very-late decay. */
     test_fx_setup();
+    fx_reverb_set_ext_p(0, 127u, 127u);
     fx_block_t bw = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 127u, 0u, 127u, 127u } };
-    float w_peak = 0.0f, e_early = 0.0f, e_late = 0.0f;
-    for (int blk = 0; blk < 1200 * bpm; blk++) {
+    float w_peak = 0.0f, e_early = 0.0f, e_late = 0.0f, e_4s = 0.0f;
+    for (int blk = 0; blk < 4500 * bpm; blk++) {
         float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
         if (blk < 20 * bpm) {
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.8f * sinf(0.274889f * (float)(blk * DSP_BLOCK_SIZE + i)); /* ~2.1 kHz */
@@ -278,12 +294,143 @@ static void test_76_spring_reverb(void) {
             if (a > w_peak) w_peak = a;
             if (blk >= 40 * bpm && blk < 140 * bpm) e_early += l[i] * l[i] + r[i] * r[i];
             if (blk >= 1000 * bpm && blk < 1100 * bpm) e_late += l[i] * l[i] + r[i] * r[i];
+            if (blk >= 4000 * bpm && blk < 4100 * bpm) e_4s += l[i] * l[i] + r[i] * r[i];
         }
     }
     CHECK(w_peak < 6.0f, "#76 spring worst-case stays bounded (no self-oscillation)");
-    CHECK(e_early > 0.01f && e_late < e_early * 0.25f, "#76 spring worst-case tail decays cleanly");
-    printf("  #76 spring worst-case (127,0,127,127): peak=%.4f, e_early=%.4f, e_late=%.4f\n",
-           w_peak, e_early, e_late);
+    CHECK(e_early > 0.01f && e_late < e_early * 0.25f, "#76 spring worst-case tail decays cleanly at 1s");
+    CHECK(e_4s < e_early * 0.05f, "#76 spring worst-case tail decays cleanly at 4s");
+    CHECK(e_late > e_early * 0.04f, "#76 spring long decay sustained at 1s (decay=127)");
+    printf("  #76 spring worst-case (127,0,127,127 mod=127 drip=127): peak=%.4f, e_early=%.4f, e_1s=%.4f, e_4s=%.4f\n",
+           w_peak, e_early, e_late, e_4s);
+
+    /* Long-decay ordering: decay=127 > decay=64 > decay=0 at 1.0 s. */
+    float dec_e1s[3] = { 0.0f, 0.0f, 0.0f };
+    const uint8_t dec_vals[3] = { 0u, 64u, 127u };
+    for (int d = 0; d < 3; d++) {
+        test_fx_setup();
+        fx_reverb_set_ext_p(0, 0u, 0u);
+        fx_block_t bd = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { dec_vals[d], 48u, 127u, 64u } };
+        for (int blk = 0; blk < 1200 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+            if (blk < 20 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.5f * sinf(0.12f * (float)(blk * DSP_BLOCK_SIZE + i));
+            }
+            fx_process_reverb_trails(0, l, r, &bd, 1);
+            if (blk >= 1000 * bpm && blk < 1100 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) dec_e1s[d] += l[i] * l[i] + r[i] * r[i];
+            }
+        }
+    }
+    CHECK(dec_e1s[2] > dec_e1s[1] && dec_e1s[1] > dec_e1s[0], "#76 spring decay ordering 127 > 64 > 0 at 1s");
+    printf("  #76 spring decay@1s: d0=%.4f, d64=%.4f, d127=%.4f\n", dec_e1s[0], dec_e1s[1], dec_e1s[2]);
+
+    /* Chirp / Drip dispersion proof: compare energy centroid arrival time of LP (<700 Hz)
+     * vs 3.0 kHz bandpass (Q=5, matching Chain A f_c=3.00 kHz) over the first 34 ms (pure
+     * Chain A surf-splash before the 35.4 ms tank bounce). */
+    {
+        spring_state_t sp;
+        static float smem[SPRING_MEM_NEED];
+        spring_reset(&sp, smem);
+        const int n_smp = 34 * 48; /* 34 ms */
+        static float ir[80 * 48];
+        for (int blk = 0; blk < 80 * bpm; blk++) {
+            float in[DSP_BLOCK_SIZE] = {0}, ol[DSP_BLOCK_SIZE], or_[DSP_BLOCK_SIZE];
+            if (blk == 0) in[0] = 1.0f;
+            spring_block(&sp, smem, in, ol, or_, 0.8f, 0.2f, 0.8f, 0u, 127u);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) ir[blk * DSP_BLOCK_SIZE + i] = 0.5f * (ol[i] + or_[i]);
+        }
+        /* 1-pole LP (~700 Hz) and 2-pole BP (3.0 kHz, Q=5.0) */
+        double lp_st = 0.0, lp_num = 0.0, lp_den = 0.0;
+        double bp_z1 = 0.0, bp_z2 = 0.0, bp_num = 0.0, bp_den = 0.0;
+        const double lp_a = 1.0 - exp(-2.0 * 3.14159265358979323846 * 700.0 / 48000.0);
+        const double w0 = 2.0 * 3.14159265358979323846 * 3000.0 / 48000.0;
+        const double alpha = sin(w0) / (2.0 * 5.0);
+        const double a0 = 1.0 + alpha;
+        const double b0 = alpha / a0, a1 = (-2.0 * cos(w0)) / a0, a2 = (1.0 - alpha) / a0;
+        for (int i = 0; i < n_smp; i++) {
+            double x = (double)ir[i];
+            lp_st += lp_a * (x - lp_st);
+            double bp = b0 * x + bp_z1;
+            bp_z1 = -a1 * bp + bp_z2;
+            bp_z2 = -b0 * x - a2 * bp;
+            double t_ms = (double)i * (1000.0 / 48000.0);
+            double el = lp_st * lp_st;
+            double eb = bp * bp;
+            lp_num += t_ms * el; lp_den += el;
+            bp_num += t_ms * eb; bp_den += eb;
+        }
+        double c_lp = (lp_den > 0.0) ? (lp_num / lp_den) : 0.0;
+        double c_bp = (bp_den > 0.0) ? (bp_num / bp_den) : 0.0;
+        double delta_ms = c_bp - c_lp;
+        CHECK(delta_ms >= 10.0, "#76 spring drip chirp: 3 kHz centroid arrives >= 10 ms after LP");
+        printf("  #76 spring chirp centroid: LP=%.2f ms, BP3k=%.2f ms, delta=%.2f ms\n", c_lp, c_bp, delta_ms);
+    }
+}
+
+static void test_90_delay_kill_dry(void) {
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+    test_fx_setup();
+    /* Set up second delay instance using fake SDRAM buffers for concurrent testing. */
+    static fxs_t d1_l[DELAY_MAX_SAMPLES], d1_r[DELAY_MAX_SAMPLES];
+    g_dly[1].buf_l = d1_l;
+    g_dly[1].buf_r = d1_r;
+    g_dly[1].len = DELAY_MAX_SAMPLES;
+    g_dly[1].max_len = DELAY_MAX_SAMPLES;
+    g_dly[1].dir = 1;
+    memset(d1_l, 0, sizeof(d1_l));
+    memset(d1_r, 0, sizeof(d1_r));
+
+    fx_tone_cfg_t tc;
+    fx_tone_default(&tc);
+    tc.flags = 0u; /* global Kill Dry OFF */
+    fx_set_tone_cfg(&tc);
+
+    fx_delay_set_kill_dry(0, DLY_KILL_DRY_ON);
+    fx_delay_set_kill_dry(1, DLY_KILL_DRY_OFF);
+    fx_block_t bd = { .enabled = 1u, .model = (FXCAT_DELAY << 3) | 2u, .p = { 64u, 0u, 64u, 64u } };
+    float l0[DSP_BLOCK_SIZE], r0[DSP_BLOCK_SIZE], l1[DSP_BLOCK_SIZE], r1[DSP_BLOCK_SIZE];
+    /* Converge input slew (~30 ms). */
+    for (int blk = 0; blk < 30 * bpm; blk++) {
+        memset(l0, 0, sizeof(l0)); memset(r0, 0, sizeof(r0));
+        memset(l1, 0, sizeof(l1)); memset(r1, 0, sizeof(r1));
+        fx_process_delay_trails(0, l0, r0, &bd, 1);
+        fx_process_delay_trails(1, l1, r1, &bd, 1);
+    }
+    memset(l0, 0, sizeof(l0)); memset(r0, 0, sizeof(r0));
+    memset(l1, 0, sizeof(l1)); memset(r1, 0, sizeof(r1));
+    l0[0] = r0[0] = 0.5f;
+    l1[0] = r1[0] = 0.5f;
+    fx_process_delay_trails(0, l0, r0, &bd, 1);
+    fx_process_delay_trails(1, l1, r1, &bd, 1);
+    CHECK(fabsf(l0[0]) < 1e-4f && fabsf(r0[0]) < 1e-4f, "#90 inst0 DLY_KILL_DRY_ON mutes dry");
+    CHECK(fabsf(l1[0] - 0.5f) < 1e-4f && fabsf(r1[0] - 0.5f) < 1e-4f, "#90 inst1 DLY_KILL_DRY_OFF passes dry");
+
+    /* INHERIT follows preset FX_TONE_FLAG_KILL_DRY. */
+    fx_delay_set_kill_dry(1, DLY_KILL_DRY_INHERIT);
+    tc.flags = FX_TONE_FLAG_KILL_DRY;
+    fx_set_tone_cfg(&tc);
+    for (int blk = 0; blk < 10 * bpm; blk++) {
+        memset(l1, 0, sizeof(l1)); memset(r1, 0, sizeof(r1));
+        fx_process_delay_trails(1, l1, r1, &bd, 1);
+    }
+    memset(l1, 0, sizeof(l1)); memset(r1, 0, sizeof(r1));
+    l1[0] = r1[0] = 0.5f;
+    fx_process_delay_trails(1, l1, r1, &bd, 1);
+    CHECK(fabsf(l1[0]) < 1e-4f, "#90 INHERIT follows global FX_TONE_FLAG_KILL_DRY=1");
+
+    /* Trails drain keeps per-instance Kill Dry mode while fading out. */
+    g_dly[0].drain_blocks = 2u;
+    fx_process_delay_trails(0, l0, r0, &bd, 0);
+    CHECK(g_dly[0].kill_dry_mode == DLY_KILL_DRY_ON, "#90 trails drain preserves kill_dry_mode");
+
+    /* Pending clear_req (dly_clear_inst) must preserve a freshly set per-instance Kill Dry override. */
+    fx_delay_set_kill_dry(0, DLY_KILL_DRY_ON);
+    fx_delay_request_clear(0);
+    memset(l0, 0, sizeof(l0)); memset(r0, 0, sizeof(r0));
+    fx_process_delay_trails(0, l0, r0, &bd, 1);
+    CHECK(g_dly[0].kill_dry_mode == DLY_KILL_DRY_ON, "#90 dly_clear_inst preserves kill_dry_mode");
+    printf("  #90 per-block delay kill dry: inst0 ON, inst1 OFF, INHERIT, trails/clear OK\n");
 }
 
 static void test_77_acusim(void) {
@@ -489,9 +636,10 @@ static void test_122_reverb_mix_and_mod(void) {
     const int bpm = 48 / DSP_BLOCK_SIZE;
 
     /* 1. Mix=127 reaches exact 0% dry bleed (steady-state); Mix<=64 preserves 100% dry;
-     *    Trails drain (input_en=0) preserves 100% dry. */
+     *    Trails drain (input_en=0) preserves 100% dry. Use Hall (model 1) for pure 0-latency
+     *    dry-bleed check (Spring has intentional early Chain A surf-splash tap). */
     test_fx_setup();
-    fx_block_t b_wet = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 64u, 64u, 127u, 64u } };
+    fx_block_t b_wet = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 1u, .p = { 64u, 64u, 127u, 64u } };
     float dry_test = 0.25f;
     float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
     /* Converge dry_cut_slew to 1.0 over ~40 ms while feeding silence. */
@@ -547,7 +695,7 @@ static void test_122_reverb_mix_and_mod(void) {
 
     /* 3. mod_cc=127 modulation bounds check on Spring & Plate (no ASan/UBSan violations). */
     test_fx_setup();
-    fx_reverb_set_ext_p(0, 127u);
+    fx_reverb_set_ext_p(0, 127u, 127u);
     fx_block_t b_sp_mod = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 2u, .p = { 110u, 40u, 100u, 100u } };
     for (int blk = 0; blk < 60 * bpm; blk++) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = (blk < 5 * bpm) ? 0.3f : 0.0f;
@@ -566,7 +714,7 @@ static void test_122_reverb_mix_and_mod(void) {
         plate_block(&pl, pfast, pslow, pin, pol, por, 0.9f, 0.2f, 0.8f, 0u, 127u);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(pol[i]) && isfinite(por[i]), "#122 plate mod=127 finite");
     }
-    fx_reverb_set_ext_p(0, 0u);
+    fx_reverb_set_ext_p(0, 0u, 0u);
     printf("  #122 reverb mix/mod/room: wet bleed=0, room pk=%.3f late=%.4f, mod=127 OK\n", room_pk, room_late);
 }
 
@@ -642,6 +790,7 @@ int main(void) {
     test_93_out_vol();
     test_84_drive_unity();
     test_90_mtap_loud();
+    test_90_delay_kill_dry();
     test_64_trem_shape();
     test_76_spring_reverb();
     test_116_ambient_shimmer();

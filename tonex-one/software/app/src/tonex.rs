@@ -602,17 +602,42 @@ pub fn preset_holds_something(p: &TonexPreset) -> bool {
         || p.cab2_ir_path.is_some()
 }
 
+/// Slots per bank on the TONEX Pedal's footswitches (A/B/C): a page of [`BANK_SIZE`] is five.
+pub const PEDAL_BANK_SLOTS: usize = 3;
+
+/// Slot `s` (0-based) by the TONEX Pedal's banks: bank from 01 as the pedal's display numbers
+/// them ("BANK 07" holds slots 19-21), then its footswitch A/B/C ("07A").
+pub fn pedal_slot_label(s: usize) -> String {
+    format!("{:02}{}", s / PEDAL_BANK_SLOTS + 1, ['A', 'B', 'C'][s % PEDAL_BANK_SLOTS])
+}
+
 impl TonexSetlist {
-    /// Returns the display label for 0-based `bank` within `total_slots`.
-    /// Uses `"{:02} {name}"` when a custom non-empty name is set, else `"Bank {:02} ({start}-{end})"`.
-    pub fn bank_label(&self, bank: usize, total_slots: usize) -> String {
+    /// Returns the display label for 0-based page `bank` (of [`BANK_SIZE`] slots) within
+    /// `total_slots`. Uses `"{:02} {name}"` when a custom non-empty name is set, else
+    /// `"Bank {:02} ({start}-{end})"`. With `pedal_banks` (a TONEX Pedal) the page is named by
+    /// the pedal banks it holds, from 01 as the pedal's display does: `"Banks 01-05"`,
+    /// `"01-05 {name}"` (its rows show 01A…05C, the menu's tooltip the slot numbers).
+    pub fn bank_label(&self, bank: usize, total_slots: usize, pedal_banks: bool) -> String {
         let start_n = bank * BANK_SIZE + 1;
         let end_n = ((bank + 1) * BANK_SIZE).min(total_slots);
-        if let Some(custom) = self.bank_names.get(bank).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let custom = self.bank_names.get(bank).map(|s| s.trim()).filter(|s| !s.is_empty());
+        if pedal_banks {
+            let banks = format!("{:02}-{:02}", (start_n - 1) / PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / PEDAL_BANK_SLOTS + 1);
+            match custom {
+                Some(custom) => format!("{banks} {custom}"),
+                None => format!("Banks {banks}"),
+            }
+        } else if let Some(custom) = custom {
             format!("{:02} {custom}", bank + 1)
         } else {
             format!("Bank {:02} ({start_n}-{end_n})", bank + 1)
         }
+    }
+
+    /// How many presets page `bank` (of [`BANK_SIZE`] slots) holds: the page menu shows it, so
+    /// the used pages of 150 slots are seen at a glance.
+    pub fn page_used(&self, bank: usize) -> usize {
+        self.slots.iter().skip(bank * BANK_SIZE).take(BANK_SIZE).filter(|p| preset_holds_something(p)).count()
     }
 
     /// Grows this setlist to hold at least `count` slots (clamped to `16..=150`), never shrinking
@@ -1258,6 +1283,14 @@ pub struct UnsavedChanges {
 /// What of the shared tone settings (`TonexFxToneCfg`) differs for a block playing effect
 /// `eff_block`, by setting name: a delay's wet cuts and Kill Dry, a reverb's wet cuts, the gate's
 /// key source, the EQ's cut slopes, the Audio Freeze's Motion.
+pub fn resolve_delay_kill_dry(fx_tone: &TonexFxToneCfg, ext_p0: u8) -> bool {
+    match ext_p0 {
+        tonex::DLY_KILL_DRY_OFF => false,
+        tonex::DLY_KILL_DRY_ON => true,
+        _ => fx_tone.dly_kill_dry(),
+    }
+}
+
 pub fn fx_tone_changes(eff_block: usize, saved: &TonexFxToneCfg, live: &TonexFxToneCfg) -> Vec<&'static str> {
     let mut out = Vec::new();
     let mut check = |changed: bool, name: &'static str| {
@@ -1449,7 +1482,7 @@ struct UndoStep {
 /// One NAM unit's capture as the preset keeps it: what a capture load changes, and what undo
 /// puts back by loading that file onto the pedal again. The preset that's playing has a live
 /// copy (`TonexManager::live_nam`): a capture load is an unsaved edit until Save (v1.5.14).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct NamAsset {
     pub path: Option<String>,
     pub name: String,
@@ -1513,7 +1546,7 @@ enum UndoKind {
     Keep,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct SavedSnapshot {
     slot: u8,
     gain: u8,
@@ -2538,6 +2571,9 @@ pub struct TonexManager {
     /// The pedal the firmware runs on (PING), `None` until it answered. A full-size TONEX Pedal
     /// runs a RAM-only test build: nothing the app does may write its flash ([`Self::ram_only_board`]).
     pub board: Option<tonex::Board>,
+    /// The last pedal that said which one it is (kept while disconnected), so how slots are
+    /// numbered ([`Self::pedal_banks`]) doesn't flip at every disconnect.
+    pub last_board: Option<tonex::Board>,
     /// The board's own test build on top of `fw_ver` (0 on a regular release).
     pub board_build: u8,
     /// Which version of the board the firmware found (PING; [`tonex::Board::variant_label`]).
@@ -3004,6 +3040,7 @@ impl TonexManager {
             fw_ver: None,
             fw_from_flash: None,
             board: None,
+            last_board: None,
             board_build: 0,
             board_variant: 0,
             chip_uid: None,
@@ -3701,17 +3738,38 @@ impl TonexManager {
         c.synced = std::array::from_fn(|b| synced_in_both(&base.tempo, &cur.tempo, b));
         c.v16_extras = (!v16_extras_semantically_eq(&base.v16_extras, &cur.v16_extras)).then_some(base.v16_extras);
         c.knobs = base.knobs != cur.knobs || base.knob_mode != cur.knob_mode;
-        c.types = type_mem::unsaved_types(base, &cur, |b| Self::block_settings_changed(base, &cur, &c, b));
+        let v148 = self.supports_v148();
+        c.types = type_mem::unsaved_types(base, &cur, |b| Self::block_settings_changed(base, &cur, &c, b, v148));
         Some(c)
     }
 
     /// Block `b`'s own settings differ from the saved preset (its knobs, tempo division, taps and
     /// the shared settings its effect uses), on / off, place and type left out.
-    fn block_settings_changed(base: &SavedSnapshot, cur: &SavedSnapshot, c: &UnsavedChanges, b: usize) -> bool {
+    fn block_settings_changed(base: &SavedSnapshot, cur: &SavedSnapshot, c: &UnsavedChanges, b: usize, v148: bool) -> bool {
         let knobs = (0..4).any(|i| base.fx[b].p[i] != cur.fx[b].p[i] && !(c.synced[b] && i == 0));
         let eff = fx_effective_block(b, cur.fx[b].model);
+        let fx_tone_changed = if eff == FX_DELAY {
+            fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone)
+                .into_iter()
+                .any(|name| name != "Kill Dry")
+                || if v148 {
+                    resolve_delay_kill_dry(&base.fx_tone, base.v16_extras.fx_ext_p[b][0])
+                        != resolve_delay_kill_dry(&cur.fx_tone, cur.v16_extras.fx_ext_p[b][0])
+                } else {
+                    base.fx_tone.dly_kill_dry() != cur.fx_tone.dly_kill_dry()
+                }
+        } else if eff != FX_EQ || b == FX_EQ {
+            !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty()
+        } else {
+            false
+        };
+        let ext_p_changed = if eff == FX_DELAY && !v148 {
+            base.v16_extras.fx_ext_p[b][1..4] != cur.v16_extras.fx_ext_p[b][1..4]
+        } else {
+            base.v16_extras.fx_ext_p[b] != cur.v16_extras.fx_ext_p[b]
+        };
         let v16_blk = norm_fx_out_vol(base.v16_extras.fx_out_vol[b]) != norm_fx_out_vol(cur.v16_extras.fx_out_vol[b])
-            || base.v16_extras.fx_ext_p[b] != cur.v16_extras.fx_ext_p[b];
+            || ext_p_changed;
         knobs
             || v16_blk
             || c.tempo[b].is_some()
@@ -3723,8 +3781,7 @@ impl TonexManager {
             || (eff == FX_EQ && c.eq_ext[b])
             || (eff == FX_EQ && b != FX_EQ && c.eq_cut_ext[b])
             || (eff == FX_DYNEQ && fx_sub_model(b, cur.fx[b].model) == pod_midi::tonex::FXEXT_DYNEQ && c.dyneq[b])
-            || (b == FX_EQ && !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty())
-            || (eff != FX_EQ && !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty())
+            || fx_tone_changed
     }
 
     pub fn is_slot_dirty(&self, slot: u8) -> bool {
@@ -4306,6 +4363,34 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 4, 4))
     }
 
+    /// True offline or when connected to OpenRig firmware v1.4.8+.
+    pub fn supports_v148(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= (1, 4, 8))
+    }
+
+    /// Effective Delay Kill Dry state for block `blk` (per-block override on FW v1.4.8+, else global).
+    pub fn delay_kill_dry_for(&self, blk: usize) -> bool {
+        if !self.supports_v148() {
+            return self.fx_tone.dly_kill_dry();
+        }
+        let p0 = self.v16_extras.fx_ext_p.get(blk).map_or(0, |p| p[0]);
+        resolve_delay_kill_dry(&self.fx_tone, p0)
+    }
+
+    /// Effective Delay Kill Dry state from the first `FX_DELAY`-category block in `chain_order`.
+    pub fn effective_delay_kill_dry(&self) -> bool {
+        if !self.supports_v148() {
+            return self.fx_tone.dly_kill_dry();
+        }
+        for &b in &self.chain_order {
+            let b = usize::from(b);
+            if b < FX_NUM_BLOCKS && fx_effective_block(b, self.fx[b].model) == FX_DELAY {
+                return self.delay_kill_dry_for(b);
+            }
+        }
+        self.fx_tone.dly_kill_dry()
+    }
+
     /// The currently selected chain block id (or `FX_DRIVE` if no block is selected).
     pub fn selected_block_or_drive(&self) -> u8 {
         match self.selected_node {
@@ -4466,7 +4551,7 @@ impl TonexManager {
                                 base.v16_extras.fx_ext_p[b] = params;
                             }
                         }
-                    } else if allow_live(self, active_slot, active_idx) {
+                    } else if !suppress && !save_suppressed_for(self, active_slot) {
                         self.v16_extras.fx_ext_p[b] = params;
                     }
                 }
@@ -6001,6 +6086,7 @@ impl TonexManager {
             self.status = Some(connected_status(t.board.usb_name()));
         }
         self.board = Some(t.board);
+        self.last_board = Some(t.board);
         self.board_build = t.board_build;
         self.board_variant = t.board_variant;
         self.chip_uid = t.chip_uid;
@@ -6961,22 +7047,30 @@ impl TonexManager {
             None => self.tempo = preset_tempo,
         }
         if entering_slot || self.baseline.as_ref().is_none_or(|b| b.slot != slot) {
-            let (mode, knobs, color_idx, volume, route_mode) =
+            let (mode, knobs, color_idx, volume, route_mode, v16_extras) =
                 if let Some(stored) = self.pedal_stored[slot as usize].as_ref() {
-                    (stored.knob_mode, stored.knobs, stored.color_idx, stored.volume, stored.route_mode)
+                    (stored.knob_mode, stored.knobs, stored.color_idx, stored.volume, stored.route_mode, stored.v16_extras)
                 } else {
                     let p = &self.presets()[slot as usize];
-                    (p.knob_mode(), p.knobs, p.color_idx, p.volume, p.route_mode)
+                    (p.knob_mode(), p.knobs, p.color_idx, p.volume, p.route_mode, p.v16_extras)
                 };
             self.knob_mode = mode;
             self.knobs = knobs;
             self.color_idx = color_idx;
             self.volume = volume;
             self.route_mode = route_mode;
+            self.v16_extras = v16_extras;
         }
         if self.knob_mode == KnobMode::Custom {
             if let Some(raw) = st.knobs {
                 self.knobs = TonexKnobMap::from_wire(&raw);
+            }
+        }
+        if !entering_slot {
+            for i in 0..FX_NUM_BLOCKS {
+                if fx_effective_block(i, self.fx[i].model) != fx_effective_block(i, st.blocks[i].model) {
+                    self.v16_extras.fx_ext_p[i] = [0; 4];
+                }
             }
         }
         self.fx = st.blocks;
@@ -7289,7 +7383,7 @@ impl TonexManager {
             Switch::Trails => (self.trails_enabled, TonexAction::ToggleTrails),
             Switch::Block(b) => (self.fx.get(b)?.enabled, TonexAction::ToggleBlock(b)),
             Switch::Split => (self.split.enabled, TonexAction::ToggleSplit),
-            Switch::DelayKillDry => (self.fx_tone.dly_kill_dry(), TonexAction::ToggleDelayKillDry),
+            Switch::DelayKillDry => (self.effective_delay_kill_dry(), TonexAction::ToggleDelayKillDry),
             Switch::Autosave => (self.autosave?.enabled, TonexAction::ToggleAutosave),
             Switch::KnobLock => (self.pedal_lock.is_on(), TonexAction::ToggleKnobLock),
             Switch::LoopReverse(i) => (
@@ -7368,9 +7462,21 @@ impl TonexManager {
                 self.apply(TonexIntent::SetFreezeTrigger(pressed));
             }
             TonexAction::ToggleDelayKillDry => {
+                let new_state = !self.effective_delay_kill_dry();
                 let mut tone = self.fx_tone;
-                tone.set_dly_kill_dry(!tone.dly_kill_dry());
+                tone.set_dly_kill_dry(new_state);
                 self.apply(TonexIntent::SetFxTone(tone));
+                if self.supports_v148() {
+                    for b in 0..FX_NUM_BLOCKS {
+                        if fx_effective_block(b, self.fx[b].model) == FX_DELAY
+                            && self.v16_extras.fx_ext_p[b][0] != tonex::DLY_KILL_DRY_INHERIT
+                        {
+                            let mut params = self.v16_extras.fx_ext_p[b];
+                            params[0] = tonex::DLY_KILL_DRY_INHERIT;
+                            self.apply(TonexIntent::SetV16FxExtP { block: b, params });
+                        }
+                    }
+                }
             }
             TonexAction::ToggleDiRec => self.apply(TonexIntent::DiLoopToggleRecord),
             TonexAction::ToggleDiPlay => self.apply(TonexIntent::DiLoopTogglePlay),
@@ -7570,6 +7676,12 @@ impl TonexManager {
     /// ToneX One until a pedal has said which one it is.
     pub fn pedal_name(&self) -> &'static str {
         self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
+    }
+
+    /// Slots read as a TONEX Pedal's banks of three (01A, 01B, 01C…): the pedal connected, or the
+    /// last one that was, is a TONEX Pedal.
+    pub fn pedal_banks(&self) -> bool {
+        matches!(self.board.or(self.last_board), Some(tonex::Board::ToneXPedal))
     }
 
     /// The connected firmware has the hardware check (report + LED colour order, #25).
@@ -10108,6 +10220,7 @@ impl TonexManager {
                     let was_holds = self.freeze_trigger_holds();
                     let prev_m = self.fx[block].model;
                     self.fx[block].model = m;
+                    self.clear_ext_p_on_category_change(block, prev_m, m);
                     self.empty_blocks[block] = false;
                     // Switching an Audio Freeze block to Momentary (sub-model 1) releases any latched drone,
                     // and switching away from Momentary/Feedbacker Hold sends CC 33 = 0 cleanly.
@@ -10235,7 +10348,9 @@ impl TonexManager {
                     let encoded = fx_encode_model(block, eff_blk, model);
                     self.fx[block].enabled = true;
                     self.empty_blocks[block] = false;
+                    let prev_m = self.fx[block].model;
                     self.fx[block].model = encoded;
+                    self.clear_ext_p_on_category_change(block, prev_m, encoded);
                     self.fx[block].p = p;
                     if block == FX_NAM1 { self.gain = p[0]; }
                     if block == FX_EQ && eff_blk == FX_EQ {
@@ -10799,12 +10914,124 @@ impl TonexManager {
         self.release_freeze_if_transitioned(was_holds, false);
     }
 
+    /// Exact serialized destination fingerprint covering saved slots, unsaved drafts, and dirty
+    /// live edits for `range` (`Some((first, n))` for a bank install, `None` for whole setlist).
+    pub fn starter_pack_dest_fingerprint(
+        &self,
+        setlist_idx: usize,
+        range: Option<(usize, usize)>,
+    ) -> Option<Vec<u8>> {
+        let sl = self.setlists.get(setlist_idx)?;
+        let (first, count) = range.unwrap_or((0, MAX_NUM_SLOTS));
+        let end = first.saturating_add(count).min(MAX_NUM_SLOTS);
+        let is_active_sl = setlist_idx == self.active_setlist;
+        let active_dirty = is_active_sl && self.is_dirty();
+        let active_live = active_dirty.then(|| self.live_snapshot());
+        let mut entries = Vec::with_capacity(end.saturating_sub(first));
+        for s in first..end {
+            let saved = sl.slots.get(s);
+            let draft = if is_active_sl {
+                self.unsaved_drafts.get(s).and_then(Option::as_ref)
+            } else {
+                self.setlist_drafts
+                    .get(&setlist_idx)
+                    .and_then(|d| d.get(s))
+                    .and_then(Option::as_ref)
+            };
+            let live = if is_active_sl && s == self.active_slot as usize {
+                active_live.as_ref()
+            } else {
+                None
+            };
+            entries.push((saved, draft, live));
+        }
+        serde_json::to_vec(&entries).ok()
+    }
+
     /// The setlist a starter-pack install would replace now (the one of its name), as it is: the
     /// install keeps it to find it again at the end ([`Self::commit_starter_pack`]).
     pub fn starter_pack_target(&self) -> Option<crate::starter_pack::Target> {
         let name = crate::starter_pack::SETLIST_NAME;
         let index = self.setlists.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
-        Some(crate::starter_pack::Target { index, before: self.setlists[index].clone() })
+        let dest_snapshot = self.starter_pack_dest_fingerprint(index, None);
+        Some(crate::starter_pack::Target {
+            index,
+            before: self.setlists[index].clone(),
+            first: None,
+            occupied_slots: Vec::new(),
+            dest_snapshot,
+        })
+    }
+
+    /// Slots a starter-pack install can go into in the open setlist: the pedal's count on
+    /// firmware with 150 slots, else none (16-slot firmware takes the pack as a setlist).
+    pub fn starter_pack_slot_room(&self) -> usize {
+        let legacy = self.fw_ver.is_some_and(|v| v < pod_midi::tonex_proto::SLOTS_150_FW);
+        if legacy || self.slot_count() < MAX_NUM_SLOTS {
+            0
+        } else {
+            MAX_NUM_SLOTS
+        }
+    }
+
+    /// The open setlist as a starter-pack install into its slots from bank `bank` would find it
+    /// at the end ([`Self::commit_starter_pack`]).
+    pub fn starter_pack_slots_target(&self, bank: usize, n: usize) -> Option<crate::starter_pack::Target> {
+        let sl = self.setlists.get(self.active_setlist)?;
+        let first = bank * crate::starter_pack::BANK_SLOTS;
+        let occupied_slots = (0..MAX_NUM_SLOTS)
+            .filter(|&s| self.starter_pack_slot_occupied(self.active_setlist, s))
+            .collect();
+        let dest_snapshot = self.starter_pack_dest_fingerprint(self.active_setlist, Some((first, n)));
+        Some(crate::starter_pack::Target {
+            index: self.active_setlist,
+            before: sl.clone(),
+            first: Some(first),
+            occupied_slots,
+            dest_snapshot,
+        })
+    }
+
+    /// True when `slot` in `setlist_idx` holds a saved preset, an unsaved draft, or unsaved live
+    /// edits on the active slot.
+    pub fn starter_pack_slot_occupied(&self, setlist_idx: usize, slot: usize) -> bool {
+        if self
+            .setlists
+            .get(setlist_idx)
+            .and_then(|sl| sl.slots.get(slot))
+            .is_some_and(preset_holds_something)
+        {
+            return true;
+        }
+        if setlist_idx == self.active_setlist {
+            if self.unsaved_drafts.get(slot).is_some_and(Option::is_some) {
+                return true;
+            }
+            if slot == self.active_slot as usize && self.is_dirty() {
+                return true;
+            }
+        } else if self
+            .setlist_drafts
+            .get(&setlist_idx)
+            .and_then(|d| d.get(slot))
+            .is_some_and(Option::is_some)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// How many slots in `first..first + n` of `setlist_idx` are occupied (saved, draft, or live).
+    pub fn starter_pack_used_in(&self, setlist_idx: usize, first: usize, n: usize) -> usize {
+        (first..first.saturating_add(n))
+            .filter(|&slot| self.starter_pack_slot_occupied(setlist_idx, slot))
+            .count()
+    }
+
+    /// First bank whose `n` slots are completely free (saved, drafts, and live edits included).
+    pub fn starter_pack_free_bank(&self, setlist_idx: usize, n: usize, total: usize) -> Option<usize> {
+        crate::starter_pack::start_banks(n, total)
+            .find(|&b| self.starter_pack_used_in(setlist_idx, b * crate::starter_pack::BANK_SLOTS, n) == 0)
     }
 
     /// The starter pack's setlist, selected and open on its first preset. With a target it replaces
@@ -10821,23 +11048,83 @@ impl TonexManager {
                 self.setlists.iter().position(|s| same(s, &t.before))
             }
         });
-        let idx = match found {
-            Some(i) => {
-                if i == self.active_setlist {
-                    // Its unsaved edits belong to the presets being replaced.
-                    self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+        let first = target.and_then(|t| t.first);
+        let idx = match (found, first) {
+            (Some(i), Some(first)) => {
+                // Revalidate exact destination snapshot (saved + drafts + live edits) before touching any slot.
+                let n = setlist.slots.len();
+                let was_empty = target.is_some_and(|t| !t.replaces(n));
+                let cur_fp = self.starter_pack_dest_fingerprint(i, Some((first, n)));
+                let fp_changed = target
+                    .and_then(|t| t.dest_snapshot.as_ref())
+                    .is_some_and(|orig| cur_fp.as_ref() != Some(orig));
+                if fp_changed || (was_empty && self.starter_pack_used_in(i, first, n) > 0) {
+                    // Target slots changed (saved, draft, or live) since confirm: preserve them and
+                    // create a new "Starter pack" setlist instead.
+                    setlist.ensure_slot_count(LEGACY_NUM_SLOTS);
+                    setlist.name = self.unique_setlist_name(&setlist.name);
+                    self.setlists.push(setlist);
+                    self.setlists.len() - 1
+                } else {
+                    // Into slots of a setlist: only those slots change (and their unsaved edits go).
+                    if i == self.active_setlist {
+                        // The slot shown keeps its edits only in the live state: stash them first, as
+                        // a setlist switch would, so a slot outside the range keeps them.
+                        self.stash_active_if_dirty();
+                        for d in self.unsaved_drafts.iter_mut().skip(first).take(n) {
+                            *d = None;
+                        }
+                    }
+                    if let Some(d) = self.setlist_drafts.get_mut(&i) {
+                        for d in d.iter_mut().skip(first).take(n) {
+                            *d = None;
+                        }
+                    }
+                    if self.pedal_setlist == PedalSetlist::Known(i) {
+                        // The pedal doesn't have these presets yet: browse until Push to Pedal.
+                        self.pedal_setlist = PedalSetlist::Replaced;
+                    }
+                    let dst = &mut self.setlists[i];
+                    dst.ensure_slot_count(first + n);
+                    for (k, p) in setlist.slots.into_iter().enumerate() {
+                        if let Some(slot) = dst.slots.get_mut(first + k) {
+                            *slot = p;
+                        }
+                    }
+                    let name = dst.name.clone();
+                    self.switch_setlist_to(i, Some(first.min(u8::MAX as usize) as u8));
+                    self.error = None;
+                    return name;
                 }
-                self.setlist_drafts.remove(&i);
-                if self.pedal_setlist == PedalSetlist::Known(i) {
-                    // The pedal still plays the replaced presets, which no setlist holds now:
-                    // every setlist is browsed until Push to Pedal (no live writes).
-                    self.pedal_setlist = PedalSetlist::Replaced;
-                }
-                setlist.name = self.setlists[i].name.clone();
-                self.setlists[i] = setlist;
-                i
             }
-            None => {
+            (Some(i), None) => {
+                let cur_fp = self.starter_pack_dest_fingerprint(i, None);
+                let fp_changed = target
+                    .and_then(|t| t.dest_snapshot.as_ref())
+                    .is_some_and(|orig| cur_fp.as_ref() != Some(orig));
+                if fp_changed {
+                    setlist.ensure_slot_count(LEGACY_NUM_SLOTS);
+                    setlist.name = self.unique_setlist_name(&setlist.name);
+                    self.setlists.push(setlist);
+                    self.setlists.len() - 1
+                } else {
+                    if i == self.active_setlist {
+                        // Its unsaved edits belong to the presets being replaced.
+                        self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+                    }
+                    self.setlist_drafts.remove(&i);
+                    if self.pedal_setlist == PedalSetlist::Known(i) {
+                        // The pedal still plays the replaced presets, which no setlist holds now:
+                        // every setlist is browsed until Push to Pedal (no live writes).
+                        self.pedal_setlist = PedalSetlist::Replaced;
+                    }
+                    setlist.name = self.setlists[i].name.clone();
+                    self.setlists[i] = setlist;
+                    i
+                }
+            }
+            (None, _) => {
+                setlist.ensure_slot_count(LEGACY_NUM_SLOTS);
                 setlist.name = self.unique_setlist_name(&setlist.name);
                 self.setlists.push(setlist);
                 self.setlists.len() - 1
@@ -11497,6 +11784,19 @@ impl TonexManager {
     /// Never changes another slot: when the preset already holds as many of that effect as the
     /// pedal has memory for ([`pod_midi::tonex::fx_category_limit`], rotary speakers), nothing
     /// changes and the (title, explanation) for the "can't add" modal comes back.
+    fn clear_ext_p_on_category_change(&mut self, block: usize, prev_model: u8, next_model: u8) {
+        if block < FX_NUM_BLOCKS
+            && fx_effective_block(block, prev_model) != fx_effective_block(block, next_model)
+        {
+            self.v16_extras.fx_ext_p[block] = [0; 4];
+            if self.hw_supports_v16() {
+                if let Some(dev) = self.live_device() {
+                    let _ = dev.set_v16_fx_ext_p(None, block as u8, [0; 4]);
+                }
+            }
+        }
+    }
+
     fn assign_fx_slot_category(
         &mut self,
         block: usize,
@@ -11509,9 +11809,11 @@ impl TonexManager {
             return Err(why);
         }
 
+        let prev_model = self.fx[block].model;
         let encoded = fx_encode_model(block, target_cat_block, sub_model);
         self.fx[block].enabled = enabled;
         self.fx[block].model = encoded;
+        self.clear_ext_p_on_category_change(block, prev_model, encoded);
         self.fx[block].p = params;
         if block == FX_EQ && target_cat_block == FX_EQ {
             self.bass = params[0];
@@ -12934,8 +13236,8 @@ mod preset_data_tests {
         assert_eq!(mgr.dyneq.for_block(FX_REVERB), TonexDynEqCfg::default());
         let c = mgr.unsaved_changes().expect("an edit");
         assert!(c.dyneq[FX_DELAY] && !c.dyneq[FX_REVERB]);
-        assert!(TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_DELAY));
-        assert!(!TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_REVERB));
+        assert!(TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_DELAY, true));
+        assert!(!TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_REVERB, true));
         // Saved with the preset, back as it was.
         let snap = mgr.live_snapshot();
         assert_eq!(snap.dyneq.for_block(FX_DELAY), low);
@@ -12961,8 +13263,8 @@ mod preset_data_tests {
         assert_eq!(mgr.eq_ext.for_block(FX_EQ), MultiBandEqCfg::default_10band());
         let c = mgr.unsaved_changes().expect("an edit");
         assert!(c.eq_ext[FX_DELAY] && !c.eq_ext[FX_EQ]);
-        assert!(TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_DELAY));
-        assert!(!TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_EQ));
+        assert!(TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_DELAY, true));
+        assert!(!TonexManager::block_settings_changed(mgr.baseline.as_ref().unwrap(), &mgr.live_snapshot(), &c, FX_EQ, true));
         // Saved with the preset, back as it was.
         let snap = mgr.live_snapshot();
         assert_eq!(snap.eq_ext.for_block(FX_DELAY), eq_a);
@@ -14029,7 +14331,7 @@ mod undo_tests {
         assert_eq!(m.setlists[pack_idx + 1].slots[0].name, "New pack", "found where it moved to");
 
         // The confirmed setlist edited meanwhile: kept, and the pack comes as a new one.
-        let target = Some(crate::starter_pack::Target { index: pack_idx + 1, before: m.setlists[pack_idx + 1].clone() });
+        let target = Some(crate::starter_pack::Target { index: pack_idx + 1, before: m.setlists[pack_idx + 1].clone(), first: None, occupied_slots: Vec::new(), dest_snapshot: None });
         m.setlists[pack_idx + 1].slots[3].name = "Edited".into();
         let n = m.setlists.len();
         let name = m.commit_starter_pack(pack("Newer pack"), target.as_ref());
@@ -14037,6 +14339,80 @@ mod undo_tests {
         assert_eq!(m.setlists[pack_idx + 1].slots[3].name, "Edited");
         assert_eq!(name, format!("{} (2)", crate::starter_pack::SETLIST_NAME), "a name not in use");
         assert_eq!(m.setlists[n].slots[0].name, "Newer pack");
+    }
+
+    /// Into banks of the open setlist: only those slots change (their unsaved edits go, others
+    /// stay), the setlist grows to hold them, and it opens on the pack's first preset. A setlist
+    /// edited meanwhile is left alone: the pack comes as a setlist of its own.
+    #[test]
+    fn the_starter_pack_into_banks_changes_only_those_slots() {
+        let mut m = mgr();
+        let idx = m.active_setlist;
+        m.setlists[idx].slots[0].name = "Mine 1".into();
+        m.setlists[idx].slots[15].name = "Mine 16".into();
+        m.unsaved_drafts[2] = Some(m.preset_snapshot(2));
+        m.unsaved_drafts[19] = Some(m.preset_snapshot(0));
+        let target = m.starter_pack_slots_target(6, 18).unwrap();
+        assert_eq!(target.first, Some(18));
+        let mut pack = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        pack.slots = (0..18).map(|i| TonexPreset { name: format!("Pack {}", i + 1), ..TonexPreset::default() }).collect();
+        let name = m.commit_starter_pack(pack.clone(), Some(&target));
+        let sl = &m.setlists[idx];
+        assert_eq!(name, sl.name);
+        assert_eq!(sl.slots.len(), 36, "grown to hold the pedal's banks 07-12");
+        assert_eq!((sl.slots[0].name.as_str(), sl.slots[15].name.as_str()), ("Mine 1", "Mine 16"));
+        assert!(sl.slots[16].name.is_empty() && sl.slots[17].name.is_empty(), "BANK 06's last two stay empty");
+        assert_eq!((sl.slots[18].name.as_str(), sl.slots[35].name.as_str()), ("Pack 1", "Pack 18"));
+        assert!(m.unsaved_drafts[2].is_some(), "an edit outside the pack's slots stays");
+        assert!(m.unsaved_drafts[19].is_none(), "an edit in them goes with the preset replaced");
+        assert_eq!((m.active_setlist, m.selected_slot), (idx, 18), "opens on the pack's first preset");
+
+        let target = m.starter_pack_slots_target(0, 18).unwrap();
+        m.setlists[idx].slots[1].name = "Edited".into();
+        let n = m.setlists.len();
+        m.commit_starter_pack(pack, Some(&target));
+        assert_eq!(m.setlists.len(), n + 1, "edited meanwhile: a setlist of its own instead");
+        assert_eq!((m.setlists[idx].slots[0].name.as_str(), m.setlists[idx].slots[1].name.as_str()), ("Mine 1", "Edited"));
+        assert_eq!(m.setlists[n].slots[0].name, "Pack 1");
+    }
+
+    /// Slots read as TONEX Pedal banks while it is connected and after, not on a ToneX One.
+    #[test]
+    fn the_pedal_bank_numbering_outlasts_a_disconnect() {
+        let mut m = mgr();
+        assert!(!m.pedal_banks(), "no pedal yet");
+        m.board = Some(tonex::Board::ToneXPedal);
+        m.last_board = m.board;
+        assert!(m.pedal_banks());
+        m.board = None;
+        assert!(m.pedal_banks(), "disconnected: still the Pedal's numbering");
+        m.board = Some(tonex::Board::ToneXOne);
+        m.last_board = m.board;
+        assert!(!m.pedal_banks());
+    }
+
+    /// Into banks of the open setlist while the slot shown (outside them) has edits only in the
+    /// live state: they are stashed under that slot, not lost to the reload of the pack's first.
+    #[test]
+    fn an_install_into_banks_keeps_the_shown_presets_live_edits() {
+        let mut m = mgr();
+        let idx = m.active_setlist;
+        let base = m.preset_snapshot(5);
+        m.active_slot = 5;
+        m.selected_slot = 5;
+        m.set_from_snapshot(&base);
+        m.baseline = Some(base.clone());
+        let edited = (base.gain + 25).min(127);
+        m.apply(TonexIntent::SetFxParam { block: FX_NAM1, pidx: 0, value: edited });
+        assert!(m.is_dirty());
+        assert!(m.unsaved_drafts[5].is_none(), "only in the live state so far");
+
+        let target = m.starter_pack_slots_target(6, 18).unwrap();
+        let mut p = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        p.slots = (0..18).map(|i| TonexPreset { name: format!("Pack {}", i + 1), ..TonexPreset::default() }).collect();
+        m.commit_starter_pack(p, Some(&target));
+        assert_eq!((m.active_setlist, m.selected_slot), (idx, 18));
+        assert_eq!(m.unsaved_drafts[5].as_ref().map(|d| d.gain), Some(edited), "06 keeps its edit");
     }
 
     /// Installing while preset 06 of another setlist has unsaved edits: they stay with 06 of that
@@ -16479,16 +16855,26 @@ mod undo_tests {
         let legacy_json = r#"{"name":"Legacy","slots":[]}"#;
         let sl: TonexSetlist = serde_json::from_str(legacy_json).expect("legacy setlist deserializes");
         assert!(sl.bank_names.is_empty());
-        assert_eq!(sl.bank_label(0, 150), "Bank 01 (1-15)");
-        assert_eq!(sl.bank_label(9, 150), "Bank 10 (136-150)");
+        assert_eq!(sl.bank_label(0, 150, false), "Bank 01 (1-15)");
+        assert_eq!(sl.bank_label(9, 150, false), "Bank 10 (136-150)");
+        assert_eq!(sl.bank_label(0, 150, true), "Banks 01-05");
+        let mut used = TonexSetlist::empty("Used");
+        used.ensure_slot_count(150);
+        used.slots[0].name = "A".into();
+        used.slots[14].name = "B".into();
+        used.slots[15].name = "C".into();
+        assert_eq!((used.page_used(0), used.page_used(1), used.page_used(2), used.page_used(10)), (2, 1, 0, 0));
+        assert_eq!(sl.bank_label(9, 150, true), "Banks 46-50");
         let reserialized = serde_json::to_string(&sl).expect("serialize");
         assert!(!reserialized.contains("bank_names"), "empty bank_names omitted: {reserialized}");
 
         let mut custom = sl.clone();
         custom.bank_names = vec!["Clean".into(), "".into(), "Lead".into()];
-        assert_eq!(custom.bank_label(0, 150), "01 Clean");
-        assert_eq!(custom.bank_label(1, 150), "Bank 02 (16-30)");
-        assert_eq!(custom.bank_label(2, 150), "03 Lead");
+        assert_eq!(custom.bank_label(0, 150, false), "01 Clean");
+        assert_eq!(custom.bank_label(1, 150, false), "Bank 02 (16-30)");
+        assert_eq!(custom.bank_label(2, 150, false), "03 Lead");
+        assert_eq!(custom.bank_label(2, 150, true), "11-15 Lead");
+        assert_eq!((pedal_slot_label(0), pedal_slot_label(20), pedal_slot_label(149)), ("01A".into(), "07C".into(), "50C".into()));
         let ser = serde_json::to_string(&custom).expect("serialize custom");
         assert!(ser.contains("bank_names"));
         let roundtrip: TonexSetlist = serde_json::from_str(&ser).expect("roundtrip");
@@ -16520,11 +16906,11 @@ mod undo_tests {
         // Rename trims whitespace and trailing empty strings.
         mgr.apply(TonexIntent::RenameBank { bank: 2, name: "  Ambient  ".into() });
         assert_eq!(mgr.setlists[0].bank_names, vec!["", "", "Ambient"]);
-        assert_eq!(mgr.setlists[0].bank_label(2, 150), "03 Ambient");
+        assert_eq!(mgr.setlists[0].bank_label(2, 150, false), "03 Ambient");
 
         mgr.apply(TonexIntent::RenameBank { bank: 2, name: "   ".into() });
         assert!(mgr.setlists[0].bank_names.is_empty());
-        assert_eq!(mgr.setlists[0].bank_label(2, 150), "Bank 03 (31-45)");
+        assert_eq!(mgr.setlists[0].bank_label(2, 150, false), "Bank 03 (31-45)");
     }
 
     #[test]
@@ -16767,5 +17153,316 @@ mod undo_tests {
         assert!(mgr.unsaved_changes().is_none());
         crate::views::unsaved::publish(&ctx, &mgr);
         assert!(crate::views::unsaved::node_changes(&ctx, &mgr, openrig_core::rig::NodeId::Block(FX_DELAY)).is_empty());
+    }
+
+    #[test]
+    fn v148_per_block_delay_kill_dry_dual_independence_sync_and_copy_paste() {
+        let ctx = egui::Context::default();
+        let mut mgr = TonexManager::new(ctx.clone());
+        mgr.active_slot = 0;
+
+        // V148_FW gating matches supports_v143 / supports_v144 (offline-true).
+        mgr.fw_ver = None;
+        assert!(mgr.supports_v148());
+        mgr.fw_ver = Some((1, 4, 7));
+        assert!(!mgr.supports_v148());
+        mgr.fw_ver = Some((1, 4, 8));
+        assert!(mgr.supports_v148());
+
+        // Assign Delay 2 onto FX_REVERB slot (after FX_DELAY in DEFAULT_CHAIN_ORDER) so we have two independent Delay blocks.
+        let delay2 = FX_REVERB;
+        mgr.assign_fx_slot_category(delay2, FX_DELAY, 0, [40, 40, 40, 40], true).unwrap();
+        assert_eq!(fx_effective_block(FX_DELAY, mgr.fx[FX_DELAY].model), FX_DELAY);
+        assert_eq!(fx_effective_block(delay2, mgr.fx[delay2].model), FX_DELAY);
+
+        // Legacy INHERIT (0) follows global fx_tone.dly_kill_dry().
+        let mut tone = mgr.fx_tone;
+        tone.set_dly_kill_dry(false);
+        assert!(!resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_INHERIT));
+        assert!(!resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_OFF));
+        assert!(resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_ON));
+        tone.set_dly_kill_dry(true);
+        assert!(resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_INHERIT));
+        assert!(!resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_OFF));
+        assert!(resolve_delay_kill_dry(&tone, tonex::DLY_KILL_DRY_ON));
+
+        // Capture clean baseline with global Kill Dry OFF and both delays INHERIT.
+        mgr.fx_tone.set_dly_kill_dry(false);
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_INHERIT, 0, 0, 0];
+        mgr.v16_extras.fx_ext_p[delay2] = [tonex::DLY_KILL_DRY_INHERIT, 0, 0, 0];
+        mgr.baseline = Some(mgr.live_snapshot());
+
+        // Toggle Delay 1 ON via ext_p[0]: Delay 2 stays OFF, only Delay 1 reports "Kill Dry" (no "Extra params").
+        mgr.apply(TonexIntent::SetV16FxExtP {
+            block: FX_DELAY,
+            params: [tonex::DLY_KILL_DRY_ON, 0, 0, 0],
+        });
+        assert!(mgr.delay_kill_dry_for(FX_DELAY));
+        assert!(!mgr.delay_kill_dry_for(delay2));
+        crate::views::unsaved::publish(&ctx, &mgr);
+        let d1_changes = crate::views::unsaved::node_changes(&ctx, &mgr, openrig_core::rig::NodeId::Block(FX_DELAY));
+        let d2_changes = crate::views::unsaved::node_changes(&ctx, &mgr, openrig_core::rig::NodeId::Block(delay2));
+        assert_eq!(d1_changes, vec!["Kill Dry".to_string()]);
+        assert!(d2_changes.is_empty(), "Delay 2 must stay clean: {d2_changes:?}");
+
+        // Global ToggleDelayKillDry flips effective state (true -> false) and resets both delays to INHERIT.
+        assert!(mgr.effective_delay_kill_dry());
+        mgr.apply_midi_action(TonexAction::ToggleDelayKillDry);
+        assert!(!mgr.fx_tone.dly_kill_dry());
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_DELAY][0], tonex::DLY_KILL_DRY_INHERIT);
+        assert_eq!(mgr.v16_extras.fx_ext_p[delay2][0], tonex::DLY_KILL_DRY_INHERIT);
+        assert!(!mgr.delay_kill_dry_for(FX_DELAY));
+        assert!(!mgr.delay_kill_dry_for(delay2));
+
+        // CopyFxBlock / PasteFxBlock preserves fx_ext_p and fx_out_vol.
+        mgr.apply(TonexIntent::SetV16FxExtP {
+            block: FX_DELAY,
+            params: [tonex::DLY_KILL_DRY_ON, 12, 34, 56],
+        });
+        mgr.apply(TonexIntent::SetV16FxOutVol { block: FX_DELAY, vol: 88 });
+        mgr.apply_intent(TonexIntent::CopyFxBlock(FX_DELAY));
+        mgr.apply_intent(TonexIntent::PasteFxBlock(delay2));
+        assert_eq!(mgr.v16_extras.fx_ext_p[delay2], [tonex::DLY_KILL_DRY_ON, 12, 34, 56]);
+        assert_eq!(mgr.v16_extras.fx_out_vol[delay2], 88);
+    }
+
+    #[test]
+    fn codex_pass1_fixes_v148_and_starter_pack_occupancy() {
+        let ctx = egui::Context::default();
+        let mut mgr = TonexManager::new(ctx.clone());
+        mgr.fw_ver = Some((1, 4, 8));
+        mgr.active_slot = 0;
+
+        // Fix 1: live V16FxExtP (target: None) is accepted even while dirty / draft_replayed.
+        let base = mgr.live_snapshot();
+        mgr.baseline = Some(base.clone());
+        mgr.draft_replayed_slot = Some(0);
+        mgr.v16_extras.fx_ext_p[FX_REVERB] = [5, 6, 7, 8];
+        mgr.apply_v16_event(TonexEvent::V16FxExtP {
+            target: None,
+            blk: FX_DELAY as u8,
+            params: [tonex::DLY_KILL_DRY_ON, 1, 2, 3],
+        });
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_DELAY], [tonex::DLY_KILL_DRY_ON, 1, 2, 3]);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_REVERB], [5, 6, 7, 8], "unrelated block untouched");
+        assert_eq!(mgr.baseline.as_ref().unwrap().v16_extras.fx_ext_p[FX_DELAY], [0; 4], "baseline untouched");
+        mgr.draft_replayed_slot = None;
+
+        // Fix 7: redundant INHERIT -> explicit OFF (same resolved false) reports "Kill Dry mode".
+        mgr.fx_tone.set_dly_kill_dry(false);
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [0; 4];
+        mgr.v16_extras.fx_ext_p[FX_REVERB] = [0; 4];
+        mgr.baseline = Some(mgr.live_snapshot());
+        mgr.apply(TonexIntent::SetV16FxExtP {
+            block: FX_DELAY,
+            params: [tonex::DLY_KILL_DRY_OFF, 0, 0, 0],
+        });
+        assert!(mgr.is_dirty());
+        crate::views::unsaved::publish(&ctx, &mgr);
+        assert_eq!(
+            crate::views::unsaved::node_changes(&ctx, &mgr, openrig_core::rig::NodeId::Block(FX_DELAY)),
+            vec!["Kill Dry mode".to_string()]
+        );
+
+        // Fix 6: pre-v1.4.8 ignores per-block ext_p[0] and follows global fx_tone.
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_ON, 0, 0, 0];
+        mgr.fw_ver = Some((1, 4, 7));
+        assert!(!mgr.delay_kill_dry_for(FX_DELAY));
+        assert!(!mgr.effective_delay_kill_dry());
+        mgr.fw_ver = Some((1, 4, 8));
+        assert!(mgr.delay_kill_dry_for(FX_DELAY));
+        assert!(mgr.effective_delay_kill_dry());
+
+        // Fix 4: category change clears fx_ext_p[block] to [0; 4].
+        mgr.v16_extras.fx_ext_p[FX_MOD] = [1, 2, 3, 4];
+        mgr.assign_fx_slot_category(FX_MOD, FX_DELAY, 0, [40, 40, 40, 40], true).unwrap();
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [0; 4]);
+        mgr.v16_extras.fx_ext_p[FX_MOD] = [9, 8, 7, 6];
+        mgr.apply(TonexIntent::SetFxModel {
+            block: FX_MOD,
+            model: fx_encode_model(FX_MOD, FX_MOD, 0),
+        });
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [0; 4]);
+
+        // Fix 5: block_extras always records default [0; 4] / 0, and pasting a Delay never leaks global Kill Dry.
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [0; 4];
+        mgr.v16_extras.fx_out_vol[FX_DELAY] = 0;
+        let def_extras = mgr.block_extras(FX_DELAY);
+        assert_eq!(def_extras.fx_ext_p, Some([0; 4]));
+        assert_eq!(def_extras.fx_out_vol, Some(0));
+
+        mgr.fx_tone.set_dly_kill_dry(true);
+        let mut src_delay = mgr.block_extras(FX_DELAY);
+        src_delay.fx_ext_p = Some([tonex::DLY_KILL_DRY_INHERIT, 0, 0, 0]);
+        mgr.fx_tone.set_dly_kill_dry(false);
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_INHERIT, 0, 0, 0];
+        mgr.apply_block_extras(FX_DELAY, &src_delay);
+        assert!(!mgr.fx_tone.dly_kill_dry(), "destination global Kill Dry must stay untouched");
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_DELAY][0], tonex::DLY_KILL_DRY_ON, "inherited ON resolves per-block");
+
+        // Fix 2: Starter Pack occupancy includes unsaved drafts and live edits; commit falls back to new setlist.
+        mgr.setlists[0] = TonexSetlist::empty("Main");
+        mgr.setlists[0].ensure_slot_count(MAX_NUM_SLOTS);
+        mgr.active_setlist = 0;
+        mgr.active_slot = 0;
+        mgr.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+        mgr.baseline = Some(mgr.live_snapshot());
+        let target = mgr.starter_pack_slots_target(0, 3).unwrap();
+        assert!(!target.replaces(3));
+        assert_eq!(mgr.starter_pack_used_in(0, 0, 3), 0);
+
+        mgr.unsaved_drafts[2] = Some(mgr.live_snapshot());
+        assert_eq!(mgr.starter_pack_used_in(0, 0, 3), 1);
+        assert_eq!(mgr.starter_pack_free_bank(0, 3, MAX_NUM_SLOTS), Some(1));
+
+        let mut pack = TonexSetlist::empty("Starter pack");
+        pack.slots = vec![TonexPreset { name: "P1".into(), ..TonexPreset::default() }; 3];
+        let before_len = mgr.setlists.len();
+        let name = mgr.commit_starter_pack(pack, Some(&target));
+        assert_eq!(mgr.setlists.len(), before_len + 1, "falls back to new setlist when empty bank gained a draft");
+        assert_eq!(name, "Starter pack");
+    }
+
+    #[test]
+    fn codex_round2_fixes_fingerprints_cat_clear_legacy_fav_and_eq_guard() {
+        let ctx = egui::Context::default();
+        let mut mgr = TonexManager::new(ctx.clone());
+        mgr.fw_ver = Some((1, 4, 8));
+        mgr.active_slot = 0;
+
+        // 1 & 2: Partial-bank and whole-setlist dest_snapshot catch draft/live mutations even on occupied banks.
+        mgr.setlists[0] = TonexSetlist::empty("Main");
+        mgr.setlists[0].ensure_slot_count(MAX_NUM_SLOTS);
+        mgr.setlists[0].slots[0].name = "Keep".into();
+        mgr.active_setlist = 0;
+        mgr.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+        mgr.baseline = Some(mgr.live_snapshot());
+
+        let bank_target = mgr.starter_pack_slots_target(0, 3).unwrap();
+        let before_oauth = crate::views::starter_pack::Place::Bank(0).before_snapshot(&mgr, 3);
+        let mut modified = mgr.live_snapshot();
+        modified.gain = modified.gain.wrapping_add(11).min(127);
+        mgr.unsaved_drafts[1] = Some(modified);
+        let after_oauth = crate::views::starter_pack::Place::Bank(0).before_snapshot(&mgr, 3);
+        assert_ne!(before_oauth, after_oauth, "draft edit must change OAuth fingerprint even with unchanged occupancy");
+        let mut pack = TonexSetlist::empty("Starter pack");
+        pack.slots = vec![TonexPreset { name: "P1".into(), ..TonexPreset::default() }; 3];
+        let len_before = mgr.setlists.len();
+        mgr.commit_starter_pack(pack.clone(), Some(&bank_target));
+        assert_eq!(mgr.setlists.len(), len_before + 1, "partial-bank draft mutation falls back to new setlist");
+
+        // Whole-setlist replace also falls back on draft mutation.
+        mgr.setlists = vec![TonexSetlist::empty(crate::starter_pack::SETLIST_NAME)];
+        mgr.active_setlist = 0;
+        mgr.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+        mgr.baseline = Some(mgr.live_snapshot());
+        let whole_target = mgr.starter_pack_target().unwrap();
+        mgr.unsaved_drafts[0] = Some(mgr.live_snapshot());
+        let len_before = mgr.setlists.len();
+        mgr.commit_starter_pack(pack, Some(&whole_target));
+        assert_eq!(mgr.setlists.len(), len_before + 1, "whole-setlist draft mutation falls back to new setlist");
+
+        // 3: on_type_switched and apply_fx_state clear fx_ext_p on category change.
+        mgr.v16_extras.fx_ext_p[FX_MOD] = [1, 2, 3, 4];
+        mgr.fx[FX_MOD].model = fx_encode_model(FX_MOD, FX_MOD, 0);
+        let new_delay_m = fx_encode_model(FX_MOD, FX_DELAY, 0);
+        mgr.on_type_switched(FX_MOD as u8, new_delay_m, tonex::TypeSwitchStatus::Switched);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [0; 4]);
+
+        mgr.v16_extras.fx_ext_p[FX_MOD] = [5, 6, 7, 8];
+        let mut st = tonex::TonexFxState {
+            slot: 0,
+            nam1_ready: false,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: DEFAULT_CHAIN_ORDER,
+            lanes: default_block_lanes(),
+            split: TonexSplitCfg::default(),
+            cab_mics: [TonexCabMicCfg::default(); 2],
+            eq_ext: None,
+            eq_ext_blocks: [None; FX_NUM_BLOCKS],
+            knobs: None,
+            eq_cuts: None,
+            fx_tone: None,
+            mtap: None,
+            tempo: None,
+            dyneq: None,
+            nam_cal: None,
+            eq_cut_ext: None,
+            blocks: mgr.fx,
+        };
+        st.blocks[FX_MOD].model = fx_encode_model(FX_MOD, FX_REVERB, 0);
+        mgr.apply_fx_state(st);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [0; 4]);
+
+        // 4: Pre-v1.4.8 unsaved::node_changes never emits "Kill Dry mode".
+        mgr.fw_ver = Some((1, 4, 7));
+        mgr.fx_tone.set_dly_kill_dry(false);
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [0; 4];
+        mgr.baseline = Some(mgr.live_snapshot());
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_OFF, 0, 0, 0];
+        crate::views::unsaved::publish(&ctx, &mgr);
+        assert!(
+            !crate::views::unsaved::node_changes(&ctx, &mgr, openrig_core::rig::NodeId::Block(FX_DELAY))
+                .iter()
+                .any(|s| s == "Kill Dry mode")
+        );
+
+        // 5: Legacy delay favourite (fx_ext_p: None) replaces stale override and resets to INHERIT when globals match.
+        mgr.fw_ver = Some((1, 4, 8));
+        let mut legacy_fav = mgr.block_extras(FX_DELAY);
+        legacy_fav.fx_ext_p = None;
+        let mut fav_tone = mgr.fx_tone;
+        fav_tone.set_dly_kill_dry(false);
+        legacy_fav.tone = Some(fav_tone);
+        mgr.fx_tone.set_dly_kill_dry(false);
+        mgr.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_ON, 0, 0, 0];
+        mgr.apply_block_extras(FX_DELAY, &legacy_fav);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_DELAY][0], tonex::DLY_KILL_DRY_INHERIT);
+
+        fav_tone.set_dly_kill_dry(true);
+        legacy_fav.tone = Some(fav_tone);
+        mgr.apply_block_extras(FX_DELAY, &legacy_fav);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_DELAY][0], tonex::DLY_KILL_DRY_ON);
+
+        // 6: Secondary EQ ignores primary EQ slope changes in block_settings_changed.
+        let sec_eq = FX_MOD;
+        mgr.fx[sec_eq].model = fx_encode_model(sec_eq, FX_EQ, 0);
+        let base_eq = mgr.live_snapshot();
+        let mut cur_eq = base_eq.clone();
+        cur_eq.fx_tone.set_eq_lo_slope(1);
+        let changes = UnsavedChanges::default();
+        assert!(!TonexManager::block_settings_changed(&base_eq, &cur_eq, &changes, sec_eq, true));
+        assert!(TonexManager::block_settings_changed(&base_eq, &cur_eq, &changes, FX_EQ, true));
+
+        // 7 (Round 3 #1): entering_slot = true loads destination v16_extras without clearing across differing categories;
+        // entering_slot = false clears fx_ext_p[block] on category change.
+        let sl_i = mgr.active_setlist;
+        mgr.setlists[sl_i].ensure_slot_count(MAX_NUM_SLOTS);
+        mgr.setlists[sl_i].slots[1].v16_extras.fx_ext_p[FX_MOD] = [2, 3, 4, 5];
+        mgr.pedal_stored[1] = None;
+        mgr.fx[FX_MOD].model = fx_encode_model(FX_MOD, FX_MOD, 0);
+        let mut dst_st = st;
+        dst_st.slot = 1;
+        dst_st.blocks[FX_MOD].model = fx_encode_model(FX_MOD, FX_DELAY, 0);
+        mgr.apply_fx_state_fields(1, &dst_st, true);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [2, 3, 4, 5], "entering slot preserves destination extras");
+        dst_st.blocks[FX_MOD].model = fx_encode_model(FX_MOD, FX_REVERB, 0);
+        mgr.apply_fx_state_fields(1, &dst_st, false);
+        assert_eq!(mgr.v16_extras.fx_ext_p[FX_MOD], [0; 4], "same-slot category change clears fx_ext_p");
+
+        // 8 (Round 3 #2): block_settings_changed(..., v148 = false) ignores stale fx_ext_p[b][0]
+        // and detects global dly_kill_dry changes.
+        let mut base_dly = mgr.live_snapshot();
+        base_dly.fx_tone.set_dly_kill_dry(false);
+        base_dly.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_INHERIT, 0, 0, 0];
+        let mut cur_dly_p0 = base_dly.clone();
+        cur_dly_p0.v16_extras.fx_ext_p[FX_DELAY] = [tonex::DLY_KILL_DRY_ON, 0, 0, 0];
+        assert!(!TonexManager::block_settings_changed(&base_dly, &cur_dly_p0, &changes, FX_DELAY, false));
+        assert!(TonexManager::block_settings_changed(&base_dly, &cur_dly_p0, &changes, FX_DELAY, true));
+        let mut cur_dly_global = base_dly.clone();
+        cur_dly_global.fx_tone.set_dly_kill_dry(true);
+        assert!(TonexManager::block_settings_changed(&base_dly, &cur_dly_global, &changes, FX_DELAY, false));
     }
 }

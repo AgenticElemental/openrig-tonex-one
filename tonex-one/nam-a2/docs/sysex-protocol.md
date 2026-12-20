@@ -490,7 +490,7 @@ All messages use the standard header `F0 7D 4E 32 6B <sub> ... F7` and reply wit
 |---|---|---|---|
 | `0x01` | `preset_v2_flags` | `<op 0=get\|1=set> <slot\|0x7F> [<lo7> <hi7>]` | `<slot_lo7> <flags_lo7> <flags_hi7> [<slot_hi7>]` |
 | `0x02` | `fx_out_vol` (#93) | `<op 0=get\|1=set> <slot\|0x7F> <blk 0..13 \| 0x7F=all> [<vol 0..127>]` (or 14 bytes when `blk=0x7F`) | `<slot_lo7> <14 x vol> [<slot_hi7>]` |
-| `0x03` | `fx_ext_p` (#64, #77) | `<op 0=get\|1=set> <slot\|0x7F> <blk 0..13> [<p0> <p1> <p2> <p3>]` | `<slot_lo7> <blk> <p0> <p1> <p2> <p3> [<slot_hi7>]` |
+| `0x03` | `fx_ext_p` (#64, #77, #76, #90) | `<op 0=get\|1=set> <slot\|0x7F> <blk 0..13> [<p0> <p1> <p2> <p3>]` | `<slot_lo7> <blk> <p0> <p1> <p2> <p3> [<slot_hi7>]` |
 | `0x04` | `looper_pos` | `<op 0=get\|1=set> <slot\|0x7F> [<pos 0=post\|1=pre>]` | `<slot_lo7> <pos> [<slot_hi7>]` |
 | `0x05` | Footswitch Mode Order & Mask (global) | `<op 0=get\|1=set> [<mask 1..0x1F> <ord0..ord4>]` | `<mask> <ord0..ord4>` |
 | `0x06` | Footswitch Hold Action & Arg (global) | `<op 0=get\|1=set> [<action 0..7> <arg0 0..127>]` | `<action> <arg0>` |
@@ -500,6 +500,11 @@ Flag bits (`preset_v2_flags`):
 - `0x01`: `PRESET_V2_FLAG_LOG_MIX` (audio log wet mix taper on Delay/Reverb/Plate)
 - `0x02`: `PRESET_V2_FLAG_UNITY_DRIVE` (calibrated per-model unity output taper on Drive/Drive2)
 - `0x04`: `PRESET_V2_FLAG_MTAP_LOUD` (4-Tap loud ceiling with feedback normalization)
+
+- `fx_ext_p[blk][0]` on `FXCAT_DELAY` (`v1.4.8`, `#90`): per-block Kill Dry (`0`=inherit preset
+  `FX_TONE_FLAG_KILL_DRY`, `1`=explicit OFF, `2`=explicit ON).
+- `fx_ext_p[blk][1]` on `FX_REVERB` Spring (`v1.4.8`, `#76`): surf drip intensity (`0`=default 75%,
+  `1..127`=0..100%).
 
 Hold actions (`0x06`): `0`=Tuner (3 s), `1`=Bypass (3 s), `2`=Clear Looper (3 s), `3`=Freeze
 momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..13`, >=250 ms),

@@ -17,6 +17,7 @@
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
+int cold_code_ready(void) { return 1; }
 void *sdram_alloc(size_t n) { (void)n; return NULL; }
 void comp_reset(comp_state_t *st) { memset(st, 0, sizeof *st); }
 void acoustic_reset_slot(int slot_idx) { (void)slot_idx; }
@@ -84,7 +85,7 @@ static void test_predelay_and_transparency(void) {
     static const struct { uint8_t model; const char *name; int min_pre_ms; } M[] = {
         { 0, "Hall",         15 },
         { 1, "Plate",        12 },
-        { 2, "Spring",        6 },
+        { 2, "Spring",        0 }, /* intentional early Chain A surf-splash tap (v1.4.8, #76) */
         { 3, "Studio Room",   8 },
         { 5, "Studio Plate", 12 },
         { 6, "Cloud",        16 },

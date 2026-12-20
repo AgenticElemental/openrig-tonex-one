@@ -374,10 +374,20 @@ impl TonexManager {
         let ours = self.types.pending.as_ref().is_some_and(|p| p.block == block && p.status.is_none());
         match status {
             TypeSwitchStatus::Switched | TypeSwitchStatus::Same => {
+                let prev_model = self
+                    .types
+                    .pending
+                    .as_ref()
+                    .filter(|_| ours)
+                    .map(|p| p.before.fx[block].model)
+                    .unwrap_or(self.fx[block].model);
                 if let Some(p) = self.types.pending.as_mut().filter(|_| ours) {
                     p.status = Some(status);
                 }
                 if status == TypeSwitchStatus::Switched {
+                    if fx_effective_block(block, prev_model) != fx_effective_block(block, model & 0x7F) {
+                        self.v16_extras.fx_ext_p[block] = [0; 4];
+                    }
                     self.after_type_switched(block, model);
                 }
             }

@@ -807,7 +807,15 @@ fn push_fx_tone_entries(
     for &kind in kinds {
         let cat_blk = kind.block_cat();
         let (_, _, col) = block_meta(cat_blk);
-        let cur = format_fx_tone_val(&tonex.fx_tone, kind);
+        let cur = if kind == FxToneParamKind::DlyKillDry {
+            if tonex.effective_delay_kill_dry() {
+                "ON".into()
+            } else {
+                "OFF".into()
+            }
+        } else {
+            format_fx_tone_val(&tonex.fx_tone, kind)
+        };
         out.push(CatalogEntry {
             id: StageControlId::FxToneParam(kind),
             title: kind.label().to_owned(),
@@ -1395,7 +1403,7 @@ pub fn draw_single_control(
             let (cat, _, col) = block_meta(kind.block_cat());
             match kind {
                 FxToneParamKind::DlyKillDry => {
-                    let on = tone.dly_kill_dry();
+                    let on = tonex.effective_delay_kill_dry();
                     let cap = if opts.show_label { "DELAY KILL DRY" } else { "" };
                     let val_t = if !opts.show_value { "" } else if on { "100% Wet" } else { "Normal" };
                     let resp = big_button(ui, w, h, cap, None, val_t, on.then_some(col), interactive, opts);
@@ -1405,6 +1413,17 @@ pub fn draw_single_control(
                     if interactive && resp.clicked() {
                         tone.set_dly_kill_dry(!on);
                         out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
+                        if tonex.supports_v148() {
+                            for b in 0..pod_midi::tonex::FX_NUM_BLOCKS {
+                                if pod_midi::tonex::fx_effective_block(b, tonex.fx[b].model) == FX_DELAY
+                                    && tonex.v16_extras.fx_ext_p[b][0] != pod_midi::tonex::DLY_KILL_DRY_INHERIT
+                                {
+                                    let mut params = tonex.v16_extras.fx_ext_p[b];
+                                    params[0] = pod_midi::tonex::DLY_KILL_DRY_INHERIT;
+                                    out.push(Intent::Tonex(TonexIntent::SetV16FxExtP { block: b, params }));
+                                }
+                            }
+                        }
                     }
                     return;
                 }

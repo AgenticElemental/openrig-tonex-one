@@ -744,6 +744,9 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FX_TONE_EQ_LO_SLOPE_SH", tonex::FX_TONE_EQ_LO_SLOPE_SH),
         ("FX_TONE_EQ_HI_SLOPE_SH", tonex::FX_TONE_EQ_HI_SLOPE_SH),
         ("FX_TONE_FLAG_COMP_NO_HISS", tonex::FX_TONE_FLAG_COMP_NO_HISS),
+        ("DLY_KILL_DRY_INHERIT", tonex::DLY_KILL_DRY_INHERIT),
+        ("DLY_KILL_DRY_OFF", tonex::DLY_KILL_DRY_OFF),
+        ("DLY_KILL_DRY_ON", tonex::DLY_KILL_DRY_ON),
     ] {
         assert_eq!(c_u8(&env, c_name), rust_val, "{c_name} mismatch");
     }

@@ -190,6 +190,7 @@ typedef struct {
     uint32_t trails_age;
     uint32_t dirty;          /* ring samples [0, dirty) may hold old echoes; the rest is silent */
     uint8_t  clear_req;
+    uint8_t  kill_dry_mode;  /* v1.4.8 (#90): DLY_KILL_DRY_* per-instance override */
 } dly_inst_t;
 static dly_inst_t g_dly[FX_TIME_INSTANCES];
 
@@ -217,6 +218,7 @@ typedef struct {
     uint8_t       clear_req;
     uint8_t       last_mode;
     uint8_t       mod_cc;      /* v1.6 (#122): Plate/Spring mod depth, preserved across rev_clear_inst */
+    uint8_t       drip_cc;     /* v1.4.8 (#76): Spring surf drip, preserved across rev_clear_inst */
     plate_t       pl;          /* Studio Plate / Cloud tank layout and state (pl.mode 0: Freeverb) */
     spring_state_t sp;         /* v1.6 (#76): clean-room MIT Spring Reverb state (uses t->plate_fast) */
 } rev_inst_t;
@@ -2622,6 +2624,17 @@ static void dly_clear_inst(dly_inst_t *D) {
     D->clear_req = 0u;
 }
 
+void fx_delay_set_kill_dry(int inst, uint8_t mode) {
+    dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
+    D->kill_dry_mode = (mode <= DLY_KILL_DRY_ON) ? mode : DLY_KILL_DRY_INHERIT;
+}
+
+static inline int dly_kill_dry_active(const dly_inst_t *D) {
+    if (D->kill_dry_mode == DLY_KILL_DRY_OFF) return 0;
+    if (D->kill_dry_mode == DLY_KILL_DRY_ON)  return 1;
+    return (g_fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+}
+
 /* 4-Tap prefetch: the delay line is in uncached SDRAM, where every read costs about 100 cycles.
  * Read per sample, four taps cost 2-4 reads each (interpolation): 17 % of the block on a TONEX
  * Pedal. Each tap's window for the block (48 samples plus its drift) is contiguous in the line, so
@@ -2658,7 +2671,7 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
     if (D->len < DLY_MARGIN || !D->buf_l || !D->buf_r) return; /* owns no part of the delay line right now */
 #ifdef FX_CLICKLESS_BLOCKS
     if (!input_en && D->drain_blocks == 0u) { D->in_slew = 0.0f; return; }
-    const int kill_dry_set = (g_fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+    const int kill_dry_set = dly_kill_dry_active(D);
     float ins = D->in_slew;
 #else
     if (!input_en && D->drain_blocks == 0u) return;
@@ -2680,7 +2693,7 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
     float mix_tgt = fx_time_mix_tgt(b->p[2], 1.00f);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     int pingpong  = (mode == 1u) ? 1 : 0;
-    int kill_dry  = ((g_fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u) && input_en;
+    int kill_dry  = dly_kill_dry_active(D) && input_en;
     const eq_biquad_t dlo = g_dly_lo_bq;
     const eq_biquad_t dhi = g_dly_hi_bq;
     float lp_c    = (mode == 2u) ? (0.65f + p3 * 0.34f)
@@ -3051,8 +3064,10 @@ void fx_reverb_request_clear(int inst) {
     g_rev[inst & (FX_TIME_INSTANCES - 1)].clear_req = 1u;
 }
 
-void fx_reverb_set_ext_p(int inst, uint8_t mod_cc) {
-    g_rev[inst & (FX_TIME_INSTANCES - 1)].mod_cc = mod_cc & 0x7Fu;
+void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc) {
+    rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    R->mod_cc  = mod_cc & 0x7Fu;
+    R->drip_cc = drip_cc & 0x7Fu;
 }
 
 static void rev_clear_inst(rev_inst_t *R) {
@@ -3060,6 +3075,7 @@ static void rev_clear_inst(rev_inst_t *R) {
     float *pm = R->plate_mem;
     float dry_cut = R->dry_cut_slew;
     uint8_t mod_cc = R->mod_cc;
+    uint8_t drip_cc = R->drip_cc;
     if (t) memset(t, 0, sizeof(*t));
     if (pm && R->pl.mode != 0u) memset(pm, 0, PLATE_SLOW_SAMPLES * sizeof(float));
     memset(R, 0, sizeof(*R));
@@ -3067,6 +3083,7 @@ static void rev_clear_inst(rev_inst_t *R) {
     R->plate_mem = pm;
     R->dry_cut_slew = dry_cut;
     R->mod_cc = mod_cc;
+    R->drip_cc = drip_cc;
 }
 
 /* Reverb Mix -> wet target + dry cut (0..1): p2 <= 64 keeps 100% dry, p2 > 64 blends to true 100%
@@ -3242,7 +3259,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
                      (float)b->p[0] * (1.0f / 127.0f),
                      (float)b->p[1] * (1.0f / 127.0f),
                      (float)b->p[3] * (1.0f / 127.0f),
-                     R->mod_cc);
+                     R->mod_cc, R->drip_cc);
         float mix_tgt, dry_cut_tgt;
         rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
         const float width = 0.5f + (float)b->p[3] * (0.5f / 127.0f);

@@ -2302,6 +2302,47 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
 }
 
 /* PARAMS 0x77: parameters 14..36 as SET_PARAM takes them (each reads back as the same setting). */
+COLD_TEXT static int kill_dry_effective(const dsp_state_t *st) {
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        uint8_t blk = st->chain_order[i];
+        if (blk >= FX_NUM_BLOCKS) continue;
+        if (fx_effective_cat(blk, st->fx[blk].model) == FXCAT_DELAY) {
+            uint8_t m = st->fx_ext_p[blk][0];
+            if (m == DLY_KILL_DRY_ON)  return 1;
+            if (m == DLY_KILL_DRY_OFF) return 0;
+            break;
+        }
+    }
+    return (st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+}
+
+COLD_TEXT static void send_v16_fx_ext_p_live(uint8_t blk, const uint8_t ep[4]) {
+    uint8_t full[13] = {
+        0xF0u, 0x7Du, 0x4Eu, 0x32u, SYSEX_V16_REP, 0x03u, 0x7Fu, blk & 0x7Fu,
+        ep[0] & 0x7Fu, ep[1] & 0x7Fu, ep[2] & 0x7Fu, ep[3] & 0x7Fu, 0xF7u
+    };
+    usb_midi_send_sysex(full, 13u);
+}
+
+COLD_TEXT static void set_kill_dry_global(dsp_state_t *st, int on) {
+    if (on) st->fx_tone.flags |= FX_TONE_FLAG_KILL_DRY;
+    else    st->fx_tone.flags &= (uint8_t)~FX_TONE_FLAG_KILL_DRY;
+    dsp_set_fx_tone(-1, &st->fx_tone);
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        uint8_t blk = st->chain_order[i];
+        if (blk >= FX_NUM_BLOCKS) continue;
+        if (fx_effective_cat(blk, st->fx[blk].model) == FXCAT_DELAY) {
+            uint8_t ep[4];
+            dsp_get_fx_ext_p(-1, blk, ep);
+            if (ep[0] != DLY_KILL_DRY_INHERIT) {
+                ep[0] = DLY_KILL_DRY_INHERIT;
+                dsp_set_fx_ext_p(-1, blk, ep);
+                send_v16_fx_ext_p_live(blk, ep);
+            }
+        }
+    }
+}
+
 COLD_TEXT static void proto_send_params(void) {
     const dsp_state_t *st = dsp_state();
     uint8_t v[PROTO_PARAM_COUNT];
@@ -2329,7 +2370,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_FREEZE)           = ONOFF(freeze_trigger_held());
     PV(PARAM_STOMP_HOLD)       = ONOFF(st->stomp_hold_action);
     PV(PARAM_PB_FOCUS)         = st->pb_focus & 0x7Fu;
-    PV(PARAM_KILL_DRY)         = ONOFF(st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY);
+    PV(PARAM_KILL_DRY)         = ONOFF(kill_dry_effective(st));
     PV(PARAM_OUT_USB)          = out_route_effective(st->route_mode, OUT_USB, st->out_usb_g);
     PV(PARAM_OUT_HP)           = out_route_effective(st->route_mode, OUT_HP, st->out_hp_g);
     PV(PARAM_OUT_USB_OWN)      = ONOFF(out_route_is_own(st->route_mode, OUT_USB));
@@ -4503,8 +4544,7 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
     case 34: st->stomp_hold_action = (val >= 64u) ? 1u : 0u; (void)persist_save_header_settings(); break;
     case 35: if (val < FX_NUM_BLOCKS) st->pb_focus = val; break;
     case 36:
-        if (val >= 64u) st->fx_tone.flags |= FX_TONE_FLAG_KILL_DRY;
-        else            st->fx_tone.flags &= (uint8_t)~FX_TONE_FLAG_KILL_DRY;
+        set_kill_dry_global(st, val >= 64u);
         send_fx_state_reply();
         break;
     case 37: case 38: case 39: case 40: case 41: apply_route_param(param, val); break;
@@ -4667,7 +4707,7 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         pedal_ui_flash_led(LED_MID, 10u);
         return;
     case MM_ACT_TOGGLE_KILL_DRY:
-        st->fx_tone.flags ^= FX_TONE_FLAG_KILL_DRY;
+        set_kill_dry_global(st, !kill_dry_effective(st));
         controller_edit();
         send_fx_state_reply();
         pedal_ui_flash_led(LED_MID, 8u);
@@ -4886,7 +4926,7 @@ static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_SET_STOMP:     return st->stomp_mode == e->arg0;
     case MM_ACT_TOGGLE_SPLIT:  return st->split.enabled != 0u;
     case MM_ACT_FREEZE_TRIGGER: return freeze_is_active();
-    case MM_ACT_TOGGLE_KILL_DRY: return (st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+    case MM_ACT_TOGGLE_KILL_DRY: return kill_dry_effective(st);
     case MM_ACT_LOOPER_TAP:    return looper_loop_on((int)e->arg0);
     case MM_ACT_LOOPER_REVERSE: return looper_mode_on((int)e->arg0, 0) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 0));
     case MM_ACT_LOOPER_HALF:    return looper_mode_on((int)e->arg0, 1) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 1));

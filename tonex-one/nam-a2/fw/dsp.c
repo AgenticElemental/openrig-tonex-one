@@ -3219,6 +3219,8 @@ COLD_TEXT void dsp_set_fx_model(uint8_t block, uint8_t model) {
     if (prev_cat != next_cat) {
         int sidx = fx_slot_index(block);
         if (sidx >= 0) fx_reset_slot_state(sidx);
+        memset(g_dsp.fx_ext_p[block], 0, sizeof(g_dsp.fx_ext_p[block]));
+        if (sidx >= 0) fx_set_ext_p(sidx, g_dsp.fx_ext_p[block]);
     }
     if (next_cat == FXCAT_REVERB && prev_cat == FXCAT_REVERB && prev_m != m) {
         uint8_t inst = g_time_inst[block];
@@ -3890,11 +3892,12 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
         break;
     case FXCAT_DELAY:
         g_last_dly_cfg[inst] = *fb;
+        fx_delay_set_kill_dry(inst, g_dsp.fx_ext_p[blk][0]);
         fx_process_delay_trails(inst, bl, br, fb, g_dsp.bypass ? 0 : 1);
         break;
     case FXCAT_REVERB:
         g_last_rev_cfg[inst] = *fb;
-        fx_reverb_set_ext_p(inst, g_dsp.fx_ext_p[blk][0]);
+        fx_reverb_set_ext_p(inst, g_dsp.fx_ext_p[blk][0], g_dsp.fx_ext_p[blk][1]);
         fx_process_reverb_trails(inst, bl, br, fb, g_dsp.bypass ? 0 : 1);
         break;
     case FXCAT_ACOUSTIC:

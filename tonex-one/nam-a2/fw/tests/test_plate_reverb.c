@@ -18,6 +18,7 @@
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
+int cold_code_ready(void) { return 1; }
 void *sdram_alloc(size_t n) { (void)n; return NULL; }
 
 static int g_failed;

@@ -2430,6 +2430,12 @@ pub const CC_KNOB_PICKUP: u8 = 45;
 pub const CC_INPUT_PAD: u8 = 46;
 /// First firmware with [`CC_KNOB_PICKUP`] and [`CC_INPUT_PAD`].
 pub const V146_FW: (u8, u8, u8) = (1, 4, 6);
+/// Per-block Delay Kill Dry override stored in `fx_ext_p[b][0]` (Firmware v1.4.8+, #90).
+pub const DLY_KILL_DRY_INHERIT: u8 = 0;
+pub const DLY_KILL_DRY_OFF: u8 = 1;
+pub const DLY_KILL_DRY_ON: u8 = 2;
+/// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
+pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).

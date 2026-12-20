@@ -39,6 +39,12 @@ pub struct BlockExtras {
     pub tempo: Option<TempoSubdiv>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cab_mic: Option<TonexCabMicCfg>,
+    /// v1.6 per-block extra parameters (`fx_ext_p[block]`, e.g. Kill Dry, Drip, Modulation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_ext_p: Option<[u8; 4]>,
+    /// v1.6 per-block output level trim (`fx_out_vol[block]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_out_vol: Option<u8>,
 }
 
 /// `into` with `category`'s own tone fields taken from `from`; the other categories' stay.
@@ -88,6 +94,10 @@ impl TonexManager {
         if matches!(category, FX_DELAY | FX_MOD | FX_MOD2) {
             x.tempo = Some(self.tempo.get(block));
         }
+        if block < FX_NUM_BLOCKS {
+            x.fx_ext_p = Some(self.v16_extras.fx_ext_p[block]);
+            x.fx_out_vol = Some(self.v16_extras.fx_out_vol[block]);
+        }
         x
     }
 
@@ -103,8 +113,22 @@ impl TonexManager {
                 self.apply(TonexIntent::SetMtap(cfg));
             }
         }
+        let mut inherited_kd_override = None;
         if let Some(from) = &x.tone {
-            let tone = merge_tone(x.category, from, self.fx_tone);
+            let mut tone = merge_tone(x.category, from, self.fx_tone);
+            if x.category == FX_DELAY && self.supports_v148() {
+                // Keep the destination preset's global Kill Dry unchanged so pasting one delay
+                // never leaks to another delay block; resolve legacy INHERIT per block instead.
+                let dst_global_kd = self.fx_tone.dly_kill_dry();
+                tone.set_dly_kill_dry(dst_global_kd);
+                if from.dly_kill_dry() != dst_global_kd {
+                    inherited_kd_override = Some(if from.dly_kill_dry() {
+                        tonex::DLY_KILL_DRY_ON
+                    } else {
+                        tonex::DLY_KILL_DRY_OFF
+                    });
+                }
+            }
             if tone != self.fx_tone {
                 self.apply(TonexIntent::SetFxTone(tone));
             }
@@ -146,6 +170,39 @@ impl TonexManager {
             let unit = usize::from(block == FX_CAB2);
             if cfg != self.cab_mics[unit] {
                 self.apply(TonexIntent::SetCabMic { unit, cfg });
+            }
+        }
+        if let Some(mut params) = x.fx_ext_p {
+            if x.category == FX_DELAY
+                && self.supports_v148()
+                && params[0] == tonex::DLY_KILL_DRY_INHERIT
+            {
+                if let Some(ov) = inherited_kd_override {
+                    params[0] = ov;
+                }
+            }
+            if params != self.v16_extras.fx_ext_p[block] {
+                self.apply(TonexIntent::SetV16FxExtP { block, params });
+            }
+        } else if x.category == FX_DELAY && self.supports_v148() {
+            if let Some(from) = &x.tone {
+                let want_p0 = if from.dly_kill_dry() == self.fx_tone.dly_kill_dry() {
+                    tonex::DLY_KILL_DRY_INHERIT
+                } else if from.dly_kill_dry() {
+                    tonex::DLY_KILL_DRY_ON
+                } else {
+                    tonex::DLY_KILL_DRY_OFF
+                };
+                if self.v16_extras.fx_ext_p[block][0] != want_p0 {
+                    let mut params = self.v16_extras.fx_ext_p[block];
+                    params[0] = want_p0;
+                    self.apply(TonexIntent::SetV16FxExtP { block, params });
+                }
+            }
+        }
+        if let Some(vol) = x.fx_out_vol {
+            if norm_fx_out_vol(vol) != norm_fx_out_vol(self.v16_extras.fx_out_vol[block]) {
+                self.apply(TonexIntent::SetV16FxOutVol { block, vol });
             }
         }
     }
@@ -194,7 +251,9 @@ mod tests {
         m2.apply(TonexIntent::ApplyFxPreset { block: FX_DELAY, model, p, extras: Some(saved.clone()) });
         assert_eq!(m2.mtap.for_block(FX_DELAY as u8).map(|u| u.taps), m.mtap.for_block(FX_DELAY as u8).map(|u| u.taps));
         assert_eq!((m2.fx_tone.dly_lo_cc, m2.fx_tone.dly_hi_cc, m2.fx_tone.dly_duck_cc), (40, 90, 64));
-        assert!(m2.fx_tone.dly_kill_dry());
+        assert!(!m2.fx_tone.dly_kill_dry(), "v1.4.8+ keeps global Kill Dry unchanged so other delays stay unaffected");
+        assert!(m2.delay_kill_dry_for(FX_DELAY), "recalled delay preserves its Kill Dry per-block");
+        assert_eq!(m2.v16_extras.fx_ext_p[FX_DELAY][0], tonex::DLY_KILL_DRY_ON);
         assert_eq!(m2.fx_tone.rev_lo_cc, 33, "a delay favourite leaves the reverb's settings alone");
         assert_eq!(m2.tempo.get(FX_DELAY), TempoSubdiv::Dotted8th);
         assert_eq!(m2.block_extras(FX_DELAY).taps, saved.taps);

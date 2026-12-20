@@ -379,10 +379,19 @@ impl RigModule for TonexOneRig {
         }
         // The download starts when the sign-in comes back; a sign-in that ended without it
         // (cancelled, failed, or a Starter pack setlist appeared meanwhile) leaves nothing waiting.
-        let exists_now = self.tonex.starter_pack_target().is_some();
-        let has_items = !self.ui.starter_pack.items.is_empty();
-        if self.ui.starter_pack.take_ready_sign_in(self.tone3000.busy.is_none(), self.tone3000.signed_in, exists_now, has_items) {
-            self.apply_starter_pack_install();
+        if self.ui.starter_pack.pending_sign_in.is_some() && self.tone3000.busy.is_none() {
+            let has_items = !self.ui.starter_pack.items.is_empty();
+            let place = self.ui.starter_pack.place.unwrap_or(views::starter_pack::Place::NewSetlist);
+            let n = self.ui.starter_pack.items.len();
+            let now = (
+                place,
+                place.used(&self.tonex, n),
+                place.setlist(&self.tonex),
+                place.before_snapshot(&self.tonex, n),
+            );
+            if self.ui.starter_pack.take_ready_sign_in(true, self.tone3000.signed_in, now, has_items) {
+                self.apply_starter_pack_install();
+            }
         }
         // Starter pack: when the downloads run to the end, a worker reads the captures; a stopped
         // or broken-off download changes nothing.
@@ -962,7 +971,8 @@ impl TonexOneRig {
     fn apply_starter_pack_install(&mut self) {
         let items = self.ui.starter_pack.items.clone();
         if self.tone3000.busy.is_none() && !items.is_empty() {
-            let inst = crate::starter_pack::Install::new(items, self.tonex.starter_pack_target(), crate::tone3000::dirs());
+            let place = self.ui.starter_pack.place.unwrap_or(views::starter_pack::Place::NewSetlist);
+            let inst = crate::starter_pack::Install::new(items.clone(), place.target(&self.tonex, items.len()), crate::tone3000::dirs());
             self.tone3000.request(openrig_tone3000::Request::DownloadPack(inst.jobs()));
             if self.tone3000.busy.is_some() {
                 self.starter_pack = Some(inst);
@@ -987,6 +997,9 @@ impl TonexOneRig {
             Intent::Tone3000Load(l) => self.tone3000_loaded(l),
             Intent::StarterPackOpen => {
                 self.ui.starter_pack.read_items(self.ctx.clone());
+                // Where it goes is offered again from the setlist open now.
+                self.ui.starter_pack.place = None;
+                self.ui.starter_pack.replace = false;
                 self.ui.starter_pack.open = true;
             }
             Intent::StarterPackInstall => self.apply_starter_pack_install(),

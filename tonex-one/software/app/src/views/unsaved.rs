@@ -95,6 +95,31 @@ pub fn saved_env_trig(
     (saved != *live).then_some(saved)
 }
 
+/// Saved effective Delay Kill Dry state for block `blk`, when it differs from `live`.
+pub fn saved_delay_kill_dry(
+    ctx: &egui::Context,
+    blk: usize,
+    live_tone: &pod_midi::tonex::TonexFxToneCfg,
+    live_ext_p0: u8,
+    v148: bool,
+) -> Option<bool> {
+    let c = current(ctx)?;
+    let saved_tone = c.fx_tone.as_ref().unwrap_or(live_tone);
+    if !v148 {
+        let saved_kd = saved_tone.dly_kill_dry();
+        let live_kd = live_tone.dly_kill_dry();
+        return (saved_kd != live_kd).then_some(saved_kd);
+    }
+    let saved_p0 = c
+        .v16_extras
+        .as_ref()
+        .and_then(|v| v.fx_ext_p.get(blk))
+        .map_or(live_ext_p0, |p| p[0]);
+    let saved_kd = crate::tonex::resolve_delay_kill_dry(saved_tone, saved_p0);
+    let live_kd = crate::tonex::resolve_delay_kill_dry(live_tone, live_ext_p0);
+    (saved_kd != live_kd).then_some(saved_kd)
+}
+
 /// Type `model` of block `block` has settings that differ from the saved preset (whether it plays
 /// now or not).
 pub fn type_unsaved(ctx: &egui::Context, block: usize, model: u8) -> bool {
@@ -158,7 +183,28 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             }
             if let Some(saved) = &c.fx_tone {
                 if eff != FX_EQ || b == FX_EQ {
-                    out.extend(crate::tonex::fx_tone_changes(eff, saved, &tonex.fx_tone).into_iter().map(String::from));
+                    out.extend(
+                        crate::tonex::fx_tone_changes(eff, saved, &tonex.fx_tone)
+                            .into_iter()
+                            .filter(|&name| eff != pod_midi::tonex::FX_DELAY || name != "Kill Dry")
+                            .map(String::from),
+                    );
+                }
+            }
+            if eff == pod_midi::tonex::FX_DELAY {
+                let saved_tone = c.fx_tone.as_ref().unwrap_or(&tonex.fx_tone);
+                if tonex.supports_v148() {
+                    let live_p0 = tonex.v16_extras.fx_ext_p[b][0];
+                    let saved_p0 = c.v16_extras.as_ref().map_or(live_p0, |v| v.fx_ext_p[b][0]);
+                    if crate::tonex::resolve_delay_kill_dry(saved_tone, saved_p0)
+                        != crate::tonex::resolve_delay_kill_dry(&tonex.fx_tone, live_p0)
+                    {
+                        out.push("Kill Dry".to_string());
+                    } else if saved_p0 != live_p0 {
+                        out.push("Kill Dry mode".to_string());
+                    }
+                } else if saved_tone.dly_kill_dry() != tonex.fx_tone.dly_kill_dry() {
+                    out.push("Kill Dry".to_string());
                 }
             }
             if c.mtap[b] {
@@ -176,7 +222,12 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
                 {
                     out.push("Output Level".to_string());
                 }
-                if saved.fx_ext_p[b] != tonex.v16_extras.fx_ext_p[b] {
+                let ext_changed = if eff == pod_midi::tonex::FX_DELAY {
+                    saved.fx_ext_p[b][1..4] != tonex.v16_extras.fx_ext_p[b][1..4]
+                } else {
+                    saved.fx_ext_p[b] != tonex.v16_extras.fx_ext_p[b]
+                };
+                if ext_changed {
                     out.push("Extra params".to_string());
                 }
             }

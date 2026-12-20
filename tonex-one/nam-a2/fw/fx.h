@@ -372,9 +372,15 @@ uint32_t fx_delay_need(const fx_block_t *b, int inst);
  * start and B from the end, so together they get up to 435 ms. */
 void fx_set_delay_needs(uint32_t n0, uint32_t n1);
 
+/* 3-state per-block Delay Kill Dry via fx_ext_p[blk][0] (v1.4.8, #90). */
+#define DLY_KILL_DRY_INHERIT 0u /* Follow preset-level FX_TONE_FLAG_KILL_DRY (legacy default) */
+#define DLY_KILL_DRY_OFF     1u /* Explicit OFF for this delay block */
+#define DLY_KILL_DRY_ON      2u /* Explicit ON  for this delay block */
+
 /* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
+void fx_delay_set_kill_dry(int inst, uint8_t mode);
 void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
-void fx_reverb_set_ext_p(int inst, uint8_t mod_cc);
+void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc);
 void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);
