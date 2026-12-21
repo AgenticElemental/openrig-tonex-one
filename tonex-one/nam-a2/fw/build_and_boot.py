@@ -172,10 +172,21 @@ def ik129_sources():
         ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
         ("HW_RX_WM", "HW_RX_WM"),
         ("HW_TX_FIFO_MAX_WORDS", "HW_TX_FIFO_MAX_WORDS"),
+        ("CORE_MHZ", "CORE_MHZ"),
+        ("VDD_SOC_TRG", "VDD_SOC_TRG"),
     ):
         v = os.environ.get(env_k, "")
         if v:
             ik_defs.append(f"-D{def_k}={v}u")
+    turbo_inc = os.environ.get("HILLCLIMB_TURBO_INC", "")
+    if os.environ.get("HILLCLIMB_TURBO_BENCH") == "1":
+        ik_defs.append("-DHILLCLIMB_TURBO_BENCH=1")
+        if turbo_inc:
+            ik_defs.extend(["-I", SCRIPT_DIR, "-I", turbo_inc])
+    if os.environ.get("NAM_A2FULL_LIVE") == "1":
+        ik_defs.append("-DNAM_A2FULL_LIVE=1")
+    if os.environ.get("Q15_STAGE_PROF") == "1":
+        ik_defs.append("-DQ15_STAGE_PROF=1")
     out = []
     for src_name, src_path, flags in SOURCES:
         if src_name in IK129_SKIP_SOURCES:
@@ -183,6 +194,12 @@ def ik129_sources():
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
         out.append((src_name, src_path, list(ik_defs) + list(flags)))
+    if os.environ.get("HILLCLIMB_TURBO_BENCH") == "1" or os.environ.get("NAM_A2FULL_LIVE") == "1":
+        out.append((
+            "nam_a2full_q15.c",
+            os.path.join(SCRIPT_DIR, "nam_a2full_q15.c"),
+            list(ik_defs) + ["-O3", "-ffast-math"],
+        ))
     out.append((
         "ik125_panel_ik129.c",
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),

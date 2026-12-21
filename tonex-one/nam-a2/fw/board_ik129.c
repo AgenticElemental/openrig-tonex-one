@@ -41,19 +41,58 @@ void board_init_clocks_600mhz(void) {
     SCB_CCR |= SCB_CCR_IC;
     __asm__ volatile("dsb\nisb" ::: "memory");
 
-    DCDC_REG3 = (DCDC_REG3 & ~0x1Fu) | 0x12u;
-    while (!(DCDC_REG0 & (1u << 31))) {}
+#if CORE_MHZ > 720u || CORE_MHZ < 528u
+#error "CORE_MHZ out of safe bounded range (528..720 MHz)"
+#endif
+#ifndef VDD_SOC_TRG
+#if CORE_MHZ <= 648u
+#define VDD_SOC_TRG 0x12u
+#elif CORE_MHZ <= 696u
+#define VDD_SOC_TRG 0x13u
+#else
+#define VDD_SOC_TRG 0x14u
+#endif
+#endif
+#if VDD_SOC_TRG > 0x14u
+#error "VDD_SOC_TRG exceeds 1.300 V hard cap"
+#endif
+
+    /* Configure 24 MHz PIT oscillator before touching PLL1 */
+    CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | (1u << 6);
+    PIT_MCR = 0;
+
+    uint32_t cur_trg = DCDC_REG3 & 0x1Fu;
+    uint32_t dst_trg = (uint32_t)VDD_SOC_TRG;
+    if (cur_trg < dst_trg) {
+        while (cur_trg < dst_trg) {
+            cur_trg++;
+            DCDC_REG3 = (DCDC_REG3 & ~0x1Fu) | cur_trg;
+            while (!(DCDC_REG0 & (1u << 31))) {}
+        }
+    } else {
+        DCDC_REG3 = (DCDC_REG3 & ~0x1Fu) | dst_trg;
+        while (!(DCDC_REG0 & (1u << 31))) {}
+    }
 
     CCM_ANALOG_PLL_ARM_SET = CCM_ANALOG_PLL_ARM_BYPASS;
     while (CCM_CDHIPR & 0x10000u) {}
+#if CORE_MHZ <= 600u
     CCM_CACRR = 1u;
     while (CCM_CDHIPR & 0x10000u) {}
-    CCM_ANALOG_PLL_ARM = CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE | CCM_ANALOG_PLL_ARM_DIV_SELECT(100);
+    CCM_ANALOG_PLL_ARM = CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE |
+                         CCM_ANALOG_PLL_ARM_DIV_SELECT((CORE_MHZ * 2u) / 12u);
+#else
+    /* Keep PLL1 VCO strictly within 648..1296 MHz lock spec using CACRR=/1 (DIV=54/58/60),
+     * and drop IPG_PODF to /4 (162..180 MHz, actually LOWER than stock ROM's /3 = 200 MHz!). */
+    CCM_CBCDR = (CCM_CBCDR & ~CCM_CBCDR_IPG_PODF_MASK) | CCM_CBCDR_IPG_PODF(3);
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    CCM_CACRR = 0u;
+    while (CCM_CDHIPR & 0x10000u) {}
+    CCM_ANALOG_PLL_ARM = CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE |
+                         CCM_ANALOG_PLL_ARM_DIV_SELECT(CORE_MHZ / 12u);
+#endif
     while (!(CCM_ANALOG_PLL_ARM & CCM_ANALOG_PLL_ARM_LOCK)) {}
     CCM_ANALOG_PLL_ARM_CLR = CCM_ANALOG_PLL_ARM_BYPASS;
-
-    CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | (1u << 6);
-    PIT_MCR = 0;
 
     ARM_DEMCR |= ARM_DEMCR_TRCENA;
     ARM_DWT_CTRL |= ARM_DWT_CTRL_CYCCNTENA;

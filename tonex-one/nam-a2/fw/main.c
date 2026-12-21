@@ -4464,6 +4464,106 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 };
                 usb_midi_send_sysex(ack, sizeof(ack));
             }
+        } else if (sub == 7u) {
+#ifdef HILLCLIMB_TURBO_BENCH
+            uint32_t reps = (plen >= 2 && p[1] > 0u) ? (uint32_t)p[1] : 1u;
+            uint32_t w[12];
+            dsp_turbo_bench(reps, w);
+            uint8_t out[7 + 12 * 8 + 1];
+            int k = 0;
+            out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = 0x0E;
+            out[k++] = 7u; out[k++] = 12u;
+            for (unsigned i = 0; i < 12u; i++) {
+                for (int s = 7; s >= 0; s--) out[k++] = (uint8_t)((w[i] >> (s * 4)) & 0x0Fu);
+            }
+            out[k++] = 0xF7;
+            usb_midi_send_sysex(out, k);
+#endif
+        } else if (sub == 8u) {
+#ifdef HILLCLIMB_TURBO_BENCH
+            uint32_t w[8];
+            __asm__ volatile("cpsid i" ::: "memory");
+            uint32_t t0 = board_cycles();
+            board_delay_ms(1u);
+            w[0] = board_cycles() - t0;
+            __asm__ volatile("cpsie i" ::: "memory");
+            w[1] = CCM_ANALOG_PLL_ARM;
+            w[2] = CCM_CACRR;
+            w[3] = CCM_CBCDR;
+            w[4] = DCDC_REG3;
+            {
+                uint32_t h = 2166136261u;
+                const volatile uint32_t *sp = (const volatile uint32_t *)SDRAM_BASE;
+                for (uint32_t i = 0; i < 40960u; i++) h = (h ^ sp[i]) * 16777619u;
+                w[5] = h;
+            }
+            w[6] = (uint32_t)tempmon_temp_c();
+            w[7] = (uint32_t)CORE_MHZ;
+            uint8_t out[7 + 8 * 8 + 1];
+            int k = 0;
+            out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = 0x0E;
+            out[k++] = 8u; out[k++] = 8u;
+            for (unsigned i = 0; i < 8u; i++) {
+                for (int s = 7; s >= 0; s--) out[k++] = (uint8_t)((w[i] >> (s * 4)) & 0x0Fu);
+            }
+            out[k++] = 0xF7;
+            usb_midi_send_sysex(out, k);
+#endif
+        } else if (sub == 9u && plen >= 2) {
+#ifdef NAM_A2FULL_LIVE
+            uint8_t pidx = p[1] & 0x7Fu;
+            int ok = dsp_a2full_upload_begin(pidx);
+            uint8_t ack[9] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, 0x0Eu, 9u, pidx, (uint8_t)(ok ? 0u : 1u), 0xF7u };
+            usb_midi_send_sysex(ack, sizeof(ack));
+#endif
+        } else if (sub == 10u && plen >= 5) {
+#ifdef NAM_A2FULL_LIVE
+            uint8_t pidx = p[1] & 0x7Fu;
+            uint32_t off = (uint32_t)(p[2] & 0x7Fu) | ((uint32_t)(p[3] & 0x7Fu) << 7) | ((uint32_t)(p[4] & 0x7Fu) << 14);
+            uint8_t tmp[256];
+            uint32_t n = 0u;
+            int i = 5;
+            while (i < plen && n < sizeof(tmp)) {
+                uint8_t msbs = p[i++];
+                for (int b = 0; b < 7 && i < plen && n < sizeof(tmp); b++) {
+                    tmp[n++] = (uint8_t)((p[i++] & 0x7Fu) | (((msbs >> b) & 1u) << 7));
+                }
+            }
+            (void)dsp_a2full_upload_chunk(pidx, off, tmp, n);
+#endif
+        } else if (sub == 11u && plen >= 5) {
+#ifdef NAM_A2FULL_LIVE
+            uint8_t pidx  = p[1] & 0x7Fu;
+            uint8_t slot  = p[2] & 0x7Fu;
+            uint8_t flags = p[3] & 0x7Fu;
+            uint8_t col   = p[4] & 7u;
+            char nm[20];
+            int ni = 0;
+            for (int i = 5; i < plen && ni < 19; i++) nm[ni++] = (char)(p[i] & 0x7Fu);
+            nm[ni] = '\0';
+            int ok = dsp_a2full_bind_slot((int)slot, pidx, flags, col, nm);
+            uint8_t ack[9] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, 0x0Eu, 11u, slot, (uint8_t)(ok ? 0u : 1u), 0xF7u };
+            usb_midi_send_sysex(ack, sizeof(ack));
+#endif
+        } else if (sub == 12u) {
+#ifdef NAM_A2FULL_LIVE
+            uint32_t w[8];
+            dsp_a2full_telemetry(w);
+            w[6] = (uint32_t)tempmon_temp_c();
+            if (usb_dev_uac2_available()) {
+                const usb_uac2_stats_t *us = usb_uac2_stats();
+                w[7] = (us->out_dry & 0xFFFFu) | ((us->in_short & 0xFFFFu) << 16);
+            }
+            uint8_t out[7 + 8 * 8 + 1];
+            int k = 0;
+            out[k++] = 0xF0u; out[k++] = 0x7Du; out[k++] = 0x4Eu; out[k++] = 0x32u; out[k++] = 0x0Eu;
+            out[k++] = 12u; out[k++] = 8u;
+            for (unsigned i = 0u; i < 8u; i++) {
+                for (int s = 7; s >= 0; s--) out[k++] = (uint8_t)((w[i] >> (s * 4)) & 0x0Fu);
+            }
+            out[k++] = 0xF7u;
+            usb_midi_send_sysex(out, k);
+#endif
         }
 #ifdef TONEX_PEDAL_IK129
     } else if (cmd == 0x0Cu && plen >= 1) { /* IK125_DIAG: 0=status(->0x0D), 1=led, 2=disp, 3=clear */
@@ -5379,9 +5479,9 @@ void fw_main(void) {
             }
         }
 
-        /* 100 Hz (every 10 ms = 6,000,000 cycles @ 600 MHz) control & LED update */
+        /* 100 Hz (every 10 ms = CORE_MHZ * 10,000 cycles) control & LED update */
         uint32_t now = board_cycles();
-        if ((uint32_t)(now - last_tick_cyc) >= 6000000u) {
+        if ((uint32_t)(now - last_tick_cyc) >= ((uint32_t)CORE_MHZ * 10000u)) {
             last_tick_cyc = now;
             tick_count++;
             g_ui_tick = tick_count;

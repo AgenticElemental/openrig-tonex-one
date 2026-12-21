@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifndef CORE_MHZ
+#define CORE_MHZ 600u
+#endif
+
 typedef enum {
     LED_BASS = 0,
     LED_MID  = 1,

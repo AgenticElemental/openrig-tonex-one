@@ -334,7 +334,7 @@ COLD_TEXT static void ik125_panel_poll_cold(void) {
     g_panel.rx_crc_err = g_parser.rx_crc_err;
 
     uint32_t now = board_cycles();
-    uint32_t interval = g_panel.ready ? 600000000u : 30000000u; /* 1 s keepalive vs 50 ms boot poll */
+    uint32_t interval = g_panel.ready ? ((uint32_t)CORE_MHZ * 1000000u) : ((uint32_t)CORE_MHZ * 50000u); /* 1 s keepalive vs 50 ms boot poll */
     if ((uint32_t)(now - g_last_poll_cyc) >= interval) {
         g_last_poll_cyc = now;
         ik125_send_query_ready();

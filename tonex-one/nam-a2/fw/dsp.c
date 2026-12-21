@@ -31,6 +31,9 @@
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
 #include "namb_guard.h"
 #include "nam_loader.h"
+#if defined(NAM_A2FULL_LIVE) || defined(HILLCLIMB_TURBO_BENCH)
+#include "nam_a2full_q15.h"
+#endif
 #include "spectrum.h"
 #include "../deps/tone3000-embedded/namb/namb_reader.h"
 #include <stddef.h>
@@ -211,6 +214,29 @@ static uint8_t  g_nam2_eng       __attribute__((section(".dtcm"))) = 1u;
 static uint8_t  g_eng_valid[2]   __attribute__((section(".dtcm")));
 static uint8_t  g_eng_cap[2]     __attribute__((section(".dtcm")));
 static uint32_t g_eng_hash[2]    __attribute__((section(".dtcm")));
+
+#ifdef NAM_A2FULL_LIVE
+static nam_a2full_q15_weights_t *g_a2full_pool = 0;
+static uint8_t  g_a2full_pool_valid[A2FULL_POOL_SIZE];
+static uint8_t  g_slot_a2full_idx[DSP_NUM_SLOTS];
+static nam_a2full_q15_t g_a2full_inst    __attribute__((section(".dtcm")));
+static uint8_t  g_a2full_active          __attribute__((section(".dtcm"))) = 0u;
+static uint8_t  g_aud_a2full_active      __attribute__((section(".dtcm"))) = 0u;
+static uint8_t  g_a2full_loaded_idx      __attribute__((section(".dtcm"))) = 0xFFu;
+static uint8_t  g_sw_pending_a2full_idx  __attribute__((section(".dtcm"))) = 0xFFu;
+static uint8_t  g_a2full_warm_stage      __attribute__((section(".dtcm"))) = 0u;
+static uint32_t g_a2full_warm_off        __attribute__((section(".dtcm"))) = 0u;
+static uint32_t g_a2full_warm_rem        __attribute__((section(".dtcm"))) = 0u;
+static uint32_t g_a2full_nam_cyc         __attribute__((section(".dtcm"))) = 0u;
+static uint32_t g_a2full_blk_max_cyc     __attribute__((section(".dtcm"))) = 0u;
+
+static inline nam_a2full_q15_weights_t *a2full_dtcm_w(void) {
+    return (nam_a2full_q15_weights_t *)(void *)g_st;
+}
+static inline nam_a2full_q15_state_t *a2full_dtcm_st(void) {
+    return (nam_a2full_q15_state_t *)(void *)((uint8_t *)g_st + ((sizeof(nam_a2full_q15_weights_t) + 7u) & ~7u));
+}
+#endif
 
 static uint8_t  g_sw_state       __attribute__((section(".dtcm"))) = SW_IDLE;
 /* An engine warming up in the background (nam_warm_step, nam_plan.h): before the fade-out, the
@@ -1231,6 +1257,9 @@ int dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, i
     } else if (nam_unit == 0 && name && name[0]) {
         copy_name(s->name, name);
     }
+#ifdef NAM_A2FULL_LIVE
+    if (nam_unit == 0) g_slot_a2full_idx[slot] = 0xFFu;
+#endif
 
     uint8_t cap_idx = alloc_cap_idx(slot, nam_unit, DSP_CAP_NONE);
     if (cap_idx == DSP_CAP_NONE || !CAP_POOL) return 0;
@@ -1365,6 +1394,9 @@ COLD_TEXT static void snapshot_old_audio_chain(void) {
     g_aud_env_trig   = g_dsp.env_trig;
     g_aud_nam1_ready = g_dsp.nam1_ready;
     g_aud_nam2_ready = g_dsp.nam2_ready;
+#ifdef NAM_A2FULL_LIVE
+    g_aud_a2full_active = g_a2full_active;
+#endif
     g_aud_out_gain   = master_vol_curve(g_dsp.volume);
     g_aud_preset_flags = g_dsp.preset_flags;
 }
@@ -1461,6 +1493,34 @@ COLD_TEXT static int commit_step(void) {
         g_cs_fx.off = 0u;
         g_cs_fx.v16_reg = 0u;
         g_cs_fx.v16_off = 0u;
+#ifdef NAM_A2FULL_LIVE
+        if (g_sw_pending_a2full_idx < A2FULL_POOL_SIZE && g_a2full_pool &&
+            g_a2full_pool_valid[g_sw_pending_a2full_idx]) {
+            g_eng_valid[0] = 0u;
+            g_eng_valid[1] = 0u;
+            g_sw_set_roles = 0u;
+            g_sw_reload_n1 = 0u;
+            g_sw_reload_n2 = 0u;
+            g_sw_late[0] = 0u;
+            g_sw_late[1] = 0u;
+            g_sw_pending_nam1_ready = 1u;
+            g_sw_pending_nam2_ready = 0u;
+            if (!g_a2full_active || g_a2full_loaded_idx != g_sw_pending_a2full_idx) {
+                g_a2full_active = 1u;
+                g_a2full_loaded_idx = g_sw_pending_a2full_idx;
+                g_a2full_warm_stage = 1u;
+                g_a2full_warm_off = 0u;
+                g_a2full_warm_rem = NAM_A2Q15_PREWARM_SAMPLES;
+            }
+            return 0;
+        } else if (g_a2full_active) {
+            g_a2full_active = 0u;
+            g_a2full_loaded_idx = 0xFFu;
+            g_a2full_warm_stage = 0u;
+            g_eng_valid[0] = 0u;
+            g_eng_valid[1] = 0u;
+        }
+#endif
         if (g_sw_set_roles) {
             g_nam1_eng = g_sw_eng_of[0];
             g_nam2_eng = g_sw_eng_of[1];
@@ -1678,19 +1738,88 @@ static int late_arm(void) {
         g_late[u].hold = (uint8_t)nam_block_plays(g_dsp.fx, u ? FX_NAM2 : FX_NAM1);
         hold |= g_late[u].hold;
     }
+#ifdef NAM_A2FULL_LIVE
+    if (g_a2full_warm_stage != 0u) hold = 1;
+#endif
     return hold;
 }
 
 static int late_holding(void) {
+#ifdef NAM_A2FULL_LIVE
+    if (g_a2full_warm_stage != 0u) return 1;
+#endif
     return (g_late[0].eng != NAM_PLAN_NO_ENG && g_late[0].hold) ||
            (g_late[1].eng != NAM_PLAN_NO_ENG && g_late[1].hold);
 }
 
 static void late_cancel(void) {
     g_late[0].eng = g_late[1].eng = NAM_PLAN_NO_ENG;
+#ifdef NAM_A2FULL_LIVE
+    if (g_a2full_warm_stage != 0u) {
+        g_a2full_warm_stage = 0u;
+        g_a2full_loaded_idx = 0xFFu;
+    }
+#endif
 }
 
+#ifdef NAM_A2FULL_LIVE
+static int a2full_warm_step(void) {
+    _Static_assert(sizeof(nam_a2full_q15_weights_t) + sizeof(nam_a2full_q15_state_t) <= sizeof(g_st), "a2full DTCM fit");
+    if (g_a2full_warm_stage == 0u) return 0;
+    if (!g_a2full_pool || g_a2full_loaded_idx >= A2FULL_POOL_SIZE || !g_a2full_pool_valid[g_a2full_loaded_idx]) {
+        g_a2full_warm_stage = 0u;
+        g_a2full_active = 0u;
+        return 1;
+    }
+    if (g_a2full_warm_stage == 1u) {
+        const uint32_t total = (uint32_t)sizeof(nam_a2full_q15_weights_t);
+        uint32_t rem = (g_a2full_warm_off < total) ? (total - g_a2full_warm_off) : 0u;
+        uint32_t n = (rem > 4096u) ? 4096u : rem;
+        if (n > 0u) {
+            memcpy((uint8_t *)a2full_dtcm_w() + g_a2full_warm_off,
+                   (const uint8_t *)&g_a2full_pool[g_a2full_loaded_idx] + g_a2full_warm_off, n);
+        }
+        g_a2full_warm_off += n;
+        if (g_a2full_warm_off >= total) {
+            g_a2full_warm_off = 0u;
+            g_a2full_warm_stage = 2u;
+        }
+        return 1;
+    }
+    if (g_a2full_warm_stage == 2u) {
+        const uint32_t total = (uint32_t)sizeof(nam_a2full_q15_state_t);
+        uint32_t rem = (g_a2full_warm_off < total) ? (total - g_a2full_warm_off) : 0u;
+        uint32_t n = (rem > 8192u) ? 8192u : rem;
+        if (n > 0u) memset((uint8_t *)a2full_dtcm_st() + g_a2full_warm_off, 0, n);
+        g_a2full_warm_off += n;
+        if (g_a2full_warm_off >= total) {
+            nam_a2full_q15_bind(&g_a2full_inst, a2full_dtcm_w(), a2full_dtcm_st());
+            g_a2full_warm_rem = NAM_A2Q15_PREWARM_SAMPLES;
+            g_a2full_warm_stage = 3u;
+        }
+        return 1;
+    }
+    float zero[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float out[6];
+    uint32_t n = (g_a2full_warm_rem > 6u) ? 6u : g_a2full_warm_rem;
+    if (n > 0u) {
+        nam_a2full_q15_process(&g_a2full_inst, zero, out, (int)n);
+        g_a2full_warm_rem -= n;
+        if (g_a2full_warm_rem == 0u) {
+            nam_dcb_seed(&g_nam_dcb[0], out[n - 1u]);
+            g_a2full_warm_stage = 0u;
+        }
+    } else {
+        g_a2full_warm_stage = 0u;
+    }
+    return 1;
+}
+#endif
+
 static int late_run(uint32_t t0) {
+#ifdef NAM_A2FULL_LIVE
+    if (a2full_warm_step()) return 1;
+#endif
     for (int u = 0; u < 2; u++) {
         if (g_late[u].eng == NAM_PLAN_NO_ENG) continue;
         if (nam_warm_step(&g_late[u], t0) != 0) g_late[u].eng = NAM_PLAN_NO_ENG;
@@ -1827,7 +1956,42 @@ COLD_TEXT static nam_plan_t nam_plan_for(const fx_block_t *fx_new, int respect_s
     return nam_plan(&in);
 }
 
-COLD_TEXT static void nam_switch_plan_apply(const preset_slot_t *s, const fx_block_t *fx_new, int respect_stomp_lock) {
+COLD_TEXT static void nam_switch_plan_apply(int target_slot, const preset_slot_t *s, const fx_block_t *fx_new, int respect_stomp_lock) {
+#ifdef NAM_A2FULL_LIVE
+    uint8_t want_a2full = (target_slot >= 0 && target_slot < DSP_NUM_SLOTS && g_a2full_pool &&
+                           g_slot_a2full_idx[target_slot] < A2FULL_POOL_SIZE &&
+                           g_a2full_pool_valid[g_slot_a2full_idx[target_slot]])
+                              ? g_slot_a2full_idx[target_slot]
+                              : 0xFFu;
+    g_sw_pending_a2full_idx = want_a2full;
+    if (want_a2full != 0xFFu || g_a2full_active) {
+        int want_nam1 = (want_a2full != 0xFFu) ||
+                        (s->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam1_cap_idx].valid == CAP_VALID_MAGIC);
+        int want_nam2 = (want_a2full == 0xFFu) &&
+                        (s->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam2_cap_idx].valid == CAP_VALID_MAGIC);
+        uint32_t h1 = (want_a2full == 0xFFu && want_nam1) ? weights_hash(CAP_POOL[s->nam1_cap_idx].weights) : 0u;
+        uint32_t h2 = want_nam2 ? weights_hash(CAP_POOL[s->nam2_cap_idx].weights) : 0u;
+        g_sw_warm.eng = NAM_PLAN_NO_ENG;
+        g_sw_pending_nam1_ready = want_nam1 ? 1u : 0u;
+        g_sw_pending_nam2_ready = want_nam2 ? 1u : 0u;
+        g_sw_reload_n1_cap = s->nam1_cap_idx;
+        g_sw_reload_n1_h   = h1;
+        g_sw_reload_n2_cap = s->nam2_cap_idx;
+        g_sw_reload_n2_h   = h2;
+        if (g_sw_state != SW_COMMIT) snapshot_old_audio_chain();
+        g_sw_set_roles = 0u;
+        g_sw_reload_n1 = (want_a2full == 0xFFu && want_nam1) ? 1u : 0u;
+        g_sw_reload_n2 = (want_a2full == 0xFFu && want_nam2) ? 1u : 0u;
+        if (g_sw_state == SW_COMMIT) {
+            g_cs_step = 0u;
+        } else if (g_sw_state != SW_FADEOUT) {
+            g_sw_state = SW_FADEOUT;
+        }
+        return;
+    }
+#else
+    (void)target_slot;
+#endif
     int want_nam1 = (s->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam1_cap_idx].valid == CAP_VALID_MAGIC);
     int want_nam2 = (s->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[s->nam2_cap_idx].valid == CAP_VALID_MAGIC);
     uint32_t h1 = want_nam1 ? weights_hash(CAP_POOL[s->nam1_cap_idx].weights) : 0u;
@@ -1902,7 +2066,7 @@ int dsp_reload_live_nam_unit(int nam_unit) {
             g_dsp.nam2_ready = want ? (uint8_t)load_nam_unit_sync(g_nam2_eng & 1u, cap, h, 1) : 0u;
         }
     } else {
-        nam_switch_plan_apply(s, g_dsp.fx, 0);
+        nam_switch_plan_apply((int)g_dsp.active_slot, s, g_dsp.fx, 0);
     }
     return 1;
 }
@@ -1928,7 +2092,7 @@ int dsp_select_slot(int slot) {
         g_dsp.nam1_ready = want_nam1 ? (uint8_t)load_nam_unit_sync(0u, s->nam1_cap_idx, h1, 1) : 0u;
         g_dsp.nam2_ready = want_nam2 ? (uint8_t)load_nam_unit_sync(1u, s->nam2_cap_idx, h2, 1) : 0u;
     } else {
-        nam_switch_plan_apply(s, s->fx, 1);
+        nam_switch_plan_apply(slot, s, s->fx, 1);
     }
 
     g_dsp.active_slot = (uint8_t)slot;
@@ -3680,6 +3844,20 @@ void dsp_init(void) {
         g_nam_dly_slew[u] = 0.0f;
     }
     nam_align_reset_all();
+#ifdef NAM_A2FULL_LIVE
+    if (!g_a2full_pool && sdram_ok()) {
+        g_a2full_pool = (nam_a2full_q15_weights_t *)sdram_alloc(A2FULL_POOL_SIZE * sizeof(nam_a2full_q15_weights_t));
+    }
+    memset(g_a2full_pool_valid, 0, sizeof(g_a2full_pool_valid));
+    memset(g_slot_a2full_idx, 0xFF, sizeof(g_slot_a2full_idx));
+    g_a2full_active = 0u;
+    g_aud_a2full_active = 0u;
+    g_a2full_loaded_idx = 0xFFu;
+    g_sw_pending_a2full_idx = 0xFFu;
+    g_a2full_warm_stage = 0u;
+    g_a2full_nam_cyc = 0u;
+    g_a2full_blk_max_cyc = 0u;
+#endif
 #ifndef TONEX_PEDAL_IK129
     hdr_adc_reset(&g_hdr_adc);
 #endif
@@ -3790,15 +3968,27 @@ static void run_nam_block(int unit, int nam_idx, float l[DSP_MAX_BLOCK_SIZE], fl
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         g_nam_in[i] = 0.5f * (l[i] + r[i]) * in_g;
     }
-    for (int done = 0; done < DSP_BLOCK_SIZE; ) {
-        int chunk = DSP_BLOCK_SIZE - done;
-        if (chunk > NAM_A2LITE_MAX_BUFFER_SIZE) chunk = NAM_A2LITE_MAX_BUFFER_SIZE;
-        const float *in_ptrs[1] = { g_nam_in + done };
-        float *out_ptrs[1] = { g_nam_out + done };
-        nam_a2lite_process(&g_inst[unit], in_ptrs, out_ptrs, chunk);
-        done += chunk;
+#ifdef NAM_A2FULL_LIVE
+    int snap_f = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT);
+    int use_a2full = ((nam_idx & 1) == 0) && (snap_f ? g_aud_a2full_active : g_a2full_active);
+    if (use_a2full) {
+        uint32_t t_a2f = board_cycles();
+        nam_a2full_q15_process(&g_a2full_inst, g_nam_in, g_nam_out, DSP_BLOCK_SIZE);
+        g_a2full_nam_cyc = board_cycles() - t_a2f;
+        nam_dcb_run(&g_nam_dcb[0], g_nam_out, DSP_BLOCK_SIZE);
+    } else
+#endif
+    {
+        for (int done = 0; done < DSP_BLOCK_SIZE; ) {
+            int chunk = DSP_BLOCK_SIZE - done;
+            if (chunk > NAM_A2LITE_MAX_BUFFER_SIZE) chunk = NAM_A2LITE_MAX_BUFFER_SIZE;
+            const float *in_ptrs[1] = { g_nam_in + done };
+            float *out_ptrs[1] = { g_nam_out + done };
+            nam_a2lite_process(&g_inst[unit], in_ptrs, out_ptrs, chunk);
+            done += chunk;
+        }
+        nam_dcb_run(&g_nam_dcb[unit & 1], g_nam_out, DSP_BLOCK_SIZE);
     }
-    nam_dcb_run(&g_nam_dcb[unit & 1], g_nam_out, DSP_BLOCK_SIZE);
 
     float *dbuf = g_nam_dly[unit & 1];
     float target_d = 0.0f;
@@ -4049,16 +4239,37 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
     if (blk == FX_NAM1) {
         if (fb->model >= 1u) {
             amp_sim_process(0, bl, br, fb);
-        } else if (nam1_ok && nam_engine_playable(g_nam1_eng)) {
-            run_nam_block((int)g_nam1_eng, 0, bl, br, fb);
+        } else {
+#ifdef NAM_A2FULL_LIVE
+            int snap_f = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT);
+            int use_a2f = snap_f ? g_aud_a2full_active : g_a2full_active;
+            int playable = use_a2f ? (snap_f || g_a2full_warm_stage == 0u) : nam_engine_playable(g_nam1_eng);
+            if (nam1_ok && playable) {
+                run_nam_block((int)g_nam1_eng, 0, bl, br, fb);
+            }
+#else
+            if (nam1_ok && nam_engine_playable(g_nam1_eng)) {
+                run_nam_block((int)g_nam1_eng, 0, bl, br, fb);
+            }
+#endif
         }
         return;
     }
     if (blk == FX_NAM2) {
         if (fb->model >= 1u) {
             amp_sim_process(1, bl, br, fb);
-        } else if (nam2_ok && nam_engine_playable(g_nam2_eng)) {
-            run_nam_block((int)g_nam2_eng, 1, bl, br, fb);
+        } else {
+#ifdef NAM_A2FULL_LIVE
+            int snap_f = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT);
+            int use_a2f = snap_f ? g_aud_a2full_active : g_a2full_active;
+            if (!use_a2f && nam2_ok && nam_engine_playable(g_nam2_eng)) {
+                run_nam_block((int)g_nam2_eng, 1, bl, br, fb);
+            }
+#else
+            if (nam2_ok && nam_engine_playable(g_nam2_eng)) {
+                run_nam_block((int)g_nam2_eng, 1, bl, br, fb);
+            }
+#endif
         }
         return;
     }
@@ -4394,7 +4605,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             g_dsp.out_peak *= dsp_decay_85();
             uint32_t cyc = board_cycles() - t0;
             g_dsp.last_block_cycles = cyc;
-            g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
+            g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * ((uint32_t)CORE_MHZ * 1000u / 48u)) / 1000u);
             return;
         }
     }
@@ -4735,8 +4946,11 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
 
     uint32_t cyc = board_cycles() - t0;
     g_dsp.last_block_cycles = cyc;
+#ifdef NAM_A2FULL_LIVE
+    if (cyc > g_a2full_blk_max_cyc) g_a2full_blk_max_cyc = cyc;
+#endif
     /* 1 ms @ 600 MHz = 600,000 cycles (48 smp -> /600, 24 smp -> /300) */
-    g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
+    g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * ((uint32_t)CORE_MHZ * 1000u / 48u)) / 1000u);
 }
 
 /* USB playback ring events since the last clear (usb_uac2_stats_t out_dry / out_drop). */
@@ -5012,3 +5226,174 @@ static const usb_uac2_dsp_t g_usb2_hooks = {
 const usb_uac2_dsp_t *dsp_usb2_hooks(void) {
     return &g_usb2_hooks;
 }
+
+#ifdef HILLCLIMB_TURBO_BENCH
+#include "a2full_q15_blob.h"
+extern uint32_t g_q15_prof[5];
+
+COLD_TEXT void dsp_turbo_bench(uint32_t reps, uint32_t out[12]) {
+    _Static_assert(sizeof(nam_a2full_q15_weights_t) == sizeof(g_a2full_q15_blob), "q15 blob size mismatch");
+    _Static_assert(sizeof(nam_a2full_q15_weights_t) + sizeof(nam_a2full_q15_state_t) <= sizeof(g_st), "q15 DTCM fit");
+    int prof_mode = (reps == 99u || reps == 98u);
+    int blk_a = (reps == 24u || reps == 98u) ? 24 : 12;
+    int n_blks = (blk_a == 24) ? 50 : 100;
+    if (reps == 0u || prof_mode || reps == 24u) reps = 1u;
+
+    /* Measure stock A2-Lite at blk=12 on the exact same silicon/clock before borrowing g_st. */
+    float xin[24], xout[24];
+    const float *in_p = xin;
+    float *out_p = xout;
+    for (int i = 0; i < 12; i++) xin[i] = 0.05f * (float)(i - 6);
+    uint32_t lite_sum = 0u;
+    for (int b = 0; b < 100; b++) {
+        uint32_t t0 = board_cycles();
+        nam_a2lite_process(&g_inst[0], &in_p, &out_p, DSP_BLOCK_SIZE);
+        lite_sum += board_cycles() - t0;
+    }
+
+    uint8_t *base = (uint8_t *)g_st;
+    nam_a2full_q15_weights_t *qw = (nam_a2full_q15_weights_t *)base;
+    nam_a2full_q15_state_t *qst  = (nam_a2full_q15_state_t *)(base + ((sizeof(nam_a2full_q15_weights_t) + 7u) & ~7u));
+    memcpy(qw, g_a2full_q15_blob, sizeof(*qw));
+    nam_a2full_q15_t qinst;
+
+    uint32_t sum12 = 0u, min12 = 0xFFFFFFFFu, max12 = 0u;
+    float chk12_sum = 0.0f, chk12_abs = 0.0f, chk12_last = 0.0f;
+    memset(g_q15_prof, 0, sizeof(g_q15_prof));
+    for (uint32_t r = 0u; r < reps; r++) {
+        nam_a2full_q15_init(&qinst, qw, qst);
+        float csum = 0.0f, cabs = 0.0f;
+        for (int b = 0; b < n_blks; b++) {
+            for (int i = 0; i < blk_a; i++) {
+                int t = b * blk_a + i;
+                int p = t & 63;
+                int tri = (p < 32) ? (p - 16) : (48 - p);
+                xin[i] = 0.25f * ((float)tri * (1.0f / 16.0f));
+            }
+            uint32_t t0 = board_cycles();
+            nam_a2full_q15_process(&qinst, xin, xout, blk_a);
+            uint32_t dt = board_cycles() - t0;
+            sum12 += dt;
+            if (dt < min12) min12 = dt;
+            if (dt > max12) max12 = dt;
+            for (int i = 0; i < blk_a; i++) {
+                csum += xout[i];
+                cabs += (xout[i] < 0.0f) ? -xout[i] : xout[i];
+            }
+        }
+        chk12_sum = csum;
+        chk12_abs = cabs;
+        chk12_last = xout[blk_a - 1];
+    }
+
+    uint32_t p_snap[5];
+    for (int i = 0; i < 5; i++) p_snap[i] = g_q15_prof[i] / ((uint32_t)n_blks * reps);
+
+    uint32_t sum8 = 0u, min8 = 0xFFFFFFFFu;
+    float chk8_sum = 0.0f, chk8_abs = 0.0f;
+    nam_a2full_q15_init(&qinst, qw, qst);
+    for (int b = 0; b < 100; b++) {
+        for (int i = 0; i < 8; i++) {
+            int t = b * 8 + i;
+            int p = t & 63;
+            int tri = (p < 32) ? (p - 16) : (48 - p);
+            xin[i] = 0.25f * ((float)tri * (1.0f / 16.0f));
+        }
+        uint32_t t0 = board_cycles();
+        nam_a2full_q15_process(&qinst, xin, xout, 8);
+        uint32_t dt = board_cycles() - t0;
+        sum8 += dt;
+        if (dt < min8) min8 = dt;
+        for (int i = 0; i < 8; i++) {
+            chk8_sum += xout[i];
+            chk8_abs += (xout[i] < 0.0f) ? -xout[i] : xout[i];
+        }
+    }
+
+    /* Cleanly reset initialized A2-Lite state buffers (skip NULL state -> ITCM 0x0!). */
+    if (g_inst[0].state) nam_a2lite_reset(&g_inst[0]);
+    if (g_inst[1].state) nam_a2lite_reset(&g_inst[1]);
+
+    out[0]  = sum12 / ((uint32_t)n_blks * reps);
+    out[1]  = min12;
+    out[2]  = max12;
+    out[3]  = sum8 / 100u;
+    out[4]  = min8;
+    out[5]  = lite_sum / 100u;
+    if (prof_mode) {
+        out[6]  = p_snap[0]; /* rb quant + mirror + taps */
+        out[7]  = p_snap[1]; /* q15_conv_4f2o_m7 */
+        out[8]  = p_snap[2]; /* dequant + lrelu + head_acc + act_q */
+        out[9]  = p_snap[3]; /* q15_1x1 + dequant/residual */
+        out[10] = p_snap[4]; /* head + hbuf shift */
+    } else {
+        out[6]  = (uint32_t)(int32_t)(chk12_sum * 65536.0f);
+        out[7]  = (uint32_t)(chk12_abs * 65536.0f);
+        out[8]  = (uint32_t)(int32_t)(chk12_last * 65536.0f);
+        out[9]  = (uint32_t)(int32_t)(chk8_sum * 65536.0f);
+        out[10] = (uint32_t)(chk8_abs * 65536.0f);
+    }
+    out[11] = ((uint32_t)sizeof(nam_a2full_q15_weights_t) >> 2) | (((uint32_t)sizeof(nam_a2full_q15_state_t) >> 2) << 16);
+}
+#endif
+
+#ifdef NAM_A2FULL_LIVE
+COLD_TEXT int dsp_a2full_upload_begin(uint8_t pool_idx) {
+    if (!g_a2full_pool || pool_idx >= A2FULL_POOL_SIZE) return 0;
+    g_a2full_pool_valid[pool_idx] = 0u;
+    memset(&g_a2full_pool[pool_idx], 0, sizeof(nam_a2full_q15_weights_t));
+    if (g_a2full_loaded_idx == pool_idx) g_a2full_loaded_idx = 0xFFu;
+    return 1;
+}
+
+COLD_TEXT int dsp_a2full_upload_chunk(uint8_t pool_idx, uint32_t off, const uint8_t *data, uint32_t len) {
+    if (!g_a2full_pool || pool_idx >= A2FULL_POOL_SIZE) return 0;
+    const uint32_t sz = (uint32_t)sizeof(nam_a2full_q15_weights_t);
+    if (off >= sz) return 0;
+    if (off + len > sz) len = sz - off;
+    memcpy((uint8_t *)&g_a2full_pool[pool_idx] + off, data, len);
+    return 1;
+}
+
+COLD_TEXT int dsp_a2full_bind_slot(int slot, uint8_t pool_idx, uint8_t flags, uint8_t color, const char *name) {
+    if (!g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    preset_slot_t *s = &g_ps_slots[slot].base;
+    if (pool_idx < A2FULL_POOL_SIZE) {
+        if (!g_a2full_pool) return 0;
+        g_a2full_pool_valid[pool_idx] = 1u;
+        init_default_slot_params(s, color & 7u, (name && name[0]) ? name : "A2-Full");
+        s->valid = SLOT_VALID_MAGIC;
+        g_slot_a2full_idx[slot] = pool_idx;
+    } else if (pool_idx == 0x7Fu) {
+        uint8_t saved_cap = s->nam1_cap_idx;
+        init_default_slot_params(s, color & 7u, (name && name[0]) ? name : "A2-Lite");
+        s->nam1_cap_idx = saved_cap;
+        s->valid = SLOT_VALID_MAGIC;
+        g_slot_a2full_idx[slot] = 0xFFu;
+    } else {
+        return 0;
+    }
+    if (flags & 1u) {
+        s->fx[FX_DELAY].enabled  = 1u;
+        s->fx[FX_REVERB].enabled = 1u;
+        s->fx[FX_REVERB].model   = 1u; /* Studio Plate */
+        s->fx[FX_REVERB].p[2]    = 36u;
+    }
+    return 1;
+}
+
+COLD_TEXT void dsp_a2full_telemetry(uint32_t out[8]) {
+    out[0] = (uint32_t)g_dsp.active_slot
+           | ((uint32_t)g_a2full_active << 8)
+           | ((uint32_t)g_a2full_loaded_idx << 16)
+           | ((uint32_t)g_a2full_warm_stage << 24);
+    out[1] = g_dsp.last_block_cycles;
+    out[2] = g_a2full_blk_max_cyc;
+    g_a2full_blk_max_cyc = 0u;
+    out[3] = g_dsp.cpu_pct_x10;
+    out[4] = g_a2full_nam_cyc;
+    out[5] = (uint32_t)CORE_MHZ;
+    out[6] = 0u;
+    out[7] = 0u;
+}
+#endif

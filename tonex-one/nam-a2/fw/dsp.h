@@ -493,4 +493,16 @@ int dsp_background_step(void);
 void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r[DSP_MAX_BLOCK_SIZE],
                           float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]);
 
+#ifdef HILLCLIMB_TURBO_BENCH
+COLD_TEXT void dsp_turbo_bench(uint32_t reps, uint32_t out[12]);
+#endif
+
+#ifdef NAM_A2FULL_LIVE
+#define A2FULL_POOL_SIZE 16u
+COLD_TEXT int  dsp_a2full_upload_begin(uint8_t pool_idx);
+COLD_TEXT int  dsp_a2full_upload_chunk(uint8_t pool_idx, uint32_t off, const uint8_t *data, uint32_t len);
+COLD_TEXT int  dsp_a2full_bind_slot(int slot, uint8_t pool_idx, uint8_t flags, uint8_t color, const char *name);
+COLD_TEXT void dsp_a2full_telemetry(uint32_t out[8]);
+#endif
+
 #endif /* TONEX_DSP_H */
