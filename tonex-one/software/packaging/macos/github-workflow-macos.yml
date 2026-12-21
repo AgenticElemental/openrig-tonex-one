@@ -25,6 +25,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   macos:
@@ -91,6 +93,13 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: sh scripts/package-macos.sh
 
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            tonex-one/software/dist/*-macOS.dmg
+            tonex-one/software/dist/*-macOS.zip
+
       - uses: actions/upload-artifact@v4
         with:
           name: OpenRig-for-ToneX-One-macOS
@@ -102,8 +111,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if err=$(gh release view "$GITHUB_REF_NAME" 2>&1); then
             gh release upload "$GITHUB_REF_NAME" dist/*-macOS.* --clobber
           else
-            echo "No release for $GITHUB_REF_NAME yet; the build is in the workflow artifact."
+            case "$err" in
+              *"release not found"*|*"HTTP 404"*)
+                echo "No release for $GITHUB_REF_NAME yet; the build is in the workflow artifact."
+                ;;
+              *)
+                echo "Failed to query release $GITHUB_REF_NAME: $err" >&2
+                exit 1
+                ;;
+            esac
           fi

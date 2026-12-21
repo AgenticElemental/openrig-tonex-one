@@ -52,6 +52,16 @@ xattr -cr "/Applications/OpenRig for ToneX One.app"
 
 The app has a built-in updater: it checks this repository's releases and verifies the SHA-256 checksum before it installs anything. On Linux it fetches the release and rebuilds from your source folder.
 
+### Build Provenance & Code Signing
+
+Once the Windows and updated macOS GitHub Actions release workflows are active, release builds produced by GitHub Actions (`.exe`, `.dmg`, and `.zip`) carry cryptographic SLSA build provenance attestations (`actions/attest-build-provenance`). Historical releases built before those workflows were enabled do not carry GitHub build provenance attestations. Verify any workflow-built asset with the GitHub CLI:
+
+```sh
+gh attestation verify <file> --repo askitcommv-bit/openrig-tonex-one
+```
+
+Windows Authenticode code signing is configured for free open-source signing via the **SignPath Foundation** once enrollment is active (earlier and pre-enrollment builds, including `v1.5.20`, are unsigned and may show a Windows SmartScreen or Smart App Control prompt). See the [Code signing policy](CODE_SIGNING_POLICY.md) for scope, roles, and verification details.
+
 ## Highlights
 
 - **14-Block Freely Reorderable Signal Chain** — Drag & drop any block, right-click to **Copy / Paste** effects across presets, and freely **reassign any of the 10 FX slots** to Dynamics, Pitch/Octave, Filter/Wah, Drive, EQ, Mod 1, Mod 2/Rotary, Delay, or Reverb.
