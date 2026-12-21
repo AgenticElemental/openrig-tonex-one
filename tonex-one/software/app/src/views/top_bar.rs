@@ -141,6 +141,7 @@ fn desktop_bar(
                     let tight_touch = layout.touch && layout.size.x < 1080.0;
                     controllers_button(ui, midi, controllers, chrome, tight_touch);
                     pedals_button(ui, tonex);
+                    audio_buffer_button(ui, tonex, tight_touch, out);
 
                     let fw_update_available =
                         connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
@@ -328,6 +329,104 @@ fn pedals_button(ui: &mut egui::Ui, tonex: &TonexManager) {
             }
         }
     });
+}
+
+/// Top-bar ASIO-style Audio Buffer popover button (always visible when connected; stays open while
+/// clicking block/TX chips or dragging the TX cushion slider).
+fn audio_buffer_button(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    compact: bool,
+    out: &mut Vec<Intent>,
+) {
+    if !tonex.is_connected() {
+        return;
+    }
+    ui.separator();
+    let popup_id = ui.make_persistent_id("tonex_top_audio_buffer_popup");
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let (label, color, tip) = if let Some(r) = tonex.audio_buffer {
+        let xruns = r.rx_overruns as u32 + r.tx_underruns as u32;
+        let est_ms = r.est_dry_latency_ms();
+        let txt = if compact {
+            format!("Buf {}/{} ▾", r.block_size, r.tx_target)
+        } else if xruns > 0 {
+            format!(
+                "Buffer: {} smp · TX {} ({xruns} xruns) ▾",
+                r.block_size, r.tx_target
+            )
+        } else {
+            format!(
+                "Buffer: {} smp · TX {} (~{est_ms:.2} ms) ▾",
+                r.block_size, r.tx_target
+            )
+        };
+        let col = if xruns > 0 {
+            theme::WARN
+        } else {
+            Color32::from_rgb(75, 215, 235)
+        };
+        let tip = format!(
+            "Audio Block Size ({} smp) & TX Buffer Cushion ({} smp, ~{est_ms:.2} ms est. dry latency @ {} kHz) — click to adjust live",
+            r.block_size,
+            r.tx_target,
+            r.converter_khz(),
+        );
+        (txt, col, tip)
+    } else {
+        (
+            "Buffer ▾".to_string(),
+            theme::MUTED,
+            "Audio Block Size & TX Buffer Cushion (reading from pedal…)".to_string(),
+        )
+    };
+    let mut btn = egui::Button::new(RichText::new(label).monospace().size(11.5).strong().color(color));
+    if is_open {
+        btn = btn.fill(theme::CARD_HOVER);
+    }
+    let resp = ui.add(btn).on_hover_text(tip);
+    if resp.clicked() {
+        let opening = !is_open;
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+        if opening {
+            out.push(Intent::Tonex(TonexIntent::RequestAudioBuffer));
+        }
+    }
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(520.0);
+            ui.set_max_width(600.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Audio Buffer & Latency").size(13.0).strong());
+                if let Some(r) = tonex.audio_buffer {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} kHz",
+                                tonex.pedal_name(),
+                                r.converter_khz()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                    });
+                }
+            });
+            ui.separator();
+            super::tonex::show_audio_buffer(ui, tonex, 114.0, out);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Lower block size & TX cushion cuts latency; raise TX cushion or block size if CPU > 85% or xruns occur.")
+                    .size(10.5)
+                    .color(theme::MUTED),
+            );
+        },
+    );
 }
 
 pub fn controllers_button(

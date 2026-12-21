@@ -5367,8 +5367,27 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
 }
 
 /// ASIO-style runtime DSP block size and independent TX buffer cushion selector (SysEx 0x0E 13/14).
-fn show_audio_buffer(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
+pub(super) fn show_audio_buffer(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
     let Some(report) = tonex.audio_buffer else {
+        openrig_core::widgets::form_row(ui, label_w, AUDIO_BLK_LABEL, |ui| {
+            if tonex.is_connected() {
+                ui.label(
+                    RichText::new("Reading pedal audio buffer settings…")
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+                if ui.small_button("Retry").clicked() {
+                    out.push(Intent::Tonex(TonexIntent::RequestAudioBuffer));
+                }
+            } else {
+                let pedal = tonex.pedal_name();
+                ui.label(
+                    RichText::new(format!("Connect {pedal} to adjust block size and TX buffer cushion."))
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+            }
+        });
         return;
     };
     if tonex.is_connected() && !tonex.demo_connected {

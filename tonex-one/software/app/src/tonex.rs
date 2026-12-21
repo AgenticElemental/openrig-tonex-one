@@ -2594,6 +2594,8 @@ pub struct TonexManager {
     pub usb_audio: Option<tonex::UsbAudioReport>,
     /// Runtime audio block size & independent TX cushion reported by the pedal (0x0E 13/14).
     pub audio_buffer: Option<tonex::AudioBufferReport>,
+    audio_buf_last_req: Option<Instant>,
+    audio_buf_req_tries: u8,
     /// The hardware check: the last report and the LEDs' colour order (#25).
     pub hw: hw_check::HwCheck,
     /// A USB audio switch sent to the pedal and not answered yet (see `set_usb_audio_mode`).
@@ -3054,6 +3056,8 @@ impl TonexManager {
             fw_installed: None,
             usb_audio: None,
             audio_buffer: None,
+            audio_buf_last_req: None,
+            audio_buf_req_tries: 0,
             hw: hw_check::HwCheck::default(),
             usb_switch: None,
             usb_switch_close: false,
@@ -4801,6 +4805,10 @@ impl TonexManager {
             Ok((dev, res)) => {
                 self.auto_push_job = None;
                 self.device = Some(dev);
+                if self.audio_buffer.is_none() {
+                    self.audio_buf_last_req = None;
+                    self.audio_buf_req_tries = 0;
+                }
                 self.finish_auto_push_result(res);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -5693,6 +5701,20 @@ impl TonexManager {
         }
         self.pump_spectrum(Instant::now());
         self.poll_type_switch(Instant::now());
+        if self.audio_buffer.is_none()
+            && self.fw_ver.is_some()
+            && tonex::PedalFw(self.fw_ver).hw_check(self.board_build)
+            && self.audio_buf_req_tries < 6
+            && self
+                .audio_buf_last_req
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+        {
+            self.audio_buf_last_req = Some(Instant::now());
+            self.audio_buf_req_tries = self.audio_buf_req_tries.saturating_add(1);
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.request_audio_buffer();
+            }
+        }
         // Events a pedal pull held for us come first, in the order they arrived.
         let mut events = std::mem::take(&mut self.replay_events);
         if let Some(dev) = self.device.as_ref() {
@@ -6036,6 +6058,8 @@ impl TonexManager {
                 }
                 TonexEvent::AudioBuffer(r) => {
                     self.audio_buffer = Some(r);
+                    self.audio_buf_last_req = None;
+                    self.audio_buf_req_tries = 0;
                 }
                 TonexEvent::PresetNameAck { slot, status } => {
                     if let Some(e) = self.pedal_session.on_name_ack(slot, status) {
@@ -6081,6 +6105,8 @@ impl TonexManager {
         self.fw_installed_asked = false;
         self.usb_audio = None;
         self.audio_buffer = None;
+        self.audio_buf_last_req = None;
+        self.audio_buf_req_tries = 0;
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
         self.env_trig_meter_cc = 0;
@@ -6125,6 +6151,8 @@ impl TonexManager {
             }
             if boot_changed && tonex::PedalFw(next_ver).hw_check(t.board_build) {
                 let _ = dev.request_audio_buffer();
+                self.audio_buf_last_req = Some(Instant::now());
+                self.audio_buf_req_tries = 1;
             }
             if boot_changed && next_ver >= Some(tonex::BOARD_CHECK_FW) {
                 let _ = dev.request_board_check();
@@ -9269,6 +9297,7 @@ impl TonexManager {
             }
             TonexIntent::SetUsbAudioMode(mode) => self.set_usb_audio_mode(mode),
             TonexIntent::RequestAudioBuffer => {
+                self.audio_buf_last_req = Some(Instant::now());
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.request_audio_buffer();
                 }
