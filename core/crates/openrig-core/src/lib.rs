@@ -20,8 +20,10 @@ pub mod baseline;
 pub mod bluetooth_panel;
 pub mod controller_display;
 pub mod controllers;
+pub mod crash_log;
 /// One window per device across processes (named mutex / flock).
 pub mod device_claim;
+pub mod display_power;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod fonts;

@@ -12,7 +12,10 @@ pub(crate) fn set(ctx: &egui::Context) {
 }
 
 /// Asks for a repaint; nothing happens before the shell has started.
-#[cfg_attr(not(any(feature = "files", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "files", target_os = "android", target_os = "windows")),
+    allow(dead_code)
+)]
 pub(crate) fn wake() {
     let ctx = CTX.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(ctx) = ctx {

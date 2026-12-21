@@ -724,6 +724,7 @@ impl<R: RigModule> OpenRigHost<R> {
         let mut shell = CoreShell::new(meta);
         shell.persist_window = persist_window;
         shell.renderer_label = crate::renderer::active_renderer_label(cc);
+        crate::crash_log::set_renderer(&shell.renderer_label);
         eprintln!("[openrig] renderer: {}", shell.renderer_label);
         shell.license_notices = R::license_notices();
         shell
@@ -783,6 +784,9 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
         if let Some(shot) = self.shot.as_mut() {
             shot.frame(ctx);
         }
+        if !self.shell.demo_mode && crate::display_power::is_display_off() {
+            return;
+        }
         self.shell.begin_frame(ctx);
         #[cfg(target_os = "android")]
         if crate::android::back::take() {
@@ -817,6 +821,8 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
 /// update checks, and hosts the module's UI + shared modals.
 pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe::Result {
     let meta = R::meta();
+    crate::crash_log::install(&meta);
+    crate::display_power::start();
     let _single_instance = if meta.single_instance_mutex.is_empty() {
         None
     } else {

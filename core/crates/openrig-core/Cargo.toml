@@ -37,6 +37,7 @@ wgpu = { version = "24", default-features = false, features = ["dx12"] }
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"], optional = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Power",

@@ -12,6 +12,8 @@
 //! - `OPENRIG_RENDERER=glow` — force OpenGL (`glow`), skipping `wgpu` entirely.
 //! - `OPENRIG_RENDERER=wgpu` — force `wgpu` (allowing software fallback such as
 //!   Microsoft WARP if no hardware adapter is present).
+//! - `OPENRIG_RENDERER=warp` — force `wgpu` software rasterizer (Microsoft Basic
+//!   Render Driver on Windows DX12; avoids GPU driver/TDR interaction completely).
 //! - `OPENRIG_RENDERER=auto` (or unset) — probe hardware `wgpu`, fall back to `glow`.
 //! - Standard `WGPU_BACKEND` and `WGPU_POWER_PREF` variables are honored when set.
 
@@ -19,6 +21,7 @@
 pub enum RendererChoice {
     Auto,
     Wgpu,
+    Warp,
     Glow,
 }
 
@@ -28,6 +31,7 @@ pub fn parse_renderer_override(raw: Option<&str>) -> RendererChoice {
     };
     match val.trim().to_ascii_lowercase().as_str() {
         "glow" | "gl" | "opengl" => RendererChoice::Glow,
+        "warp" | "software" | "cpu" => RendererChoice::Warp,
         "wgpu" | "dx12" | "d3d12" | "metal" => RendererChoice::Wgpu,
         _ => RendererChoice::Auto,
     }
@@ -108,19 +112,34 @@ mod native_wgpu {
             .min_by_key(|info| adapter_priority(info.device_type, pref))
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AdapterFilter {
+        HardwareOnly,
+        Any,
+        CpuOnly,
+    }
+
     fn build_wgpu_configuration(
         backends: wgpu::Backends,
         pref: wgpu::PowerPreference,
-        allow_cpu_fallback: bool,
+        filter: AdapterFilter,
     ) -> egui_wgpu::WgpuConfiguration {
         let selector: egui_wgpu::NativeAdapterSelectorMethod =
             Arc::new(move |adapters, surface| {
                 let mut candidates: Vec<&wgpu::Adapter> = adapters
                     .iter()
                     .filter(|a| {
-                        surface.is_none_or(|s| a.is_surface_supported(s))
-                            && (allow_cpu_fallback
-                                || a.get_info().device_type != wgpu::DeviceType::Cpu)
+                        let surface_ok = surface.is_none_or(|s| a.is_surface_supported(s));
+                        let type_ok = match filter {
+                            AdapterFilter::HardwareOnly => {
+                                a.get_info().device_type != wgpu::DeviceType::Cpu
+                            }
+                            AdapterFilter::Any => true,
+                            AdapterFilter::CpuOnly => {
+                                a.get_info().device_type == wgpu::DeviceType::Cpu
+                            }
+                        };
+                        surface_ok && type_ok
                     })
                     .collect();
                 candidates.sort_by_key(|a| adapter_priority(a.get_info().device_type, pref));
@@ -129,7 +148,7 @@ mod native_wgpu {
                     .map(|a| (*a).clone())
                     .ok_or_else(|| {
                         format!(
-                            "No compatible wgpu adapter found for backends {backends:?} (checked {} adapters)",
+                            "No compatible wgpu adapter found for backends {backends:?} (filter {filter:?}, checked {} adapters)",
                             adapters.len()
                         )
                     })
@@ -151,7 +170,9 @@ mod native_wgpu {
                 label: Some("openrig wgpu device"),
                 required_features: wgpu::Features::default(),
                 required_limits: limits,
-                memory_hints: wgpu::MemoryHints::default(),
+                // Use MemoryUsage so DX12 gpu-allocator reserves compact 8 MB / 4 MB blocks
+                // instead of Performance's ~395 MB upfront VRAM heaps for a 2D pedal UI.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             }
         });
 
@@ -165,8 +186,19 @@ mod native_wgpu {
 
         egui_wgpu::WgpuConfiguration {
             present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: Some(2),
             wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
-            ..Default::default()
+            on_surface_error: Arc::new(|err| match err {
+                wgpu::SurfaceError::Lost => {
+                    eprintln!("[openrig] wgpu surface lost; recreating swapchain");
+                    egui_wgpu::SurfaceErrorAction::RecreateSurface
+                }
+                wgpu::SurfaceError::Outdated => egui_wgpu::SurfaceErrorAction::SkipFrame,
+                other => {
+                    eprintln!("[openrig] wgpu surface error: {other}; skipping frame");
+                    egui_wgpu::SurfaceErrorAction::SkipFrame
+                }
+            }),
         }
     }
 
@@ -175,18 +207,26 @@ mod native_wgpu {
             RendererChoice::Glow => {
                 options.renderer = eframe::Renderer::Glow;
             }
+            RendererChoice::Warp => {
+                let backends = resolve_backends();
+                let pref = resolve_power_preference();
+                options.renderer = eframe::Renderer::Wgpu;
+                options.wgpu_options =
+                    build_wgpu_configuration(backends, pref, AdapterFilter::CpuOnly);
+            }
             RendererChoice::Wgpu => {
                 let backends = resolve_backends();
                 let pref = resolve_power_preference();
                 options.renderer = eframe::Renderer::Wgpu;
-                options.wgpu_options = build_wgpu_configuration(backends, pref, true);
+                options.wgpu_options = build_wgpu_configuration(backends, pref, AdapterFilter::Any);
             }
             RendererChoice::Auto => {
                 let backends = resolve_backends();
                 let pref = resolve_power_preference();
                 if probe_hardware_adapter(backends, pref).is_some() {
                     options.renderer = eframe::Renderer::Wgpu;
-                    options.wgpu_options = build_wgpu_configuration(backends, pref, false);
+                    options.wgpu_options =
+                        build_wgpu_configuration(backends, pref, AdapterFilter::HardwareOnly);
                 } else {
                     options.renderer = eframe::Renderer::Glow;
                 }
@@ -250,6 +290,9 @@ mod tests {
         assert_eq!(parse_renderer_override(Some("wgpu")), RendererChoice::Wgpu);
         assert_eq!(parse_renderer_override(Some("DX12")), RendererChoice::Wgpu);
         assert_eq!(parse_renderer_override(Some("metal")), RendererChoice::Wgpu);
+        assert_eq!(parse_renderer_override(Some("warp")), RendererChoice::Warp);
+        assert_eq!(parse_renderer_override(Some("software")), RendererChoice::Warp);
+        assert_eq!(parse_renderer_override(Some("CPU")), RendererChoice::Warp);
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]

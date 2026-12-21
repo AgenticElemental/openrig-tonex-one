@@ -2508,6 +2508,9 @@ impl MidiWakeGate {
     }
 
     fn should_wake_at(&self, now_ms: u64) -> bool {
+        if openrig_core::display_power::is_display_off() {
+            return false;
+        }
         let min_ms = if self.focused.load(Ordering::Relaxed) {
             MIDI_WAKE_FOCUSED_MS
         } else {

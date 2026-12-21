@@ -426,6 +426,10 @@ impl RigModule for TonexOneRig {
             self.tonex.apply(load);
         }
 
+        if !shell.demo_mode && ctx.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
+
         let mut out = Vec::new();
         self.key_map.publish(ctx);
 
