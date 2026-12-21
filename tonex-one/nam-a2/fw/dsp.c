@@ -149,7 +149,7 @@ enum {
 #define SW_SLICE_CYC 45000u
 #define SW_COMMIT_CLEAR_BYTES 6144u
 #define SW_PREWARM_MIN_SAMPLES 8u
-#define SW_PREWARM_MAX_SAMPLES 12u
+#define SW_PREWARM_MAX_SAMPLES 16u
 #else
 #define SW_SLICE_CYC 90000u
 #define SW_COMMIT_CLEAR_BYTES 12288u /* effect memory cleared per step (OCRAM ~0.2 ms) */
@@ -222,6 +222,7 @@ static uint8_t     g_sw_pending_cab1_ir       __attribute__((section(".dtcm"))) 
 static uint8_t     g_sw_pending_cab2_ir       __attribute__((section(".dtcm"))) = CAB_IR_NONE;
 static uint8_t     g_sw_reload_irs            __attribute__((section(".dtcm"))) = 0u;
 static float      g_aud_out_gain             __attribute__((section(".dtcm"))) = 1.0f;
+static uint16_t   g_aud_preset_flags         __attribute__((section(".dtcm"))) = 0u;
 static float      g_out_gain_slew            __attribute__((section(".dtcm"))) = 1.0f;
 /* Where the preset volume is applied: 0 = all at the output, 1 = before Delay/Reverb (see
  * volume_before_time_fx). Slewed so moving between the two never changes the level heard. */
@@ -1315,6 +1316,7 @@ COLD_TEXT static void snapshot_old_audio_chain(void) {
     g_aud_nam1_ready = g_dsp.nam1_ready;
     g_aud_nam2_ready = g_dsp.nam2_ready;
     g_aud_out_gain   = master_vol_curve(g_dsp.volume);
+    g_aud_preset_flags = g_dsp.preset_flags;
 }
 
 static int load_nam_unit_fast_nowarm(uint8_t eng, uint8_t cap_idx, uint32_t h) {
@@ -1545,11 +1547,17 @@ static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
     }
     if (j->start == 2u) {
         const uint32_t total = (uint32_t)sizeof(nam_a2lite_state_t);
-        uint32_t rem = (j->clr_off < total) ? (total - j->clr_off) : 0u;
-        uint32_t n = (rem > 8192u) ? 8192u : rem;
-        if (n > 0u) memset((uint8_t *)&g_st[e] + j->clr_off, 0, n);
-        j->clr_off += n;
-        if (j->clr_off >= total) j->start = 0u;
+        while (j->clr_off < total) {
+            uint32_t rem = total - j->clr_off;
+            uint32_t n = (rem > 8192u) ? 8192u : rem;
+            memset((uint8_t *)&g_st[e] + j->clr_off, 0, n);
+            j->clr_off += n;
+            if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) {
+                if (j->clr_off >= total) j->start = 0u;
+                return 0;
+            }
+        }
+        j->start = 0u;
         return 0;
     }
     float zero[SW_PREWARM_MAX_SAMPLES], out[SW_PREWARM_MAX_SAMPLES];
@@ -1936,7 +1944,9 @@ int dsp_select_slot(int slot) {
     g_ps_slots[slot].rev_ext = g_dsp.rev_ext;
     fx_set_rev_ext(g_dsp.rev_ext); /* one byte: safe mid-crossfade */
     g_dsp.preset_flags = g_ps_slots[slot].flags;
-    fx_set_preset_flags(g_dsp.preset_flags);
+    if (g_sw_state != SW_PREWARM && g_sw_state != SW_FADEOUT) {
+        fx_set_preset_flags(g_dsp.preset_flags);
+    }
     g_dsp.looper_pos = g_ps_slots[slot].looper_pos ? 1u : 0u;
     g_dsp.env_trig = g_ps_slots[slot].env_trig;
     if (cold_code_ready()) {
@@ -2742,7 +2752,9 @@ COLD_TEXT void dsp_set_preset_flags(int slot_or_live, uint16_t flags) {
         if ((uint8_t)slot_or_live != g_dsp.active_slot) return;
     }
     g_dsp.preset_flags = flags;
-    fx_set_preset_flags(flags);
+    if (g_sw_state != SW_PREWARM && g_sw_state != SW_FADEOUT) {
+        fx_set_preset_flags(flags);
+    }
 }
 
 COLD_TEXT uint16_t dsp_get_preset_flags(int slot_or_live) {
@@ -3545,6 +3557,7 @@ void dsp_init(void) {
     g_dsp.rev_ext = REV_EXT_DEFAULT;
     fx_set_rev_ext(g_dsp.rev_ext);
     g_dsp.preset_flags = 0u;
+    g_aud_preset_flags = 0u;
     fx_set_preset_flags(0u);
     g_dsp.looper_pos = 0u;
     g_dsp.fs_mode_mask = 0x1Fu;
@@ -4165,6 +4178,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     uint8_t nam1_ok             = use_old ? g_aud_nam1_ready : g_dsp.nam1_ready;
     uint8_t nam2_ok             = use_old ? g_aud_nam2_ready : g_dsp.nam2_ready;
     float out_gain_tgt          = use_old ? g_aud_out_gain   : master_vol_curve(g_dsp.volume);
+    fx_set_preset_flags(use_old ? g_aud_preset_flags : g_dsp.preset_flags);
 
     /* Switch fade (sw_fade.h): down on SW_FADEOUT, held at 0.0 while committing / holding, up
      * otherwise (SW_PREWARM included, so a fade-in cut short by the next switch still finishes). */

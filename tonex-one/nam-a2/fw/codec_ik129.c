@@ -15,7 +15,7 @@ extern void *memset(void *dst, int c, size_t n);
 #define HW_RING_FRAMES       256u
 #define HW_RING_MASK         (HW_RING_FRAMES - 1u)
 #if DSP_BLOCK_SIZE == 24
-#define HW_TX_TARGET_FRAMES  48u
+#define HW_TX_TARGET_FRAMES  72u
 #else
 #define HW_TX_TARGET_FRAMES  88u
 #endif

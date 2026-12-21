@@ -19,6 +19,7 @@
 #include "../dsp.h"
 #include "../fx_curves.h"
 #include "../looper.h"
+#include "../preset_store.h"
 
 int g_ext_itcm = 1;
 static uint8_t g_fake_sdram[2u * 1024u * 1024u];
@@ -105,24 +106,99 @@ static void test_93_out_vol(void) {
 }
 
 static void test_84_drive_unity(void) {
-    CHECK(fx_curve_drive_unity_lvl(0u, 0.90f) == 0.0f, "#84 cc=0 silent");
+    CHECK(fx_curve_drive_unity_lvl(0u, 0.32f) == 0.0f, "#84 cc=0 silent");
     float u = fx_curve_drive_unity_cal(0, 0u);
     float g64 = fx_curve_drive_unity_lvl(64u, u);
     float g127 = fx_curve_drive_unity_lvl(127u, u);
     CHECK(fabsf(g64 - u) < 1e-4f, "#84 cc=64 == unity_gain");
-    CHECK(g127 > u * 3.8f && g127 < u * 4.2f, "#84 cc=127 == +12 dB over unity");
-    /* Verify Drive & Drive2 both run cleanly with UNITY_DRIVE flag set. */
-    fx_set_preset_flags(0x02u);
-    fx_block_t b = { .enabled = 1u, .model = 0u, .p = { 64u, 64u, 64u, 0u } };
-    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
-    fx_process_drive(2, l, r, &b);
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive finite");
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = r[i] = 0.25f * sinf(0.08f * (float)i); }
-    fx_process_drive2(2, l, r, &b);
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive2 finite");
+    CHECK(g127 > u * 5.4f && g127 < u * 5.8f, "#84 cc=127 == +15 dB over unity");
+
+    const int bpm = 48 / DSP_BLOCK_SIZE;
+    const float amp = 0.14142136f; /* 0.10 RMS (-20 dBFS guitar DI) */
+    const double dry_rms = 0.10;
+    const uint8_t d1_cnt = 7u, d2_cnt = 3u;
+    float leg_rms = 0.0f, uni_rms = 0.0f, bst_rms = 0.0f;
+
+    /* Check all 10 Drive / Drive2 models: unity (-1.6..+0.6 dB), boost (+15 dB), legacy untouched. */
+    for (int is_d2 = 0; is_d2 < 2; is_d2++) {
+        uint8_t cnt = is_d2 ? d2_cnt : d1_cnt;
+        for (uint8_t sub = 0u; sub < cnt; sub++) {
+            uint8_t p3 = is_d2 ? ((sub > 0u) ? 127u : 64u) : 0u;
+            double rms_uni = 0.0, rms_bst = 0.0, rms_leg = 0.0;
+            for (int pass = 0; pass < 3; pass++) {
+                /* pass 0: unity cc=64, pass 1: unity cc=127 (+15 dB), pass 2: legacy cc=64 */
+                test_fx_setup();
+                fx_set_preset_flags((pass < 2) ? PRESET_V2_FLAG_UNITY_DRIVE : 0u);
+                uint8_t lvl_cc = (pass == 1) ? 127u : 64u;
+                fx_block_t b = { .enabled = 1u, .model = sub, .p = { 64u, 64u, lvl_cc, p3 } };
+                double acc = 0.0;
+                int ns = 0;
+                for (int blk = 0; blk < 60 * bpm; blk++) {
+                    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        int n = blk * DSP_BLOCK_SIZE + i;
+                        l[i] = r[i] = amp * sinf(6.2831853f * 220.0f * (float)n / 48000.0f);
+                    }
+                    if (is_d2) fx_process_drive2(2, l, r, &b);
+                    else fx_process_drive(2, l, r, &b);
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#84 drive finite");
+                        if (blk >= 20 * bpm) { acc += (double)(l[i] * l[i]); ns++; }
+                    }
+                }
+                double rms = sqrt(acc / (double)ns);
+                if (pass == 0) rms_uni = rms;
+                else if (pass == 1) rms_bst = rms;
+                else rms_leg = rms;
+            }
+            double db_uni = 20.0 * log10((rms_uni + 1e-12) / dry_rms);
+            double db_bst = 20.0 * log10((rms_bst + 1e-12) / (rms_uni + 1e-12));
+            printf("    #84 %s sub=%u: uni=%.4f (%.2f dB) bst=+%.2f dB leg=%.4f\n",
+                   is_d2 ? "drive2" : "drive ", sub, rms_uni, db_uni, db_bst, rms_leg);
+            CHECK(db_uni >= -1.6 && db_uni <= 0.6, "#84 drive unity within -1.6..+0.6 dB of -20 dBFS DI");
+            CHECK(db_bst > 14.5 && db_bst < 15.5, "#84 cc=127 boosts ~+15.0 dB over cc=64");
+            double ratio_expected = (double)(64.0f * (2.2f / 127.0f)) / (double)fx_curve_drive_unity_cal(is_d2, sub);
+            double ratio_actual = rms_leg / (rms_uni + 1e-12);
+            CHECK(ratio_actual >= ratio_expected * 0.98 && ratio_actual <= ratio_expected * 1.02,
+                  "#84 legacy/unity RMS ratio matches exact output-level ratio within +-2%");
+            if (!is_d2 && sub == 0u) {
+                uni_rms = (float)rms_uni;
+                bst_rms = (float)rms_bst;
+                leg_rms = (float)rms_leg;
+            }
+        }
+    }
+
+    /* Regression: validates fx_set_preset_flags isolation for fx_process_drive on Big Muff (sub=3),
+     * paired with the g_aud_preset_flags snapshot in dsp.c so outgoing audio keeps old flags until fade hits 0. */
+    {
+        uint16_t old_flags = PRESET_V2_FLAG_UNITY_DRIVE;
+        uint16_t new_flags = 0u;
+        test_fx_setup();
+        fx_block_t bm = { .enabled = 1u, .model = 3u, .p = { 64u, 64u, 64u, 0u } };
+        float rms_fade = 0.0f, rms_new = 0.0f;
+        for (int phase = 0; phase < 2; phase++) {
+            int use_old = (phase == 0);
+            fx_set_preset_flags(use_old ? old_flags : new_flags);
+            double acc = 0.0; int ns = 0;
+            for (int blk = 0; blk < 40 * bpm; blk++) {
+                float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    int n = blk * DSP_BLOCK_SIZE + i;
+                    l[i] = r[i] = amp * sinf(6.2831853f * 220.0f * (float)n / 48000.0f);
+                }
+                fx_process_drive(2, l, r, &bm);
+                if (blk >= 20 * bpm) { for (int i = 0; i < DSP_BLOCK_SIZE; i++) { acc += (double)(l[i] * l[i]); ns++; } }
+            }
+            if (phase == 0) rms_fade = (float)sqrt(acc / (double)ns);
+            else rms_new = (float)sqrt(acc / (double)ns);
+        }
+        double jump_db = 20.0 * log10((double)rms_new / ((double)rms_fade + 1e-12));
+        CHECK(rms_fade < 0.12f && jump_db > 15.0, "#84 switch snapshot separates unity fade from legacy");
+    }
     fx_set_preset_flags(0u);
-    printf("  #84 drive unity: cc=64 -> %.4f, cc=127 -> %.4f\n", g64, g127);
+    printf("  #84 drive unity: cc=64 -> %.4f (rms=%.4f), cc=127 -> %.4f (rms=%.4f), legacy rms=%.4f\n",
+           g64, uni_rms, g127, bst_rms, leg_rms);
 }
 
 static void test_90_mtap_loud(void) {

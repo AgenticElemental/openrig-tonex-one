@@ -98,29 +98,29 @@ static inline float fx_curve_out_vol(uint8_t vol_cc) {
 }
 
 /* #84 Drive unity calibration gain per model (cat: 0=FXCAT_DRIVE, 1=FXCAT_DRIVE2).
- * Chosen so p[2] = 64 (50%) matches typical bypass guitar level (~0 dB unity). */
+ * Chosen for real guitar DI level (-20 dBFS / 0.10 RMS) so p[2] = 64 (50%) matches bypass level. */
 static inline float fx_curve_drive_unity_cal(int is_drive2, uint8_t sub) {
     if (is_drive2) {
         switch (sub) {
-        case 0u: return 0.72f; /* RC Booster */
-        case 1u: return 0.85f; /* Fuzz Face Ge */
-        case 2u: return 0.80f; /* Fuzz Face Si */
-        default: return 0.80f;
+        case 0u: return 0.32f; /* RC Booster */
+        case 1u: return 0.22f; /* Fuzz Face Ge */
+        case 2u: return 0.20f; /* Fuzz Face Si */
+        default: return 0.25f;
         }
     }
     switch (sub) {
-    case 0u: return 0.90f; /* TS808 */
-    case 1u: return 0.88f; /* Klon */
-    case 2u: return 0.78f; /* RAT */
-    case 3u: return 0.72f; /* Big Muff */
-    case 4u: return 0.95f; /* Bluesbreaker */
-    case 5u: return 0.85f; /* Treble Boost */
-    case 6u: return 0.82f; /* SD-1 */
-    default: return 0.88f;
+    case 0u: return 0.32f; /* TS808 */
+    case 1u: return 0.30f; /* Klon */
+    case 2u: return 0.12f; /* RAT */
+    case 3u: return 0.11f; /* Big Muff */
+    case 4u: return 0.36f; /* Bluesbreaker */
+    case 5u: return 0.78f; /* Treble Boost */
+    case 6u: return 0.33f; /* SD-1 */
+    default: return 0.32f;
     }
 }
 
-/* #84 Audio-taper unity output scaling: 0 = silent, 64 = unity_gain (0 dB), 127 = +12 dB boost. */
+/* #84 Audio-taper unity output scaling: 0 = silent, 64 = unity_gain (0 dB), 127 = +15 dB boost. */
 static inline float fx_curve_drive_unity_lvl(uint8_t lvl_cc, float unity_gain) {
     lvl_cc &= 0x7Fu;
     if (lvl_cc == 0u) return 0.0f;
@@ -128,7 +128,7 @@ static inline float fx_curve_drive_unity_lvl(uint8_t lvl_cc, float unity_gain) {
         float t = (float)lvl_cc * (1.0f / 64.0f);
         return unity_gain * t * t;
     }
-    float db = (float)(lvl_cc - 64u) * (12.0f / 63.0f);
+    float db = (float)(lvl_cc - 64u) * (15.0f / 63.0f);
     return unity_gain * db_to_lin_approx(db);
 }
 

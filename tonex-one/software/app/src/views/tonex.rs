@@ -6272,7 +6272,7 @@ fn block_inspector_card(
                         tonex,
                         pod_midi::tonex::PRESET_V2_FLAG_UNITY_DRIVE,
                         "Unity Output Scale",
-                        "Keep Drive/Drive2 output matched near unity gain (#84)",
+                        "Calibrate Drive/Drive2 output to guitar-level apparent unity around 50-60% Level, with +15 dB boost headroom above unity (FW v1.4.12+, #84). Off keeps legacy presets unchanged.",
                         out,
                     );
                 }
@@ -6400,7 +6400,7 @@ fn block_inspector_card(
                             tonex,
                             pod_midi::tonex::PRESET_V2_FLAG_UNITY_DRIVE,
                             "Unity Output Scale",
-                            "Keep Drive/Drive2 output matched near unity gain (#84)",
+                            "Calibrate Drive/Drive2 output to guitar-level apparent unity around 50-60% Level, with +15 dB boost headroom above unity (FW v1.4.12+, #84). Off keeps legacy presets unchanged.",
                             out,
                         );
                     }
