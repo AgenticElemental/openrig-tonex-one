@@ -1776,6 +1776,10 @@ pub enum TonexIntent {
     /// The USB audio device the pedal offers (Firmware v1.3.53+): saved on the pedal, which then
     /// leaves the USB bus and comes back as that device.
     SetUsbAudioMode(tonex::UsbAudioMode),
+    /// Ask the pedal for its runtime audio buffer state (block size, TX cushion, bounds, xruns).
+    RequestAudioBuffer,
+    /// Update the pedal's runtime DSP block size and/or independent TX cushion (0x0E 14).
+    SetAudioBuffer { block_size: Option<u8>, tx_target: Option<u16>, save: bool, reset_xruns: bool },
     /// The hardware check (#25): ask for the read-only report.
     RequestHwReport,
     /// The hardware check: each LED's colour order (BASS, MID, TREBLE, ALT), saved with `save`.
@@ -2588,6 +2592,8 @@ pub struct TonexManager {
     pub fw_installed: Option<tonex::InstalledFirmware>,
     /// The pedal's USB audio setting and link (firmware v1.3.53+), asked once per connection.
     pub usb_audio: Option<tonex::UsbAudioReport>,
+    /// Runtime audio block size & independent TX cushion reported by the pedal (0x0E 13/14).
+    pub audio_buffer: Option<tonex::AudioBufferReport>,
     /// The hardware check: the last report and the LEDs' colour order (#25).
     pub hw: hw_check::HwCheck,
     /// A USB audio switch sent to the pedal and not answered yet (see `set_usb_audio_mode`).
@@ -3047,6 +3053,7 @@ impl TonexManager {
             board_confirmed: None,
             fw_installed: None,
             usb_audio: None,
+            audio_buffer: None,
             hw: hw_check::HwCheck::default(),
             usb_switch: None,
             usb_switch_close: false,
@@ -6027,6 +6034,9 @@ impl TonexManager {
                     }
                     self.usb_audio = Some(r);
                 }
+                TonexEvent::AudioBuffer(r) => {
+                    self.audio_buffer = Some(r);
+                }
                 TonexEvent::PresetNameAck { slot, status } => {
                     if let Some(e) = self.pedal_session.on_name_ack(slot, status) {
                         self.error = Some(e);
@@ -6070,6 +6080,7 @@ impl TonexManager {
         self.fw_installed = None;
         self.fw_installed_asked = false;
         self.usb_audio = None;
+        self.audio_buffer = None;
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
         self.env_trig_meter_cc = 0;
@@ -6111,6 +6122,9 @@ impl TonexManager {
             }
             if boot_changed && tonex::PedalFw(next_ver).usb_audio_modes() {
                 let _ = dev.request_usb_audio();
+            }
+            if boot_changed && tonex::PedalFw(next_ver).hw_check(t.board_build) {
+                let _ = dev.request_audio_buffer();
             }
             if boot_changed && next_ver >= Some(tonex::BOARD_CHECK_FW) {
                 let _ = dev.request_board_check();
@@ -9254,6 +9268,32 @@ impl TonexManager {
                 }
             }
             TonexIntent::SetUsbAudioMode(mode) => self.set_usb_audio_mode(mode),
+            TonexIntent::RequestAudioBuffer => {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.request_audio_buffer();
+                }
+            }
+            TonexIntent::SetAudioBuffer { block_size, tx_target, save, reset_xruns } => {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_audio_buffer(block_size, tx_target, save, reset_xruns);
+                } else if self.demo_connected {
+                    if let Some(r) = self.audio_buffer.as_mut() {
+                        if let Some(blk) = block_size {
+                            r.block_size = blk;
+                            r.min_tx = (blk as u16 + 4).min(r.max_tx);
+                        }
+                        if let Some(tx) = tx_target {
+                            r.tx_target = tx.clamp(r.min_tx, r.max_tx);
+                        } else {
+                            r.tx_target = r.tx_target.clamp(r.min_tx, r.max_tx);
+                        }
+                        if reset_xruns {
+                            r.rx_overruns = 0;
+                            r.tx_underruns = 0;
+                        }
+                    }
+                }
+            }
             TonexIntent::RequestHwReport => {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.request_hw_report();

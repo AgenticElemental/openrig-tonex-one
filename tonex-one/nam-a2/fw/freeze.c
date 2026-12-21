@@ -51,7 +51,16 @@ extern void *memset(void *dst, int c, size_t n);
 #define FRZ_MAXV      12u                /* grain voices per channel (8 + an old pad fading out) */
 #define FRZ_A         576u               /* alignment search: +-12 ms */
 #define FRZ_W         480u               /* alignment window: 10 ms */
-#if DSP_BLOCK_SIZE <= 12
+#ifdef DSP_RUNTIME_BLOCK_SIZE
+static inline uint32_t frz_job_words(void) {
+    return (DSP_BLOCK_SIZE <= 8) ? 8u : (DSP_BLOCK_SIZE <= 12) ? 15u : 30u;
+}
+static inline uint32_t frz_coarse_per_blk(void) {
+    return (DSP_BLOCK_SIZE <= 8) ? 10u : (DSP_BLOCK_SIZE <= 12) ? 20u : 40u;
+}
+#define FRZ_JOB_WORDS      frz_job_words()
+#define FRZ_COARSE_PER_BLK frz_coarse_per_blk()
+#elif DSP_BLOCK_SIZE <= 12
 #define FRZ_JOB_WORDS      15u           /* SDRAM loads per block while an alignment loads */
 #define FRZ_COARSE_PER_BLK 20u           /* coarse candidates per block (120 MACs each) */
 #elif DSP_BLOCK_SIZE <= 24
@@ -550,6 +559,11 @@ void freeze_init(void) {
 }
 
 /* Also runs at a preset switch (dsp.c): touches no SDRAM. Motion stays (it is the preset's). */
+void freeze_on_block_size_change(void) {
+    g_rms_pos = 0u;
+    g_rms_sq  = 0.0f;
+}
+
 void freeze_reset(void) {
     memset(g_v, 0, sizeof(g_v));
     memset(g_ch, 0, sizeof(g_ch));
@@ -595,7 +609,7 @@ int freeze_is_active(void) {
 }
 
 /* Adds one channel's grains for this block into acc (window x gain x fade stepped linearly). */
-EXT_ITCM static void frz_render_channel(uint32_t ch, float acc[DSP_BLOCK_SIZE]) {
+EXT_ITCM static void frz_render_channel(uint32_t ch, float acc[DSP_MAX_BLOCK_SIZE]) {
     for (uint32_t i = 0u; i < FRZ_MAXV; i++) {
         frz_voice_t *v = &g_v[ch][i];
         uint32_t left = v->left;
@@ -657,7 +671,7 @@ EXT_ITCM FRZ_SMALL static void frz_silence(void) {
     g_lp_l = g_lp_r = 0.0f;
 }
 
-EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
+EXT_ITCM static void freeze_process_core(float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
     motion_cc &= 0x7Fu;
     g_motion = (motion_cc == 0u) ? 0.25f : (float)(motion_cc - 1u) * (1.0f / 126.0f);
     uint8_t mode = fx_sub_model(b->model) & 1u; /* 0 = Latch, 1 = Momentary */
@@ -759,7 +773,7 @@ EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BL
 
     if (!sounding) return;
 
-    float accl[DSP_BLOCK_SIZE], accr[DSP_BLOCK_SIZE];
+    float accl[DSP_MAX_BLOCK_SIZE], accr[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) { accl[i] = 0.0f; accr[i] = 0.0f; }
     frz_render_channel(0u, accl);
     if (st > 0.0f) frz_render_channel(1u, accr);
@@ -792,7 +806,7 @@ EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BL
     g_lp_r = lpr;
 }
 
-void freeze_process(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
+void freeze_process(float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
     if (!g_ring[0] || !g_ring[1] || !g_ring[2] || !g_lvl[2] || !ext_itcm_ready()) return;
     freeze_process_core(l, r, b, motion_cc);
 }

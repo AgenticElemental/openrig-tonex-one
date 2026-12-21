@@ -818,7 +818,7 @@ COLD_TEXT void fx_v16_set_preset_flags(uint16_t flags) {
  *    p0=Rate (0.5..12.0 Hz quarter-note), p1=Depth, p2=Mix,
  *    p3=Pattern(0..15), ext[0]=Attack/Duty Shape
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SLICER);
     v16_slicer_st_t *st = &g_v16->slicer[sidx];
@@ -868,7 +868,7 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
  * 2. Bitcrusher (FXCAT_DRIVE2, sub 3)
  *    p0=Bit Depth, p1=Sample Rate, p2=Mix, p3=Post LPF, ext[0]=Clock Jitter
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_BITCRUSH);
     v16_bitcrush_st_t *st = &g_v16->bitcrush[sidx];
@@ -928,7 +928,7 @@ COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], floa
  *    p0=Drive/Saturation, p1=Wow/Flutter, p2=HF Rolloff, p3=Mix,
  *    ext[0]=Hiss/Crackle, ext[1]=Voicing (0=Studio, 1=Cassette, 2=VHS)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_TAPE);
     v16_tape_st_t *st = &g_v16->tape[sidx];
@@ -1038,7 +1038,7 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
  *    p0=Trigger, p1=Sag Amount, p2=Recovery (10..800 ms exp), p3=Mix,
  *    ext[0]: 0=Voltage Sag, 1=Env Filter, 2=Blowup Fuzz/Gate
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SAG);
     v16_sag_st_t *st = &g_v16->sag[sidx];
@@ -1183,7 +1183,7 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
  *    p0=Sensitivity, p1=Attack (20..2000 ms exp), p2=Tone LPF, p3=Mix,
  *    ext[0]=Curve (0=Violin Exp, 1=Linear, 2=S-Curve)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SWELL);
     v16_swell_st_t *st = &g_v16->swell[sidx];
@@ -1239,7 +1239,7 @@ COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], floa
  *    p0=Length(15..1000 ms exp), p1=Clock/Pitch(0.5x..2x), p2=Scrub/Slip,
  *    p3=Mix, ext[0]=Mode (0=Auto-Grab, 1=Continuous Slip, 2=Latch trig_held)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int trig_held) {
+COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b, int trig_held) {
     int inst = v16_pick_inst(V16_POOL_GRABBER, sidx);
     if (inst < 0 || !b) return;
     v16_grab_st_t *st = &g_v16->grab[inst];
@@ -1345,7 +1345,7 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
  *    p0=Replace/Decay, p1=Brightness (higher=brighter), p2=Detune/Vibrato,
  *    p3=Mix (log taper), ext[0]=Bigness/Size (0=default 64, 1..127 -> 0.45..1.0x)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_GALACTIC, sidx);
     if (inst < 0 || !b) return;
     v16_gal_st_t *st = &g_v16->gal[inst];
@@ -1456,7 +1456,7 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
  *    p0=Regen/Decay, p1=Tone/Distance (higher=brighter), p2=Atmosphere/Air,
  *    p3=Mix (log taper), ext[0]=Voicing (0=kCyberCity Neon Space, 1=kRockstar Airy Hall)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_CYBERCITY, sidx);
     if (inst < 0 || !b) return;
     v16_cyb_st_t *st = &g_v16->cyb[inst];
@@ -1555,7 +1555,7 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], fl
  *    ext[0]=Pitch Interval (0=0 st, 1..127 -> -12..+12 st centered at 64),
  *    ext[1]=Flutter/Degrad
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_DLY, sidx);
     if (inst < 0 || !b) return;
     v16_lfd_st_t *st = &g_v16->lfd[inst];
@@ -1656,7 +1656,7 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
  *     p0=Decay(0.4..10 s), p1=Warp/Flutter, p2=Crush/Grit, p3=Mix (log taper),
  *     ext[0]=Pre-delay (0..120 ms)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_REV, sidx);
     if (inst < 0 || !b) return;
     v16_lfr_st_t *st = &g_v16->lfr[inst];
@@ -1751,7 +1751,7 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
  *     ext[0]=Chord Voicing (0..5)
  *     Inverted loop: outer s=0..5, inner i=0..47 for cache & register locality.
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_RESONATOR, sidx);
     if (inst < 0 || !b) return;
     v16_res_st_t *st = &g_v16->res[inst];
@@ -1766,7 +1766,7 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
     if (chord > 5u) chord = 0u;
 
     float base_hz = k_res_root_hz[note];
-    float sum_l[DSP_BLOCK_SIZE], sum_r[DSP_BLOCK_SIZE];
+    float sum_l[DSP_MAX_BLOCK_SIZE], sum_r[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         sum_l[i] = 0.0f;
         sum_r[i] = 0.0f;
@@ -1824,7 +1824,7 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
  *     Mandatory safety chain inside loop AND at output:
  *       DC blocker (0.995) + rational tanh + hard clamp [-0.95, +0.95] + NaN guard
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     int inst = v16_pick_inst(V16_POOL_FB_LOOPER, sidx);
     if (inst < 0 || !b) return;
     v16_fbl_st_t *st = &g_v16->fbl[inst];

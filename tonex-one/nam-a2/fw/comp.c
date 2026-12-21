@@ -301,7 +301,7 @@ static inline float colour(const colour_t *c, float w, float *z1, float *z2) {
 
 __attribute__((section(".itcm")))
 void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4], uint8_t hiss_guard,
-                  float l[COMP_BLOCK], float r[COMP_BLOCK]) {
+                  float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     voicing_t v;
     voice(model, p, &v);
 

@@ -5,18 +5,18 @@ extern void *memset(void *dst, int c, size_t n);
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern int   memcmp(const void *a, const void *b, size_t n);
 
-#if DSP_BLOCK_SIZE < 48
-typedef char cab_nupc_blk_check[((DSP_BLOCK_SIZE > 0) && ((48 % DSP_BLOCK_SIZE) == 0) && (((DSP_BLOCK_SIZE % 6) == 0) || ((DSP_BLOCK_SIZE % 4) == 0))) ? 1 : -1];
+#if DSP_MAX_BLOCK_SIZE < 48
+typedef char cab_nupc_blk_check[((DSP_MAX_BLOCK_SIZE > 0) && ((48 % DSP_MAX_BLOCK_SIZE) == 0) && (((DSP_MAX_BLOCK_SIZE % 6) == 0) || ((DSP_MAX_BLOCK_SIZE % 4) == 0))) ? 1 : -1];
 #define CAB_NUPC          1
 #define CAB_HEAD_LEN      96u
-#define CAB_SUB_COUNT     (48u / DSP_BLOCK_SIZE)
+#define CAB_SUB_COUNT     (DSP_BLK_PER_MS)
 #define CAB_FFT_N         128u
 #define CAB_FFT_HALF      64u
 #define CAB_FFT_Q         32u
 #define CAB_FFT_LOG2_HALF 6u
 #define CAB_PART_LEN      48u
 #define CAB_NUM_PARTS     20u /* 96 + 20 * 48 = 1056 >= 1024 samples (one unit, normal layout) */
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_MAX_BLOCK_SIZE <= 24
 #define CAB_BUILD_PARTS   2u  /* tail partition spectra per cab_ir_switch_step slice */
 #else
 #define CAB_BUILD_PARTS   4u  /* tail partition spectra per cab_ir_switch_step slice */
@@ -997,7 +997,7 @@ static inline void cab_fdl_mac_range(uint32_t p0, uint32_t np, uint32_t pos,
 }
 
 __attribute__((section(".itcm")))
-void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
     if (e->nparts == 0u) return; /* unit 1 while unit 0 runs a long IR: audio passes through */
@@ -1019,83 +1019,89 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
     uint32_t p0  = e->part0;
     uint32_t pos = e->fdl_pos;
 #if CAB_NUPC
-    float conv[DSP_BLOCK_SIZE];
+    float conv[DSP_MAX_BLOCK_SIZE];
+    uint32_t blk = (uint32_t)DSP_BLOCK_SIZE;
     uint32_t sb  = e->sb;
-    uint32_t off = sb * (uint32_t)DSP_BLOCK_SIZE;
+    uint32_t off = sb * blk;
     float *xdst = &e->x_hist[CAB_HEAD_LEN + off];
-    for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i++) {
+    for (uint32_t i = 0u; i < blk; i++) {
         xdst[i] = 0.5f * (l[i] + r[i]);
     }
     const float *hrev = e->head_ir_rev;
-#if (DSP_BLOCK_SIZE % 6) == 0
-    for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i += 6u) {
-        const float *xp = &e->x_hist[1u + off + i];
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
-        float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3], x4 = xp[4], x5;
-        xp += 5u;
-        for (uint32_t k = 0u; k < CAB_HEAD_LEN; k += 6u) {
-            float hk;
-            x5 = xp[0]; hk = hrev[k + 0u]; a0 += hk * x0; a1 += hk * x1; a2 += hk * x2; a3 += hk * x3; a4 += hk * x4; a5 += hk * x5;
-            x0 = xp[1]; hk = hrev[k + 1u]; a0 += hk * x1; a1 += hk * x2; a2 += hk * x3; a3 += hk * x4; a4 += hk * x5; a5 += hk * x0;
-            x1 = xp[2]; hk = hrev[k + 2u]; a0 += hk * x2; a1 += hk * x3; a2 += hk * x4; a3 += hk * x5; a4 += hk * x0; a5 += hk * x1;
-            x2 = xp[3]; hk = hrev[k + 3u]; a0 += hk * x3; a1 += hk * x4; a2 += hk * x5; a3 += hk * x0; a4 += hk * x1; a5 += hk * x2;
-            x3 = xp[4]; hk = hrev[k + 4u]; a0 += hk * x4; a1 += hk * x5; a2 += hk * x0; a3 += hk * x1; a4 += hk * x2; a5 += hk * x3;
-            x4 = xp[5]; hk = hrev[k + 5u]; a0 += hk * x5; a1 += hk * x0; a2 += hk * x1; a3 += hk * x2; a4 += hk * x3; a5 += hk * x4;
-            xp += 6u;
+    if ((blk % 6u) == 0u) {
+        for (uint32_t i = 0u; i < blk; i += 6u) {
+            const float *xp = &e->x_hist[1u + off + i];
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
+            float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3], x4 = xp[4], x5;
+            xp += 5u;
+            for (uint32_t k = 0u; k < CAB_HEAD_LEN; k += 6u) {
+                float hk;
+                x5 = xp[0]; hk = hrev[k + 0u]; a0 += hk * x0; a1 += hk * x1; a2 += hk * x2; a3 += hk * x3; a4 += hk * x4; a5 += hk * x5;
+                x0 = xp[1]; hk = hrev[k + 1u]; a0 += hk * x1; a1 += hk * x2; a2 += hk * x3; a3 += hk * x4; a4 += hk * x5; a5 += hk * x0;
+                x1 = xp[2]; hk = hrev[k + 2u]; a0 += hk * x2; a1 += hk * x3; a2 += hk * x4; a3 += hk * x5; a4 += hk * x0; a5 += hk * x1;
+                x2 = xp[3]; hk = hrev[k + 3u]; a0 += hk * x3; a1 += hk * x4; a2 += hk * x5; a3 += hk * x0; a4 += hk * x1; a5 += hk * x2;
+                x3 = xp[4]; hk = hrev[k + 4u]; a0 += hk * x4; a1 += hk * x5; a2 += hk * x0; a3 += hk * x1; a4 += hk * x2; a5 += hk * x3;
+                x4 = xp[5]; hk = hrev[k + 5u]; a0 += hk * x5; a1 += hk * x0; a2 += hk * x1; a3 += hk * x2; a4 += hk * x3; a5 += hk * x4;
+                xp += 6u;
+            }
+            conv[i + 0u] = a0 + e->y_cur[off + i + 0u];
+            conv[i + 1u] = a1 + e->y_cur[off + i + 1u];
+            conv[i + 2u] = a2 + e->y_cur[off + i + 2u];
+            conv[i + 3u] = a3 + e->y_cur[off + i + 3u];
+            conv[i + 4u] = a4 + e->y_cur[off + i + 4u];
+            conv[i + 5u] = a5 + e->y_cur[off + i + 5u];
         }
-        conv[i + 0u] = a0 + e->y_cur[off + i + 0u];
-        conv[i + 1u] = a1 + e->y_cur[off + i + 1u];
-        conv[i + 2u] = a2 + e->y_cur[off + i + 2u];
-        conv[i + 3u] = a3 + e->y_cur[off + i + 3u];
-        conv[i + 4u] = a4 + e->y_cur[off + i + 4u];
-        conv[i + 5u] = a5 + e->y_cur[off + i + 5u];
-    }
-#else
-    for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i += 4u) {
-        const float *xp = &e->x_hist[1u + off + i];
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3;
-        xp += 3u;
-        for (uint32_t k = 0u; k < CAB_HEAD_LEN; k += 4u) {
-            float hk;
-            x3 = xp[0]; hk = hrev[k + 0u]; a0 += hk * x0; a1 += hk * x1; a2 += hk * x2; a3 += hk * x3;
-            x0 = xp[1]; hk = hrev[k + 1u]; a0 += hk * x1; a1 += hk * x2; a2 += hk * x3; a3 += hk * x0;
-            x1 = xp[2]; hk = hrev[k + 2u]; a0 += hk * x2; a1 += hk * x3; a2 += hk * x0; a3 += hk * x1;
-            x2 = xp[3]; hk = hrev[k + 3u]; a0 += hk * x3; a1 += hk * x0; a2 += hk * x1; a3 += hk * x2;
-            xp += 4u;
+    } else {
+        for (uint32_t i = 0u; i < blk; i += 4u) {
+            const float *xp = &e->x_hist[1u + off + i];
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3;
+            xp += 3u;
+            for (uint32_t k = 0u; k < CAB_HEAD_LEN; k += 4u) {
+                float hk;
+                x3 = xp[0]; hk = hrev[k + 0u]; a0 += hk * x0; a1 += hk * x1; a2 += hk * x2; a3 += hk * x3;
+                x0 = xp[1]; hk = hrev[k + 1u]; a0 += hk * x1; a1 += hk * x2; a2 += hk * x3; a3 += hk * x0;
+                x1 = xp[2]; hk = hrev[k + 2u]; a0 += hk * x2; a1 += hk * x3; a2 += hk * x0; a3 += hk * x1;
+                x2 = xp[3]; hk = hrev[k + 3u]; a0 += hk * x3; a1 += hk * x0; a2 += hk * x1; a3 += hk * x2;
+                xp += 4u;
+            }
+            conv[i + 0u] = a0 + e->y_cur[off + i + 0u];
+            conv[i + 1u] = a1 + e->y_cur[off + i + 1u];
+            conv[i + 2u] = a2 + e->y_cur[off + i + 2u];
+            conv[i + 3u] = a3 + e->y_cur[off + i + 3u];
         }
-        conv[i + 0u] = a0 + e->y_cur[off + i + 0u];
-        conv[i + 1u] = a1 + e->y_cur[off + i + 1u];
-        conv[i + 2u] = a2 + e->y_cur[off + i + 2u];
-        conv[i + 3u] = a3 + e->y_cur[off + i + 3u];
     }
-#endif
 
     if (sb == 0u) {
         for (uint32_t i = 0u; i < CAB_PART_LEN; i++) g_time_out[i] = e->x_ready[i];
         for (uint32_t i = CAB_PART_LEN; i < CAB_FFT_N; i++) g_time_out[i] = 0.0f;
         rfft128_fwd(g_time_out, g_fdl_re[p0 + pos], g_fdl_im[p0 + pos]);
     }
+    uint32_t sub_cnt = CAB_SUB_COUNT;
     uint32_t k_lo = 0u, k_hi = 0u;
-#if CAB_SUB_COUNT == 2
-    if (sb == 0u) { k_lo = 0u; k_hi = 36u; }
-    else          { k_lo = 36u; k_hi = CAB_BINS; }
-#elif CAB_SUB_COUNT == 4
-    static const uint8_t k_splits[5] = { 0u, 8u, 32u, 56u, (uint8_t)CAB_BINS };
-    k_lo = k_splits[sb];
-    k_hi = k_splits[sb + 1u];
-#elif CAB_SUB_COUNT == 6
-    static const uint8_t k_splits[7] = { 0u, 0u, 16u, 32u, 48u, (uint8_t)CAB_BINS, (uint8_t)CAB_BINS };
-    k_lo = k_splits[sb];
-    k_hi = k_splits[sb + 1u];
-#else
-    k_lo = (sb * CAB_BINS) / CAB_SUB_COUNT;
-    k_hi = ((sb + 1u) * CAB_BINS) / CAB_SUB_COUNT;
-#endif
+    if (sub_cnt == 2u) {
+        if (sb == 0u) { k_lo = 0u; k_hi = 36u; }
+        else          { k_lo = 36u; k_hi = CAB_BINS; }
+    } else if (sub_cnt == 4u) {
+        static const uint8_t k_splits4[5] = { 0u, 8u, 32u, 56u, (uint8_t)CAB_BINS };
+        k_lo = k_splits4[sb];
+        k_hi = k_splits4[sb + 1u];
+    } else if (sub_cnt == 6u) {
+        static const uint8_t k_splits6[7] = { 0u, 0u, 16u, 32u, 48u, (uint8_t)CAB_BINS, (uint8_t)CAB_BINS };
+        k_lo = k_splits6[sb];
+        k_hi = k_splits6[sb + 1u];
+    } else if (sub_cnt == 12u) {
+        static const uint8_t k_splits12[13] = { 0u, 0u, 6u, 13u, 20u, 27u, 34u, 41u, 48u, 55u, 60u, (uint8_t)CAB_BINS, (uint8_t)CAB_BINS };
+        k_lo = k_splits12[sb];
+        k_hi = k_splits12[sb + 1u];
+    } else {
+        k_lo = (sb * CAB_BINS) / sub_cnt;
+        k_hi = ((sb + 1u) * CAB_BINS) / sub_cnt;
+    }
     if (k_lo < k_hi) {
         cab_fdl_mac_range(p0, np, pos, k_lo, k_hi, e->acc_re, e->acc_im);
     }
-    if (sb + 1u >= CAB_SUB_COUNT) {
+    if (sb + 1u >= sub_cnt) {
         e->fdl_pos = (pos + 1u >= np) ? 0u : (pos + 1u);
         rfft128_inv(e->acc_re, e->acc_im, g_time_out);
         for (uint32_t i = 0u; i < CAB_PART_LEN; i++) {

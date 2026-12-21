@@ -3051,6 +3051,8 @@ pub enum TonexEvent {
     /// `saved`: 0 saved to flash, 1 unchanged, 2 not here (RAM boot / nothing saved yet), 3 failed,
     /// `None` = not asked to save.
     LedOrder { orders: [u8; 4], saved: Option<u8> },
+    /// Runtime audio buffer configuration (ASIO-style block size + independent TX cushion, SysEx 0x0E 13/14).
+    AudioBuffer(AudioBufferReport),
     /// Firmware v1.6 (`0x53 0x01`): preset v2 behavior flags.
     V16PresetFlags { target: Option<u8>, flags: u16 },
     /// Firmware v1.6 (`0x53 0x02`): per-block output level trim (`#93`).
@@ -3122,6 +3124,53 @@ pub enum TonexEvent {
     Blocks { active_slot: u8, blocks: Vec<BlockRecord> },
     Block(BlockRecord),
     Params { first: u8, values: Vec<u8>, ab_hi_bits: u8 },
+}
+
+/// Runtime audio buffer status reported by the pedal (SysEx 0x0E 13/14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioBufferReport {
+    pub block_size: u8,
+    pub tx_target: u16,
+    pub min_tx: u16,
+    pub max_tx: u16,
+    pub osr: u8,
+    pub blk_mask: u8,
+    pub rx_overruns: u16,
+    pub tx_underruns: u16,
+    pub saved: Option<u8>,
+}
+
+impl AudioBufferReport {
+    pub const BLOCK_CHOICES: [(u8, u8); 5] = [(0x01, 4), (0x02, 8), (0x04, 12), (0x08, 24), (0x10, 48)];
+
+    pub fn supported_blocks(&self) -> Vec<u8> {
+        Self::BLOCK_CHOICES
+            .iter()
+            .filter(|(bit, _)| (self.blk_mask & bit) != 0)
+            .map(|&(_, blk)| blk)
+            .collect()
+    }
+
+    pub fn block_ms(&self) -> f32 {
+        self.block_size as f32 / 48.0
+    }
+
+    pub fn tx_ms(&self) -> f32 {
+        self.tx_target as f32 / 48.0
+    }
+
+    pub fn converter_khz(&self) -> u32 {
+        48u32.saturating_mul(self.osr.max(1) as u32)
+    }
+
+    pub fn est_dry_latency_ms(&self) -> f32 {
+        let hw_base = match self.osr {
+            4 => 0.245,
+            2 => 0.50,
+            _ => 1.20,
+        };
+        hw_base + self.tx_ms()
+    }
 }
 
 /// The pedal's auto-save setting (Firmware v1.3.6+).
@@ -4566,6 +4615,28 @@ impl TonexMidi {
         self.output.send(&hw_msg(&[2])).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Asks for the pedal's runtime audio block size, TX cushion, bounds, and xrun counters (0x0E 13).
+    pub fn request_audio_buffer(&mut self) -> Result<()> {
+        self.output.send(&hw_msg(&[13])).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Updates runtime DSP block size and/or independent TX cushion (0x0E 14). Pass `None` to leave
+    /// either value unchanged (firmware clamps TX cushion into `[min_tx..=max_tx]`).
+    pub fn set_audio_buffer(
+        &mut self,
+        block_size: Option<u8>,
+        tx_target: Option<u16>,
+        save: bool,
+        reset_xruns: bool,
+    ) -> Result<()> {
+        let blk = block_size.unwrap_or(0) & 0x7F;
+        let tx = tx_target.unwrap_or(0);
+        let flags = (save as u8) | ((reset_xruns as u8) << 1);
+        self.output
+            .send(&hw_msg(&[14, blk, (tx & 0x7F) as u8, ((tx >> 7) & 0x7F) as u8, flags]))
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     /// Lights all four LEDs in palette colour `color` (0 green, 1 blue, 2 red, 3 yellow, 4 cyan,
     /// 5 magenta, 6 white) for `ticks` x 10 ms (0 = until released), or gives them back to the
     /// pedal with `None` (LED_SET 0x06).
@@ -5763,6 +5834,21 @@ fn parse_hw(bytes: &[u8]) -> Option<TonexEvent> {
                 orders: [b[0], b[1], b[2], b[3]],
                 saved: (b[4] != 0x7F).then_some(b[4]),
             })
+        }
+        13 => {
+            let b = bytes.get(6..20)?;
+            let u14 = |lo: u8, hi: u8| ((lo & 0x7F) as u16) | (((hi & 0x7F) as u16) << 7);
+            Some(TonexEvent::AudioBuffer(AudioBufferReport {
+                block_size: b[0] & 0x7F,
+                tx_target: u14(b[1], b[2]),
+                min_tx: u14(b[3], b[4]),
+                max_tx: u14(b[5], b[6]),
+                osr: (b[7] & 0x7F).max(1),
+                blk_mask: b[8] & 0x7F,
+                rx_overruns: u14(b[9], b[10]),
+                tx_underruns: u14(b[11], b[12]),
+                saved: (b[13] != 0x7F).then_some(b[13] & 0x7F),
+            }))
         }
         _ => None,
     }
@@ -9613,6 +9699,42 @@ mod board_tests {
         let get = [0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1, 0, 0, 0, 1, 0x7F, 0xF7];
         assert!(matches!(parse_incoming(&get), Some(TonexEvent::LedOrder { saved: None, .. })));
         assert_eq!(hw_msg(&[1, 0, 0, 0, 1, 1]), vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E, 1, 0, 0, 0, 1, 1, 0xF7]);
+    }
+
+    #[test]
+    fn audio_buffer_sysex_round_trip() {
+        let reply = [
+            0xF0, 0x7D, 0x4E, 0x32, 0x0E, 13,
+            12,        // block_size
+            36, 0,     // tx_target = 36
+            16, 0,     // min_tx = 16
+            56, 0,     // max_tx = 56
+            4,         // osr = 4 (192 kHz)
+            0x0F,      // blk_mask = 4, 8, 12, 24
+            1, 0,      // rx_overruns = 1
+            16, 1,     // tx_underruns = 144
+            0,         // saved = 0
+            0xF7,
+        ];
+        let Some(TonexEvent::AudioBuffer(r)) = parse_incoming(&reply) else {
+            panic!("expected AudioBuffer event");
+        };
+        assert_eq!(r.block_size, 12);
+        assert_eq!(r.tx_target, 36);
+        assert_eq!(r.min_tx, 16);
+        assert_eq!(r.max_tx, 56);
+        assert_eq!(r.osr, 4);
+        assert_eq!(r.supported_blocks(), vec![4, 8, 12, 24]);
+        assert_eq!(r.rx_overruns, 1);
+        assert_eq!(r.tx_underruns, 144);
+        assert_eq!(r.saved, Some(0));
+        assert_eq!(r.converter_khz(), 192);
+        assert_eq!(hw_msg(&[13]), vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E, 13, 0xF7]);
+        let tx = 144u16;
+        assert_eq!(
+            hw_msg(&[14, 24, (tx & 0x7F) as u8, ((tx >> 7) & 0x7F) as u8, 1]),
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x0E, 14, 24, 16, 1, 1, 0xF7]
+        );
     }
 
     #[test]

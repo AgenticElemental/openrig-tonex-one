@@ -839,6 +839,17 @@ pub fn maintain(tonex: &mut TonexManager) {
                 uac2_possible: true,
                 stats: Default::default(),
             });
+            tonex.audio_buffer = Some(pod_midi::tonex::AudioBufferReport {
+                block_size: 12,
+                tx_target: 36,
+                min_tx: 16,
+                max_tx: 56,
+                osr: 4,
+                blk_mask: 0x0F,
+                rx_overruns: 0,
+                tx_underruns: 0,
+                saved: None,
+            });
         }
         "tuner" => {
             tonex.tuner_active = true;
