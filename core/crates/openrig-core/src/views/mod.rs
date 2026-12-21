@@ -3,6 +3,7 @@
 pub mod audio_panel;
 pub mod dyneq_graph;
 pub mod eq_panel;
+pub mod eq_q_handles;
 pub mod eq_spectrum;
 pub mod io_audio_panel;
 pub mod looper_panel;

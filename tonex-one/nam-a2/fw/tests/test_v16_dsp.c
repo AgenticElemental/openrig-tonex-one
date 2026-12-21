@@ -517,7 +517,9 @@ static void test_76_spring_reverb(void) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) in[i] = 0.25f * sinf(0.2f * (float)i);
         spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 1u);
         CHECK(sp.drip_init == 1u && sp.drip_slew == 0.0f, "#76 drip_init snaps on first call");
-        spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
+        for (int blk = 0; blk < bpm; blk++) {
+            spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
+        }
         CHECK(sp.drip_slew > 0.05f && sp.drip_slew < 0.95f, "#76 drip_slew ramps smoothly on mid-stream step");
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(ol[i]) && isfinite(or_[i]), "#76 drip step finite");
@@ -649,8 +651,72 @@ static void test_77_acusim(void) {
     }
     CHECK(atk_pk[1] > atk_pk[0] && atk_pk[2] > atk_pk[1], "#77 acusim attack pk 0% < 100% < 200%");
     CHECK(atk_e[1] > atk_e[0] && atk_e[2] > atk_e[1], "#77 acusim attack E 0% < 100% < 200%");
-    printf("  #77 acusim: all 6 voices stable, ext preserved, attack pk %.3f < %.3f < %.3f, E %.2f < %.2f < %.2f\n",
-           atk_pk[0], atk_pk[1], atk_pk[2], atk_e[0], atk_e[1], atk_e[2]);
+
+    /* Guitar-level clean-headroom regression: realistic 0.25-peak strum burst must stay below
+     * ac_soft_limit's 0.90f clip knee at both default 100% and max 200% Pick Attack. */
+    float strum_pk[2] = { 0.0f, 0.0f };
+    const uint8_t s_atk[2] = { 0u, 127u };
+    for (int k = 0; k < 2; k++) {
+        acoustic_reset_slot(2);
+        acoustic_set_ext_p(2, 64u, s_atk[k]);
+        fx_block_t bs = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | 0u, .p = { 110u, 64u, 80u, 64u } };
+        for (int blk = 0; blk < 40 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                int n = blk * DSP_BLOCK_SIZE + i;
+                float t = (float)n / 48000.0f;
+                float raw = sinf(6.2831853f * 220.0f * t)
+                          + 0.6f * sinf(6.2831853f * 880.0f * t)
+                          + 0.4f * sinf(6.2831853f * 2800.0f * t);
+                float env = (n < 2400) ? expf(-(float)n / 960.0f) : 0.0f;
+                float x = (raw / 2.0f) * 0.25f * env;
+                l[i] = r[i] = x;
+            }
+            acoustic_process(2, l, r, &bs);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                CHECK(isfinite(l[i]) && isfinite(r[i]), "#77 acusim strum finite");
+                float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+                if (a > strum_pk[k]) strum_pk[k] = a;
+            }
+        }
+    }
+    CHECK(strum_pk[0] < 0.88f && strum_pk[1] < 0.88f, "#77 acusim guitar-level strum stays below 0.88f (no clip knee)");
+
+    /* Bright worst-case strum regression: 220 + 880 + 3520 Hz normalized to 0.214 peak,
+     * Tone=127, Piezo=127, Body=110, Level=64, Attack=200% must stay below 0.88f. */
+    float bright_pk = 0.0f;
+    {
+        acoustic_reset_slot(2);
+        acoustic_set_ext_p(2, 64u, 127u);
+        fx_block_t bb = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | 0u, .p = { 110u, 127u, 127u, 64u } };
+        float sig[40 * 48];
+        float max_raw = 0.0f;
+        for (int n = 0; n < 40 * 48; n++) {
+            float t = (float)n / 48000.0f;
+            float env = (n < 2400) ? expf(-(float)n / 960.0f) : 0.0f;
+            float v = (sinf(6.2831853f * 220.0f * t)
+                     + 0.6f * sinf(6.2831853f * 880.0f * t)
+                     + 0.5f * sinf(6.2831853f * 3520.0f * t)) * env;
+            sig[n] = v;
+            if (fabsf(v) > max_raw) max_raw = fabsf(v);
+        }
+        float scale = (max_raw > 0.0f) ? (0.214f / max_raw) : 0.0f;
+        for (int blk = 0; blk < 40 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = sig[blk * DSP_BLOCK_SIZE + i] * scale;
+            }
+            acoustic_process(2, l, r, &bb);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                CHECK(isfinite(l[i]) && isfinite(r[i]), "#77 acusim bright strum finite");
+                float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+                if (a > bright_pk) bright_pk = a;
+            }
+        }
+    }
+    CHECK(bright_pk < 0.88f, "#77 acusim bright worst-case strum stays below 0.88f (no clip knee)");
+    printf("  #77 acusim: all 6 voices stable, ext preserved, attack pk %.3f < %.3f < %.3f, E %.2f < %.2f < %.2f, strum pk 100%%=%.3f 200%%=%.3f bright=%.3f\n",
+           atk_pk[0], atk_pk[1], atk_pk[2], atk_e[0], atk_e[1], atk_e[2], strum_pk[0], strum_pk[1], bright_pk);
 }
 
 static void test_usability_1_2_3(void) {

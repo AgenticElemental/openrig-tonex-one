@@ -81,7 +81,7 @@ SOURCES = [
     ("board.c",   os.path.join(SCRIPT_DIR, "board.c"),   ["-Os"]),
     ("sdram.c",   os.path.join(SCRIPT_DIR, "sdram.c"),   ["-Os"]),
     ("cold_stub.c", os.path.join(SCRIPT_DIR, "cold_stub.c"), ["-Os"]),
-    ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-Os"]),
+    ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-O2", "-ffast-math"]),
     ("usb_dev.c", os.path.join(SCRIPT_DIR, "usb_dev.c"), ["-Os"]),
     ("usb_uac2.c", os.path.join(SCRIPT_DIR, "usb_uac2.c"), ["-O2"]),  # UAC2: SDRAM control + ITCM interrupt
     ("usb_host.c", os.path.join(SCRIPT_DIR, "usb_host.c"), ["-Os"]),
@@ -122,7 +122,7 @@ SOURCES = [
 
 IK129_HAL_OVERRIDES = {
     "board.c":    ("board_ik129.c",    os.path.join(SCRIPT_DIR, "board_ik129.c"),    ["-Os"]),
-    "codec.c":    ("codec_ik129.c",    os.path.join(SCRIPT_DIR, "codec_ik129.c"),    ["-Os"]),
+    "codec.c":    ("codec_ik129.c",    os.path.join(SCRIPT_DIR, "codec_ik129.c"),    ["-O2", "-ffast-math"]),
     # The ToneX One's flash reader and writer (same W25Q128JV boot flash, #32). Writes open only once
     # the PCM1863 answered (codec_board_confirmed), so a wrong pick never writes another pedal's flash.
     "qspi_ro.c":  ("qspi_ro.c",        os.path.join(SCRIPT_DIR, "qspi_ro.c"),        ["-Os", "-mlong-calls"]),
@@ -131,18 +131,58 @@ IK129_HAL_OVERRIDES = {
 IK129_SKIP_SOURCES = {"usb_host.c"}
 
 
+def _tonex_one_defs():
+    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
+    osr = os.environ.get("CODEC_OSR") or "4"
+    hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
+    defs = [
+        f"-DDSP_BLOCK_SIZE={blk}",
+        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
+        f"-DCODEC_OSR={osr}u",
+        f"-DCODEC_HIIR_ORDER={hiir}u",
+    ]
+    for env_k, def_k in (
+        ("CODEC_USE_EDMA", "CODEC_USE_EDMA"),
+        ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
+    ):
+        v = os.environ.get(env_k, "")
+        if v:
+            defs.append(f"-D{def_k}={v}")
+    return defs
+
+
 def ik129_sources():
+    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
+    osr = os.environ.get("CODEC_OSR") or "4"
+    hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
+    ik_defs = [
+        "-DTONEX_PEDAL_IK129",
+        f"-DDSP_BLOCK_SIZE={blk}",
+        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
+        f"-DCODEC_OSR={osr}u",
+        f"-DCODEC_HIIR_ORDER={hiir}u",
+    ]
+    for env_k, def_k in (
+        ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
+        ("HW_RX_WM", "HW_RX_WM"),
+        ("HW_TX_FIFO_MAX_WORDS", "HW_TX_FIFO_MAX_WORDS"),
+    ):
+        v = os.environ.get(env_k, "")
+        if v:
+            ik_defs.append(f"-D{def_k}={v}u")
     out = []
     for src_name, src_path, flags in SOURCES:
         if src_name in IK129_SKIP_SOURCES:
             continue
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
-        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129", "-DDSP_BLOCK_SIZE=24"] + list(flags)))
+        out.append((src_name, src_path, list(ik_defs) + list(flags)))
     out.append((
         "ik125_panel_ik129.c",
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),
-        ["-DTONEX_PEDAL_IK129", "-DDSP_BLOCK_SIZE=24", "-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
+        list(ik_defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
     ))
     return out
 
@@ -514,7 +554,9 @@ if __name__ == "__main__":
                 namb = Path(NAMB_PATH)
             ik129_boot.boot_ik129(Path(bin_path), namb)
     elif board == "tonex-one":
-        bin_path = build()
+        t1_defs = _tonex_one_defs()
+        t1_sources = [(n, p, list(t1_defs) + list(f)) for n, p, f in SOURCES]
+        bin_path = build(sources=t1_sources, name="tonex_nam_a2")
         if "--build-only" not in sys.argv:
             sys.exit(boot(bin_path))
     else:

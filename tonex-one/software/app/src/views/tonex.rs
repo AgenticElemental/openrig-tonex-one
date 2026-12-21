@@ -469,10 +469,10 @@ pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
         ui.set_width(adaptive::dialog_width(ui.ctx(), 430.0));
         ui.heading(RichText::new(format!("⚠ High {pedal} DSP CPU ({}%)", tonex.cpu_pct)).color(theme::ERR));
         ui.add_space(6.0);
-        ui.label(
-            "{pedal} processes audio in 1.0 ms real-time blocks at 600 MHz. \
-             Up to ~90–92% CPU is completely safe, but pushing past ~95% can cause occasional audio crackles or dropouts.",
-        );
+        ui.label(format!(
+            "{pedal} processes audio in 0.25 ms real-time blocks at 600 MHz. \
+             Up to ~90-92% CPU is completely safe, but pushing past ~95% can cause occasional audio crackles or dropouts.",
+        ));
         ui.add_space(6.0);
         ui.label(
             RichText::new("Tip: Bypassed effects cost 0% CPU. To free headroom, bypass an unused effect or disable NAM 2.")
@@ -2481,7 +2481,7 @@ pub fn show_workspace(
         rig::toolbar::high_load_banner(
             ui,
             &format!(
-                "⚠ High DSP CPU ({}%): approaching {pedal}'s 1.0 ms real-time budget — audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
+                "⚠ High DSP CPU ({}%): approaching {pedal}'s 0.25 ms real-time budget - audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
                 tonex.cpu_pct
             ),
         );

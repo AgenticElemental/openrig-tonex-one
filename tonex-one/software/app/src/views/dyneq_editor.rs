@@ -10,7 +10,7 @@ use crate::theme;
 use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, vec2, Color32, RichText, Sense, Stroke};
 use openrig_core::views::dyneq_graph::{self, DynEqBandView, DynEqGraphEdit, GainLimits};
-use openrig_core::views::eq_panel::{db_to_gain_cc, hz_to_freq_cc};
+use openrig_core::views::eq_panel::{db_to_gain_cc, hz_to_freq_cc, q_to_q_cc};
 use openrig_core::views::eq_spectrum::{self, SpectrumShow};
 use openrig_core::rig;
 use pod_midi::tonex::{fx_is_dyneq, TonexDynEqCfg, DYNEQ_BANDS, DYNEQ_STARTER_PRESETS, FX_NUM_BLOCKS};
@@ -376,6 +376,16 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
     }
 }
 
+fn db_to_range_cc(db: f32) -> u8 {
+    if db.abs() < 0.05 {
+        64
+    } else if db < 0.0 {
+        (64.0 + db * (64.0 / 24.0)).round().clamp(0.0, 64.0) as u8
+    } else {
+        (64.0 + db * (63.0 / 24.0)).round().clamp(64.0, 127.0) as u8
+    }
+}
+
 fn apply_graph_edit(cfg: &mut TonexDynEqCfg, edit: DynEqGraphEdit) {
     match edit {
         DynEqGraphEdit::Move { band, freq_hz, static_db } => {
@@ -386,6 +396,14 @@ fn apply_graph_edit(cfg: &mut TonexDynEqCfg, edit: DynEqGraphEdit) {
         DynEqGraphEdit::Q { band, steps } => {
             let q = &mut cfg.bands[band].q_cc;
             *q = (i32::from(*q) + steps * 2).clamp(0, 127) as u8;
+        }
+        DynEqGraphEdit::SetQ { band, q } => {
+            cfg.bands[band].set_enabled(true);
+            cfg.bands[band].q_cc = q_to_q_cc(q);
+        }
+        DynEqGraphEdit::SetRange { band, range_db } => {
+            cfg.bands[band].set_enabled(true);
+            cfg.bands[band].range_cc = db_to_range_cc(range_db);
         }
         DynEqGraphEdit::ResetGain { band } => cfg.bands[band].gain_cc = 64,
     }
@@ -414,5 +432,39 @@ mod tests {
         assert!(!cfg.bands[3].enabled());
         assert_eq!(cfg.bands[2].freq_cc, hz_to_freq_cc(1000.0));
         assert_eq!(cfg.bands[2].gain_cc, db_to_gain_cc(-3.0));
+    }
+
+    #[test]
+    fn set_q_on_disabled_band_enables_only_that_band_and_sets_q_cc() {
+        let mut cfg = TonexDynEqCfg::default();
+        for b in &mut cfg.bands {
+            b.set_enabled(false);
+        }
+        apply_graph_edit(&mut cfg, DynEqGraphEdit::SetQ { band: 1, q: 3.5 });
+        assert!(cfg.bands[1].enabled(), "SetQ must auto-enable the band");
+        assert!(!cfg.bands[0].enabled());
+        assert!(!cfg.bands[2].enabled());
+        assert!(!cfg.bands[3].enabled());
+        assert_eq!(cfg.bands[1].q_cc, q_to_q_cc(3.5));
+    }
+
+    #[test]
+    fn db_to_range_cc_round_trips_and_set_range_enables_only_that_band() {
+        let mut cfg = TonexDynEqCfg::default();
+        for b in &mut cfg.bands {
+            b.set_enabled(false);
+        }
+        assert_eq!(db_to_range_cc(0.0), 64);
+        for cc in 0u8..=127 {
+            cfg.bands[0].range_cc = cc;
+            let db = cfg.bands[0].range_db();
+            assert_eq!(db_to_range_cc(db), cc, "round-trip failed for cc={cc} db={db}");
+        }
+        apply_graph_edit(&mut cfg, DynEqGraphEdit::SetRange { band: 3, range_db: -12.0 });
+        assert!(cfg.bands[3].enabled(), "SetRange must auto-enable the band");
+        assert!(!cfg.bands[0].enabled());
+        assert!(!cfg.bands[1].enabled());
+        assert!(!cfg.bands[2].enabled());
+        assert_eq!(cfg.bands[3].range_cc, db_to_range_cc(-12.0));
     }
 }

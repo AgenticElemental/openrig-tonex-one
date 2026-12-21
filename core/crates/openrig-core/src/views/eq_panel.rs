@@ -4,6 +4,8 @@
 //! All parameters are 7-bit clean (`0..=127`) so the 32-byte payload transfers directly over
 //! standard MIDI SysEx with zero 7-bit bit-packing overhead.
 
+use super::eq_q_handles;
+pub use super::eq_q_handles::q_to_q_cc;
 use super::eq_spectrum::{self, Smoothed, SpectrumFeed, SpectrumShow};
 use crate::adaptive::FitWidth;
 use crate::theme;
@@ -1233,13 +1235,35 @@ fn show_parametric_ui(
         spectrum,
     );
 
-    // Draggable numbered band nodes
+    // Draggable numbered band nodes first; selected band's Q handles win hit-testing over any
+    // overlapping neighbor band nodes and paint on top.
+    let ptr_for_hit = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.hover_pos()));
+    let orig_sel = sel;
+    let sel_center = (n_bands > 0).then(|| {
+        let (_, sf0, sg, sq) = band_params(cfg, mode, orig_sel);
+        (pos2(hz_to_x(graph_rect, sf0), db_to_y(graph_rect, sg)), sq)
+    });
+    let q_blocks_node = |i: usize, node_center: Pos2| -> bool {
+        let Some((sc, sq)) = sel_center else {
+            return false;
+        };
+        if i == orig_sel {
+            return false;
+        }
+        eq_q_handles::handles_contain(graph_rect, sc, sq, node_center)
+            || ptr_for_hit.is_some_and(|pos| eq_q_handles::handles_contain(graph_rect, sc, sq, pos))
+    };
     let p = ui.painter().with_clip_rect(graph_rect);
     for i in 0..n_bands {
         let (_, f0, g, q) = band_params(cfg, mode, i);
         let center = pos2(hz_to_x(graph_rect, f0), db_to_y(graph_rect, g));
-        let hit = Rect::from_center_size(center, vec2(22.0, 22.0));
-        let mut resp = ui.interact(hit, base_id.with(("peq_node", i)), Sense::click_and_drag());
+        let hit = Rect::from_center_size(center, vec2(20.0, 20.0));
+        let sense = if q_blocks_node(i, center) {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        };
+        let mut resp = ui.interact(hit, base_id.with(("peq_node", i)), sense);
 
         if resp.clicked() || resp.dragged() {
             sel = i;
@@ -1309,12 +1333,35 @@ fn show_parametric_ui(
         );
 
         resp.on_hover_text(format!(
-            "Band {} · {} · {} · Q {:.2}\nDrag: Freq / Gain · Scroll wheel: Q · Double-click: Reset 0 dB",
+            "Band {} · {} · {} · Q {:.2}\nDrag: Freq / Gain · Drag handles or scroll wheel: Q · Double-click: Reset 0 dB",
             i + 1,
             fmt_freq_hz(f0),
             fmt_db(g),
             q
         ));
+    }
+
+    if n_bands > 0 {
+        let (skind, sf0, sg, sq) = band_params(cfg, mode, sel);
+        let s_center = pos2(hz_to_x(graph_rect, sf0), db_to_y(graph_rect, sg));
+        let default_q = if skind == BandKind::Peak { 1.41 } else { 0.71 };
+        let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
+        if let Some(new_q) = eq_q_handles::show_q_handles(
+            ui,
+            &p,
+            graph_rect,
+            base_id.with(("peq_q", sel)),
+            s_center,
+            9.5,
+            sq,
+            default_q,
+            bcol,
+        ) {
+            let next_q = q_to_q_cc(new_q);
+            if next_q != cfg.bands[sel].q_cc {
+                cfg.bands[sel].q_cc = next_q;
+            }
+        }
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(sel_id, sel));
@@ -1932,5 +1979,205 @@ mod tests {
                 p16k.x
             );
         }
+    }
+
+    #[test]
+    fn parametric_q_handles_drag_double_click_and_center_move() {
+        let ctx = egui::Context::default();
+        let mut cfg = MultiBandEqCfg::default_3band_parametric();
+        // Band 0 is LowShelf (default Q 0.71); set custom Q so we can test reset too.
+        let start_q_cc = q_to_q_cc(2.0);
+        cfg.bands[0].q_cc = start_q_cc;
+        let orig_freq_cc = cfg.bands[0].freq_cc;
+        let orig_gain_cc = cfg.bands[0].gain_cc;
+
+        let graph_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 168.0));
+        let (_, sf0, sg, sq) = band_params(&cfg, EqPanelMode::Parametric3, 0);
+        let center = pos2(hz_to_x(graph_rect, sf0), db_to_y(graph_rect, sg));
+        let arm = eq_q_handles::arm_px_for_q(graph_rect.width(), sq);
+        let r_tip = pos2(center.x + arm, center.y);
+
+        let run_frame = |t: f64, events: Vec<egui::Event>, c: &mut MultiBandEqCfg| -> bool {
+            let mut changed = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 320.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        changed = show_multiband_eq_panel(
+                            ui,
+                            "peq_q_handle_test",
+                            EqPanelMode::Parametric3,
+                            c,
+                            theme::OK,
+                        );
+                    });
+            });
+            changed
+        };
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        let _ = run_frame(0.0, vec![], &mut cfg);
+        let _ = run_frame(0.05, vec![], &mut cfg);
+
+        // Drag right handle outward -> Q cc decreases.
+        let _ = run_frame(0.10, press(r_tip), &mut cfg);
+        assert!(run_frame(
+            0.13,
+            vec![egui::Event::PointerMoved(pos2(r_tip.x + 26.0, r_tip.y))],
+            &mut cfg
+        ));
+        assert!(
+            cfg.bands[0].q_cc < start_q_cc,
+            "outward drag must lower q_cc: {} vs {start_q_cc}",
+            cfg.bands[0].q_cc
+        );
+        // Drag inward past start -> Q cc increases.
+        let after_out = cfg.bands[0].q_cc;
+        let _ = run_frame(
+            0.16,
+            vec![egui::Event::PointerMoved(pos2(r_tip.x - 18.0, r_tip.y))],
+            &mut cfg,
+        );
+        assert!(
+            cfg.bands[0].q_cc > after_out,
+            "inward drag must raise q_cc: {} vs {after_out}",
+            cfg.bands[0].q_cc
+        );
+        let _ = run_frame(0.19, release(pos2(r_tip.x - 18.0, r_tip.y)), &mut cfg);
+        assert_eq!(cfg.bands[0].freq_cc, orig_freq_cc);
+        assert_eq!(cfg.bands[0].gain_cc, orig_gain_cc);
+
+        // Double-click right handle resets LowShelf Q to 0.71.
+        let cur_q = q_cc_to_q(cfg.bands[0].q_cc);
+        let cur_tip = pos2(center.x + eq_q_handles::arm_px_for_q(graph_rect.width(), cur_q), center.y);
+        let _ = run_frame(0.50, vec![], &mut cfg);
+        let _ = run_frame(0.55, press(cur_tip), &mut cfg);
+        let _ = run_frame(0.57, release(cur_tip), &mut cfg);
+        let _ = run_frame(0.62, press(cur_tip), &mut cfg);
+        let _ = run_frame(0.64, release(cur_tip), &mut cfg);
+        assert_eq!(cfg.bands[0].q_cc, q_to_q_cc(0.71));
+
+        // Center-node drag moves Freq/Gain without changing Q.
+        let q_before_move = cfg.bands[0].q_cc;
+        let _ = run_frame(1.20, press(center), &mut cfg);
+        let _ = run_frame(
+            1.23,
+            vec![egui::Event::PointerMoved(pos2(center.x + 25.0, center.y - 22.0))],
+            &mut cfg,
+        );
+        assert_ne!(cfg.bands[0].freq_cc, orig_freq_cc);
+        assert_ne!(cfg.bands[0].gain_cc, orig_gain_cc);
+        assert_eq!(cfg.bands[0].q_cc, q_before_move);
+    }
+
+    #[test]
+    fn parametric10_q_handle_wins_over_neighbor_node_at_760px() {
+        let ctx = egui::Context::default();
+        let mut cfg = MultiBandEqCfg::default_10band();
+        let graph_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 168.0));
+        let (_, b4_f, b4_g, b4_q) = band_params(&cfg, EqPanelMode::Parametric10, 4);
+        let b4_center = pos2(hz_to_x(graph_rect, b4_f), db_to_y(graph_rect, b4_g));
+        let arm = eq_q_handles::arm_px_for_q(graph_rect.width(), b4_q);
+        let r_tip = pos2(b4_center.x + arm, b4_center.y);
+        let orig_q_cc = cfg.bands[4].q_cc;
+        let orig_neighbor_freq = cfg.bands[5].freq_cc;
+
+        let run_frame = |t: f64, events: Vec<egui::Event>, c: &mut MultiBandEqCfg| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 320.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        show_multiband_eq_panel(
+                            ui,
+                            "peq10_overlap_test",
+                            EqPanelMode::Parametric10,
+                            c,
+                            theme::OK,
+                        );
+                    });
+            });
+        };
+
+        // Prime layout, then click band 4 (index 4) to select it like a real user.
+        run_frame(0.0, vec![], &mut cfg);
+        run_frame(
+            0.02,
+            vec![
+                egui::Event::PointerMoved(b4_center),
+                egui::Event::PointerButton {
+                    pos: b4_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            &mut cfg,
+        );
+        run_frame(
+            0.03,
+            vec![egui::Event::PointerButton {
+                pos: b4_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            &mut cfg,
+        );
+        // Drag band 4's right Q handle (directly overlapping band 5 at 760 px width).
+        run_frame(
+            0.05,
+            vec![
+                egui::Event::PointerMoved(r_tip),
+                egui::Event::PointerButton {
+                    pos: r_tip,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            &mut cfg,
+        );
+        run_frame(
+            0.08,
+            vec![egui::Event::PointerMoved(pos2(r_tip.x - 24.0, r_tip.y))],
+            &mut cfg,
+        );
+        assert!(
+            cfg.bands[4].q_cc > orig_q_cc,
+            "Q handle must win over overlapping neighbor node: band4.q_cc={} vs {orig_q_cc}, band5.freq_cc={} vs {orig_neighbor_freq}",
+            cfg.bands[4].q_cc,
+            cfg.bands[5].freq_cc
+        );
+        assert_eq!(cfg.bands[5].freq_cc, orig_neighbor_freq);
     }
 }

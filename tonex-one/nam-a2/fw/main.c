@@ -1878,18 +1878,20 @@ COLD_TEXT static int flash_audio_hold_enter(void) {
     }
     int extra = 0;
     t0 = board_cycles();
-    while (extra < 2 && (uint32_t)(board_cycles() - t0) < (6u * 600000u)) {
+    while (extra < (2 * (int)DSP_BLK_PER_MS) && (uint32_t)(board_cycles() - t0) < (6u * 600000u)) {
         if (flash_hold_pump_once()) extra++;
     }
+    codec_pause_for_flash();
     if (usb_dev_uac2_available()) usb_uac2_set_hold(1);
     return was_held;
 }
 
 COLD_TEXT static void flash_audio_hold_leave(int was_held) {
+    codec_resume_after_flash();
     dsp_usb_rings_clear_for_resume();
     int pre = 0;
     uint32_t t0 = board_cycles();
-    while (pre < 3 && (uint32_t)(board_cycles() - t0) < (8u * 600000u)) {
+    while (pre < (3 * (int)DSP_BLK_PER_MS) && (uint32_t)(board_cycles() - t0) < (8u * 600000u)) {
         if (flash_hold_pump_once()) pre++;
     }
     if (usb_dev_uac2_available()) usb_uac2_set_hold(0);
@@ -3889,6 +3891,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         uint32_t cnt = p[5] & 0x7Fu;
         if (cnt < 1u) cnt = 1u;
         if (cnt > 16u) cnt = 16u;
+        if (!g_bk_codec_held) {
+            codec_pause_for_flash();
+            g_bk_codec_held = 1u;
+        }
         (void)qspi_ensure_ready();
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
@@ -3931,6 +3937,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         uint32_t cnt = p[5] & 0x7Fu;
         if (cnt < 1u) cnt = 1u;
         if (cnt > 16u) cnt = 16u;
+        if (!g_bk_codec_held) {
+            codec_pause_for_flash();
+            g_bk_codec_held = 1u;
+        }
         (void)qspi_ensure_ready();
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
@@ -3980,6 +3990,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                     g_backup_pct = 0u;
                     g_backup_led_ticks = 600u;
                     backup_led_render();
+                    if (!g_bk_codec_held) {
+                        codec_pause_for_flash();
+                        g_bk_codec_held = 1u;
+                    }
                     status = 0u;
                 }
             }
@@ -4021,6 +4035,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 } else if (qspi_crc32(g_fw_sec_buf, slen) != expected_crc) {
                     status = 1u; /* 1 = CRC32 mismatch */
                 } else {
+                    if (!g_bk_codec_held) {
+                        codec_pause_for_flash();
+                        g_bk_codec_held = 1u;
+                    }
                     int res = qspi_write_sector_verified(flash_off, g_fw_sec_buf, slen);
                     if (res == 2)      status = 5u; /* 5 = skipped identical */
                     else if (res == 1) status = 0u; /* 0 = written + verified */
@@ -4060,6 +4078,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 g_fw_unlocked = 0u;
                 g_backup_led_mode = 0u;
                 g_backup_led_ticks = 0u;
+                backup_release_codec();
                 status = 0u;
             }
         } else {
@@ -4067,12 +4086,17 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             if (action == 3u) {
                 g_backup_led_mode = 0u;
                 g_backup_led_ticks = 0u;
+                backup_release_codec();
                 (void)flash_owner_release(&g_flash_owner, FLASH_INSTALL);
                 status = 0u;
             } else if (action <= 2u) {
                 g_backup_led_mode = 1u;
                 g_backup_led_ticks = 600u;
                 backup_led_render(); /* steady flat-DC blue indicator during post-write SHA-256 verify */
+                if (!g_bk_codec_held) {
+                    codec_pause_for_flash();
+                    g_bk_codec_held = 1u;
+                }
                 if (qspi_ensure_ready()) {
                     if (action == 2u) {
                         const qspi_ro_info_t *qi_p = qspi_ro_get_info();
@@ -4117,6 +4141,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 } else {
                     (void)flash_owner_release(&g_flash_owner, FLASH_INSTALL);
                 }
+                backup_release_codec();
                 status = ok ? 0u : 1u;
                 if (!ok) {
                     g_backup_led_mode = 0u;
@@ -5291,6 +5316,10 @@ void fw_main(void) {
                 }
             }
             (void)pump_audio_if_ready();
+            /* Safety invariant: never leave codec eDMA paused without an active backup/install watchdog. */
+            if (g_backup_led_mode == 0u && g_bk_codec_held) {
+                backup_release_codec();
+            }
             /* Steady DC progress / done LED override during QSPI backup or install */
             if (g_backup_led_mode != 0u) {
                 if (g_backup_led_ticks > 0u) {

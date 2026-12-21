@@ -14,6 +14,7 @@
 //! `|1 + sum((g - 1) * BP(e^jw))|`. Device-neutral: the caller passes plain Hz / dB / Q per band and
 //! gets the edits back in the same units.
 
+use super::eq_q_handles;
 use super::eq_spectrum::{self, SpectrumFeed, SpectrumShow};
 use crate::theme;
 use crate::widgets::wheel_steps;
@@ -51,6 +52,10 @@ pub enum DynEqGraphEdit {
     },
     /// Wheel on band `band`: Q up (`> 0`) or down by that many steps.
     Q { band: usize, steps: i32 },
+    /// Dragged or double-clicked a Q-width handle on band `band` to exact `q`.
+    SetQ { band: usize, q: f32 },
+    /// Dragged or double-clicked the vertical Dynamic Range handle on band `band`.
+    SetRange { band: usize, range_db: f32 },
     /// Double-click on band `band`: static gain back to 0 dB.
     ResetGain { band: usize },
 }
@@ -324,12 +329,39 @@ pub fn show_dyneq_graph_live(
         ));
     }
 
-    // Band points.
+    // Band points first; selected band's Q/Range handles win hit-testing over overlapping neighbor
+    // nodes and paint on top.
+    let ptr_for_hit = ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.hover_pos()));
+    let sel_for_handles = (!bands.is_empty()).then(|| (*selected).min(bands.len() - 1));
+    let handle_blocks_node = |k: usize, node_center: Pos2| -> bool {
+        let Some(si) = sel_for_handles else {
+            return false;
+        };
+        if k == si {
+            return false;
+        }
+        let sb = bands[si];
+        let s_center = pos2(hz_to_x(rect, sb.freq_hz), db_to_y(rect, sb.static_db));
+        let tip_y = range_handle_tip_y(rect, s_center.y, sb.static_db, sb.range_db, amount, limits);
+        let range_hit = Rect::from_center_size(pos2(s_center.x, tip_y), vec2(18.0, 18.0));
+        let covered = eq_q_handles::handles_contain(rect, s_center, sb.q, node_center)
+            || range_hit.contains(node_center);
+        covered
+            || ptr_for_hit.is_some_and(|pos| {
+                eq_q_handles::handles_contain(rect, s_center, sb.q, pos)
+                    || range_hit.contains(pos)
+            })
+    };
     let mut edit = None;
     for (k, b) in bands.iter().enumerate() {
         let center = pos2(hz_to_x(rect, b.freq_hz), db_to_y(rect, b.static_db));
-        let hit = Rect::from_center_size(center, vec2(24.0, 24.0));
-        let resp = ui.interact(hit, id.with(("dyneq_node", k)), Sense::click_and_drag());
+        let hit = Rect::from_center_size(center, vec2(20.0, 20.0));
+        let sense = if handle_blocks_node(k, center) {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        };
+        let resp = ui.interact(hit, id.with(("dyneq_node", k)), sense);
         if resp.clicked() || resp.dragged() {
             *selected = k;
         }
@@ -405,7 +437,7 @@ pub fn show_dyneq_graph_live(
             "Drag: Enable & move Frequency / Gain"
         };
         resp.on_hover_text(format!(
-            "Band {}{} · {:.0} Hz · Q {:.2}\nGain {:+.1} dB · Range {:+.1} dB\n{drag_hint} · Wheel: Q · Double-click: Gain 0 dB",
+            "Band {}{} · {:.0} Hz · Q {:.2}\nGain {:+.1} dB · Range {:+.1} dB\n{drag_hint} · Drag handles / Wheel: Q · Vertical handle: Range · Double-click: Gain 0 dB",
             k + 1,
             if b.on { "" } else { " (off)" },
             b.freq_hz,
@@ -415,6 +447,47 @@ pub fn show_dyneq_graph_live(
         ));
     }
 
+    if !bands.is_empty() {
+        let sel_idx = (*selected).min(bands.len() - 1);
+        *selected = sel_idx;
+        let sb = bands[sel_idx];
+        let s_center = pos2(hz_to_x(rect, sb.freq_hz), db_to_y(rect, sb.static_db));
+        if let Some(new_q) = eq_q_handles::show_q_handles(
+            ui,
+            &p,
+            rect,
+            id.with(("dyneq_q", sel_idx)),
+            s_center,
+            9.5,
+            sb.q,
+            1.41,
+            sb.color,
+        ) {
+            edit = Some(DynEqGraphEdit::SetQ {
+                band: sel_idx,
+                q: new_q,
+            });
+        }
+        if let Some(new_range) = show_range_handle(
+            ui,
+            &p,
+            rect,
+            id.with(("dyneq_range_handle", sel_idx)),
+            s_center,
+            9.5,
+            sb.static_db,
+            sb.range_db,
+            amount,
+            limits,
+            sb.color,
+        ) {
+            edit = Some(DynEqGraphEdit::SetRange {
+                band: sel_idx,
+                range_db: new_range,
+            });
+        }
+    }
+
     p.rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -422,6 +495,159 @@ pub fn show_dyneq_graph_live(
         egui::StrokeKind::Inside,
     );
     edit
+}
+
+/// Minimum vertical clearance (px) from node center to the Dynamic Range diamond handle tip.
+const MIN_RANGE_PX: f32 = 19.0;
+
+fn range_handle_tip_y(
+    rect: Rect,
+    center_y: f32,
+    static_db: f32,
+    range_db: f32,
+    amount: f32,
+    limits: GainLimits,
+) -> f32 {
+    let eff_amount = if amount > 0.05 { amount } else { 1.0 };
+    let target_db = (static_db + range_db * eff_amount).clamp(limits.min_db, limits.max_db);
+    let raw_y = db_to_y(rect, target_db);
+    let lo_y = rect.top() + 7.0;
+    let hi_y = rect.bottom() - 7.0;
+    if (raw_y - center_y).abs() >= MIN_RANGE_PX {
+        raw_y.clamp(lo_y, hi_y)
+    } else {
+        let mut dir = if range_db > 0.05 { -1.0_f32 } else { 1.0_f32 };
+        let candidate = center_y + dir * MIN_RANGE_PX;
+        if candidate < lo_y || candidate > hi_y {
+            dir = -dir;
+        }
+        (center_y + dir * MIN_RANGE_PX).clamp(lo_y, hi_y)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_range_handle(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    id: egui::Id,
+    center: Pos2,
+    node_r: f32,
+    static_db: f32,
+    range_db: f32,
+    amount: f32,
+    limits: GainLimits,
+    color: Color32,
+) -> Option<f32> {
+    let eff_amount = if amount > 0.05 { amount } else { 1.0 };
+    let tip_y = range_handle_tip_y(rect, center.y, static_db, range_db, amount, limits);
+    let tip = pos2(center.x, tip_y);
+    let hit = Rect::from_center_size(tip, vec2(18.0, 18.0));
+    let resp = ui.interact(hit, id, Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+
+    let mut edited: Option<f32> = None;
+    let mut shown_range = range_db;
+    let grab_id = id.with("range_grab_offset_y");
+    if resp.double_clicked() {
+        edited = Some(0.0);
+        shown_range = 0.0;
+        ui.ctx().data_mut(|d| d.remove::<f32>(grab_id));
+    } else if resp.dragged() {
+        if resp.drag_started() {
+            let start_pos = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos());
+            if let Some(start) = start_pos {
+                let true_y = db_to_y(
+                    rect,
+                    (static_db + range_db * eff_amount).clamp(limits.min_db, limits.max_db),
+                );
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(grab_id, true_y - start.y));
+            }
+        }
+        if let Some(ptr) = resp.interact_pointer_pos() {
+            let offset = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(grab_id))
+                .unwrap_or(0.0);
+            let ptr_db = y_to_db(rect, ptr.y + offset);
+            let mut next = ((ptr_db - static_db) / eff_amount).clamp(-24.0, 24.0);
+            if next.abs() < 0.35 {
+                next = 0.0;
+            }
+            edited = Some(next);
+            shown_range = next;
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<f32>(grab_id));
+    }
+
+    // Thin vertical stem from node rim to diamond handle.
+    let stem_dir = if tip_y >= center.y { 1.0_f32 } else { -1.0_f32 };
+    let stem_start = pos2(center.x, center.y + stem_dir * (node_r + 2.0));
+    let stem_end = pos2(center.x, tip_y - stem_dir * 5.0);
+    if (stem_end.y - stem_start.y) * stem_dir > 0.5 {
+        p.line_segment(
+            [stem_start, stem_end],
+            Stroke::new(1.25_f32, color.gamma_multiply(0.75)),
+        );
+    }
+
+    // 4-point diamond handle (distinct from circular horizontal Q handles).
+    let active = resp.hovered() || resp.dragged();
+    let hr = if active { 6.0_f32 } else { 5.0_f32 };
+    let core = if resp.dragged() {
+        color.gamma_multiply(0.55)
+    } else {
+        Color32::from_rgb(20, 22, 28)
+    };
+    let pts = vec![
+        pos2(tip.x, tip.y - hr),
+        pos2(tip.x + hr, tip.y),
+        pos2(tip.x, tip.y + hr),
+        pos2(tip.x - hr, tip.y),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        pts,
+        core,
+        Stroke::new(1.6_f32, color),
+    ));
+
+    let dragged = resp.dragged();
+    resp.on_hover_text(format!(
+        "Dynamic Range {:+.1} dB\nDrag vertically: adjust dynamic range · Double-click: reset 0 dB",
+        range_db
+    ));
+
+    if dragged {
+        let label = format!("Range {:+.1} dB", shown_range);
+        let galley = p.layout_no_wrap(label, FontId::monospace(10.0), Color32::WHITE);
+        let pad = vec2(6.0, 2.5);
+        let sz = galley.size() + pad * 2.0;
+        let side = if tip.x < rect.center().x { 1.0 } else { -1.0 };
+        let bx = (tip.x + side * (hr + 8.0 + sz.x * 0.5))
+            .clamp(rect.left() + sz.x * 0.5 + 4.0, rect.right() - sz.x * 0.5 - 4.0);
+        let by = tip.y.clamp(rect.top() + sz.y * 0.5 + 4.0, rect.bottom() - sz.y * 0.5 - 4.0);
+        let badge_rect = Rect::from_center_size(pos2(bx, by), sz);
+        p.rect_filled(
+            badge_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(16, 18, 24, 228),
+        );
+        p.rect_stroke(
+            badge_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, color.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(badge_rect.min + pad, galley, Color32::WHITE);
+    }
+
+    edited
 }
 
 #[cfg(test)]
@@ -598,6 +824,263 @@ mod tests {
         assert!(
             matches!(edit, Some(DynEqGraphEdit::Move { band: 1, .. })),
             "expected Move for band 1, got {edit:?}"
+        );
+    }
+
+    #[test]
+    fn q_handles_drag_adjusts_q_double_click_resets_and_center_drag_moves() {
+        let mut bands = [band(1000.0, 1.41, 0.0)];
+        bands[0].on = false;
+        let graph_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 176.0));
+        let center = pos2(hz_to_x(graph_rect, 1000.0), db_to_y(graph_rect, 0.0));
+        let arm = eq_q_handles::arm_px_for_q(graph_rect.width(), 1.41);
+        let r_tip = pos2(center.x + arm, center.y);
+
+        let ctx = egui::Context::default();
+        let mut sel = 0;
+        let mut run_frame = |t: f64, events: Vec<egui::Event>, b: &[DynEqBandView]| {
+            let mut got = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        got = show_dyneq_graph_live(
+                            ui,
+                            egui::Id::new("dyneq_q_handle_test"),
+                            Color32::from_rgb(95, 210, 175),
+                            b,
+                            1.0,
+                            GainLimits::default(),
+                            &mut sel,
+                            176.0,
+                            None,
+                        );
+                    });
+            });
+            got
+        };
+
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        // Prime layout.
+        let _ = run_frame(0.0, vec![], &bands);
+        let _ = run_frame(0.05, vec![], &bands);
+
+        // Drag right handle outward -> Q decreases (wider).
+        let _ = run_frame(0.10, press(r_tip), &bands);
+        let out_edit = run_frame(
+            0.13,
+            vec![egui::Event::PointerMoved(pos2(r_tip.x + 28.0, r_tip.y))],
+            &bands,
+        );
+        match out_edit {
+            Some(DynEqGraphEdit::SetQ { band: 0, q }) => {
+                assert!(q < 1.41, "dragging outward must lower Q, got {q}");
+            }
+            other => panic!("expected SetQ outward, got {other:?}"),
+        }
+        // Drag inward past initial tip -> Q increases (narrower).
+        let in_edit = run_frame(
+            0.16,
+            vec![egui::Event::PointerMoved(pos2(r_tip.x - 20.0, r_tip.y))],
+            &bands,
+        );
+        match in_edit {
+            Some(DynEqGraphEdit::SetQ { band: 0, q }) => {
+                assert!(q > 1.41, "dragging inward must raise Q, got {q}");
+            }
+            other => panic!("expected SetQ inward, got {other:?}"),
+        }
+        let _ = run_frame(0.19, release(pos2(r_tip.x - 20.0, r_tip.y)), &bands);
+
+        // Double-click right handle resets Q to 1.41.
+        bands[0].q = 4.5;
+        let arm_narrow = eq_q_handles::arm_px_for_q(graph_rect.width(), 4.5);
+        let r_tip_narrow = pos2(center.x + arm_narrow, center.y);
+        let _ = run_frame(0.50, vec![], &bands);
+        let _ = run_frame(0.55, press(r_tip_narrow), &bands);
+        let _ = run_frame(0.57, release(r_tip_narrow), &bands);
+        let _ = run_frame(0.62, press(r_tip_narrow), &bands);
+        let reset_edit = run_frame(0.64, release(r_tip_narrow), &bands);
+        match reset_edit {
+            Some(DynEqGraphEdit::SetQ { band: 0, q }) => {
+                assert!((q - 1.41).abs() < 1e-3, "expected reset to 1.41, got {q}");
+            }
+            other => panic!("expected SetQ reset on double-click, got {other:?}"),
+        }
+
+        // Center-node drag still emits Move, never SetQ.
+        let _ = run_frame(1.20, press(center), &bands);
+        let move_edit = run_frame(
+            1.23,
+            vec![egui::Event::PointerMoved(pos2(center.x + 18.0, center.y - 16.0))],
+            &bands,
+        );
+        assert!(
+            matches!(move_edit, Some(DynEqGraphEdit::Move { band: 0, .. })),
+            "center drag must emit Move, got {move_edit:?}"
+        );
+    }
+
+    #[test]
+    fn range_handle_drag_and_double_click_emit_set_range_without_node_conflict() {
+        let mut bands = [band(1000.0, 1.41, 0.0)];
+        bands[0].on = false;
+        bands[0].range_db = -8.0;
+        let graph_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 176.0));
+        let center = pos2(hz_to_x(graph_rect, 1000.0), db_to_y(graph_rect, 0.0));
+        let tip_y = range_handle_tip_y(graph_rect, center.y, 0.0, -8.0, 1.0, GainLimits::default());
+        let tip = pos2(center.x, tip_y);
+
+        let ctx = egui::Context::default();
+        let mut sel = 0;
+        let mut run_frame = |t: f64, events: Vec<egui::Event>, b: &[DynEqBandView]| {
+            let mut got = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        got = show_dyneq_graph_live(
+                            ui,
+                            egui::Id::new("dyneq_range_handle_test"),
+                            Color32::from_rgb(95, 210, 175),
+                            b,
+                            1.0,
+                            GainLimits::default(),
+                            &mut sel,
+                            176.0,
+                            None,
+                        );
+                    });
+            });
+            got
+        };
+
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        let _ = run_frame(0.0, vec![], &bands);
+        let _ = run_frame(0.05, vec![], &bands);
+
+        // Drag downward -> deeper negative dynamic cut.
+        let _ = run_frame(0.10, press(tip), &bands);
+        let down_edit = run_frame(
+            0.13,
+            vec![egui::Event::PointerMoved(pos2(tip.x, tip.y + 24.0))],
+            &bands,
+        );
+        match down_edit {
+            Some(DynEqGraphEdit::SetRange { band: 0, range_db }) => {
+                assert!(range_db < -10.0, "dragging down must deepen cut, got {range_db}");
+            }
+            other => panic!("expected SetRange down, got {other:?}"),
+        }
+
+        // Drag upward above center -> positive dynamic boost.
+        let up_dest = pos2(tip.x, center.y - 36.0);
+        let up_edit = run_frame(0.16, vec![egui::Event::PointerMoved(up_dest)], &bands);
+        match up_edit {
+            Some(DynEqGraphEdit::SetRange { band: 0, range_db }) => {
+                assert!(range_db > 5.0, "dragging up must give positive boost, got {range_db}");
+            }
+            other => panic!("expected SetRange up, got {other:?}"),
+        }
+        let _ = run_frame(0.19, release(up_dest), &bands);
+
+        // Double-click diamond handle resets range to 0.0 dB.
+        let _ = run_frame(0.50, vec![], &bands);
+        let _ = run_frame(0.55, press(tip), &bands);
+        let _ = run_frame(0.57, release(tip), &bands);
+        let _ = run_frame(0.62, press(tip), &bands);
+        let reset_edit = run_frame(0.64, release(tip), &bands);
+        match reset_edit {
+            Some(DynEqGraphEdit::SetRange { band: 0, range_db }) => {
+                assert!(range_db.abs() < 1e-4, "expected reset to 0.0, got {range_db}");
+            }
+            other => panic!("expected SetRange reset on double-click, got {other:?}"),
+        }
+
+        // Zero-range band: dragging upward 8 px from diamond must go POSITIVE (no -3.25 dB jump!).
+        bands[0].range_db = 0.0;
+        let zero_tip_y =
+            range_handle_tip_y(graph_rect, center.y, 0.0, 0.0, 1.0, GainLimits::default());
+        let zero_tip = pos2(center.x, zero_tip_y);
+        let _ = run_frame(1.05, vec![], &bands);
+        let _ = run_frame(1.08, press(zero_tip), &bands);
+        let small_up = run_frame(
+            1.11,
+            vec![egui::Event::PointerMoved(pos2(zero_tip.x, zero_tip.y - 8.0))],
+            &bands,
+        );
+        match small_up {
+            Some(DynEqGraphEdit::SetRange { band: 0, range_db }) => {
+                assert!(
+                    range_db > 1.0,
+                    "dragging 8 px up from range=0 diamond must give positive boost, got {range_db}"
+                );
+            }
+            other => panic!("expected positive SetRange from range=0, got {other:?}"),
+        }
+        let _ = run_frame(1.13, release(pos2(zero_tip.x, zero_tip.y - 8.0)), &bands);
+
+        // Zero-range band still has clearance from center node so center drag emits Move.
+        let _ = run_frame(1.20, vec![], &bands);
+        let _ = run_frame(1.25, press(center), &bands);
+        let move_edit = run_frame(
+            1.28,
+            vec![egui::Event::PointerMoved(pos2(center.x + 18.0, center.y - 16.0))],
+            &bands,
+        );
+        assert!(
+            matches!(move_edit, Some(DynEqGraphEdit::Move { band: 0, .. })),
+            "center drag must emit Move even at range=0, got {move_edit:?}"
         );
     }
 }
