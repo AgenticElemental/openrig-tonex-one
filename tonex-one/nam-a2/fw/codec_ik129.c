@@ -270,7 +270,7 @@ static inline __attribute__((always_inline)) void codec_sync_dma(void) {
         uint32_t tx_pos = (((uintptr_t)DMA_TCD1_SADDR - (uintptr_t)g_dma_tx) >> 3) & HW_RING_MASK;
         g_hw_rx_wr = g_hw_rx_rd = rx_pos;
         g_hw_tx_rd = tx_pos;
-        g_hw_tx_wr = tx_pos + HW_TX_TARGET_HW;
+        g_hw_tx_wr = tx_pos + g_hw_tx_target_hw;
         g_cstats.rx_overruns++;
         g_cstats.tx_underruns++;
         return;
