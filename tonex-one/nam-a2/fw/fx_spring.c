@@ -155,23 +155,30 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
         else drip_s += 0.00416f * dd;
         if (drip_s != prev_drip) {
             prev_drip = drip_s;
-            float dc = 0.65f * drip_s + 0.35f * (2.0f * drip_s - drip_s * drip_s);
-            a_in = 0.15f + 0.71f * dc;
-            if (a_in > 0.86f) a_in = 0.86f;
-            a_loop = 0.10f + 0.68f * dc;
-            if (a_loop > 0.78f) a_loop = 0.78f;
-            res_mix = (0.06f + 0.28f * drip_s + 0.18f * dwell_n) * tone_res;
-            splash_g = (0.03f + 0.90f * drip_s * (0.45f + 0.55f * drip_s)) * splash_dt;
+            float d2 = drip_s * drip_s;
+            float hi = (drip_s > 0.5f) ? ((drip_s - 0.5f) * 2.0f) : 0.0f;
+            float hi2 = hi * hi;
+            /* Convex curve: 0..50% stays vintage/classic, 50..100% climbs to extreme 6G15 chirp. */
+            float dc_a = 0.40f * drip_s + 0.60f * d2;
+            a_in = 0.15f + 0.76f * dc_a;
+            if (a_in > 0.91f) a_in = 0.91f;
+            float dc_l = 0.35f * drip_s + 0.65f * d2;
+            a_loop = 0.10f + 0.75f * dc_l;
+            if (a_loop > 0.85f) a_loop = 0.85f;
+            res_mix = (0.06f + 0.28f * drip_s + 0.16f * hi2 + 0.16f * dwell_n) * tone_res;
+            splash_g = (0.03f + 0.90f * d2 + 1.05f * hi2) * splash_dt;
         }
 
-        /* Pick-attack transient accent (fast ~0.35ms atk / ~10ms rel vs slow ~42ms baseline). */
+        /* Pick-attack transient accent (fast ~0.35ms atk / ~19ms rel vs slow ~42ms baseline). */
+        float hi_s = (drip_s > 0.5f) ? ((drip_s - 0.5f) * 2.0f) : 0.0f;
+        float hi2_s = hi_s * hi_s;
         float ain = (in[i] < 0.0f) ? -in[i] : in[i];
-        env_f += ((ain > env_f) ? 0.058f : 0.00208f) * (ain - env_f);
+        env_f += ((ain > env_f) ? 0.058f : 0.00110f) * (ain - env_f);
         env_s += 0.000496f * (ain - env_s);
         float tr = (env_f - env_s) * 6.0f;
         if (tr < 0.0f) tr = 0.0f;
         if (tr > 1.0f) tr = 1.0f;
-        float drv_eff = drv * (1.0f + drip_s * (0.15f + 2.8f * tr));
+        float drv_eff = drv * (1.0f + drip_s * (0.15f + (2.8f + 2.6f * hi2_s) * tr));
 
         /* Asymmetric soft-clip transducer drive for pick splash. */
         float xd = in[i] * drv_eff;
@@ -188,8 +195,9 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
         float sp_bp = SP_DRIP_B0 * sp_hp + sp_bp_z1;
         sp_bp_z1 = -SP_DRIP_A1 * sp_bp + sp_bp_z2;
         sp_bp_z2 = -SP_DRIP_B0 * sp_hp - SP_DRIP_A2 * sp_bp;
-        float tr_boost = 0.35f + 1.85f * tr;
-        float splash = sp_soft_limit((sp_hp * 0.40f + sp_bp * 1.45f) * splash_g * tr_boost);
+        float tr_boost = 0.35f + (1.85f + 1.95f * hi2_s) * tr;
+        float splash = sp_soft_limit((sp_hp * 0.42f + sp_bp * (1.45f + 0.85f * hi2_s)) * splash_g * tr_boost);
+        float splash_tank = splash * (0.28f * hi2_s * tr);
 
         /* 3 modulated inharmonic long-tank spring delay lines. */
         float y_s[SPRING_N_LINES];
@@ -240,14 +248,16 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
             uint32_t cap = k_line_cap[k];
             uint32_t idx = s->line_idx[k];
             float cross = sum_disp + sum - y_s[k];
-            buf[idx] = sp_soft_limit(x_disp * 0.42f + cross * fb);
+            buf[idx] = sp_soft_limit(x_disp * 0.42f + splash_tank + cross * fb);
             if (++idx >= cap) idx = 0u;
             s->line_idx[k] = (uint16_t)idx;
         }
 
         /* Stereo spread + direct surf splash tap, gain-matched to Hall/Plate/Room. */
-        out_l[i] = 1.95f * y_out[0] - 1.25f * y_out[1] + 1.65f * y_out[2] + splash * 1.15f;
-        out_r[i] = 1.55f * y_out[0] + 1.85f * y_out[1] - 1.40f * y_out[2] + splash * 0.95f;
+        float raw_l = 1.95f * y_out[0] - 1.25f * y_out[1] + 1.65f * y_out[2] + splash * 1.10f;
+        float raw_r = 1.55f * y_out[0] + 1.85f * y_out[1] - 1.40f * y_out[2] + splash * 0.92f;
+        out_l[i] = sp_soft_limit(raw_l);
+        out_r[i] = sp_soft_limit(raw_r);
     }
 
     s->disp_a_idx = (uint8_t)idx_a;

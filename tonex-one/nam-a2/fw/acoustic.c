@@ -376,7 +376,8 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
     /* Pick-attack transient snap amount: crisper on steel/12-string, gentle on nylon.
      * Scaled by fx_ext_p[blk][1]: 0 = default 100%, 1..127 = 0..200%. */
     const float atk_scale = (s->ext_attack_cc == 0u) ? 1.0f : ((float)(s->ext_attack_cc - 1u) * (2.0f / 126.0f));
-    float snap_amt = (is_nylon ? (0.14f + 0.16f * z) : (0.30f + 0.36f * z)) * atk_scale;
+    const float atk_curve = atk_scale * (1.0f + 0.55f * atk_scale);
+    float snap_amt = (is_nylon ? (0.18f + 0.20f * z) : (0.42f + 0.48f * z)) * atk_curve;
 
     /* 6-tap prime-spaced damped early-reflection body-box matrix (v1.6, #77).
      * Scaled by fx_ext_p[blk][0]: 0 = default 50%, 1..127 = 0..100%. */
@@ -411,19 +412,24 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
         float in_r = r[i];
         float mono = 0.5f * (in_l + in_r);
 
-        /* 1. Velocity-sensitive pick-attack & body-bloom envelope shaper (>2.2 kHz snap + warm bloom). */
+        /* 1. Velocity-sensitive pick-attack & body-bloom envelope shaper (>1.2 kHz snap + click + warm bloom). */
         float am = f_abs(mono);
-        env_f += ((am > env_f) ? 0.020f : 0.0018f) * (am - env_f);
-        env_s += ((am > env_s) ? 0.0014f : 0.00035f) * (am - env_s);
+        env_f += ((am > env_f) ? 0.085f : 0.0016f) * (am - env_f);
+        env_s += ((am > env_s) ? 0.0012f : 0.00035f) * (am - env_s);
         env_b += ((am > env_b) ? 0.0009f : 0.00028f) * (am - env_b);
-        snap_lp += 0.26f * (mono - snap_lp);
+        snap_lp += 0.15f * (mono - snap_lp);
         float trans = (env_f - env_s) / (env_s + 0.015f);
         if (trans < 0.0f) trans = 0.0f;
-        if (trans > 1.4f) trans = 1.4f;
+        if (trans > 2.4f) trans = 2.4f;
         float vel = (env_f * 3.0f);
         if (vel > 1.0f) vel = 1.0f;
-        float snap = (mono - snap_lp) * (trans * snap_amt * (0.65f + 0.55f * vel));
+        float hp_tap = mono - snap_lp;
+        float click_drive = hp_tap * (is_nylon ? 2.2f : 4.2f);
+        float click = ac_soft_limit(click_drive) - hp_tap * (is_nylon ? 1.0f : 1.4f);
+        float snap = (hp_tap + click * (is_nylon ? 0.18f : 0.45f)) * (trans * snap_amt * (0.65f + 0.55f * vel));
         float bloom = 1.0f + 0.10f * (env_b / (env_b + 0.12f));
+        float punch = 1.0f + 0.22f * trans * atk_scale;
+        if (punch > 1.85f) punch = 1.85f;
 
         float yl = in_l * bloom + snap;
         float yr = in_r * bloom + snap;
@@ -497,8 +503,8 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
             body_r = body_r * dry_keep + oct_bright * (oct_gain * 0.96f) + ur * uni_gain;
         }
 
-        l[i] = ac_soft_limit(body_l * wet_g + in_l * dry_g);
-        r[i] = ac_soft_limit(body_r * wet_g + in_r * dry_g);
+        l[i] = ac_soft_limit(body_l * wet_g * punch + in_l * dry_g);
+        r[i] = ac_soft_limit(body_r * wet_g * punch + in_r * dry_g);
     }
 
     s->env_fast   = env_f;

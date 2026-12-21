@@ -219,6 +219,11 @@ typedef struct {
     uint8_t       last_mode;
     uint8_t       mod_cc;      /* v1.6 (#122): Plate/Spring mod depth, preserved across rev_clear_inst */
     uint8_t       drip_cc;     /* v1.4.8 (#76): Spring surf drip, preserved across rev_clear_inst */
+    uint8_t       tank_dirty;  /* R->t holds non-zero audio from prior use */
+    uint8_t       plate_dirty; /* R->plate_mem holds non-zero audio from prior plate/cloud/shimmer */
+    uint8_t       clearing;    /* incremental clear in progress (ARM real-time path) */
+    uint32_t      clr_fast_off;
+    uint32_t      clr_slow_off;
     plate_t       pl;          /* Studio Plate / Cloud tank layout and state (pl.mode 0: Freeverb) */
     spring_state_t sp;         /* v1.6 (#76): clean-room MIT Spring Reverb state (uses t->plate_fast) */
 } rev_inst_t;
@@ -231,7 +236,7 @@ typedef struct {
 
 COLD_TEXT static void cut_design_2nd(eq_biquad_t *bq, float f0, int highpass, float q);
 
-static inline float wet_bq_step(const eq_biquad_t *bq, float z[2], float x) {
+static inline DSP_ALWAYS_INLINE float wet_bq_step(const eq_biquad_t *bq, float z[2], float x) {
     float y = bq->b0 * x + z[0];
     z[0] = bq->b1 * x - bq->a1 * y + z[1];
     z[1] = bq->b2 * x - bq->a2 * y;
@@ -425,19 +430,19 @@ COLD_TEXT void fx_gate_restore(int slot_idx, const fx_gate_state_t *in) {
     st->gate_hold_cnt = in->hold;
 }
 
-static inline int16_t f_to_q15(float x) {
+static inline DSP_ALWAYS_INLINE int16_t f_to_q15(float x) {
     if (x > 0.999f)  x = 0.999f;
     if (x < -0.999f) x = -0.999f;
     return (int16_t)(x * 32760.0f);
 }
 
-static inline float q15_to_f(int16_t s) {
+static inline DSP_ALWAYS_INLINE float q15_to_f(int16_t s) {
     return (float)s * (1.0f / 32760.0f);
 }
 
 
 /* Smooth parabolic sine approximation in [-1, +1] from 32-bit phase (0 trig calls!) */
-static inline float lfo_sin_approx(uint32_t ph) {
+static inline DSP_ALWAYS_INLINE float lfo_sin_approx(uint32_t ph) {
     int32_t s = (int32_t)ph;
     float x = (float)s * (1.0f / 2147483648.0f);
     return 4.0f * x * (1.0f - f_abs(x));
@@ -457,12 +462,14 @@ static inline float read_q15_catmull(const int16_t *buf, uint32_t mask, uint32_t
     return ((a0 * t + a1) * t + a2) * t + y1;
 }
 
-#ifdef FX_PITCH_SOLA_COPY
+#if defined(FX_PITCH_SOLA_COPY) || defined(__arm__)
+#if defined(FX_PITCH_SOLA_COPY) && !defined(__arm__)
 static int g_sola_copy = 1; /* host tests compare both paths */
-/* The search reads the ring 2 x 24 times per candidate, up to ~145 candidates, all in one block. Pitch
- * A's ring is in OCRAM (no D-cache): that one block reached about 36 % of a TONEX Pedal's 1 ms budget.
- * Here the whole searched span and the reference are copied once (32-bit reads) and the same sums run
- * on the copy, so the splice point found is the same. */
+#endif
+/* Copy searched span once (32-bit loads) into zero-wait DTCM stack so inner search never hits OCRAM/wrap. */
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O3")))
+#endif
 static void sola_ring_copy(const int16_t *buf, uint32_t mask, uint32_t from, uint32_t n, int16_t *out) {
     uint32_t p = from & mask;
     while (n > 0u) {
@@ -485,6 +492,27 @@ static void sola_ring_copy(const int16_t *buf, uint32_t mask, uint32_t from, uin
 
 /* Waveform-matched SOLA splice finder: searches +/- 288 samples (~12 ms, covering every guitar
  * fundamental from E2=82 Hz up!) around `target_d` for the exact phase/slope match to `ref_d`. */
+#if defined(__arm__)
+static inline __attribute__((always_inline)) uint8_t sola_pack_u8(int32_t v, int shift) {
+    int32_t s;
+    __asm__("ssat %0, #8, %1" : "=r"(s) : "r"(v >> shift));
+    return (uint8_t)(s ^ 0x80);
+}
+static inline __attribute__((always_inline)) uint32_t sola_usada8(uint32_t a, uint32_t b, uint32_t acc) {
+    uint32_t r;
+    __asm__("usada8 %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(acc));
+    return r;
+}
+static inline __attribute__((always_inline)) uint32_t sola_load_u32(const uint8_t *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4u);
+    return v;
+}
+#endif
+
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O3")))
+#endif
 static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr,
                                   float ref_d, float target_d, float min_d, float max_d) {
     int ref_i = (int)ref_d;
@@ -500,6 +528,98 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
     if (best_c < lo) best_c = lo;
     if (best_c > hi) best_c = hi;
 
+#if defined(__arm__)
+    int16_t ref16[24];
+    int32_t ref_pk = 0;
+    for (int j = 0; j < 24; j++) {
+        int32_t rv = buf[(wr - (uint32_t)(ref_i + j * 2)) & mask];
+        ref16[j] = (int16_t)rv;
+        int32_t av = (rv < 0) ? -rv : rv;
+        if (av > ref_pk) ref_pk = av;
+    }
+    int16_t span[2 * 288 + 1 + 46];
+    const int top = hi + 46;
+    sola_ring_copy(buf, mask, wr - (uint32_t)top, (uint32_t)(top - lo + 1), span);
+    uint32_t best_sad = 0u;
+    {
+        const int16_t *wt = &span[top - best_c];
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)wt[-j * 2] - (int32_t)ref16[j];
+            best_sad += (uint32_t)(diff < 0 ? -diff : diff);
+        }
+    }
+    if (best_sad == 0u || (ref_pk < 4 && best_sad <= 96u)) {
+        return target_d;
+    }
+
+    int shift = 8;
+    if (ref_pk < 128) shift = 0;
+    else if (ref_pk < 256) shift = 1;
+    else if (ref_pk < 512) shift = 2;
+    else if (ref_pk < 1024) shift = 3;
+    else if (ref_pk < 2048) shift = 4;
+    else if (ref_pk < 4096) shift = 5;
+    else if (ref_pk < 8192) shift = 6;
+    else if (ref_pk < 16384) shift = 7;
+
+    uint8_t ref8[24] __attribute__((aligned(4)));
+    for (int j = 0; j < 24; j++) ref8[j] = sola_pack_u8(ref16[j], shift);
+
+    int n_lags = (hi - lo) >> 1;
+    int n_pack = n_lags + 24;
+    if (n_pack > 320) n_pack = 320;
+    uint8_t win8[320] __attribute__((aligned(4)));
+    const int16_t *sp = &span[top - lo];
+    for (int m = 0; m < n_pack; m++) {
+        win8[m] = sola_pack_u8(sp[-m * 2], shift);
+    }
+
+    uint32_t r0 = sola_load_u32(ref8 + 0u),  r1 = sola_load_u32(ref8 + 4u);
+    uint32_t r2 = sola_load_u32(ref8 + 8u),  r3 = sola_load_u32(ref8 + 12u);
+    uint32_t r4 = sola_load_u32(ref8 + 16u), r5 = sola_load_u32(ref8 + 20u);
+    int m_tgt = (best_c - lo) >> 1;
+    uint32_t best_c_sad = 0xFFFFFFFFu;
+    int coarse_c = best_c;
+    if (m_tgt >= 0 && m_tgt <= n_lags) {
+        const uint8_t *tw = win8 + m_tgt;
+        uint32_t s0 = sola_usada8(sola_load_u32(tw + 0u), r0, 0u);
+        s0 = sola_usada8(sola_load_u32(tw + 4u),  r1, s0);
+        s0 = sola_usada8(sola_load_u32(tw + 8u),  r2, s0);
+        s0 = sola_usada8(sola_load_u32(tw + 12u), r3, s0);
+        s0 = sola_usada8(sola_load_u32(tw + 16u), r4, s0);
+        best_c_sad = sola_usada8(sola_load_u32(tw + 20u), r5, s0);
+    }
+    for (int m = 0; m <= n_lags; m += 2) {
+        const uint8_t *cw = win8 + m;
+        uint32_t sad = sola_usada8(sola_load_u32(cw + 0u), r0, 0u);
+        sad = sola_usada8(sola_load_u32(cw + 4u), r1, sad);
+        sad = sola_usada8(sola_load_u32(cw + 8u), r2, sad);
+        if (sad >= best_c_sad) continue;
+        sad = sola_usada8(sola_load_u32(cw + 12u), r3, sad);
+        sad = sola_usada8(sola_load_u32(cw + 16u), r4, sad);
+        sad = sola_usada8(sola_load_u32(cw + 20u), r5, sad);
+        if (sad < best_c_sad) {
+            best_c_sad = sad;
+            coarse_c = lo + (m << 1);
+        }
+    }
+
+    int flo = coarse_c - 3; if (flo < lo) flo = lo;
+    int fhi = coarse_c + 3; if (fhi > hi) fhi = hi;
+    for (int c = flo; c <= fhi; c++) {
+        const int16_t *w = &span[top - c];
+        uint32_t sad = 0u;
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)w[-j * 2] - (int32_t)ref16[j];
+            sad += (uint32_t)(diff < 0 ? -diff : diff);
+            if (sad >= best_sad) break;
+        }
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_c = c;
+        }
+    }
+#else
 #ifdef FX_PITCH_SOLA_COPY
     if (g_sola_copy) {
         /* span[k] = buf[wr - (hi + 46) + k]: candidate c, step j reads span[hi + 46 - c - 2j] */
@@ -579,6 +699,7 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
             best_c = c;
         }
     }
+#endif
 
     float res = (float)best_c + frac;
     if (res < min_d) res = min_d;
@@ -588,8 +709,14 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
 
 /* Phase-locked SOLA dual-tap pitch reader from circular Q15 ring buffer.
  * Eliminates out-of-tune +/-35 Hz beating on 12-string (+1 Oct), Octave Down, Organ & Whammy! */
+#if defined(__arm__)
+__attribute__((section(".itcm"), noinline))
+static float pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
+                              pitch_voice_t *v, float win_len, float ratio) {
+#else
 static inline float pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
                                      pitch_voice_t *v, float win_len, float ratio) {
+#endif
     uint32_t buf_len = mask + 1u;
     if (win_len > (float)(buf_len - 720u)) win_len = (float)(buf_len - 720u);
     if (win_len < 384.0f) win_len = 384.0f;
@@ -930,7 +1057,12 @@ static void dly_layout_reset(void) {
     }
 }
 
+static int rev_clear_step(rev_inst_t *R);
+
 int fx_background_step(uint32_t max_samples) {
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (rev_clear_step(&g_rev[k])) return 1;
+    }
     if (!g_dly_sdram_ok) return 0;
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         dly_inst_t *D = &g_dly[k];
@@ -961,7 +1093,8 @@ static int fx_reset_region(uint32_t r, uint8_t **p, uint32_t *n) {
     r -= 2u * FX_TIME_INSTANCES;
     if (r < FX_TIME_INSTANCES) {
         *p = (uint8_t *)g_plate_sdram[r];
-        *n = (g_plate_sdram[r] && g_rev[r].pl.mode != 0u) ? (PLATE_SLOW_SAMPLES * sizeof(float)) : 0u;
+        *n = (g_plate_sdram[r] && (g_rev[r].plate_dirty || g_rev[r].pl.mode != 0u))
+             ? (PLATE_SLOW_SAMPLES * sizeof(float)) : 0u;
         return 1;
     }
     return 0;
@@ -3028,8 +3161,8 @@ void fx_process_delay(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]
  *           5=Studio Plate, 6=Cloud (figure-of-eight tank, fx_plate.c)
  *    p0=Decay, p1=Damping, p2=Mix, p3=Stereo Width / Shimmer Amount
  * ---------------------------------------------------------------------------- */
-static inline float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *filt,
-                             float in, float fb, float damp1, float damp2) {
+static inline DSP_ALWAYS_INLINE float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *filt,
+                                               float in, float fb, float damp1, float damp2) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
     float out = fxs_ld(buf[k]);
@@ -3043,7 +3176,7 @@ static inline float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *fil
 }
 
 /* True unity-gain Schroeder allpass (|H(e^jw)| == 1.0 at all frequencies, zero metallic comb ripple). */
-static inline float rev_allpass(fxs_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
+static inline DSP_ALWAYS_INLINE float rev_allpass(fxs_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
     float bufout = fxs_ld(buf[k]);
@@ -3070,20 +3203,66 @@ void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc) {
     R->drip_cc = drip_cc & 0x7Fu;
 }
 
-static void rev_clear_inst(rev_inst_t *R) {
+#define REV_TANK_BYTES       ((uint32_t)sizeof(rev_tank_t))
+#define REV_PLATE_SLOW_BYTES ((uint32_t)(PLATE_SLOW_SAMPLES * sizeof(float)))
+#define REV_CLR_FAST_CHUNK   4096u
+#define REV_CLR_SLOW_CHUNK   2048u
+
+static void rev_begin_clear(rev_inst_t *R, int need_slow) {
     rev_tank_t *t = R->t;
     float *pm = R->plate_mem;
     float dry_cut = R->dry_cut_slew;
     uint8_t mod_cc = R->mod_cc;
     uint8_t drip_cc = R->drip_cc;
-    if (t) memset(t, 0, sizeof(*t));
-    if (pm && R->pl.mode != 0u) memset(pm, 0, PLATE_SLOW_SAMPLES * sizeof(float));
+    uint8_t td = R->tank_dirty;
+    uint8_t pd = R->plate_dirty;
     memset(R, 0, sizeof(*R));
     R->t = t;
     R->plate_mem = pm;
     R->dry_cut_slew = dry_cut;
     R->mod_cc = mod_cc;
     R->drip_cc = drip_cc;
+    R->tank_dirty = td;
+    R->plate_dirty = pd;
+#if defined(__arm__)
+    uint32_t fo = (td && t) ? 0u : REV_TANK_BYTES;
+    uint32_t so = (need_slow && pd && pm) ? 0u : REV_PLATE_SLOW_BYTES;
+    if (fo < REV_TANK_BYTES || so < REV_PLATE_SLOW_BYTES) {
+        R->clr_fast_off = fo;
+        R->clr_slow_off = so;
+        R->clearing = 1u;
+    }
+#else
+    if (td && t) { memset(t, 0, sizeof(*t)); R->tank_dirty = 0u; }
+    if (need_slow && pd && pm) { memset(pm, 0, REV_PLATE_SLOW_BYTES); R->plate_dirty = 0u; }
+#endif
+}
+
+static int rev_clear_step(rev_inst_t *R) {
+    if (!R->clearing) return 0;
+    if (R->clr_fast_off < REV_TANK_BYTES && R->t) {
+        uint32_t rem = REV_TANK_BYTES - R->clr_fast_off;
+        uint32_t n = (rem > REV_CLR_FAST_CHUNK) ? REV_CLR_FAST_CHUNK : rem;
+        memset((uint8_t *)R->t + R->clr_fast_off, 0, n);
+        R->clr_fast_off += n;
+        if (R->clr_fast_off >= REV_TANK_BYTES) R->tank_dirty = 0u;
+        if (R->clr_fast_off >= REV_TANK_BYTES && R->clr_slow_off >= REV_PLATE_SLOW_BYTES)
+            R->clearing = 0u;
+        return 1;
+    }
+    if (R->clr_slow_off < REV_PLATE_SLOW_BYTES && R->plate_mem) {
+        uint32_t rem = REV_PLATE_SLOW_BYTES - R->clr_slow_off;
+        uint32_t n = (rem > REV_CLR_SLOW_CHUNK) ? REV_CLR_SLOW_CHUNK : rem;
+        memset((uint8_t *)R->plate_mem + R->clr_slow_off, 0, n);
+        R->clr_slow_off += n;
+        if (R->clr_slow_off >= REV_PLATE_SLOW_BYTES) {
+            R->plate_dirty = 0u;
+            R->clearing = 0u;
+        }
+        return 1;
+    }
+    R->clearing = 0u;
+    return 0;
 }
 
 /* Reverb Mix -> wet target + dry cut (0..1): p2 <= 64 keeps 100% dry, p2 > 64 blends to true 100%
@@ -3153,12 +3332,6 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
  * Runs from ITCM via the cold blob. */
 EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b,
                                      int input_en, int kind) {
-    if (R->pl.mode != (uint8_t)(kind + 1) || R->sp.active) {
-        R->sp.active = 0u;
-        memset(R->t->plate_fast, 0, PLATE_FAST_SAMPLES * sizeof(float));
-        memset(R->plate_mem, 0, PLATE_SLOW_SAMPLES * sizeof(float));
-        plate_setup(&R->pl, kind);
-    }
     const int shimmer = (kind == PLATE_SHIMMER);
     float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
     float in_pk = 0.0f;
@@ -3199,10 +3372,34 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
     rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
 }
 
+static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t *R,
+                                                                       float l[DSP_BLOCK_SIZE],
+                                                                       float r[DSP_BLOCK_SIZE],
+                                                                       const fx_block_t *b,
+                                                                       int input_en) {
+    float mix_tgt, dry_cut_tgt;
+    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
+    (void)mix_tgt;
+    float dc = R->dry_cut_slew;
+    const float dc_step = 1.0f / (6.0f * 48.0f);
+    if (dc <= 0.0f && dry_cut_tgt <= 0.0f) return;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        if (dc < dry_cut_tgt) { dc += dc_step; if (dc > dry_cut_tgt) dc = dry_cut_tgt; }
+        else if (dc > dry_cut_tgt) { dc -= dc_step; if (dc < dry_cut_tgt) dc = dry_cut_tgt; }
+        if (dry_cut_tgt == 0.0f && dc < 1e-5f) dc = 0.0f;
+        else if (dry_cut_tgt == 1.0f && dc > 1.0f - 1e-5f) dc = 1.0f;
+        float dry_g = 1.0f - sw_fade_shape(dc);
+        l[i] *= dry_g;
+        r[i] *= dry_g;
+    }
+    R->dry_cut_slew = dc;
+}
+
 __attribute__((section(".itcm"), optimize("Os")))
 void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
-    if (R->clear_req) rev_clear_inst(R);
+    if (R->clear_req) rev_begin_clear(R, (R->pl.mode != 0u) ? 1 : 0);
+    if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
     rev_tank_t *T = R->t;
     if (!input_en && R->drain_blocks == 0u) {
 #ifdef FX_CLICKLESS_BLOCKS
@@ -3224,18 +3421,34 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
 
     uint8_t mode = fx_sub_model(b->model);
     if (mode >= 5u) { /* 5 Studio Plate, 6 Cloud, 7 Shimmer Plate: the float tank */
-        if (ext_itcm_ready() && R->plate_mem) { rev_plate_block(R, l, r, b, input_en, (int)mode - 5); return; }
+        if (ext_itcm_ready() && R->plate_mem) {
+            int kind = (int)mode - 5;
+            if (R->pl.mode != (uint8_t)(kind + 1) || R->sp.active) {
+                R->sp.active = 0u;
+                if (R->tank_dirty || R->plate_dirty) {
+                    rev_begin_clear(R, 1);
+                    if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
+                }
+                plate_setup(&R->pl, kind);
+            }
+            R->tank_dirty = 1u;
+            R->plate_dirty = 1u;
+            rev_plate_block(R, l, r, b, input_en, kind);
+            return;
+        }
         /* without SDRAM / cold ITCM: the nearest classic type */
         mode = (mode == 5u) ? 1u : ((mode == 7u) ? 4u : 0u);
     }
     if (mode == 2u && ext_itcm_ready() && T) {
         /* v1.6 (#76): clean-room MIT Spring Reverb tank in T->plate_fast (zero DTCM bloat). */
         if (!R->sp.active || R->last_mode != 2u || R->pl.mode != 0u) {
-            rev_clear_inst(R);
-            spring_reset(&R->sp, T->plate_fast);
+            rev_begin_clear(R, 0);
+            if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
+            spring_reset(&R->sp, NULL);
             R->sp.active = 1u;
             R->last_mode = 2u;
         }
+        R->tank_dirty = 1u;
         float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
         float in_pk = 0.0f;
 #ifdef FX_CLICKLESS_BLOCKS
@@ -3275,13 +3488,17 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
         return;
     }
-    if (R->pl.mode || R->sp.active) rev_clear_inst(R); /* back from plate/cloud/spring: start combs clean */
+    if (R->pl.mode || R->sp.active) {
+        rev_begin_clear(R, 0);
+        if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
+    }
     /* shim_buf is shared between Shimmer's +1 oct ring (mode 4) and natural pre-delay (modes 0..3) */
     if (R->last_mode != mode && (R->last_mode == 4u || mode == 4u)) {
         memset(T->shim_buf, 0, sizeof(T->shim_buf));
         R->shim_wr = 0u;
     }
     R->last_mode = mode;
+    R->tank_dirty = 1u;
     /* Effective comb lengths, diffusion & natural pre-delay per reverb architecture (v1.3.62) */
     uint16_t c0l = RC0_L, c1l = RC1_L, c2l = RC2_L, c3l = RC3_L;
     uint16_t c0r = RC0_R, c1r = RC1_R, c2r = RC2_R, c3r = RC3_R;

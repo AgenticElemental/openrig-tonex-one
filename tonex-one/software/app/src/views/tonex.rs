@@ -6110,7 +6110,7 @@ fn block_inspector_card(
                         blk,
                         1,
                         "Pick Attack",
-                        "Velocity-sensitive pick-attack transient snap (0%..200%, default 100%). Requires FW v1.4.3+.",
+                        "Velocity-sensitive pick-attack transient snap (0%..200%, default 100%). Requires FW v1.4.3+ (stronger pick snap on FW v1.4.11+).",
                         64,
                         |v| {
                             if v == 0 {
@@ -6355,11 +6355,30 @@ fn block_inspector_card(
                                 blk,
                                 1,
                                 "Volume Collapse",
-                                "Dynamic Shields-Blender-style volume drop & recovery on hard attacks (0% = tonal sag only, 100% = extreme brownout). Requires FW v1.4.3+.",
+                                "Dynamic Shields-Blender-style volume drop & recovery on hard attacks (0% = tonal sag only, 100% = extreme brownout). Requires FW v1.4.3+ (deeper brownout range on FW v1.4.11+).",
                                 77,
                                 |v| {
                                     if v == 0 {
                                         "60%".into()
+                                    } else {
+                                        format!("{}%", ((v - 1) as u32 * 100 + 63) / 126)
+                                    }
+                                },
+                                out,
+                            );
+                            v16_ext_p_slider_gated(
+                                ui,
+                                tonex,
+                                blk,
+                                2,
+                                "Erratic",
+                                "Erratic dying-battery / unstable-rectifier volume sputter and sag variance (0% = steady, 100% = wild sputter, default 30%). Requires FW v1.4.11+.",
+                                39,
+                                tonex.supports_v1411(),
+                                "Requires FW v1.4.11+ (update in Firmware tab).",
+                                |v| {
+                                    if v == 0 {
+                                        "30%".into()
                                     } else {
                                         format!("{}%", ((v - 1) as u32 * 100 + 63) / 126)
                                     }
@@ -7373,7 +7392,7 @@ fn block_inspector_card(
                             blk,
                             1,
                             "Drip",
-                            "Spring surf drip & dispersion intensity (0 = default 75%). Requires FW v1.4.8+.",
+                            "Spring surf drip & dispersion intensity (0 = default 75%). Requires FW v1.4.8+ (extreme surf drip range on FW v1.4.11+).",
                             0,
                             |v| {
                                 if v == 0 {

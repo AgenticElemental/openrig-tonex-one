@@ -509,6 +509,142 @@ static void check_lofi_reverb_rt60_and_damp(void) {
            late_rms[0], late_rms[1], diff[0], diff[1]);
 }
 
+static void check_sag_erratic_chaos(void) {
+    /* chaos=0% (ext[2]=1) must be strictly deterministic with zero sputter. */
+    fx_v16_reset_all();
+    uint8_t ep0[4] = { 0u, 127u, 1u, 0u };
+    fx_v16_set_ext_p(0, ep0);
+    fx_block_t b = { 1, 0, { 15u, 120u, 60u, 127u } };
+    for (int blk = 0; blk < 200; blk++) {
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float x = 0.75f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+            l[i] = r[i] = x;
+        }
+        fx_v16_begin_block();
+        fx_v16_process_sag(0, l, r, &b);
+        assert(g_v16->sag[0].hit_scale == 1.0f);
+        assert(g_v16->sag[0].sputter_env == 0.0f);
+    }
+    /* Measure steady-state rail variance at chaos=0% vs chaos=100% across sustained audio. */
+    double rail_var[2] = { 0.0, 0.0 };
+    const uint8_t chaos_vals[2] = { 1u, 127u };
+    for (int c = 0; c < 2; c++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, 127u, chaos_vals[c], 0u };
+        fx_v16_set_ext_p(0, ep);
+        double sum = 0.0, sum2 = 0.0;
+        int n = 0;
+        for (int blk = 0; blk < 800 * (48 / DSP_BLOCK_SIZE); blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float x = 0.70f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+                l[i] = r[i] = x;
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &b);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                assert(isfinite(l[i]) && isfinite(r[i]));
+                assert(fabsf(l[i]) <= 1.501f && fabsf(r[i]) <= 1.501f);
+            }
+            if (blk >= 100 * (48 / DSP_BLOCK_SIZE)) {
+                double vr = (double)g_v16->sag[0].v_rail;
+                sum += vr;
+                sum2 += vr * vr;
+                n++;
+            }
+        }
+        double mean = sum / (double)n;
+        rail_var[c] = (sum2 / (double)n) - mean * mean;
+    }
+    assert(rail_var[1] > rail_var[0] + 1e-4);
+    /* Verify all 3 modes remain finite & bounded at chaos=100%, collapse=100%. */
+    for (uint8_t m = 0u; m < 3u; m++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { m, 127u, 127u, 0u };
+        fx_v16_set_ext_p(0, ep);
+        for (int blk = 0; blk < 120 * (48 / DSP_BLOCK_SIZE); blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = 0.80f * sinf(0.04f * (float)(blk * DSP_BLOCK_SIZE + i));
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &b);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                assert(isfinite(l[i]) && isfinite(r[i]));
+                assert(fabsf(l[i]) <= 1.501f && fabsf(r[i]) <= 1.501f);
+            }
+        }
+    }
+    printf("  sag erratic chaos OK (var0=%.6f vs var100=%.6f, all 3 modes bounded)\n",
+           rail_var[0], rail_var[1]);
+
+    /* Regression #1: Silence recovery — no self-sustaining sputter noise after 100 ms burst + 12 s silence. */
+    {
+        const int bpm = 48 / DSP_BLOCK_SIZE;
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, 0u, 127u, 0u }; /* mode 0, default collapse, max erratic */
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t bs = { 1, 0, { 15u, 127u, 127u, 127u } }; /* max sag, max recovery */
+        for (int blk = 0; blk < 100 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = 0.85f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &bs);
+        }
+        double acc = 0.0;
+        int cnt = 0;
+        for (int blk = 0; blk < 12000 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &bs);
+            if (blk >= 11000 * bpm) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    acc += (double)(l[i] * l[i]);
+                    cnt++;
+                }
+            }
+        }
+        float sil_rms = sqrtf((float)(acc / (double)cnt));
+        float vr_end = g_v16->sag[0].v_rail;
+        assert(sil_rms < 1e-4f);
+        assert(vr_end >= 0.99f);
+        printf("  sag silence recovery OK (last 1s rms=%.2e, v_rail=%.4f)\n", sil_rms, vr_end);
+    }
+
+    /* Regression #2: Turning Erratic (ext[2]) from 100% to 0% mid-sustain clears hit_scale immediately. */
+    {
+        const int bpm = 48 / DSP_BLOCK_SIZE;
+        fx_v16_reset_all();
+        uint8_t ep_hi[4] = { 0u, 127u, 127u, 0u };
+        uint8_t ep_lo[4] = { 0u, 127u, 1u,   0u };
+        fx_block_t bs = { 1, 0, { 15u, 120u, 60u, 127u } };
+        fx_v16_set_ext_p(0, ep_hi);
+        for (int blk = 0; blk < 150 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = 0.75f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &bs);
+        }
+        fx_v16_set_ext_p(0, ep_lo);
+        for (int blk = 0; blk < 20 * bpm; blk++) {
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = 0.75f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
+            }
+            fx_v16_begin_block();
+            fx_v16_process_sag(0, l, r, &bs);
+            assert(g_v16->sag[0].hit_scale == 1.0f);
+            assert(g_v16->sag[0].sputter_env == 0.0f);
+        }
+        printf("  sag Erratic 100%%->0%% live reset OK (hit_scale=1.0, sputter_env=0.0)\n");
+    }
+}
+
 static void check_sag_volume_collapse(void) {
     float out_rms[2] = { 0.0f, 0.0f };
     const uint8_t col_vals[2] = { 1u, 127u }; /* tonal-only vs deep collapse */
@@ -615,6 +751,7 @@ int main(void) {
 
     check_sag_collapse_and_recover();
     check_sag_volume_collapse();
+    check_sag_erratic_chaos();
     check_lofi_reverb_rt60_and_damp();
     check_log_mix_taper(6); /* aw_galactic */
     check_log_mix_taper(7); /* aw_cybercity */

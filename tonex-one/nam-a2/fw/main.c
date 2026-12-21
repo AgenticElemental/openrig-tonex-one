@@ -3296,13 +3296,28 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 mics_ptr = mic_buf;
             }
         }
-        int defer_live = (slot == dsp_state()->active_slot && g_silent_active_dirty) ? 1 : 0;
+        const dsp_state_t *cur_st = dsp_state();
+        int cab_rebuild = 0;
+        if (slot == cur_st->active_slot) {
+            if ((fxb[FX_CAB1].model != CAB_MODEL_CUSTOM && fxb[FX_CAB1].model != cur_st->fx[FX_CAB1].model) ||
+                (fxb[FX_CAB2].model != CAB_MODEL_CUSTOM && fxb[FX_CAB2].model != cur_st->fx[FX_CAB2].model)) {
+                cab_rebuild = 1;
+            } else if (mics_ptr && (memcmp(mics_ptr, cur_st->cab_mic, sizeof(cur_st->cab_mic)) != 0)) {
+                cab_rebuild = 1;
+            }
+        }
+        int defer_live = (slot == cur_st->active_slot && (g_silent_active_dirty || cab_rebuild)) ? 1 : 0;
         int ok = dsp_write_slot_state((int)slot, cc_to_f(p[1]), cc_to_f(p[2]), cc_to_f(p[3]),
                                       cc_to_f(p[4]), cc_to_f(p[5]), p[6] & 7u, route_from_wire7_cold(p[7]),
                                       ord, fxb, lanes_ptr, sp_ptr, mics_ptr, defer_live);
         if (ok && defer_live) {
+            uint8_t prev_bypass = cur_st->bypass;
+            int silent_dirty = (g_silent_active_dirty != 0u);
+            uint8_t want_route = route_from_wire7_cold(p[7]);
             g_silent_active_dirty = 0u;
             dsp_select_slot(slot);
+            if (!silent_dirty) dsp_state()->bypass = prev_bypass;
+            dsp_state()->route_mode = want_route;
         }
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x75, (uint8_t)(slot & 0x7Fu), (uint8_t)(ok ? 0 : 1) };
         int an = 7;
@@ -5178,12 +5193,18 @@ void fw_main(void) {
 
         if (!pump_audio_if_ready()) {
             /* Run a preset-switch background slice only when ample runway remains before the next
-             * audio block, or after 4 blocks so switching never starves on heavy rigs. */
-            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
+             * audio block, or (on ik129) after 6 blocks with healthy TX cushion so switching never starves. */
+#if DSP_BLOCK_SIZE <= 24
+            const uint32_t bg_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 5u) / 12u;
+#else
+            const uint32_t bg_max_rx = 30u;
+#endif
             const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
             int bg_ran = 0;
 #if DSP_BLOCK_SIZE <= 24
-            if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
+            if (codec_rx_available() <= bg_max_rx ||
+                ((uint32_t)(g_audio_blocks - g_bg_last_blk) >= 6u &&
+                 codec_tx_buffered() >= spec_min_tx)) {
                 g_bg_last_blk = g_audio_blocks;
                 bg_ran = dsp_background_step();
                 (void)pump_audio_if_ready();

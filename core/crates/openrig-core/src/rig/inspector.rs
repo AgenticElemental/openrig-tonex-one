@@ -52,9 +52,18 @@ pub fn show_inspector_stack(
     let prev: Option<ScrollAnchor> = ui.ctx().data(|d| d.get_temp(anchor_id));
     let pending_offset: Option<f32> = ui.ctx().data_mut(|d| d.remove_temp(offset_id));
 
+    let popup_open = popup_or_menu_open(ui.ctx());
+    if popup_open {
+        let _ = clear_touch_gesture(ui.ctx());
+    } else if touch_gesture_cancelled(ui)
+        && clear_touch_gesture(ui.ctx()).is_some_and(|g| g.started_on_slider)
+    {
+        ui.ctx().stop_dragging();
+    }
     let mut area = egui::ScrollArea::vertical()
         .id_salt((view.id_salt, "inspector_stack"))
-        .auto_shrink(false);
+        .auto_shrink(false)
+        .enable_scrolling(!popup_open);
     if let Some(y) = pending_offset {
         area = area.vertical_scroll_offset(y);
     }
@@ -399,8 +408,83 @@ struct TouchSlideGesture {
     last_scroll_pass: u64,
 }
 
+fn popup_or_menu_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.any_popup_open()) || crate::menu_guard::context_menu_open(ctx)
+}
+
+fn touch_gesture_cancelled(ui: &egui::Ui) -> bool {
+    if !crate::layout::get(ui.ctx()).touch {
+        return false;
+    }
+    ui.input(|i| {
+        let mut cancelled = false;
+        let mut saw_primary_release = false;
+        let mut saw_fresh_press = false;
+        for ev in &i.events {
+            match ev {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::Start,
+                    ..
+                } => {
+                    cancelled = false;
+                    saw_primary_release = false;
+                    saw_fresh_press = true;
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    saw_primary_release = true;
+                    cancelled = false;
+                }
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                } => {
+                    cancelled = true;
+                }
+                egui::Event::PointerGone => {
+                    if !saw_primary_release {
+                        cancelled = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cancelled
+            || (!saw_fresh_press && i.pointer.primary_down() && i.pointer.latest_pos().is_none())
+    })
+}
+
+fn clear_touch_gesture(ctx: &egui::Context) -> Option<TouchSlideGesture> {
+    let id = egui::Id::new("openrig_touch_slide_axis");
+    ctx.data_mut(|d| {
+        let prev = d.get_temp::<TouchSlideGesture>(id);
+        if prev.is_some() {
+            d.remove::<TouchSlideGesture>(id);
+        }
+        prev
+    })
+}
+
 fn touch_slider_allows_edit(ui: &egui::Ui) -> bool {
     let id = egui::Id::new("openrig_touch_slide_axis");
+    if popup_or_menu_open(ui.ctx()) {
+        let _ = clear_touch_gesture(ui.ctx());
+        return false;
+    }
+    if touch_gesture_cancelled(ui) {
+        if clear_touch_gesture(ui.ctx()).is_some_and(|g| g.started_on_slider) {
+            ui.ctx().stop_dragging();
+        }
+        return false;
+    }
     let (primary_down, primary_pressed, primary_released, press_origin, cur_pos) = ui.input(|i| {
         (
             i.pointer.primary_down(),
@@ -492,8 +576,9 @@ pub fn primary_slider<'a, Num: egui::emath::Numeric>(
     value: &'a mut Num,
     range: std::ops::RangeInclusive<Num>,
 ) -> egui::Slider<'a> {
-    let allow_edit = slider_allows_edit(ui);
-    let touch = crate::layout::get(ui.ctx()).touch;
+    let popup_open = popup_or_menu_open(ui.ctx());
+    let allow_edit = !popup_open && slider_allows_edit(ui);
+    let touch = !popup_open && crate::layout::get(ui.ctx()).touch;
     let gesture = if touch { touch_slide_gesture(ui) } else { None };
     let touch_vertical = gesture.is_some_and(|g| g.axis == TouchSlideAxis::Vertical);
     if touch_vertical {
@@ -514,7 +599,14 @@ pub fn primary_slider<'a, Num: egui::emath::Numeric>(
         }
     }
     let ctx_for_drag = ui.ctx().clone();
-    let range_f64 = range.start().to_f64()..=range.end().to_f64();
+    let range_min = range.start().to_f64();
+    let range_max = range.end().to_f64();
+    let (clamp_lo, clamp_hi) = if range_min <= range_max {
+        (range_min, range_max)
+    } else {
+        (range_max, range_min)
+    };
+    let range_f64 = range_min..=range_max;
     let slf = egui::Slider::from_get_set(range_f64, move |v: Option<f64>| {
         if let Some(v) = v {
             if touch {
@@ -535,8 +627,11 @@ pub fn primary_slider<'a, Num: egui::emath::Numeric>(
                 *value = Num::from_f64(v);
             }
         }
-        value.to_f64()
-    });
+        value.to_f64().clamp(clamp_lo, clamp_hi)
+    })
+    // Avoid egui's unconditional set_value(old_value) on every frame (SliderClamping::Always),
+    // which otherwise falsely marks TouchSlideGesture.started_on_slider for non-slider drags.
+    .clamping(egui::SliderClamping::Edits);
     if Num::INTEGRAL {
         slf.integer()
     } else {
@@ -1427,5 +1522,541 @@ mod tests {
             }],
         );
         assert_eq!(val, 64);
+    }
+
+    #[test]
+    fn issue77_combobox_touch_scroll_moves_popup_1to1_and_locks_inspector_stack() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        theme::apply_touch(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 780.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 780.0), true),
+            );
+        });
+
+        let mut selected_item: usize = 0;
+        let items: Vec<String> = (0..22).map(|i| format!("Block Type Item {i}")).collect();
+        let mut sliders = [50u8; 6];
+        let v = view(&[true], NodeId::Block(0));
+        let mut scroll_to_sel = false;
+        let mut t = 1.0_f64;
+
+        struct TallCard<'a> {
+            selected_item: &'a mut usize,
+            items: &'a [String],
+            sliders: &'a mut [u8; 6],
+            combo_rect: egui::Rect,
+            popup_rect: egui::Rect,
+            popup_item_ys: Vec<(usize, egui::Rect)>,
+            card_top_y: f32,
+            slider_rects: Vec<egui::Rect>,
+        }
+
+        impl InspectorHost for TallCard<'_> {
+            fn card(&mut self, ui: &mut egui::Ui, _node: NodeId) -> egui::Response {
+                let frame_resp = card_frame(true, Color32::from_rgb(100, 180, 255)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    card_header(
+                        ui,
+                        Color32::from_rgb(100, 180, 255),
+                        true,
+                        "EFFECT",
+                        "Noise Gate",
+                    );
+                    ui.add_space(6.0);
+                    let combo_out = egui::ComboBox::from_id_salt(("test_fx_cat", 0usize))
+                        .height(260.0)
+                        .selected_text(&self.items[*self.selected_item])
+                        .show_ui(ui, |ui| {
+                            self.popup_rect = ui.clip_rect();
+                            for (idx, name) in self.items.iter().enumerate() {
+                                let r = ui.selectable_value(self.selected_item, idx, name);
+                                self.popup_item_ys.push((idx, r.rect));
+                            }
+                        });
+                    self.combo_rect = combo_out.response.rect;
+                    ui.add_space(12.0);
+                    for (i, val) in self.sliders.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            left_label(ui, 80.0, RichText::new(format!("Param {i}")));
+                            let sr = ui.add(primary_slider(ui, val, 0..=127).show_value(false));
+                            self.slider_rects.push(sr.rect);
+                        });
+                        ui.add_space(120.0);
+                    }
+                });
+                self.card_top_y = frame_resp.response.rect.top();
+                frame_resp.response
+            }
+        }
+
+        let mut step = |events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut c_rect = egui::Rect::NOTHING;
+            let mut p_rect = egui::Rect::NOTHING;
+            let mut item_rects = Vec::new();
+            let mut card_y = f32::NAN;
+            let mut s_rects = Vec::new();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut host = TallCard {
+                        selected_item: &mut selected_item,
+                        items: &items,
+                        sliders: &mut sliders,
+                        combo_rect: egui::Rect::NOTHING,
+                        popup_rect: egui::Rect::NOTHING,
+                        popup_item_ys: Vec::new(),
+                        card_top_y: f32::NAN,
+                        slider_rects: Vec::new(),
+                    };
+                    show_inspector_stack(
+                        ui,
+                        &v,
+                        InspectorFilter::SelectedOnly,
+                        &mut scroll_to_sel,
+                        &mut host,
+                    );
+                    c_rect = host.combo_rect;
+                    p_rect = host.popup_rect;
+                    item_rects = host.popup_item_ys;
+                    card_y = host.card_top_y;
+                    s_rects = host.slider_rects;
+                });
+            });
+            (c_rect, p_rect, item_rects, card_y, s_rects, selected_item, sliders)
+        };
+
+        let touch_events = |phase: egui::TouchPhase, pos: egui::Pos2| -> Vec<egui::Event> {
+            let te = egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: Some(1.0),
+            };
+            match phase {
+                egui::TouchPhase::Start => vec![
+                    te,
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                egui::TouchPhase::Move => vec![te, egui::Event::PointerMoved(pos)],
+                egui::TouchPhase::End => vec![
+                    te,
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerGone,
+                ],
+                egui::TouchPhase::Cancel => vec![te, egui::Event::PointerGone],
+            }
+        };
+
+        // 1. Settle layout and open ComboBox popup via touch tap.
+        step(vec![]);
+        let (c_rect, _, _, initial_card_y, s_rects, _, _) = step(vec![]);
+        let tap_combo = c_rect.center();
+        step(touch_events(egui::TouchPhase::Start, tap_combo));
+        step(touch_events(egui::TouchPhase::End, tap_combo));
+        step(vec![]);
+        let (_, p_rect, item_rects0, card_y_open, _, _, _) = step(vec![]);
+        assert!(ctx.memory(|m| m.any_popup_open()), "popup should be open");
+        assert!(
+            ctx.data(|d| d.get_temp::<TouchSlideGesture>(egui::Id::new("openrig_touch_slide_axis")))
+                .is_none(),
+            "stale TouchSlideGesture must be cleared while popup is open"
+        );
+        let item0_start = item_rects0[0].1.top();
+
+        // 2. Two consecutive vertical swipes inside the popup (overlapping sliders behind it).
+        let start = egui::pos2(c_rect.center().x, p_rect.center().y);
+        assert!(
+            ctx.layer_id_at(start)
+                .is_some_and(|l| l.order == egui::Order::Foreground),
+            "swipe start must land on popup layer"
+        );
+
+        let mut last_item0 = item0_start;
+        for swipe_dist in [120.0_f32, 90.0_f32] {
+            let before = last_item0;
+            step(touch_events(egui::TouchPhase::Start, start));
+            let steps = (swipe_dist / 15.0) as usize;
+            for k in 1..=steps {
+                let (_, _, _, card_y_now, _, _, _) = step(touch_events(
+                    egui::TouchPhase::Move,
+                    egui::pos2(start.x, start.y - k as f32 * 15.0),
+                ));
+                assert!(
+                    (card_y_now - card_y_open).abs() < 0.01,
+                    "background inspector_stack must not scroll behind open popup ({card_y_open} -> {card_y_now})"
+                );
+            }
+            let (_, _, items_end, card_y_end, _, _, sliders_end) = step(touch_events(
+                egui::TouchPhase::End,
+                egui::pos2(start.x, start.y - swipe_dist),
+            ));
+            last_item0 = items_end[0].1.top();
+            assert!(
+                (card_y_end - card_y_open).abs() < 0.01,
+                "background inspector_stack must not scroll on popup swipe end"
+            );
+            assert_eq!(sliders_end, [50u8; 6], "background sliders must stay untouched");
+            let scrolled = before - last_item0;
+            assert!(
+                (scrolled - swipe_dist).abs() <= 20.0,
+                "popup should scroll ~1:1 with finger drag (expected ~{swipe_dist}, got {scrolled})"
+            );
+            step(vec![]);
+        }
+
+        // 3. Tap a visible scrolled-in item inside the popup to select it and close popup.
+        let (_, _, visible_items, _, _, _, _) = step(vec![]);
+        let (target_idx, target_rect) = visible_items
+            .iter()
+            .find(|(idx, r)| *idx >= 8 && p_rect.contains(r.center()))
+            .copied()
+            .expect("should find a scrolled-in item inside the popup");
+        let tap_item = egui::pos2(c_rect.center().x, target_rect.center().y);
+        step(touch_events(egui::TouchPhase::Start, tap_item));
+        step(touch_events(egui::TouchPhase::End, tap_item));
+        let (_, _, _, _, _, sel_after, _) = step(vec![]);
+        assert_eq!(sel_after, target_idx, "tapping popup item should select it");
+        assert!(!ctx.memory(|m| m.any_popup_open()), "tapping item should close popup");
+
+        // 4. With popup closed, vertical swipe over a primary_slider still scrolls inspector_stack
+        //    without changing the slider value (#130).
+        let slider_pos = s_rects[1].center();
+        step(touch_events(egui::TouchPhase::Start, slider_pos));
+        for dy in [15.0_f32, 30.0, 45.0, 60.0, 75.0, 90.0, 105.0, 120.0] {
+            step(touch_events(
+                egui::TouchPhase::Move,
+                egui::pos2(slider_pos.x, slider_pos.y - dy),
+            ));
+        }
+        let (_, _, _, card_y_after_swipe, _, _, sliders_after) = step(touch_events(
+            egui::TouchPhase::End,
+            egui::pos2(slider_pos.x, slider_pos.y - 120.0),
+        ));
+        assert!(
+            initial_card_y - card_y_after_swipe >= 30.0,
+            "with popup closed, vertical swipe over slider must scroll inspector_stack (before={initial_card_y}, after={card_y_after_swipe})"
+        );
+        assert_eq!(sliders_after, [50u8; 6], "vertical swipe over slider must not edit slider value");
+    }
+
+    #[test]
+    fn touch_cancel_and_pointer_gone_clear_gesture_and_drag_state() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        theme::apply_touch(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 400.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 400.0), true),
+            );
+        });
+        let mut t = 1.0_f64;
+        let mut val: u8 = 40;
+        let mut step = |val: &mut u8, events: Vec<egui::Event>| -> (egui::Rect, f32) {
+            t += 1.0 / 60.0;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut scroll_y = 0.0_f32;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt("cancel_test_scroll")
+                        .show(ui, |ui| {
+                            ui.add_space(40.0);
+                            slider_rect = ui
+                                .add(primary_slider(ui, val, 0..=127).show_value(false))
+                                .rect;
+                            ui.add_space(600.0);
+                        });
+                    scroll_y = out.state.offset.y;
+                });
+            });
+            (slider_rect, scroll_y)
+        };
+
+        let (rect, _) = step(&mut val, vec![]);
+        let start = rect.center();
+        let te = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: Some(1.0),
+        };
+
+        // 1. Begin touch drag on the slider.
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::Start, start),
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(ctx.dragged_id().is_some(), "slider press should start a drag");
+        assert!(
+            ctx.data(|d| d.get_temp::<TouchSlideGesture>(egui::Id::new("openrig_touch_slide_axis")))
+                .is_some(),
+            "gesture state should be active during touch drag"
+        );
+
+        // 2. Android TouchPhase::Cancel + PointerGone WITHOUT PointerButton release.
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::Cancel, egui::pos2(start.x, start.y - 20.0)),
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<TouchSlideGesture>(egui::Id::new("openrig_touch_slide_axis")))
+                .is_none(),
+            "TouchPhase::Cancel must clear TouchSlideGesture"
+        );
+        assert!(
+            ctx.dragged_id().is_none(),
+            "TouchPhase::Cancel must clear active drag"
+        );
+        assert_eq!(val, 40, "cancelled touch must not edit slider value");
+
+        // 3. Subsequent touch horizontal drag still works cleanly.
+        let far_right = egui::pos2(rect.right() - 10.0, start.y);
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::Start, start),
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::Move, far_right),
+                egui::Event::PointerMoved(far_right),
+            ],
+        );
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::End, far_right),
+                egui::Event::PointerButton {
+                    pos: far_right,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(
+            val > 80,
+            "subsequent horizontal touch drag should work after cancel, got {val}"
+        );
+
+        // 4. On touch, PointerGone followed by a fresh press in the same frame must NOT cancel the new drag.
+        step(
+            &mut val,
+            vec![
+                egui::Event::PointerGone,
+                te(egui::TouchPhase::Start, start),
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            ctx.dragged_id().is_some(),
+            "same-frame PointerGone followed by fresh touch press must keep new drag active"
+        );
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::End, start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ],
+        );
+
+        // 5. On desktop (touch: false), PointerGone must NOT cancel an active drag.
+        let desk_ctx = egui::Context::default();
+        desk_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(1280.0, 720.0), false),
+            );
+        });
+        let mut dt = 1.0_f64;
+        let mut dval: u8 = 50;
+        let mut dstep = |v: &mut u8, events: Vec<egui::Event>| -> egui::Rect {
+            dt += 1.0 / 60.0;
+            let mut r = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1280.0, 720.0),
+                )),
+                time: Some(dt),
+                events,
+                ..Default::default()
+            };
+            let _ = desk_ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    r = ui.add(primary_slider(ui, v, 0..=127).show_value(false)).rect;
+                });
+            });
+            r
+        };
+        let drect = dstep(&mut dval, vec![]);
+        let dpos = drect.center();
+        dstep(
+            &mut dval,
+            vec![
+                egui::Event::PointerMoved(dpos),
+                egui::Event::PointerButton {
+                    pos: dpos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(desk_ctx.dragged_id().is_some());
+        dstep(&mut dval, vec![egui::Event::PointerGone]);
+        assert!(
+            desk_ctx.dragged_id().is_some(),
+            "desktop PointerGone must not invoke touch cancellation stop_dragging"
+        );
+
+        // 6. Same-frame [Touch::Start, PointerMoved, PointerButton(true), Touch::Cancel, PointerGone]
+        //    cancels the slider drag cleanly.
+        step(
+            &mut val,
+            vec![
+                te(egui::TouchPhase::Start, start),
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                te(egui::TouchPhase::Cancel, start),
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<TouchSlideGesture>(egui::Id::new("openrig_touch_slide_axis")))
+                .is_none(),
+            "same-frame press followed by cancel must clear TouchSlideGesture"
+        );
+        assert!(
+            ctx.dragged_id().is_none(),
+            "same-frame press followed by cancel must cancel slider drag"
+        );
+
+        // 7. Unrelated draggable widget (started_on_slider == false) must NOT have its drag
+        //    cancelled by primary_slider's touch-cancel cleanup when PointerGone fires.
+        let unrel_ctx = egui::Context::default();
+        theme::apply(&unrel_ctx);
+        theme::apply_touch(&unrel_ctx);
+        unrel_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("openrig_layout"),
+                crate::layout::Layout::classify(vec2(360.0, 400.0), true),
+            );
+        });
+        let mut ut = 1.0_f64;
+        let mut uval: u8 = 40;
+        let mut ustep = |v: &mut u8, events: Vec<egui::Event>| -> (egui::Rect, egui::Id) {
+            ut += 1.0 / 60.0;
+            let mut drag_rect = egui::Rect::NOTHING;
+            let mut drag_id = egui::Id::NULL;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(ut),
+                events,
+                ..Default::default()
+            };
+            let _ = unrel_ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.allocate_response(vec2(120.0, 40.0), Sense::drag());
+                    drag_rect = r.rect;
+                    drag_id = r.id;
+                    ui.add_space(20.0);
+                    let _ = ui.add(primary_slider(ui, v, 0..=127).show_value(false));
+                });
+            });
+            (drag_rect, drag_id)
+        };
+        let (urect, uid) = ustep(&mut uval, vec![]);
+        let upos = urect.center();
+        ustep(
+            &mut uval,
+            vec![
+                te(egui::TouchPhase::Start, upos),
+                egui::Event::PointerMoved(upos),
+                egui::Event::PointerButton {
+                    pos: upos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(unrel_ctx.dragged_id(), Some(uid));
+        ustep(&mut uval, vec![egui::Event::PointerGone]);
+        assert_eq!(
+            unrel_ctx.dragged_id(),
+            Some(uid),
+            "unrelated widget drag (started_on_slider == false) must not be cancelled by primary_slider"
+        );
     }
 }

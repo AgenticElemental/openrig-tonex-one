@@ -214,11 +214,14 @@ typedef struct {
     float    env;
     float    v_rail;
     float    hit_scale;
+    float    sputter_tgt;
+    float    sputter_env;
     float    svf_lp_l, svf_bp_l;
     float    svf_lp_r, svf_bp_r;
     float    dc_x_l, dc_y_l;
     float    dc_x_r, dc_y_r;
     uint32_t rng;
+    uint16_t sputter_cnt;
     uint8_t  above_trig;
 } v16_sag_st_t;
 
@@ -597,6 +600,9 @@ COLD_TEXT static void v16_restore_region_defaults(uint32_t r) {
                 g_v16->sag[s].v_rail = 1.0f;
                 g_v16->sag[s].rng = 0x5A61C0DEu + (uint32_t)s * 173u;
                 g_v16->sag[s].hit_scale = 1.0f;
+                g_v16->sag[s].sputter_tgt = 0.0f;
+                g_v16->sag[s].sputter_env = 0.0f;
+                g_v16->sag[s].sputter_cnt = 0u;
                 g_v16->sag[s].above_trig = 0u;
             }
             break;
@@ -749,21 +755,34 @@ COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t 
 }
 
 COLD_TEXT void fx_v16_reset_slot(int sidx) {
-    if (!g_v16 || !v16_slot_ok(sidx)) return;
-    memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
-    g_v16->slicer[sidx].env_l = 1.0f;
-    g_v16->slicer[sidx].env_r = 1.0f;
-    memset(&g_v16->bitcrush[sidx], 0, sizeof(v16_bitcrush_st_t));
-    g_v16->bitcrush[sidx].rng = 0x13579BDFu + (uint32_t)sidx * 97u;
-    memset(&g_v16->tape[sidx], 0, sizeof(v16_tape_st_t));
-    g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
-    memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
-    g_v16->sag[sidx].v_rail = 1.0f;
-    g_v16->sag[sidx].rng = 0x5A61C0DEu + (uint32_t)sidx * 173u;
-    g_v16->sag[sidx].hit_scale = 1.0f;
-    g_v16->sag[sidx].above_trig = 0u;
-    memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
-    g_v16->swell[sidx].swell_env = 1.0f;
+    if (!g_v16 || !v16_slot_ok(sidx) || g_v16->dirty_mask == 0u) return;
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SLICER)) {
+        memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
+        g_v16->slicer[sidx].env_l = 1.0f;
+        g_v16->slicer[sidx].env_r = 1.0f;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_BITCRUSH)) {
+        memset(&g_v16->bitcrush[sidx], 0, sizeof(v16_bitcrush_st_t));
+        g_v16->bitcrush[sidx].rng = 0x13579BDFu + (uint32_t)sidx * 97u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_TAPE)) {
+        memset(&g_v16->tape[sidx], 0, sizeof(v16_tape_st_t));
+        g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SAG)) {
+        memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
+        g_v16->sag[sidx].v_rail = 1.0f;
+        g_v16->sag[sidx].rng = 0x5A61C0DEu + (uint32_t)sidx * 173u;
+        g_v16->sag[sidx].hit_scale = 1.0f;
+        g_v16->sag[sidx].sputter_tgt = 0.0f;
+        g_v16->sag[sidx].sputter_env = 0.0f;
+        g_v16->sag[sidx].sputter_cnt = 0u;
+        g_v16->sag[sidx].above_trig = 0u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SWELL)) {
+        memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
+        g_v16->swell[sidx].swell_env = 1.0f;
+    }
 
     /* Clear and release any pooled instance owned by this slot */
     for (int p = 0; p < V16_POOL_COUNT; p++) {
@@ -1034,10 +1053,21 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
     if (mode > 2u) mode = 0u;
     uint8_t col_cc = g_v16->ext_p[sidx][1] & 0x7Fu;
     float collapse = (col_cc == 0u) ? 0.60f : ((float)(col_cc - 1u) * (1.0f / 126.0f));
+    uint8_t chaos_cc = g_v16->ext_p[sidx][2] & 0x7Fu;
+    float chaos = (chaos_cc == 0u) ? 0.30f : ((float)(chaos_cc - 1u) * (1.0f / 126.0f));
 
     float env = v16_san(st->env);
     float vr  = v16_clamp(v16_san(st->v_rail), 0.08f, 1.0f);
     float hit_scale = (st->hit_scale > 0.1f) ? st->hit_scale : 1.0f;
+    float sput_tgt = v16_clamp(v16_san(st->sputter_tgt), -1.0f, 1.0f);
+    float sput_env = v16_clamp(v16_san(st->sputter_env), -1.0f, 1.0f);
+    uint16_t sput_cnt = st->sputter_cnt;
+    if (chaos <= 0.0f) {
+        hit_scale = 1.0f;
+        sput_tgt = 0.0f;
+        sput_env = 0.0f;
+        sput_cnt = 0u;
+    }
     uint32_t rng = st->rng ? st->rng : (0x5A61C0DEu + (uint32_t)sidx * 173u);
     uint8_t above_trig = st->above_trig;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -1047,18 +1077,44 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
         env += (pk - env) * ((pk > env) ? 0.18f : 0.0025f);
         if (env > trig) {
             if (!above_trig) {
-                hit_scale = 0.80f + 0.40f * (v16_noise(&rng) * 0.5f + 0.5f);
+                if (chaos > 0.0f) {
+                    hit_scale = v16_clamp(1.0f + v16_noise(&rng) * (0.65f * chaos), 0.35f, 1.75f);
+                } else {
+                    hit_scale = 1.0f;
+                }
                 above_trig = 1u;
             }
         } else if (env < trig * 0.7f) {
             above_trig = 0u;
         }
+        /* Smooth low-frequency brownout / unstable-rectifier sputter (28..140 ms steps, ~6.3 ms slew).
+         * Strictly gated on input audio presence (NEVER vr < 0.96f) so silence recovers cleanly to 1.0f. */
+        if (chaos > 0.0f && env > trig * 0.25f) {
+            if (sput_cnt == 0u) {
+                float u = v16_noise(&rng) * 0.5f + 0.5f;
+                sput_cnt = (uint16_t)(1344u + (uint32_t)(u * 5376.0f));
+                sput_tgt = v16_noise(&rng) * chaos;
+            } else {
+                sput_cnt--;
+            }
+        } else {
+            sput_tgt = 0.0f;
+            sput_cnt = 0u;
+        }
+        sput_env += (sput_tgt - sput_env) * 0.0033f;
+
         float over = (env > trig) ? ((env - trig) / (1.0f - trig + 0.05f)) : 0.0f;
-        float target_rail = 1.0f - v16_clamp(over * hit_scale * (1.2f + sag_amt * 2.4f), 0.0f, 0.92f * sag_amt);
+        float max_sag = 0.92f * sag_amt;
+        float sag_drv = v16_clamp(over * hit_scale * (1.2f + sag_amt * 2.4f), 0.0f, max_sag);
+        if (env > trig * 0.25f) {
+            sag_drv -= sput_env * 0.45f * (0.35f + 0.65f * sag_amt);
+        }
+        float target_rail = 1.0f - v16_clamp(sag_drv, 0.0f, max_sag);
         if (target_rail < vr) {
             vr += (target_rail - vr) * 0.15f;
         } else {
-            vr += (target_rail - vr) * rec_c;
+            float rec_c_eff = rec_c * v16_clamp(1.0f + sput_env * 0.75f, 0.25f, 2.2f);
+            vr += (target_rail - vr) * rec_c_eff;
         }
 
         float yl = xl, yr = xr;
@@ -1067,15 +1123,21 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
             float head = 0.15f + 0.85f * vr;
             yl = v16_tanh((xl + bias) / head) * head;
             yr = v16_tanh((xr + bias) / head) * head;
-            float depth = 1.0f - vr;
-            float vol_g = 1.0f - collapse * (0.88f * depth * (0.45f + 0.55f * depth));
-            if (vol_g < 0.08f) vol_g = 0.08f;
-            yl *= vol_g;
-            yr *= vol_g;
-            if (collapse > 0.25f && depth > 0.35f) {
-                float dz = (collapse - 0.25f) * (depth - 0.35f) * 0.06f;
-                yl = (v16_abs(yl) < dz) ? 0.0f : (yl > 0.0f ? yl - dz : yl + dz);
-                yr = (v16_abs(yr) < dz) ? 0.0f : (yr > 0.0f ? yr - dz : yr + dz);
+            if (collapse > 0.0f) {
+                float depth = 1.0f - vr;
+                float sput_dip = sput_env * collapse * (0.32f + 0.38f * depth);
+                float vol_g = 1.0f - collapse * (0.96f * depth * (0.42f + 0.58f * depth)) + sput_dip;
+                vol_g = v16_clamp(vol_g, 0.02f, 1.35f);
+                yl *= vol_g;
+                yr *= vol_g;
+                if (collapse > 0.15f && (depth > 0.28f || (chaos > 0.31f && sput_env < -0.2f))) {
+                    float dz_raw = depth - 0.28f - sput_env * 0.30f;
+                    if (dz_raw > 0.0f) {
+                        float dz = (collapse - 0.15f) * v16_clamp(dz_raw, 0.0f, 1.0f) * 0.095f;
+                        yl = (v16_abs(yl) < dz) ? 0.0f : (yl > 0.0f ? yl - dz : yl + dz);
+                        yr = (v16_abs(yr) < dz) ? 0.0f : (yr > 0.0f ? yr - dz : yr + dz);
+                    }
+                }
             }
             yl = v16_dc(yl, &st->dc_x_l, &st->dc_y_l);
             yr = v16_dc(yr, &st->dc_x_r, &st->dc_y_r);
@@ -1109,6 +1171,9 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
     st->env = env;
     st->v_rail = vr;
     st->hit_scale = hit_scale;
+    st->sputter_tgt = sput_tgt;
+    st->sputter_env = sput_env;
+    st->sputter_cnt = sput_cnt;
     st->rng = rng;
     st->above_trig = above_trig;
 }

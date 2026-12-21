@@ -297,7 +297,7 @@ static void test_76_spring_reverb(void) {
             if (blk >= 4000 * bpm && blk < 4100 * bpm) e_4s += l[i] * l[i] + r[i] * r[i];
         }
     }
-    CHECK(w_peak < 6.0f, "#76 spring worst-case stays bounded (no self-oscillation)");
+    CHECK(w_peak < 4.0f, "#76 spring worst-case stays bounded < 4.0 (no self-oscillation)");
     CHECK(e_early > 0.01f && e_late < e_early * 0.25f, "#76 spring worst-case tail decays cleanly at 1s");
     CHECK(e_4s < e_early * 0.05f, "#76 spring worst-case tail decays cleanly at 4s");
     CHECK(e_late > e_early * 0.04f, "#76 spring long decay sustained at 1s (decay=127)");
@@ -330,7 +330,7 @@ static void test_76_spring_reverb(void) {
         const uint8_t drips[3] = { 1u, 64u, 127u };
         double chirp_delta[3] = { 0.0, 0.0, 0.0 };
         double splash_e[3] = { 0.0, 0.0, 0.0 };
-        const int n_win = 65 * 48; /* 65 ms window */
+        const int n_win = 120 * 48; /* 120 ms window to capture full a_in=0.91 28-stage chirp */
         const int n_early = 34 * 48; /* 34 ms pure Chain A splash */
         const double lp_a = 1.0 - exp(-2.0 * 3.14159265358979323846 * 700.0 / 48000.0);
         const double w0_3k = 2.0 * 3.14159265358979323846 * 3000.0 / 48000.0;
@@ -365,9 +365,10 @@ static void test_76_spring_reverb(void) {
             memset(ap_mem, 0, sizeof(ap_mem));
             uint32_t ap_idx = 0u;
             float drip_n = (float)(drips[di] - 1u) * (1.0f / 126.0f);
-            float dc = 0.65f * drip_n + 0.35f * (2.0f * drip_n - drip_n * drip_n);
-            float a_in = 0.15f + 0.71f * dc;
-            if (a_in > 0.86f) a_in = 0.86f;
+            float d2 = drip_n * drip_n;
+            float dc_a = 0.40f * drip_n + 0.60f * d2;
+            float a_in = 0.15f + 0.76f * dc_a;
+            if (a_in > 0.91f) a_in = 0.91f;
             for (int i = 0; i < n_win; i++) {
                 double t_ms = (double)i * (1000.0 / 48000.0);
                 double xd_ap = (double)sp_disp_chain(ap_mem, SPRING_DISP_A_N, ap_idx, (i == 0) ? 1.0f : 0.0f, a_in);
@@ -393,7 +394,7 @@ static void test_76_spring_reverb(void) {
             chirp_delta[di] = c_bp - c_lp;
             splash_e[di] = sp_sum;
         }
-        CHECK(chirp_delta[2] >= 18.0, "#76 spring drip=127 3kHz chirp centroid delta >= 18 ms (65 ms window)");
+        CHECK(chirp_delta[2] >= 18.0, "#76 spring drip=127 3kHz chirp centroid delta >= 18 ms (120 ms window)");
         CHECK((chirp_delta[2] - chirp_delta[0]) >= 10.0, "#76 spring drip=127 vs drip=1 delta >= +10 ms");
         CHECK(splash_e[2] > splash_e[1] && splash_e[1] > splash_e[0], "#76 spring splash energy 127 > 64 > 1");
         CHECK(splash_e[2] >= 5.0 * splash_e[0], "#76 spring splash energy drip=127 >= 5x drip=1");
@@ -426,7 +427,7 @@ static void test_76_spring_reverb(void) {
                 if (blk >= 4000 * bpm && blk < 4100 * bpm) e24_4s += l[i] * l[i] + r[i] * r[i];
             }
         }
-        CHECK(pk24 < 6.0f, "#76 spring 2.4kHz worst-case peak < 6.0");
+        CHECK(pk24 < 4.0f, "#76 spring 2.4kHz worst-case peak < 4.0");
         CHECK(e24_early > 0.01f && e24_4s < e24_early * 0.05f, "#76 spring 2.4kHz worst-case decays cleanly");
         printf("  #76 spring 2.4kHz burst worst-case: peak=%.4f, e_early=%.4f, e_4s=%.4f\n", pk24, e24_early, e24_4s);
     }
@@ -545,17 +546,20 @@ static void test_77_acusim(void) {
     CHECK(g_ac[2].ext_depth_cc == 99u, "#77 acusim ext_depth_cc survives acoustic_reset_slot()");
     CHECK(g_ac[2].ext_attack_cc == 77u, "#77 acusim ext_attack_cc survives acoustic_reset_slot()");
 
-    /* Pick attack scaling: ext_attack_cc=127 produces stronger transient energy than ext_attack_cc=1. */
-    float atk_pk[2] = { 0.0f, 0.0f };
-    const uint8_t atk_vals[2] = { 1u, 127u };
-    for (int k = 0; k < 2; k++) {
+    /* Pick attack scaling: ext_attack_cc = 1 (0%) < 0 (default 100%) < 127 (200%). */
+    float atk_pk[3] = { 0.0f, 0.0f, 0.0f };
+    double atk_e[3] = { 0.0, 0.0, 0.0 };
+    const uint8_t atk_vals[3] = { 1u, 0u, 127u };
+    for (int k = 0; k < 3; k++) {
         acoustic_reset_slot(2);
         acoustic_set_ext_p(2, 64u, atk_vals[k]);
         fx_block_t ba = { .enabled = 1u, .model = (FXCAT_ACOUSTIC << 3) | 0u, .p = { 127u, 64u, 127u, 64u } };
         for (int blk = 0; blk < 20 * bpm; blk++) {
             float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-                float x = (blk == 0 && i == 0) ? 0.6f : 0.0f;
+                int n = blk * DSP_BLOCK_SIZE + i;
+                /* Short plucked mid-high burst resembling electric guitar pick transient. */
+                float x = (n < 120) ? (0.45f * sinf(6.2831853f * 1800.0f * (float)n / 48000.0f)) : 0.0f;
                 l[i] = r[i] = x;
             }
             acoustic_process(2, l, r, &ba);
@@ -563,11 +567,14 @@ static void test_77_acusim(void) {
                 CHECK(isfinite(l[i]) && fabsf(l[i]) < 4.0f, "#77 acusim pick attack bounded");
                 float a = fabsf(l[i]);
                 if (a > atk_pk[k]) atk_pk[k] = a;
+                if (blk < 6 * bpm) atk_e[k] += (double)(l[i] * l[i]);
             }
         }
     }
-    CHECK(atk_pk[1] > atk_pk[0], "#77 acusim ext_attack_cc=127 > ext_attack_cc=1 transient peak");
-    printf("  #77 acusim: all 6 voices stable, ext preserved, attack pk %.3f vs %.3f\n", atk_pk[0], atk_pk[1]);
+    CHECK(atk_pk[1] > atk_pk[0] && atk_pk[2] > atk_pk[1], "#77 acusim attack pk 0% < 100% < 200%");
+    CHECK(atk_e[1] > atk_e[0] && atk_e[2] > atk_e[1], "#77 acusim attack E 0% < 100% < 200%");
+    printf("  #77 acusim: all 6 voices stable, ext preserved, attack pk %.3f < %.3f < %.3f, E %.2f < %.2f < %.2f\n",
+           atk_pk[0], atk_pk[1], atk_pk[2], atk_e[0], atk_e[1], atk_e[2]);
 }
 
 static void test_usability_1_2_3(void) {
@@ -867,6 +874,61 @@ static void test_126_gate_upgrades(void) {
     printf("  #126 gate: t0=%.1f t64=%.1f t127=%.1f dB, reset meter OK\n", t0, t64, t127);
 }
 
+static void test_pr145_rev_clear_req(void) {
+    static float fake_plate_slow[PLATE_SLOW_SAMPLES];
+    test_fx_setup();
+    memset(fake_plate_slow, 0, sizeof(fake_plate_slow));
+    g_rev[0].plate_mem = fake_plate_slow;
+    fx_reverb_set_ext_p(0, 77u, 91u);
+    g_rev[0].sp.drip_init = 1u;
+    /* Run Studio Plate (mode 5) to populate plate_mem and set pl.mode != 0. */
+    fx_block_t b_pl = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 5u, .p = { 100u, 32u, 100u, 64u } };
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+    for (int blk = 0; blk < 20 * (48 / DSP_BLOCK_SIZE); blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = (blk < 4) ? 0.5f : 0.0f;
+        fx_process_reverb_trails(0, l, r, &b_pl, 1);
+    }
+    CHECK(g_rev[0].pl.mode != 0u, "pr145 plate reverb sets pl.mode != 0");
+    CHECK(g_rev[0].plate_mem != NULL && g_rev[0].plate_dirty != 0u, "pr145 plate_dirty set before clear");
+    int nz_before = 0;
+    for (size_t i = 0; i < PLATE_SLOW_SAMPLES; i++) {
+        if (g_rev[0].plate_mem[i] != 0.0f) { nz_before = 1; break; }
+    }
+    CHECK(nz_before, "pr145 plate_mem non-zero before clear_req");
+
+    fx_reverb_request_clear(0);
+    memset(l, 0, sizeof(l));
+    memset(r, 0, sizeof(r));
+    fx_process_reverb_trails(0, l, r, &b_pl, 0);
+
+    CHECK(g_rev[0].plate_dirty == 0u, "pr145 clear_req clears plate_dirty (need_slow=1)");
+    int nz_after = 0;
+    for (size_t i = 0; i < PLATE_SLOW_SAMPLES; i++) {
+        if (g_rev[0].plate_mem[i] != 0.0f) { nz_after = 1; break; }
+    }
+    CHECK(!nz_after, "pr145 clear_req zeroes plate_mem completely");
+    CHECK(g_rev[0].mod_cc == 77u && g_rev[0].drip_cc == 91u, "pr145 clear_req preserves mod_cc and drip_cc");
+    CHECK(g_rev[0].sp.drip_init == 0u, "pr145 clear_req resets sp.drip_init to 0");
+
+    /* Finding #3: incremental clear with dry_cut_slew == 1.0f and Mix=127 keeps dry muted. */
+    g_rev[0].clearing = 1u;
+    g_rev[0].clr_fast_off = 0u;
+    g_rev[0].clr_slow_off = 0u;
+    g_rev[0].dry_cut_slew = 1.0f;
+    fx_block_t b_wet = { .enabled = 1u, .model = (FXCAT_REVERB << 3) | 5u, .p = { 100u, 32u, 127u, 64u } };
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.5f;
+    fx_process_reverb_trails(0, l, r, &b_wet, 1);
+    float pk_dry = 0.0f;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        CHECK(isfinite(l[i]) && isfinite(r[i]), "incremental clear output must be finite");
+        float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+        if (a > pk_dry) pk_dry = a;
+    }
+    CHECK(pk_dry < 1e-5f, "pass1 #3 incremental reverb clear keeps 100% wet dry muted");
+    g_rev[0].clearing = 0u;
+    printf("  pr145 rev_clear_req: plate_mem cleared, mod_cc/drip_cc preserved, drip_init=0, dry_cut muted OK\n");
+}
+
 int main(void) {
     test_fx_setup();
     printf("test_v16_dsp\n");
@@ -880,6 +942,7 @@ int main(void) {
     test_116_ambient_shimmer();
     test_122_reverb_mix_and_mod();
     test_126_gate_upgrades();
+    test_pr145_rev_clear_req();
     test_77_acusim();
     test_usability_1_2_3();
     if (g_fails) {

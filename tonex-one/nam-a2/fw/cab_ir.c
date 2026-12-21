@@ -384,35 +384,65 @@ static const mic_profile_t MIC_PROFILES[MIC_COUNT] = {
     {  72.0f,  7800.0f, 2600.0f,  1.8f, 230.0f,  2.2f, 3.0f },
 };
 
-/* Apply one microphone's biquad capsule EQ + Cap/Edge beaming + 0/45/90 deg angle + Close/Far distance + room */
-static void apply_mic_to_ir(const float base_ir[CAB_IR_SAMPLES], float out_ir[CAB_IR_SAMPLES],
-                            uint8_t mic_type, uint8_t pos_cc, uint8_t angle, uint8_t dist_cc,
-                            float room_amt) {
+#ifndef CAB_TRIM_COMMON_DELAY
+#define CAB_TRIM_COMMON_DELAY 1
+#endif
+
+static inline uint32_t mic_delay_samp(uint8_t pos_cc, uint8_t dist_cc) {
+    const float pos  = (float)(pos_cc  & 0x7Fu) * (1.0f / 127.0f);
+    const float dist = (float)(dist_cc & 0x7Fu) * (1.0f / 127.0f);
+    uint32_t d = (uint32_t)(dist * 36.0f + pos * 6.0f);
+    return (d > 64u) ? 64u : d;
+}
+
+static inline uint32_t cab_common_delay(const cab_mic_cfg_t *mic, int dual) {
+#if CAB_TRIM_COMMON_DELAY
+    int mute1 = (mic->reserved & 1u) != 0u;
+    int mute2 = (mic->reserved & 2u) != 0u;
+    uint32_t d1 = mic_delay_samp(mic->mic1_pos, mic->mic1_dist);
+    if (!dual || mute2) return mute1 ? 0u : d1;
+    uint32_t d2 = mic_delay_samp(mic->mic2_pos, mic->mic2_dist);
+    if (mute1) return d2;
+    return (d1 < d2) ? d1 : d2;
+#else
+    (void)mic; (void)dual;
+    return 0u;
+#endif
+}
+
+/* Apply one microphone's biquad capsule EQ + Cap/Edge beaming + 0/45/90 deg angle + Close/Far distance + room
+ * split across 3 bounded steps (~25-35k cycles each) so preset switching never stalls audio. */
+static void apply_mic_step(uint32_t step, const float base_ir[CAB_IR_SAMPLES], float out_ir[CAB_IR_SAMPLES],
+                           uint8_t mic_type, uint8_t pos_cc, uint8_t angle, uint8_t dist_cc,
+                           float room_amt, uint32_t trim_d) {
     const mic_profile_t *mp = &MIC_PROFILES[mic_type & 7u];
     const float pos  = (float)(pos_cc & 0x7Fu) * (1.0f / 127.0f);  /* 0=Cap, 0.5=Edge, 1.0=Cone */
     const float dist = (float)(dist_cc & 0x7Fu) * (1.0f / 127.0f); /* 0=Close 0", 1.0=Far 24" */
 
-    /* Physical distance time-of-arrival delay (0..42 samples = ~0..0.9 ms relative to grille) */
-    uint32_t d_samp = (uint32_t)(dist * 36.0f + pos * 6.0f);
-    if (d_samp > 64u) d_samp = 64u;
-    memset(out_ir, 0, CAB_IR_SAMPLES * sizeof(float));
-    for (uint32_t n = d_samp; n < CAB_IR_SAMPLES; n++) {
-        out_ir[n] = base_ir[n - d_samp];
+    if (step == 0u) {
+        /* Physical distance time-of-arrival delay (relative to closest active mic when CAB_TRIM_COMMON_DELAY=1) */
+        uint32_t d_samp = mic_delay_samp(pos_cc, dist_cc);
+        d_samp = (d_samp > trim_d) ? (d_samp - trim_d) : 0u;
+        memset(out_ir, 0, CAB_IR_SAMPLES * sizeof(float));
+        for (uint32_t n = d_samp; n < CAB_IR_SAMPLES; n++) {
+            out_ir[n] = base_ir[n - d_samp];
+        }
+        /* 1. Mic capsule HPF + Close-Mic Proximity Effect Low-Shelf (strongest at grille 0", gone in room!) */
+        bq_hpf_ir(out_ir, mp->hp_hz, 0.707f);
+        float prox_db = mp->prox_max_db * (1.0f - dist) * (1.0f - dist) * ((angle == 2u) ? 0.5f : 1.0f);
+        if (prox_db > 0.25f) {
+            bq_lowshelf_ir(out_ir, 130.0f, prox_db);
+        }
+        return;
     }
-
-    /* 1. Mic capsule HPF + Close-Mic Proximity Effect Low-Shelf (strongest at grille 0", gone in room!) */
-    bq_hpf_ir(out_ir, mp->hp_hz, 0.707f);
-    float prox_db = mp->prox_max_db * (1.0f - dist) * (1.0f - dist) * ((angle == 2u) ? 0.5f : 1.0f);
-    if (prox_db > 0.25f) {
-        bq_lowshelf_ir(out_ir, 130.0f, prox_db);
+    if (step == 1u) {
+        /* 2. Mic capsule Presence Peak & Low-Mid Body EQ (presence softens smoothly as you move off-axis!) */
+        float pres_scale = (1.0f - 0.55f * pos) * ((angle == 0u) ? 1.0f : ((angle == 1u) ? 0.55f : 0.15f));
+        bq_peak_ir(out_ir, mp->pres_hz, 1.4f, mp->pres_db * pres_scale);
+        bq_peak_ir(out_ir, mp->body_hz, 1.2f, mp->body_db);
+        return;
     }
-
-    /* 2. Mic capsule Presence Peak & Low-Mid Body EQ (presence softens smoothly as you move off-axis!) */
-    float pres_scale = (1.0f - 0.55f * pos) * ((angle == 0u) ? 1.0f : ((angle == 1u) ? 0.55f : 0.15f));
-    bq_peak_ir(out_ir, mp->pres_hz, 1.4f, mp->pres_db * pres_scale);
-    bq_peak_ir(out_ir, mp->body_hz, 1.2f, mp->body_db);
-
-    /* 3. Speaker cone beaming (Cap -> Edge -> Cone) + Mic Angle (0 deg / 45 deg / 90 deg off-axis) */
+    /* step == 2u: 3. Speaker cone beaming + Mic Angle + 4. Natural studio room early reflections */
     float angle_mul = (angle == 0u) ? 1.0f : ((angle == 1u) ? 0.66f : 0.42f);
     float pos_mul   = 1.0f - 0.60f * pos;
     float eff_lp    = mp->lp_hz * pos_mul * angle_mul;
@@ -422,14 +452,13 @@ static void apply_mic_to_ir(const float base_ir[CAB_IR_SAMPLES], float out_ir[CA
     if (angle == 2u) {
         bq_lpf_ir(out_ir, eff_lp * 1.15f, 0.707f);
     }
-
-    /* 4. Natural studio room early reflections (subtle, musical — zero comb ringing!) */
     float er_g = (0.02f + 0.14f * dist + 0.18f * room_amt);
     if (er_g > 0.015f) {
         static const uint16_t ER_TAPS[6] = { 137u, 229u, 331u, 449u, 593u, 761u };
         static const float    ER_G[6]    = { 0.28f, -0.22f, 0.18f, -0.14f, 0.11f, -0.08f };
         for (int t = 0; t < 6; t++) {
             uint32_t off = (uint32_t)ER_TAPS[t];
+            if (off > trim_d) off -= trim_d;
             float g = er_g * ER_G[t];
             for (uint32_t n = CAB_IR_SAMPLES - 1u; n >= off; n--) {
                 out_ir[n] += g * base_ir[n - off];
@@ -438,75 +467,82 @@ static void apply_mic_to_ir(const float base_ir[CAB_IR_SAMPLES], float out_ir[CA
     }
 }
 
-/* Built-in cab synthesis in CAB_SYNTH_PHASES parts (each ~0.1-0.25 ms), so a preset switch can
- * spread it over audio blocks: 0 speaker + cabinet, 1 Mic 1, 2 Mic 2, 3 blend + window + trim.
- * `ir` keeps the speaker IR from phase 0 until phase 3 writes the result over it. */
-#define CAB_SYNTH_PHASES 4u
+/* Built-in cab synthesis in CAB_SYNTH_PHASES bounded slices (~20-35k cycles each), so a preset switch
+ * spreads it smoothly over audio blocks with zero underruns. */
+#define CAB_SYNTH_PHASES 11u
 static void synth_phase(uint32_t phase, uint8_t model, const cab_mic_cfg_t *mic, float ir[CAB_IR_SAMPLES]) {
     float room_amt = (float)(mic->room_mix & 0x7Fu) * (1.0f / 127.0f);
     int dual = (mic->mic2_type >= 1u && mic->mic2_type <= MIC_COUNT);
+    uint8_t idx = (model >= 1u && model < CAB_NUM_MODELS) ? (model - 1u) : 0u;
+    const cab_voice_t *v = &CAB_VOICES[idx];
+    if (phase == 0u) {
+        memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
+        ir[0] = 1.0f;
+        bq_hpf_ir(ir, v->hpf_hz, 0.707f);
+        bq_peak_ir(ir, v->res_hz, 1.8f, v->res_db);
+        return;
+    }
     if (phase == 1u) {
-        apply_mic_to_ir(ir, g_mic_ir1, mic->mic1_type, mic->mic1_pos, mic->mic1_angle, mic->mic1_dist, room_amt);
+        bq_peak_ir(ir, v->dip_hz, 1.4f, v->dip_db);
+        bq_peak_ir(ir, v->mid_hz, v->mid_q, v->mid_db);
         return;
     }
     if (phase == 2u) {
-        if (dual) {
-            apply_mic_to_ir(ir, g_mic_ir2, (uint8_t)(mic->mic2_type - 1u),
-                            mic->mic2_pos, mic->mic2_angle, mic->mic2_dist, room_amt);
-        }
+        bq_peak_ir(ir, v->hi_hz,  1.8f, v->hi_db);
+        bq_lpf_ir(ir, v->lpf_hz, 0.707f);
         return;
     }
     if (phase == 3u) {
-        int mute1 = (mic->reserved & 1u) != 0u;
-        int mute2 = (mic->reserved & 2u) != 0u;
-        if (dual) {
-            float b = (float)(mic->mic_blend & 0x7Fu) * (1.0f / 127.0f);
-            float g1 = mute1 ? 0.0f : (mute2 ? 1.0f : (1.0f - b));
-            float g2 = mute2 ? 0.0f : (mute1 ? ((mic->mic2_phase & 1u) ? -1.0f : 1.0f) : ((mic->mic2_phase & 1u) ? -b : b));
-            for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
-                ir[n] = g1 * g_mic_ir1[n] + g2 * g_mic_ir2[n];
+        bq_lpf_ir(ir, v->lpf_hz * 1.12f, 0.707f);
+        memcpy(g_mic_ir1, ir, CAB_IR_SAMPLES * sizeof(float));
+        if (v->r1_s > 0 && v->r1_s < (int)CAB_IR_SAMPLES) {
+            for (uint32_t n = (uint32_t)v->r1_s; n < CAB_IR_SAMPLES; n++) {
+                ir[n] += v->r1_g * g_mic_ir1[n - (uint32_t)v->r1_s];
             }
-        } else if (mute1) {
-            memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
-        } else {
-            memcpy(ir, g_mic_ir1, CAB_IR_SAMPLES * sizeof(float));
         }
-        /* Smooth window fade-out on final 64 samples */
-        for (uint32_t n = CAB_IR_SAMPLES - 64u; n < CAB_IR_SAMPLES; n++) {
-            float w = (float)(CAB_IR_SAMPLES - 1u - n) * (1.0f / 63.0f);
-            ir[n] *= w;
-        }
-        /* Exact studio unity calibration (-2 dB trim so +4..+5 dB presence peaks average ~0 dB unity!) */
-        for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
-            ir[n] *= 0.78f;
+        if (v->r2_s > 0 && v->r2_s < (int)CAB_IR_SAMPLES) {
+            for (uint32_t n = (uint32_t)v->r2_s; n < CAB_IR_SAMPLES; n++) {
+                ir[n] += v->r2_g * g_mic_ir1[n - (uint32_t)v->r2_s];
+            }
         }
         return;
     }
-    memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
-    uint8_t idx = (model >= 1u && model < CAB_NUM_MODELS) ? (model - 1u) : 0u;
-    const cab_voice_t *v = &CAB_VOICES[idx];
-
-    /* 1. Synthesize studio-calibrated speaker + cabinet impulse via exact cascaded RBJ Biquads! */
-    ir[0] = 1.0f;
-    bq_hpf_ir(ir, v->hpf_hz, 0.707f);
-    bq_peak_ir(ir, v->res_hz, 1.8f, v->res_db);
-    bq_peak_ir(ir, v->dip_hz, 1.4f, v->dip_db);
-    bq_peak_ir(ir, v->mid_hz, v->mid_q, v->mid_db);
-    bq_peak_ir(ir, v->hi_hz,  1.8f, v->hi_db);
-    bq_lpf_ir(ir, v->lpf_hz, 0.707f);
-    bq_lpf_ir(ir, v->lpf_hz * 1.12f, 0.707f);
-
-    /* Subtle cabinet interior reflections (adds 3D box air without resonance boom) */
-    memcpy(g_mic_ir1, ir, CAB_IR_SAMPLES * sizeof(float));
-    if (v->r1_s > 0 && v->r1_s < (int)CAB_IR_SAMPLES) {
-        for (uint32_t n = (uint32_t)v->r1_s; n < CAB_IR_SAMPLES; n++) {
-            ir[n] += v->r1_g * g_mic_ir1[n - (uint32_t)v->r1_s];
-        }
+    if (phase >= 4u && phase <= 6u) {
+        apply_mic_step(phase - 4u, ir, g_mic_ir1, mic->mic1_type, mic->mic1_pos, mic->mic1_angle, mic->mic1_dist,
+                       room_amt, cab_common_delay(mic, dual));
+        return;
     }
-    if (v->r2_s > 0 && v->r2_s < (int)CAB_IR_SAMPLES) {
-        for (uint32_t n = (uint32_t)v->r2_s; n < CAB_IR_SAMPLES; n++) {
-            ir[n] += v->r2_g * g_mic_ir1[n - (uint32_t)v->r2_s];
+    if (phase >= 7u && phase <= 9u) {
+        if (dual) {
+            apply_mic_step(phase - 7u, ir, g_mic_ir2, (uint8_t)(mic->mic2_type - 1u),
+                           mic->mic2_pos, mic->mic2_angle, mic->mic2_dist,
+                           room_amt, cab_common_delay(mic, dual));
         }
+        return;
+    }
+    /* phase == 10u: blend + window + trim */
+    int mute1 = (mic->reserved & 1u) != 0u;
+    int mute2 = (mic->reserved & 2u) != 0u;
+    if (dual) {
+        float b = (float)(mic->mic_blend & 0x7Fu) * (1.0f / 127.0f);
+        float g1 = mute1 ? 0.0f : (mute2 ? 1.0f : (1.0f - b));
+        float g2 = mute2 ? 0.0f : (mute1 ? ((mic->mic2_phase & 1u) ? -1.0f : 1.0f) : ((mic->mic2_phase & 1u) ? -b : b));
+        for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
+            ir[n] = g1 * g_mic_ir1[n] + g2 * g_mic_ir2[n];
+        }
+    } else if (mute1) {
+        memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
+    } else {
+        memcpy(ir, g_mic_ir1, CAB_IR_SAMPLES * sizeof(float));
+    }
+    /* Smooth window fade-out on final 64 samples */
+    for (uint32_t n = CAB_IR_SAMPLES - 64u; n < CAB_IR_SAMPLES; n++) {
+        float w = (float)(CAB_IR_SAMPLES - 1u - n) * (1.0f / 63.0f);
+        ir[n] *= w;
+    }
+    /* Exact studio unity calibration (-2 dB trim so +4..+5 dB presence peaks average ~0 dB unity!) */
+    for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
+        ir[n] *= 0.78f;
     }
 }
 
@@ -754,13 +790,14 @@ COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t f
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !cfg) return;
     cab_engine_t *e = &g_cab[unit];
     int resynth = store_mic_cfg(e, cfg);
+    int interrupted = (e->build_model != 0u);
     e->build_model = 0u;
     if (unit == 0) {
-        uint8_t m = builtin_needed(e, fx_model, resynth);
+        uint8_t m = builtin_needed(e, fx_model, resynth || interrupted);
         if (m) set_layout(0u); /* may leave unit 1 needing its cab again: begin unit 1 after this */
         e->build_model = m;
     } else if (e->nparts) {
-        e->build_model = builtin_needed(e, fx_model, resynth);
+        e->build_model = builtin_needed(e, fx_model, resynth || interrupted);
     }
     e->build_pos = 0u;
 }
@@ -910,10 +947,10 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
                 float ar1 = xr[1], ai1 = xi[1], br1 = hr[1], bi1 = hi[1];
                 float ar2 = xr[2], ai2 = xi[2], br2 = hr[2], bi2 = hi[2];
                 float ar3 = xr[3], ai3 = xi[3], br3 = hr[3], bi3 = hi[3];
-                r0 += ar0 * br0 - ai0 * bi0; i0 += ar0 * bi0 + ai0 * br0;
-                r1 += ar1 * br1 - ai1 * bi1; i1 += ar1 * bi1 + ai1 * br1;
-                r2 += ar2 * br2 - ai2 * bi2; i2 += ar2 * bi2 + ai2 * br2;
-                r3 += ar3 * br3 - ai3 * bi3; i3 += ar3 * bi3 + ai3 * br3;
+                r0 += ar0 * br0; r0 -= ai0 * bi0; i0 += ar0 * bi0; i0 += ai0 * br0;
+                r1 += ar1 * br1; r1 -= ai1 * bi1; i1 += ar1 * bi1; i1 += ai1 * br1;
+                r2 += ar2 * br2; r2 -= ai2 * bi2; i2 += ar2 * bi2; i2 += ai2 * br2;
+                r3 += ar3 * br3; r3 -= ai3 * bi3; i3 += ar3 * bi3; i3 += ai3 * br3;
                 xr -= CAB_BINS; xi -= CAB_BINS;
                 hr += CAB_BINS; hi += CAB_BINS;
             }
@@ -932,7 +969,7 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
             const float *hi = &g_h_im[seg_h[s]][k];
             for (uint32_t p = 0u; p < seg_n[s]; p++) {
                 float ar = *xr, ai = *xi, br = *hr, bi = *hi;
-                sr += ar * br - ai * bi; si += ar * bi + ai * br;
+                sr += ar * br; sr -= ai * bi; si += ar * bi; si += ai * br;
                 xr -= CAB_BINS; xi -= CAB_BINS;
                 hr += CAB_BINS; hi += CAB_BINS;
             }
