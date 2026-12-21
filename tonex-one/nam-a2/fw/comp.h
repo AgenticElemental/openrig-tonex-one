@@ -59,6 +59,6 @@ typedef struct {
 
 void  comp_reset(comp_state_t *st);
 void  comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4], uint8_t hiss_guard,
-                   float l[COMP_BLOCK], float r[COMP_BLOCK]);
+                   float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]);
 
 #endif /* TONEX_COMP_H */

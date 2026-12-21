@@ -72,7 +72,7 @@ COMMON_FLAGS = _toolchain_flags() + [
     "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
     "-ffreestanding", "-fno-builtin", "-fno-tree-loop-distribute-patterns",
     "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
-    "-Wall", "-Wextra",
+    "-Wall", "-Wextra", "-Wvla",
     "-ffunction-sections",  # one section per function, so the linker drops unused ones (not -fdata-sections: it changes codegen)
 ]
 
@@ -136,9 +136,11 @@ def _tonex_one_defs():
     osr = os.environ.get("CODEC_OSR") or "4"
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
     defs = [
-        f"-DDSP_BLOCK_SIZE={blk}",
+        "-DDSP_RUNTIME_BLOCK_SIZE=1",
+        "-DDSP_MAX_BLOCK_SIZE=24",
+        f"-DDSP_DEFAULT_BLOCK_SIZE={blk}u",
         "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
+        "-DNAM_A2LITE_MAX_BUFFER_SIZE=12",
         f"-DCODEC_OSR={osr}u",
         f"-DCODEC_HIIR_ORDER={hiir}u",
     ]
@@ -158,9 +160,11 @@ def ik129_sources():
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
     ik_defs = [
         "-DTONEX_PEDAL_IK129",
-        f"-DDSP_BLOCK_SIZE={blk}",
+        "-DDSP_RUNTIME_BLOCK_SIZE=1",
+        "-DDSP_MAX_BLOCK_SIZE=24",
+        f"-DDSP_DEFAULT_BLOCK_SIZE={blk}u",
         "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
+        "-DNAM_A2LITE_MAX_BUFFER_SIZE=12",
         f"-DCODEC_OSR={osr}u",
         f"-DCODEC_HIIR_ORDER={hiir}u",
     ]

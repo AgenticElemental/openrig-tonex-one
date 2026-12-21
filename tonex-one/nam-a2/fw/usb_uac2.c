@@ -169,7 +169,9 @@ static uint8_t  s_out_low;
 static uint8_t  s_out_got;
 static uint16_t s_out_clean_ms;
 static uint16_t s_out_bump_cd;
-static float    s_out_target = U2_OUT_TARGET;
+static uint32_t s_in_target0  = U2_IN_TARGET0;
+static float    s_out_target0 = U2_OUT_TARGET;
+static float    s_out_target  = U2_OUT_TARGET;
 static float    s_out_avg, s_fb_int;
 static uint32_t s_fb_ms;      /* ms since the OUT stream started (feedback min / max wait 200) */
 /* IN pacing */
@@ -283,11 +285,11 @@ EXT_ITCM static void out_service(const usb_uac2_dsp_t *dsp) {
                 }
             } else {
                 s_out_low = 0u;
-                if (active_out && s_out_target > U2_OUT_TARGET) {
+                if (active_out && s_out_target > s_out_target0) {
                     if (++s_out_clean_ms >= 4000u) {
                         s_out_clean_ms = 0u;
                         s_out_target -= 6.0f;
-                        if (s_out_target < U2_OUT_TARGET) s_out_target = U2_OUT_TARGET;
+                        if (s_out_target < s_out_target0) s_out_target = s_out_target0;
                     }
                 }
             }
@@ -353,11 +355,11 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         s_in_sum = 0u;
         s_in_n = 0u;
         s_in_avg_q8 += (avg_q8 - s_in_avg_q8) >> 3;
-        if (s_st.in_target > U2_IN_TARGET0) {
+        if (s_st.in_target > s_in_target0) {
             if (++s_in_clean_ms >= 500u) {
                 s_in_clean_ms = 0u;
-                s_st.in_target = (s_st.in_target >= U2_IN_TARGET0 + 6u)
-                               ? (s_st.in_target - 6u) : U2_IN_TARGET0;
+                s_st.in_target = (s_st.in_target >= s_in_target0 + 6u)
+                               ? (s_st.in_target - 6u) : s_in_target0;
             }
         } else {
             s_in_clean_ms = 0u;
@@ -458,8 +460,8 @@ COLD_TEXT void usb_uac2_set_interface(uint16_t iface, uint8_t alt) {
             s_out_got = 0u;
             s_out_clean_ms = 0u;
             s_out_bump_cd = 0u;
-            s_out_target = U2_OUT_TARGET;
-            s_out_avg = U2_OUT_TARGET;
+            s_out_target = s_out_target0;
+            s_out_avg = s_out_target0;
             s_fb_int = 0.0f;
             s_fb_ms = 0u;
             s_st.fb_value = U2_FB_NOM;
@@ -473,14 +475,14 @@ COLD_TEXT void usb_uac2_set_interface(uint16_t iface, uint8_t alt) {
         usb_ep_flush(1, 1);
         s_inq.head = 0u; s_inq.count = 0u;
         if (alt == 1u) {
-            s_st.in_target = U2_IN_TARGET0;
+            s_st.in_target = s_in_target0;
             s_st.in_fill_min = 0xFFFFFFFFu;
-            s_in_avg_q8 = (int32_t)(U2_IN_TARGET0 << 8);
+            s_in_avg_q8 = (int32_t)(s_in_target0 << 8);
             s_in_adj = 0;
             s_in_sum = 0u;
             s_in_n = 0u;
             s_in_clean_ms = 0u;
-            s_dsp->in_align(U2_IN_TARGET0 + U2_IN_Q * U2_NOM_FRAMES); /* cover initial eager TX queue fill */
+            s_dsp->in_align(s_in_target0 + U2_IN_Q * U2_NOM_FRAMES); /* cover initial eager TX queue fill */
             s_in_on = 1u;
         }
     }
@@ -555,6 +557,23 @@ COLD_TEXT void usb_uac2_set_hold(int hold) {
         s_out_avg = s_out_target;
         s_hold = 0u;
     }
+    if (s_out_on || s_in_on) irq_on();
+}
+
+uint32_t usb_uac2_out_target_frames(void) {
+    return (uint32_t)s_out_target0;
+}
+
+COLD_TEXT void usb_uac2_set_targets_for_blk(uint32_t blk) {
+    uint32_t in_t  = (blk <= 12u) ? 36u : (blk <= 24u) ? 48u : 72u;
+    uint32_t out_t = (blk <= 12u) ? 36u : (blk <= 24u) ? 48u : 60u;
+    irq_off();
+    s_in_target0  = in_t;
+    s_out_target0 = (float)out_t;
+    s_out_target  = (float)out_t;
+    s_out_avg     = (float)out_t;
+    s_st.in_target = in_t;
+    s_in_avg_q8   = (int32_t)(in_t << 8);
     if (s_out_on || s_in_on) irq_on();
 }
 

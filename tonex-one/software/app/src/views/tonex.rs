@@ -5325,7 +5325,10 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
          tonex_out::PARAM_OUT_HP, tonex_out::PARAM_OUT_HP_OWN),
     ];
     // A form: names in one column, every row's choices starting at one x, all on one centre line.
-    let label_w = openrig_core::widgets::form_label_width(ui, &[rows[0].1, rows[1].1, USB_AUDIO_LABEL]) + 12.0;
+    let label_w = openrig_core::widgets::form_label_width(
+        ui,
+        &[rows[0].1, rows[1].1, USB_AUDIO_LABEL, AUDIO_BLK_LABEL, TX_CUSHION_LABEL],
+    ) + 12.0;
     const APPLY: [&str; 2] = ["Apply USB routing:", "Apply headphones routing:"];
     // One width for both "Apply …" texts, so Global / Per preset line up in both rows.
     let apply_w = ui.fonts(|f| APPLY.iter().map(|t| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(11.5), theme::MUTED).size().x).fold(0.0, f32::max));
@@ -5376,9 +5379,13 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
     }
     ui.add_space(6.0);
     show_usb_audio_format(ui, tonex, label_w, out);
+    ui.add_space(6.0);
+    show_audio_buffer(ui, tonex, label_w, out);
 }
 
 const USB_AUDIO_LABEL: &str = "USB audio format";
+const AUDIO_BLK_LABEL: &str = "Audio block size";
+const TX_CUSHION_LABEL: &str = "TX buffer cushion";
 
 /// The USB audio device the pedal offers the computer (firmware v1.3.53): 24-bit UAC2 over
 /// High-Speed USB, or the original 16-bit UAC1. A pedal setting; changing it reconnects the pedal.
@@ -5428,6 +5435,230 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     };
     openrig_core::widgets::form_row(ui, label_w, "", |ui| {
         ui.label(RichText::new(text).size(11.0).color(color));
+    });
+}
+
+/// ASIO-style runtime DSP block size and independent TX buffer cushion selector (SysEx 0x0E 13/14).
+fn show_audio_buffer(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
+    let Some(report) = tonex.audio_buffer else {
+        return;
+    };
+    if tonex.is_connected() && !tonex.demo_connected {
+        let poll_id = ui.make_persistent_id("audio_buf_poll_t");
+        let now = ui.input(|i| i.time);
+        let last: f64 = ui.data(|d| d.get_temp(poll_id)).unwrap_or(0.0);
+        if now - last >= 1.5 {
+            ui.data_mut(|d| d.insert_temp(poll_id, now));
+            out.push(Intent::Tonex(TonexIntent::RequestAudioBuffer));
+        }
+    }
+    let blocks = report.supported_blocks();
+    let multi_blk = blocks.len() > 1;
+    let can_save = tonex.fw_from_flash == Some(true);
+
+    openrig_core::widgets::form_row(ui, label_w, AUDIO_BLK_LABEL, |ui| {
+        for blk in &blocks {
+            let blk = *blk;
+            let ms = blk as f32 / 48.0;
+            let label = if !multi_blk {
+                format!("{blk} smp · {ms:.2} ms (Fixed)")
+            } else if blk == 12 {
+                format!("{blk} smp · {ms:.2} ms (Default)")
+            } else {
+                format!("{blk} smp · {ms:.2} ms")
+            };
+            let tip = match blk {
+                4 => "4 samples (0.08 ms): lowest physical latency floor. Highest per-block CPU overhead; best with tight rigs",
+                8 => "8 samples (0.17 ms): very low latency with moderate CPU overhead",
+                12 => "12 samples (0.25 ms): balanced default for TONEX Pedal",
+                24 => "24 samples (0.50 ms): maximum CPU headroom for heavy multi-FX chains and A2-Full captures",
+                _ => "48 samples (1.00 ms): fixed DSP block size for this board",
+            };
+            let resp = ui
+                .add_enabled_ui(multi_blk, |ui| {
+                    openrig_core::widgets::choice_chip(ui, report.block_size == blk, &label, theme::CYAN)
+                })
+                .inner
+                .on_hover_text(tip);
+            if multi_blk && resp.clicked() && report.block_size != blk {
+                out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                    block_size: Some(blk),
+                    tx_target: None,
+                    save: can_save,
+                    reset_xruns: false,
+                }));
+            }
+        }
+    });
+
+    // Separate TX cushion row: preset chips + fine stepper/slider across [min_tx..=max_tx].
+    let mut presets: Vec<(u16, String, &'static str)> = Vec::new();
+    let mut push_preset = |val: u16, tag: &str, hint: &'static str| {
+        let v = val.clamp(report.min_tx, report.max_tx);
+        if !presets.iter().any(|(existing, _, _)| *existing == v) {
+            let lbl = if tag.is_empty() { format!("{v}") } else { format!("{v} ({tag})") };
+            presets.push((v, lbl, hint));
+        }
+    };
+    if report.max_tx <= 64 {
+        push_preset(report.min_tx, "Min", "Minimum TX cushion for this block size; lowest latency, tightest CPU/switch margin");
+        let tight = match report.block_size {
+            4 => 12,
+            8 => 16,
+            12 => 20,
+            _ => 34,
+        };
+        push_preset(tight, "Tight", "Tight steady-state TX cushion for single-rig low latency");
+        let fast = match report.block_size {
+            4 => 20,
+            8 => 24,
+            12 => 24,
+            _ => 36,
+        };
+        push_preset(fast, "Fast", "Switch-clean low-latency TX cushion");
+        if 36 >= report.min_tx {
+            push_preset(36, "Default", "0.75 ms TX cushion (~1.00 ms total dry latency); rock-solid preset switches and USB audio");
+        }
+        if 48 >= report.min_tx && 48 < report.max_tx {
+            push_preset(48, "Safe", "1.00 ms TX cushion for extra headroom during heavy switching");
+        }
+        push_preset(report.max_tx, "Max", "Maximum eDMA ring TX cushion for maximum dropout immunity");
+    } else {
+        push_preset(report.min_tx, "Min", "Minimum safe TX cushion for this board");
+        push_preset(96, "Fast", "2.00 ms TX cushion");
+        push_preset(144, "Default", "3.00 ms default TX cushion");
+        push_preset(report.max_tx, "Max", "Maximum TX cushion");
+    }
+
+    openrig_core::widgets::form_row(ui, label_w, TX_CUSHION_LABEL, |ui| {
+        for (val, label, hint) in &presets {
+            let val = *val;
+            let ms = val as f32 / 48.0;
+            let tip = format!("{val} samples ({ms:.2} ms @ 48 kHz). {hint}");
+            if openrig_core::widgets::choice_chip(ui, report.tx_target == val, label, theme::CYAN)
+                .on_hover_text(tip)
+                .clicked()
+                && report.tx_target != val
+            {
+                out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                    block_size: None,
+                    tx_target: Some(val),
+                    save: can_save,
+                    reset_xruns: false,
+                }));
+            }
+        }
+    });
+
+    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+        let step: u16 = if report.max_tx <= 64 { 2 } else { 8 };
+        if ui
+            .add_enabled(report.tx_target > report.min_tx, egui::Button::new("−").small())
+            .on_hover_text(format!("Decrease TX cushion by {step} samples"))
+            .clicked()
+        {
+            let next = report.tx_target.saturating_sub(step).max(report.min_tx);
+            out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                block_size: None,
+                tx_target: Some(next),
+                save: can_save,
+                reset_xruns: false,
+            }));
+        }
+        let drag_id = ui.make_persistent_id("audio_buf_tx_drag");
+        let pending_drag: Option<u16> = ui.data(|d| d.get_temp(drag_id));
+        let mut tx_val = pending_drag.unwrap_or(report.tx_target).clamp(report.min_tx, report.max_tx);
+        let slider = ui.add(
+            egui::Slider::new(&mut tx_val, report.min_tx..=report.max_tx)
+                .step_by(1.0)
+                .suffix(" smp"),
+        );
+        if slider.dragged() {
+            ui.data_mut(|d| d.insert_temp(drag_id, tx_val));
+        } else if slider.drag_stopped() {
+            ui.data_mut(|d| d.remove_temp::<u16>(drag_id));
+            if tx_val != report.tx_target {
+                out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                    block_size: None,
+                    tx_target: Some(tx_val),
+                    save: can_save,
+                    reset_xruns: false,
+                }));
+            }
+        } else if slider.changed() && tx_val != report.tx_target {
+            ui.data_mut(|d| d.remove_temp::<u16>(drag_id));
+            out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                block_size: None,
+                tx_target: Some(tx_val),
+                save: can_save,
+                reset_xruns: false,
+            }));
+        } else if pending_drag.is_some() {
+            ui.data_mut(|d| d.remove_temp::<u16>(drag_id));
+        }
+        if ui
+            .add_enabled(report.tx_target < report.max_tx, egui::Button::new("+").small())
+            .on_hover_text(format!("Increase TX cushion by {step} samples"))
+            .clicked()
+        {
+            let next = (report.tx_target + step).min(report.max_tx);
+            out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                block_size: None,
+                tx_target: Some(next),
+                save: can_save,
+                reset_xruns: false,
+            }));
+        }
+        ui.label(
+            RichText::new(format!("{:.2} ms (range {}..{} smp)", report.tx_ms(), report.min_tx, report.max_tx))
+                .size(11.0)
+                .color(theme::MUTED),
+        );
+    });
+
+    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+        let est_ms = report.est_dry_latency_ms();
+        let xruns = report.rx_overruns as u32 + report.tx_underruns as u32;
+        let summary = format!(
+            "Est. dry latency: ~{est_ms:.2} ms ({} kHz · blk {} · TX {} smp) · CPU {}%",
+            report.converter_khz(),
+            report.block_size,
+            report.tx_target,
+            tonex.cpu_pct,
+        );
+        ui.label(RichText::new(summary).size(11.0).color(theme::MUTED));
+        let (xrun_txt, xrun_col) = if xruns == 0 {
+            ("0 xruns".to_string(), theme::OK)
+        } else {
+            (
+                format!(
+                    "{} ovr / {} und — raise TX cushion or block size",
+                    report.rx_overruns, report.tx_underruns
+                ),
+                theme::WARN,
+            )
+        };
+        ui.label(RichText::new(xrun_txt).size(11.0).color(xrun_col));
+        if ui
+            .small_button("Refresh")
+            .on_hover_text("Read current xrun counters from the pedal")
+            .clicked()
+        {
+            out.push(Intent::Tonex(TonexIntent::RequestAudioBuffer));
+        }
+        if xruns > 0
+            && ui
+                .small_button("Reset xruns")
+                .on_hover_text("Clear RX overrun and TX underrun counters on the pedal")
+                .clicked()
+        {
+            out.push(Intent::Tonex(TonexIntent::SetAudioBuffer {
+                block_size: None,
+                tx_target: None,
+                save: false,
+                reset_xruns: true,
+            }));
+        }
     });
 }
 

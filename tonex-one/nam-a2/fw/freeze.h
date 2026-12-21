@@ -31,6 +31,7 @@ int  freeze_is_active(void);
 /* 1 while the trigger is held (the Feedbacker's Hold uses the same trigger). */
 int  freeze_trigger_held(void);
 
-void freeze_process(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc);
+void freeze_process(float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc);
+void freeze_on_block_size_change(void);
 
 #endif /* TONEX_FREEZE_H */

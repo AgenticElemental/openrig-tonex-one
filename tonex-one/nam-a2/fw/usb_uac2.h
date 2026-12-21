@@ -15,13 +15,16 @@
 #include "cold.h"
 
 /* UAC2 ring targets in 48 kHz frames; DSP primes OUT half a block above target. */
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_MAX_BLOCK_SIZE <= 24
 #define USB_UAC2_IN_TARGET_FRAMES  36u
 #define USB_UAC2_OUT_TARGET_FRAMES 36u
 #else
 #define USB_UAC2_IN_TARGET_FRAMES  72u
 #define USB_UAC2_OUT_TARGET_FRAMES 60u
 #endif
+
+uint32_t usb_uac2_out_target_frames(void);
+COLD_TEXT void usb_uac2_set_targets_for_blk(uint32_t blk);
 
 /* ---- Descriptors (usb_dev.c serves them; SDRAM) ---- */
 COLD_TEXT const uint8_t *usb_uac2_device_desc(uint32_t *len);

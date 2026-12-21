@@ -213,7 +213,7 @@ void amp_sim_reset_all(void) {
 
 /* Hot 2x-oversampled (96 kHz internal!) 48-sample Tube Amp Processor in ITCM (~5% CPU!) */
 __attribute__((section(".itcm")))
-void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_block_t *b) {
     if (unit < 0 || unit >= AMP_NUM_UNITS) return;
     if (b->model < 1u || b->model >= AMP_NUM_MODELS) return;
 
