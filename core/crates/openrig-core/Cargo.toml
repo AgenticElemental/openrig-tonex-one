@@ -32,6 +32,8 @@ libc = "0.2"
 png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"], optional = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -44,6 +46,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["metal"] }
 rfd = { version = "0.15", default-features = false, optional = true }
 
 [target.'cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))'.dependencies]

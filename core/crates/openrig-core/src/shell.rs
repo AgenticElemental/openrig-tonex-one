@@ -50,6 +50,8 @@ pub struct CoreShell {
     last_prefs_save: Instant,
     /// A screenshot run is capturing (it owns the zoom: one pixel per point).
     capturing: bool,
+    /// Active desktop GPU renderer & adapter label (e.g. `"DX12 (NVIDIA GeForce RTX 5090)"`).
+    pub renderer_label: String,
 }
 
 impl CoreShell {
@@ -72,6 +74,7 @@ impl CoreShell {
             ui_prefs_saved: UiPrefs::default(),
             last_prefs_save: Instant::now(),
             capturing: false,
+            renderer_label: String::new(),
         }
     }
 
@@ -720,6 +723,8 @@ impl<R: RigModule> OpenRigHost<R> {
         crate::wake::set(&cc.egui_ctx);
         let mut shell = CoreShell::new(meta);
         shell.persist_window = persist_window;
+        shell.renderer_label = crate::renderer::active_renderer_label(cc);
+        eprintln!("[openrig] renderer: {}", shell.renderer_label);
         shell.license_notices = R::license_notices();
         shell
             .license_notices
@@ -843,10 +848,11 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
     };
 
     let app_name = meta.product_name.clone();
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    crate::renderer::configure_native_options(&mut options);
     eframe::run_native(
         &app_name,
         options,

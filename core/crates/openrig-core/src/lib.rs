@@ -37,6 +37,7 @@ pub mod meters;
 pub mod midi_ports;
 pub mod platform;
 pub mod press;
+pub mod renderer;
 pub mod rig;
 #[cfg(feature = "device")]
 pub mod rig_app;
