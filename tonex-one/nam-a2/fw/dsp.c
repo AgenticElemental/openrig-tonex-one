@@ -4616,7 +4616,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
      * DSP_BLOCK_SIZE frames. On live toggle, fade active branch down to 0 first before
      * switching g_looper_run_pos and fading the new branch up to 1. */
     const uint8_t run_pos = g_looper_run_pos;
-    float pre_loop_sc[DSP_BLOCK_SIZE];
+    float pre_loop_sc[DSP_MAX_BLOCK_SIZE];
     if (run_pos) {
         run_looper_with_crossfade(run_pos);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {

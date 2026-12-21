@@ -17668,9 +17668,9 @@ mod undo_tests {
     #[test]
     fn stereo_expanders_and_doubler_ui_edge_cases() {
         let mut mgr = TonexManager::new(egui::Context::default());
-        // 1. Firmware gate rejects shipped v1.4.12..v1.4.14 and accepts v1.4.15+ / offline.
+        // 1. Firmware gate rejects older shipped versions and accepts STEREO_EXPANDERS_FW+ / offline.
         assert!(mgr.supports_stereo_expanders());
-        for v in [(1, 4, 12), (1, 4, 13), (1, 4, 14)] {
+        for v in [(1, 4, 12), (1, 4, 13)] {
             mgr.fw_ver = Some(v);
             assert!(!mgr.supports_stereo_expanders(), "v{v:?} must not offer stereo expanders");
         }

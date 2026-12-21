@@ -2517,8 +2517,9 @@ pub const DLY_KILL_DRY_OFF: u8 = 1;
 pub const DLY_KILL_DRY_ON: u8 = 2;
 /// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
 pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
-/// First firmware with Stereo Expanders (Mod 1 subs 5..7) and Attack Doubler (Extended FX sub 7).
-pub const STEREO_EXPANDERS_FW: (u8, u8, u8) = (1, 4, 15);
+/// First firmware with Stereo Expanders (Mod 1 subs 5..7) and Attack Doubler (Extended FX sub 7)
+/// (daily-driver bundles these on v1.4.14; upstream PR targets v1.4.15).
+pub const STEREO_EXPANDERS_FW: (u8, u8, u8) = (1, 4, 14);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
