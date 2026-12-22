@@ -2274,6 +2274,7 @@ pub fn show_workspace(
                 let mode_summary = match tonex.stomp_mode {
                     0 => format!("Footswitch: A/B ({:02}↔{:02})", tonex.ab_slot_a + 1, tonex.ab_slot_b + 1),
                     1 => "Footswitch: Stomp Bypass".into(),
+                    2 if tonex.fs_opts_cfg.ext_cycle_bank != 0 => "Footswitch: Cycle (Current Bank)".into(),
                     2 => format!("Footswitch: Cycle ({})", tonex.ext_count),
                     3 => "Footswitch: Looper".into(),
                     _ => "Footswitch: Pedalboard".into(),
@@ -3075,6 +3076,12 @@ fn show_tuner_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
 /// `Some((cycle_step, led_mask))` when Extended Cycle 4-LED indicator mode governs that slot.
 pub(super) fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
     if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
+        if tonex.fs_opts_cfg.ext_cycle_bank != 0 {
+            let step = (slot as usize) % crate::tonex::BANK_SIZE;
+            let (mask, col) = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors);
+            let shown = if pod_midi::tonex::ext_step_lights(step, tonex.ext_led_mode).alt_preset { slot_preset_color(tonex, slot) } else { col };
+            return (shown, Some((step, mask)));
+        }
         let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
         if let Some(step) = (0..count).find(|&i| tonex.ext_slots[i] == slot) {
             let (mask, col) = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors);
@@ -3252,6 +3259,81 @@ fn show_v16_footswitch_controls(ui: &mut egui::Ui, tonex: &TonexManager, out: &m
         });
         if hold != prev_hold {
             out.push(Intent::Tonex(TonexIntent::SetV16FsHoldCfg(hold)));
+        }
+    });
+
+    // Footswitch ergonomics options (Trigger Edge, Active-Switch Action on TONEX Pedal)
+    let opts_ok = tonex.supports_fs_opts();
+    let opts_tip = "Requires OpenRig firmware with Footswitch Options support.";
+    let is_pedal = tonex.board == Some(pod_midi::tonex::Board::ToneXPedal);
+    let is_tonex_one = tonex.board == Some(pod_midi::tonex::Board::ToneXOne);
+    ui.add_space(4.0);
+    ui.add_enabled_ui(opts_ok, |ui| {
+        let mut opts = tonex.fs_opts_cfg;
+        let prev_opts = opts;
+        ui.horizontal_wrapped(|ui| {
+            openrig_core::widgets::choice_label(ui, "Switch Trigger:");
+            let r0 = chip_value(ui, &mut opts.trigger_mode, pod_midi::tonex::FS_TRIG_RELEASE, "Release (Default)", theme::CYAN)
+                .on_hover_text("Fires on switch release (stock default). Bank chords and hold actions stay active.");
+            if !opts_ok {
+                r0.on_disabled_hover_text(opts_tip);
+            }
+            if is_tonex_one {
+                let mut press_on = if opts.trigger_mode == pod_midi::tonex::FS_TRIG_RELEASE { 0u8 } else { 1u8 };
+                let p_prev = press_on;
+                let r1 = chip_value(ui, &mut press_on, 1, "Press (Instant)", theme::CYAN)
+                    .on_hover_text("Fires immediately on press. Disables stomp hold actions (0.25s/0.6s/3s); ALT+stomp mode cycling and Looper stay intact.");
+                if !opts_ok {
+                    r1.on_disabled_hover_text(opts_tip);
+                }
+                if press_on != p_prev {
+                    opts.trigger_mode = pod_midi::tonex::FS_TRIG_PRESS_INSTANT;
+                }
+            } else {
+                let r1 = chip_value(ui, &mut opts.trigger_mode, pod_midi::tonex::FS_TRIG_PRESS_CHORD, "Press (Keep Chords)", theme::CYAN)
+                    .on_hover_text("TONEX Pedal: fires on press after a 40 ms window so A+B / B+C bank chords still work (disables 1.2 s A/B/C holds). ToneX One: instant press.");
+                if !opts_ok {
+                    r1.on_disabled_hover_text(opts_tip);
+                }
+                let r2 = chip_value(ui, &mut opts.trigger_mode, pod_midi::tonex::FS_TRIG_PRESS_INSTANT, "Press (Instant)", theme::CYAN)
+                    .on_hover_text("Fires immediately on press (0 ms). Disables A+B / B+C chords and holds outside Looper (PRESET encoder still handles banks/bypass/tuner).");
+                if !opts_ok {
+                    r2.on_disabled_hover_text(opts_tip);
+                }
+            }
+
+            if is_pedal || !is_tonex_one {
+                ui.separator();
+                openrig_core::widgets::choice_label(ui, "Active Preset Switch:");
+                let a0 = chip_value(ui, &mut opts.active_action, pod_midi::tonex::FS_ACTIVE_BYPASS, "Toggle Bypass", theme::CYAN)
+                    .on_hover_text("TONEX Pedal default: pressing the already-active A/B/C preset toggles bypass.");
+                if !opts_ok {
+                    a0.on_disabled_hover_text(opts_tip);
+                }
+                let a1 = chip_value(ui, &mut opts.active_action, pod_midi::tonex::FS_ACTIVE_NO_BYPASS, "No Bypass", theme::CYAN)
+                    .on_hover_text("TONEX Pedal live safety: re-pressing the active preset never engages bypass (still re-engages if currently bypassed).");
+                if !opts_ok {
+                    a1.on_disabled_hover_text(opts_tip);
+                }
+                let a2 = chip_value(ui, &mut opts.active_action, pod_midi::tonex::FS_ACTIVE_RELOAD, "Reload Saved", theme::CYAN)
+                    .on_hover_text("TONEX Pedal: re-pressing the active preset reloads its saved state and discards unsaved live edits.");
+                if !opts_ok {
+                    a2.on_disabled_hover_text(opts_tip);
+                }
+            }
+        });
+        if opts != prev_opts {
+            out.push(Intent::Tonex(TonexIntent::SetV16FsOptsCfg(opts)));
+        }
+        if opts.trigger_mode != pod_midi::tonex::FS_TRIG_RELEASE {
+            let note = if is_tonex_one {
+                "Press trigger active: stomp hold actions (0.25s / 0.6s / 3s) are disabled outside Looper; ALT+stomp mode cycling stays active."
+            } else if opts.trigger_mode == pod_midi::tonex::FS_TRIG_PRESS_CHORD {
+                "Press (Keep Chords): 40 ms window keeps A+B / B+C bank chords active; 1.2 s A/B/C holds are disabled outside Looper."
+            } else {
+                "Press (Instant): 0 ms press trigger; A+B / B+C chords and holds are disabled outside Looper (use PRESET encoder for banks/bypass/tuner)."
+            };
+            ui.label(RichText::new(note).size(10.5).color(theme::MUTED));
         }
     });
 }
@@ -3917,25 +3999,50 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     let mut bank_colors = tonex.ext_bank_colors;
     let mut slots = tonex.ext_slots;
     let mut changed = false;
+    let bank_cycle = tonex.fs_opts_cfg.ext_cycle_bank != 0;
 
     egui::Frame::default()
         .fill(Color32::from_rgb(24, 26, 32))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            let opts_ok = tonex.supports_fs_opts();
+            let mut opts = tonex.fs_opts_cfg;
+            let prev_opts = opts;
             ui.horizontal_wrapped(|ui| {
-                openrig_core::widgets::choice_label(ui, "Cycle Steps:");
-                if ui.add_enabled(count > 2, egui::Button::new("−").min_size(vec2(22.0, 20.0))).clicked() {
-                    count -= 1;
-                    changed = true;
-                }
-                ui.label(RichText::new(format!("{count}")).monospace().strong().size(12.0));
-                if ui.add_enabled(count < NUM_SLOTS as u8, egui::Button::new("+").min_size(vec2(22.0, 20.0))).clicked() {
-                    count += 1;
-                    changed = true;
+                openrig_core::widgets::choice_label(ui, "Cycle Scope:");
+                ui.add_enabled_ui(opts_ok, |ui| {
+                    let c0 = chip_value(ui, &mut opts.ext_cycle_bank, pod_midi::tonex::FS_CYCLE_CUSTOM, "Custom List", theme::CYAN)
+                        .on_hover_text("Cycle through the fixed 2..16 preset list configured below.");
+                    let c1 = chip_value(ui, &mut opts.ext_cycle_bank, pod_midi::tonex::FS_CYCLE_CURRENT_BANK, "Current Bank (15 slots)", theme::CYAN)
+                        .on_hover_text("Cycle valid presets within the active preset's current 15-slot bank (Bank 01..10), skipping empty slots.");
+                    if !opts_ok {
+                        let tip = "Requires OpenRig firmware with Footswitch Options support.";
+                        c0.on_disabled_hover_text(tip);
+                        c1.on_disabled_hover_text(tip);
+                    }
+                });
+                if opts != prev_opts {
+                    out.push(Intent::Tonex(TonexIntent::SetV16FsOptsCfg(opts)));
                 }
 
-                ui.separator();
+                if !bank_cycle {
+                    ui.separator();
+                    openrig_core::widgets::choice_label(ui, "Cycle Steps:");
+                    if ui.add_enabled(count > 2, egui::Button::new("−").min_size(vec2(22.0, 20.0))).clicked() {
+                        count -= 1;
+                        changed = true;
+                    }
+                    ui.label(RichText::new(format!("{count}")).monospace().strong().size(12.0));
+                    if ui.add_enabled(count < NUM_SLOTS as u8, egui::Button::new("+").min_size(vec2(22.0, 20.0))).clicked() {
+                        count += 1;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 openrig_core::widgets::choice_label(ui, "4-LED Indicator:");
                 let led_mode_name = |m: u8| match m {
                     0 => "Off (Level Meter)",
@@ -3970,17 +4077,18 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                     });
 
                 if led_mode != 0 {
+                    let eff_count = if bank_cycle { crate::tonex::BANK_SIZE } else { count as usize };
                     let banks_needed = match led_mode {
-                        1 | 4 => ((count as usize) + 3) / 4,
-                        2 => ((count as usize) + 4) / 5,
-                        _ => if count >= 16 { 2 } else { 1 },
+                        1 | 4 => (eff_count + 3) / 4,
+                        2 => (eff_count + 4) / 5,
+                        _ => if eff_count >= 16 { 2 } else { 1 },
                     }
                     .clamp(1, 4);
                     ui.separator();
                     for b in 0..banks_needed {
                         let range_lbl = match led_mode {
-                            1 | 4 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 4) as u8) as char, (b'A' + ((b * 4 + 3).min(count as usize - 1)) as u8) as char),
-                            2 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 5) as u8) as char, (b'A' + ((b * 5 + 4).min(count as usize - 1)) as u8) as char),
+                            1 | 4 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 4) as u8) as char, (b'A' + ((b * 4 + 3).min(eff_count - 1)) as u8) as char),
+                            2 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 5) as u8) as char, (b'A' + ((b * 5 + 4).min(eff_count - 1)) as u8) as char),
                             _ => if b == 0 { "1–15:".into() } else { "16:".into() },
                         };
                         openrig_core::widgets::choice_label(ui, &range_lbl);
@@ -4003,6 +4111,24 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                 }
             });
 
+            if bank_cycle {
+                ui.add_space(4.0);
+                let cur_bank = (tonex.active_slot as usize) / crate::tonex::BANK_SIZE + 1;
+                let bank_start = (cur_bank - 1) * crate::tonex::BANK_SIZE + 1;
+                let bank_end = (cur_bank * crate::tonex::BANK_SIZE).min(tonex.slot_count());
+                let range_str = if bank_start == bank_end {
+                    format!("slot {bank_start:02}")
+                } else {
+                    format!("slots {bank_start:02}–{bank_end:02}")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Cycling valid presets inside the active bank (currently Bank {cur_bank:02}, {range_str}). Switch banks from the sidebar or MIDI to cycle that bank's presets."
+                    ))
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+            } else {
             ui.add_space(6.0);
             let presets = tonex.presets();
             let slot_short = |s: u8| -> String {
@@ -4093,6 +4219,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                 if row_idx + 1 < num_rows {
                     ui.add_space(4.0);
                 }
+            }
             }
         });
 
@@ -10250,6 +10377,24 @@ mod tests {
             "double-clicking default-64 slider with raw baseline 0 must emit 0 (intents={})",
             out.len()
         );
+    }
+
+    #[test]
+    fn ext_cycle_current_bank_led_maps_slot_position_in_bank() {
+        let ctx = egui::Context::default();
+        let mut tonex = TonexManager::new(ctx);
+        tonex.stomp_mode = 2;
+        tonex.ext_led_mode = 1;
+        tonex.ext_bank_colors = [0, 2, 1, 3];
+        tonex.fs_opts_cfg.ext_cycle_bank = pod_midi::tonex::FS_CYCLE_CURRENT_BANK;
+
+        // Bank 02 slot 18 (index 3 in Bank 02) -> step 3, mask 0b1000
+        let (_, info18) = super::slot_pedal_led_color(&tonex, 18);
+        assert_eq!(info18, Some((3, 1 << 3)));
+
+        // Bank 02 slot 29 (index 14 in Bank 02) -> step 14, mask 0b0100
+        let (_, info29) = super::slot_pedal_led_color(&tonex, 29);
+        assert_eq!(info29, Some((14, 1 << 2)));
     }
 }
 

@@ -2690,6 +2690,18 @@ pub const V16_SUB_FS_MODE_CFG: u8 = 0x05;
 pub const V16_SUB_FS_HOLD_CFG: u8 = 0x06;
 pub const V16_SUB_BULK_EXTRAS: u8 = 0x07;
 pub const V16_SUB_ENV_TRIG: u8 = 0x08;
+pub const V16_SUB_FS_OPTS: u8 = 0x09;
+
+pub const FS_TRIG_RELEASE: u8 = 0;
+pub const FS_TRIG_PRESS_CHORD: u8 = 1;
+pub const FS_TRIG_PRESS_INSTANT: u8 = 2;
+
+pub const FS_ACTIVE_BYPASS: u8 = 0;
+pub const FS_ACTIVE_NO_BYPASS: u8 = 1;
+pub const FS_ACTIVE_RELOAD: u8 = 2;
+
+pub const FS_CYCLE_CUSTOM: u8 = 0;
+pub const FS_CYCLE_CURRENT_BANK: u8 = 1;
 
 /// Per-preset Envelope / Level Trigger wire constants (`fw/env_trig.h`, FW v1.4.4+).
 pub const ENV_TRIG_WIRE_LEN: usize = 11;
@@ -2954,6 +2966,24 @@ pub struct TonexFsHoldCfg {
     pub arg0: u8,
 }
 
+/// Global footswitch ergonomics options (`0x6B 0x09` / `0x53 0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TonexFsOptsCfg {
+    pub trigger_mode: u8,
+    pub active_action: u8,
+    pub ext_cycle_bank: u8,
+}
+
+impl TonexFsOptsCfg {
+    pub fn sanitized(self) -> Self {
+        Self {
+            trigger_mode: if self.trigger_mode <= FS_TRIG_PRESS_INSTANT { self.trigger_mode } else { FS_TRIG_RELEASE },
+            active_action: if self.active_action <= FS_ACTIVE_RELOAD { self.active_action } else { FS_ACTIVE_BYPASS },
+            ext_cycle_bank: if self.ext_cycle_bank <= FS_CYCLE_CURRENT_BANK { self.ext_cycle_bank } else { FS_CYCLE_CUSTOM },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
@@ -3067,6 +3097,8 @@ pub enum TonexEvent {
     V16BulkExtras { target: Option<u8>, extras: TonexV16PresetExtras },
     /// Firmware v1.4.4+ (`0x53 0x08`): per-preset Envelope / Level Trigger config.
     V16EnvTrig { target: Option<u8>, cfg: TonexEnvTrigCfg },
+    /// Global footswitch ergonomics options (`0x53 0x09`).
+    V16FsOptsCfg(TonexFsOptsCfg),
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -4185,6 +4217,19 @@ impl TonexMidi {
             0xF7,
         ]
     }
+    pub fn v16_get_fs_opts_cfg_msg() -> Vec<u8> {
+        vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 0, 0xF7]
+    }
+    pub fn v16_set_fs_opts_cfg_msg(cfg: &TonexFsOptsCfg) -> Vec<u8> {
+        let clean = cfg.sanitized();
+        vec![
+            0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1,
+            clean.trigger_mode,
+            clean.active_action,
+            clean.ext_cycle_bank,
+            0xF7,
+        ]
+    }
     pub fn v16_get_bulk_extras_msg(slot: Option<u8>) -> Vec<u8> {
         Self::v16_slot_msg(slot, V16_SUB_BULK_EXTRAS, None, &[])
     }
@@ -4230,6 +4275,12 @@ impl TonexMidi {
     }
     pub fn set_v16_fs_hold_cfg(&mut self, cfg: &TonexFsHoldCfg) -> Result<()> {
         self.output.send(&Self::v16_set_fs_hold_cfg_msg(cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_v16_fs_opts_cfg(&mut self) -> Result<()> {
+        self.output.send(&Self::v16_get_fs_opts_cfg_msg()).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_v16_fs_opts_cfg(&mut self, cfg: &TonexFsOptsCfg) -> Result<()> {
+        self.output.send(&Self::v16_set_fs_opts_cfg_msg(cfg)).map_err(|e| anyhow!("{e}"))
     }
     pub fn get_v16_bulk_extras(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_bulk_extras_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -6304,6 +6355,16 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                             action: p[1].min(7),
                             arg0: p[2] & 0x7F,
                         }));
+                    }
+                    V16_SUB_FS_OPTS if p.len() >= 4 => {
+                        return Some(TonexEvent::V16FsOptsCfg(
+                            TonexFsOptsCfg {
+                                trigger_mode: p[1] & 0x7F,
+                                active_action: p[2] & 0x7F,
+                                ext_cycle_bank: p[3] & 0x7F,
+                            }
+                            .sanitized(),
+                        ));
                     }
                     V16_SUB_BULK_EXTRAS if p.len() >= 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4 => {
                         let ext_len = 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4;
@@ -10158,6 +10219,25 @@ mod master_volume_tests {
         assert_eq!(hold_tx, vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_HOLD_CFG, 1, FS_HOLD_TOGGLE_BLOCK, FX_DELAY as u8, 0xF7]);
         let hold_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_HOLD_CFG, FS_HOLD_TOGGLE_BLOCK, FX_DELAY as u8, 0xF7];
         assert_eq!(parse_incoming(&hold_rx), Some(TonexEvent::V16FsHoldCfg(hold_cfg)));
+
+        // FS opts cfg (0x09)
+        assert_eq!(
+            TonexMidi::v16_get_fs_opts_cfg_msg(),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 0, 0xF7]
+        );
+        let opts_cfg = TonexFsOptsCfg {
+            trigger_mode: FS_TRIG_PRESS_CHORD,
+            active_action: FS_ACTIVE_RELOAD,
+            ext_cycle_bank: FS_CYCLE_CURRENT_BANK,
+        };
+        assert_eq!(
+            TonexMidi::v16_set_fs_opts_cfg_msg(&opts_cfg),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 1, 2, 1, 0xF7]
+        );
+        let opts_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 1, 2, 1, 0xF7];
+        assert_eq!(parse_incoming(&opts_rx), Some(TonexEvent::V16FsOptsCfg(opts_cfg)));
+        let opts_bad = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 9, 9, 9, 0xF7];
+        assert_eq!(parse_incoming(&opts_bad), Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg::default())));
 
         // Bulk extras (0x07) for stored slot 149
         let mut bulk_rx = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 21, 0x03, 0x00, 1];

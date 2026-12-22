@@ -11,6 +11,7 @@
 #include "usb_role.h"
 #include "usb_uac2.h"
 #include "ext_cfg.h"
+#include "fs_opts.h"
 #include "midi_map.h"
 #include "param_sysex.h"
 #include "controller_proto.h"
@@ -1329,6 +1330,7 @@ typedef struct {
  * so v1 openrig_persist_hdr_t stays 100% binary-compatible. */
 #define PERSIST_V16_MAGIC  0x31363156u /* "V161" */
 #define PERSIST_V16B_MAGIC 0x32363156u /* "V162" */
+#define PERSIST_V16C_MAGIC 0x33363156u /* "V163" */
 typedef struct {
     uint32_t magic;
     uint8_t  active_slot;
@@ -1350,6 +1352,16 @@ typedef struct {
     uint32_t crc32;
 } openrig_persist_v16b_t;
 
+/* Footswitch ergonomics options (appended after V162 so existing V162 CRC stays intact). */
+typedef struct {
+    uint32_t magic;
+    uint8_t  fs_trigger_mode;
+    uint8_t  fs_active_action;
+    uint8_t  ext_cycle_bank;
+    uint8_t  reserved;
+    uint32_t crc32;
+} openrig_persist_v16c_t;
+
 typedef struct {
     openrig_persist_hdr_t  hdr;
     openrig_persist_ext_t  ext;
@@ -1359,7 +1371,31 @@ typedef struct {
     openrig_persist_led_t  led;
     openrig_persist_v16_t  v16;
     openrig_persist_v16b_t v16b;
+    openrig_persist_v16c_t v16c;
 } openrig_persist_sector_t;
+
+_Static_assert(sizeof(openrig_persist_sector_t) <= 4096u, "openrig_persist_sector_t exceeds 4 KB flash sector");
+
+COLD_TEXT static void persist_v16c_fill(openrig_persist_v16c_t *v) {
+    const dsp_state_t *st = dsp_state();
+    memset(v, 0, sizeof(*v));
+    v->magic            = PERSIST_V16C_MAGIC;
+    v->fs_trigger_mode  = fs_trigger_mode_sanitize(st->fs_trigger_mode);
+    v->fs_active_action = fs_active_action_sanitize(st->fs_active_action);
+    v->ext_cycle_bank   = fs_cycle_bank_sanitize(st->ext_cycle_bank);
+    v->crc32            = qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16c_t, crc32));
+}
+
+COLD_TEXT static int persist_v16c_valid(const openrig_persist_v16c_t *v) {
+    return v->magic == PERSIST_V16C_MAGIC &&
+           v->crc32 == qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16c_t, crc32));
+}
+
+COLD_TEXT static int persist_v16c_same(const openrig_persist_v16c_t *v) {
+    openrig_persist_v16c_t now;
+    persist_v16c_fill(&now);
+    return persist_v16c_valid(v) && memcmp(v, &now, sizeof(now)) == 0;
+}
 
 COLD_TEXT static void persist_v16b_fill(openrig_persist_v16b_t *v) {
     const dsp_state_t *st = dsp_state();
@@ -1613,6 +1649,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             memcpy(ledm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
             memcpy(v16m, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
             memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
+            memcpy(&g_persist_sec.v16c, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16c)), sizeof(g_persist_sec.v16c));
         }
 
         /* 2. Always check legacy 0x00100000/0x00110000 pool CRC for one-time migration even if v2
@@ -1636,6 +1673,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                     memcpy(ledm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
                     memcpy(v16m, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
                     memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
+                    memcpy(&g_persist_sec.v16c, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16c)), sizeof(g_persist_sec.v16c));
                 }
             }
         }
@@ -1664,6 +1702,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                                (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
             (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
                                (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16c),
+                               (uint8_t *)&g_persist_sec.v16c, (uint32_t)sizeof(g_persist_sec.v16c));
         }
         {
             openrig_persist_hdr_t leg_hdr;
@@ -1703,6 +1743,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                                        (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
                     (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
                                        (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16c),
+                                       (uint8_t *)&g_persist_sec.v16c, (uint32_t)sizeof(g_persist_sec.v16c));
                 }
             }
         }
@@ -1781,6 +1823,11 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
         dsp_set_fs_mode_cfg(g_persist_sec.v16b.fs_mode_mask, g_persist_sec.v16b.fs_mode_order);
         dsp_set_stomp_hold_cfg(g_persist_sec.v16b.stomp_hold_action, g_persist_sec.v16b.stomp_hold_arg);
     }
+    if (persist_v16c_valid(&g_persist_sec.v16c)) {
+        dsp_set_fs_opts_cfg(g_persist_sec.v16c.fs_trigger_mode,
+                            g_persist_sec.v16c.fs_active_action,
+                            g_persist_sec.v16c.ext_cycle_bank);
+    }
 
     pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
     if (!dsp_select_slot((int)target)) {
@@ -1808,6 +1855,18 @@ static uint32_t g_draft_bits[DSP_SLOT_MASK_WORDS];
 static inline int  draft_get(int slot) { return ps_bit_get(g_draft_bits, slot); }
 static inline void draft_set(int slot) { ps_bit_set(g_draft_bits, slot); }
 static inline void draft_clr(int slot) { ps_bit_clr(g_draft_bits, slot); }
+
+static void reload_slot_and_notify(int slot) {
+    if (!cold_code_ready()) return;
+    autosave_discard_live((uint8_t)slot);
+    draft_clr(slot);
+    if (dsp_select_slot(slot)) {
+        dsp_state_t *st = dsp_state();
+        if (st->bypass) st->bypass = 0u;
+        preset_changed_reports(slot);
+        pedal_ui_flash_all(15u);
+    }
+}
 
 /* Was a CRC-valid v2 OPS2 store or legacy v1 pool saved to flash before? */
 COLD_TEXT static int persist_flash_pool_valid(void) {
@@ -1963,6 +2022,7 @@ COLD_TEXT static int persist_save_to_flash_locked(void) {
             persist_led_fill(&sec->led);
             persist_v16_fill(&sec->v16);
             persist_v16b_fill(&sec->v16b);
+            persist_v16c_fill(&sec->v16c);
             if (qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec,
                                            (uint32_t)sizeof(*sec)) == 0) {
                 ok = 0;
@@ -2015,7 +2075,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
             memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
             persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led) &&
-            persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b)) {
+            persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b) && persist_v16c_same(&sec->v16c)) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
@@ -2032,6 +2092,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_led_fill(&sec->led);
             persist_v16_fill(&sec->v16);
             persist_v16b_fill(&sec->v16b);
+            persist_v16c_fill(&sec->v16c);
             res = qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
@@ -2801,6 +2862,21 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
         }
         r[n++] = (st->stomp_hold_action <= 7u) ? st->stomp_hold_action : 0u;
         r[n++] = st->stomp_hold_arg & 0x7Fu;
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+
+    if (sub == 0x09u) {
+        /* Global footswitch ergonomics options: trigger_mode, active_action, ext_cycle_bank */
+        if (op == 1u) {
+            if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            dsp_set_fs_opts_cfg(p[2] & 0x7Fu, p[3] & 0x7Fu, p[4] & 0x7Fu);
+            if (g_booted_from_flash) persist_ext_flags_request_save();
+        }
+        r[n++] = fs_trigger_mode_sanitize(st->fs_trigger_mode);
+        r[n++] = fs_active_action_sanitize(st->fs_active_action);
+        r[n++] = fs_cycle_bank_sanitize(st->ext_cycle_bank);
         r[n++] = 0xF7u;
         usb_midi_send_sysex(r, n);
         return;
@@ -5195,6 +5271,7 @@ void fw_main(void) {
         .autosave_chase_draw          = autosave_chase_draw,
         .send_looper_state            = looper_report_editor,
         .tap_tempo                    = tempo_tap_now,
+        .reload_slot_and_notify       = reload_slot_and_notify,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;

@@ -20,7 +20,7 @@ use pod_midi::tonex::{
     fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
     fx_is_dyneq, fx_is_multiband_eq, TonexCabMicCfg, TonexDynEqCfg, TonexDynEqSet, TonexEqBlockCut, TonexEqCutExt, TonexEvent, TonexFxBlock, TonexFxState,
     TonexFxToneCfg, TonexKnobMap, TonexMtapCfg, TonexNamCalCfg, TonexNamOutMode,
-    TonexFsHoldCfg, TonexFsModeCfg, TonexV16PresetExtras,
+    TonexFsHoldCfg, TonexFsModeCfg, TonexFsOptsCfg, TonexV16PresetExtras,
     TonexKnobTarget, TonexMidi, TonexSplitCfg, TonexTelemetry, CC_AB_SLOT_A, CC_AB_SLOT_B, CC_BASS,
     CC_BYPASS, CC_COLOR, CC_FREEZE, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID, CC_PB_FOCUS,
     CC_ROUTE, CC_STOMP_HOLD_ACT, CC_STOMP_MODE, CC_TRAILS, CC_TREBLE, CC_TUNER, CC_TUNER_HOLD,
@@ -1847,6 +1847,8 @@ pub enum TonexIntent {
     SetV16FsModeCfg(TonexFsModeCfg),
     /// Firmware v1.6 global footswitch hold action config.
     SetV16FsHoldCfg(TonexFsHoldCfg),
+    /// Global footswitch ergonomics options (trigger edge, active-switch action, bank-relative cycle).
+    SetV16FsOptsCfg(TonexFsOptsCfg),
     /// Reassign a pedal knob on the active preset: `layer` 0 = Main / 1 = ALT, `knob` 0..2 =
     /// Bass / Mid / Treble; `None` puts it back on its built-in job.
     SetKnob { layer: usize, knob: usize, target: Option<TonexKnobTarget> },
@@ -2710,6 +2712,13 @@ pub struct TonexManager {
     pub fs_mode_cfg: TonexFsModeCfg,
     /// Firmware v1.6 global footswitch hold action config.
     pub fs_hold_cfg: TonexFsHoldCfg,
+    /// Global footswitch ergonomics options (`0x6B 0x09` / `0x53 0x09`).
+    pub fs_opts_cfg: TonexFsOptsCfg,
+    /// True once the connected pedal answers `V16_SUB_FS_OPTS` (`0x09`).
+    pub fs_opts_supported: bool,
+    /// Bounded connect-time retry for `V16_SUB_FS_OPTS` (`0x09`) over lossy links (e.g. BLE-MIDI).
+    fs_opts_probe_next: Option<Instant>,
+    fs_opts_probe_retries: u8,
     pub nam_history: AssetHistory,
     pub ir_history: AssetHistory,
     /// The active preset's own knob map, and which map it uses (Factory / Global / Custom).
@@ -3129,6 +3138,10 @@ impl TonexManager {
             v16_extras: TonexV16PresetExtras::default(),
             fs_mode_cfg: TonexFsModeCfg::default(),
             fs_hold_cfg: TonexFsHoldCfg::default(),
+            fs_opts_cfg: TonexFsOptsCfg::default(),
+            fs_opts_supported: false,
+            fs_opts_probe_next: None,
+            fs_opts_probe_retries: 0,
             nam_history: bank.nam_history,
             ir_history: bank.ir_history,
             knobs: TonexKnobMap::default(),
@@ -4387,6 +4400,11 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 4, 11))
     }
 
+    /// True offline or once the connected pedal confirms `V16_SUB_FS_OPTS` (`0x09`) support.
+    pub fn supports_fs_opts(&self) -> bool {
+        self.fw_ver.is_none() || self.fs_opts_supported
+    }
+
     /// Effective Delay Kill Dry state for block `blk` (per-block override on FW v1.4.8+, else global).
     pub fn delay_kill_dry_for(&self, blk: usize) -> bool {
         if !self.supports_v148() {
@@ -4610,6 +4628,12 @@ impl TonexManager {
             }
             TonexEvent::V16FsHoldCfg(cfg) => {
                 self.fs_hold_cfg = cfg;
+            }
+            TonexEvent::V16FsOptsCfg(cfg) => {
+                self.fs_opts_cfg = cfg.sanitized();
+                self.fs_opts_supported = true;
+                self.fs_opts_probe_next = None;
+                self.fs_opts_probe_retries = 0;
             }
             TonexEvent::V16BulkExtras { target, extras } => {
                 if other {
@@ -5857,6 +5881,9 @@ impl TonexManager {
                 TonexEvent::V16FsHoldCfg(cfg) => {
                     self.apply_v16_event(TonexEvent::V16FsHoldCfg(cfg));
                 }
+                TonexEvent::V16FsOptsCfg(cfg) => {
+                    self.apply_v16_event(TonexEvent::V16FsOptsCfg(cfg));
+                }
                 TonexEvent::V16BulkExtras { target, extras } => {
                     self.apply_v16_event(TonexEvent::V16BulkExtras { target, extras });
                 }
@@ -5888,6 +5915,14 @@ impl TonexManager {
                         self.clear_pending_slot_sends();
                         self.active_slot = s;
                         self.selected_slot = s;
+                        self.baseline = None;
+                        self.draft_replayed_slot = None;
+                        self.arm_readback_suppression(500);
+                    } else {
+                        // Pedal reloaded the active slot (e.g. Active Preset Switch = Reload Saved):
+                        // drop any stashed unsaved draft and force full entering-slot resync.
+                        self.unsaved_drafts[s as usize] = None;
+                        self.clear_pending_slot_sends();
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.arm_readback_suppression(500);
@@ -6047,6 +6082,12 @@ impl TonexManager {
                     }
                 }
                 TonexEvent::PedalError { cmd, code } => {
+                    if cmd == pod_midi::tonex::SYSEX_V16_CMD
+                        && code == pod_midi::tonex::PedalErrorCode::UnknownCommand
+                    {
+                        self.fs_opts_probe_next = None;
+                        self.fs_opts_probe_retries = 0;
+                    }
                     let refusal = self.pedal_session.on_error(cmd, code);
                     if let Some(line) = refusal.log {
                         eprintln!("{line}");
@@ -6059,6 +6100,16 @@ impl TonexManager {
                 TonexEvent::Params { first, values, ab_hi_bits } => self.apply_params_report(first, &values, ab_hi_bits),
                 TonexEvent::Blocks { .. } | TonexEvent::Block(_) => {}
                 _ => {}
+            }
+        }
+        if let Some(next_at) = self.fs_opts_probe_next {
+            if !self.fs_opts_supported && self.fs_opts_probe_retries > 0 && Instant::now() >= next_at {
+                self.fs_opts_probe_retries -= 1;
+                self.fs_opts_probe_next = (self.fs_opts_probe_retries > 0)
+                    .then(|| Instant::now() + Duration::from_secs(1));
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.get_v16_fs_opts_cfg();
+                }
             }
         }
         if let Some((retry_start, count)) = self.presets_page_discovery.poll_timeout(Instant::now()) {
@@ -6083,6 +6134,10 @@ impl TonexManager {
         self.board_confirmed = None;
         self.fw_installed = None;
         self.fw_installed_asked = false;
+        self.fs_opts_supported = false;
+        self.fs_opts_cfg = TonexFsOptsCfg::default();
+        self.fs_opts_probe_next = None;
+        self.fs_opts_probe_retries = 0;
         self.usb_audio = None;
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
@@ -6111,6 +6166,10 @@ impl TonexManager {
         self.chip_uid = t.chip_uid;
         if boot_changed {
             self.hw.reset();
+            self.fs_opts_supported = false;
+            self.fs_opts_cfg = TonexFsOptsCfg::default();
+            self.fs_opts_probe_next = None;
+            self.fs_opts_probe_retries = 0;
         }
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
@@ -6121,6 +6180,9 @@ impl TonexManager {
             if boot_changed && next_ver.is_some_and(|v| v >= (1, 4, 0)) {
                 let _ = dev.get_v16_fs_mode_cfg();
                 let _ = dev.get_v16_fs_hold_cfg();
+                let _ = dev.get_v16_fs_opts_cfg();
+                self.fs_opts_probe_retries = 2;
+                self.fs_opts_probe_next = Some(Instant::now() + Duration::from_secs(1));
                 let _ = dev.get_v16_bulk_extras(None);
             }
             if boot_changed && tonex::PedalFw(next_ver).usb_audio_modes() {
@@ -8353,7 +8415,7 @@ impl TonexManager {
             TonexIntent::SetV16FxExtP { block, .. } => record("Block extra param".into(), Some(format!("v16ext:{block}"))),
             TonexIntent::SetV16LooperPos(_) => record("Looper position".into(), Some("v16lp".into())),
             TonexIntent::SetV16EnvTrig(_) => record("Level Trigger".into(), Some("v16et".into())),
-            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::BeatOne => UndoKind::Keep,
+            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::BeatOne => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
@@ -10044,6 +10106,17 @@ impl TonexManager {
                 if self.hw_supports_v16() {
                     if let Some(dev) = self.live_device() {
                         if dev.set_v16_fs_hold_cfg(&clean).is_err() {
+                            self.handle_disconnect();
+                        }
+                    }
+                }
+            }
+            TonexIntent::SetV16FsOptsCfg(cfg) => {
+                let clean = cfg.sanitized();
+                self.fs_opts_cfg = clean;
+                if self.hw_supports_v16() && self.fs_opts_supported {
+                    if let Some(dev) = self.device.as_mut() {
+                        if dev.set_v16_fs_opts_cfg(&clean).is_err() {
                             self.handle_disconnect();
                         }
                     }
@@ -16797,6 +16870,42 @@ mod undo_tests {
         let hold = TonexFsHoldCfg { action: pod_midi::tonex::FS_HOLD_TOGGLE_BLOCK, arg0: FX_DELAY as u8 };
         mgr.apply_v16_event(TonexEvent::V16FsHoldCfg(hold));
         assert_eq!(mgr.fs_hold_cfg, hold);
+
+        assert!(!mgr.supports_fs_opts());
+        let opts = TonexFsOptsCfg {
+            trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_CHORD,
+            active_action: pod_midi::tonex::FS_ACTIVE_NO_BYPASS,
+            ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+        };
+        mgr.apply_v16_event(TonexEvent::V16FsOptsCfg(opts));
+        assert!(mgr.supports_fs_opts());
+        assert_eq!(mgr.fs_opts_cfg, opts);
+        mgr.apply_intent(TonexIntent::SetV16FsOptsCfg(TonexFsOptsCfg {
+            trigger_mode: 99,
+            active_action: 99,
+            ext_cycle_bank: 99,
+        }));
+        assert_eq!(mgr.fs_opts_cfg, TonexFsOptsCfg::default());
+
+        // Active-slot reload clears unsaved draft & restores saved v16_extras cleanly
+        mgr.active_slot = 2;
+        mgr.selected_slot = 2;
+        let saved = mgr.preset_snapshot(2);
+        mgr.pedal_stored[2] = Some(saved.clone());
+        mgr.baseline = Some(saved);
+        mgr.draft_replayed_slot = Some(2);
+        mgr.v16_extras.looper_pos = 0;
+        mgr.v16_extras.fx_out_vol[FX_REVERB] = 42;
+        mgr.stash_active_if_dirty();
+        assert!(mgr.unsaved_drafts[2].is_some());
+        mgr.unsaved_drafts[2] = None;
+        mgr.baseline = None;
+        mgr.draft_replayed_slot = None;
+        let mut st = mgr.known_state_for_test();
+        st.slot = 2;
+        mgr.apply_fx_state(st);
+        assert_eq!(mgr.v16_extras.fx_out_vol[FX_REVERB], 100);
+        assert_eq!(mgr.v16_extras.looper_pos, pod_midi::tonex::LOOPER_POS_PRE);
     }
 
     #[test]

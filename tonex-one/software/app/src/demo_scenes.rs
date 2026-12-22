@@ -79,6 +79,7 @@ fn ensure_connected_visuals(tonex: &mut TonexManager) {
         tonex.status = Some("Connected to ToneX One".into());
     }
     tonex.fw_ver = Some(crate::sdp::BUNDLED_FW_VER);
+    tonex.fs_opts_supported = true;
 }
 
 /// Applies the requested `OPENRIG_SHOT` scene once at startup (purely in memory).
@@ -294,6 +295,8 @@ pub fn apply(
             fw_boot.risk_accepted = false;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "footswitch-options-pedal" => footswitch_options_pedal(tonex),
+        "footswitch-options-bank" => footswitch_options_bank(tonex),
         "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "pedal-lock" => pedal_lock(tonex),
@@ -867,6 +870,8 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.tuner_cents = 2;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "footswitch-options-pedal" => footswitch_options_pedal(tonex),
+        "footswitch-options-bank" => footswitch_options_bank(tonex),
         "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "pedal-lock" => pedal_lock(tonex),
@@ -918,6 +923,40 @@ fn footswitch_cycle(tonex: &mut TonexManager) {
     tonex.ext_led_mode = 2;
     tonex.ext_bank_colors = [0, 1, 3, 4];
     tonex.ext_slots[..5].copy_from_slice(&[0, 1, 2, 3, 3]);
+}
+
+/// "footswitch-options-pedal": TONEX Pedal footswitch drawer showing Switch Trigger + Active Preset Switch.
+fn footswitch_options_pedal(tonex: &mut TonexManager) {
+    tonex.board = Some(pod_midi::tonex::Board::ToneXPedal);
+    tonex.status = Some("Connected to ToneX Pedal".into());
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 0;
+    tonex.fs_opts_supported = true;
+    tonex.fs_opts_cfg = pod_midi::tonex::TonexFsOptsCfg {
+        trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_CHORD,
+        active_action: pod_midi::tonex::FS_ACTIVE_NO_BYPASS,
+        ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CUSTOM,
+    };
+}
+
+/// "footswitch-options-bank": ToneX One footswitch drawer in Extended Cycle -> Current Bank (15 slots) + Press (Instant).
+fn footswitch_options_bank(tonex: &mut TonexManager) {
+    tonex.board = Some(pod_midi::tonex::Board::ToneXOne);
+    tonex.status = Some("Connected to ToneX One".into());
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 2;
+    tonex.ext_led_mode = 1;
+    tonex.ext_bank_colors = [0, 2, 1, 3];
+    tonex.active_slot = 1;
+    tonex.selected_slot = 1;
+    tonex.fs_opts_supported = true;
+    tonex.fs_opts_cfg = pod_midi::tonex::TonexFsOptsCfg {
+        trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_INSTANT,
+        active_action: pod_midi::tonex::FS_ACTIVE_BYPASS,
+        ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+    };
 }
 
 /// "cycle-preset-alt": Extended Cycle in 3-light mode (firmware v1.3.46+): Bass / Mid / Treble

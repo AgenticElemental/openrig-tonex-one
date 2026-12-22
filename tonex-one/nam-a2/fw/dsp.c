@@ -1,4 +1,5 @@
 #include "dsp.h"
+#include "fs_opts.h"
 #include "dsp_math.h"
 #include "ext_cfg.h"
 #include "acoustic.h"
@@ -2870,6 +2871,12 @@ COLD_TEXT void dsp_set_stomp_hold_cfg(uint8_t action, uint8_t arg) {
     g_dsp.stomp_hold_arg = arg & 0x7Fu;
 }
 
+COLD_TEXT void dsp_set_fs_opts_cfg(uint8_t trigger_mode, uint8_t active_action, uint8_t ext_cycle_bank) {
+    g_dsp.fs_trigger_mode  = fs_trigger_mode_sanitize(trigger_mode);
+    g_dsp.fs_active_action = fs_active_action_sanitize(active_action);
+    g_dsp.ext_cycle_bank   = fs_cycle_bank_sanitize(ext_cycle_bank);
+}
+
 COLD_TEXT void dsp_get_eq_cut_ext(int slot_or_live, eq_cut_ext_t *out) {
     const eq_cut_ext_t *src = (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) ? &g_ps_slots[slot_or_live].eq_cut_ext : &g_dsp.eq_cut_ext;
     if (src->magic == EQ_CUT_EXT_MAGIC) *out = *src;
@@ -3570,6 +3577,9 @@ void dsp_init(void) {
     g_dsp.fs_mode_mask = 0x1Fu;
     for (int i = 0; i < 5; i++) g_dsp.fs_mode_order[i] = (uint8_t)i;
     g_dsp.stomp_hold_arg = 0u;
+    g_dsp.fs_trigger_mode = FS_TRIG_RELEASE;
+    g_dsp.fs_active_action = FS_ACTIVE_BYPASS;
+    g_dsp.ext_cycle_bank = FS_CYCLE_CUSTOM;
     memset(g_dsp.fx_out_vol, 0, sizeof(g_dsp.fx_out_vol));
     memset(g_dsp.fx_ext_p, 0, sizeof(g_dsp.fx_ext_p));
     memset(&g_dsp.env_trig, 0, sizeof(g_dsp.env_trig));
