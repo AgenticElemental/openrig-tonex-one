@@ -3,6 +3,7 @@
 
 use crate::crypto::{self, Vault};
 use crate::oauth::{self, Format, Tokens};
+use crate::sealed::SealedFile;
 use crate::{http, AppInfo, Error, API};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,23 @@ impl User {
     pub fn name(&self) -> &str {
         self.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.username)
     }
+
+    /// Whether `words` are this person's name as someone would type it: "amalgam audio" is
+    /// AmalgamAudio.
+    pub fn is_called(&self, words: &str) -> bool {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let words = plain(words);
+        !words.is_empty() && (words == plain(&self.username) || words == plain(self.name()))
+    }
+}
+
+/// Someone found by name ([`Client::creators`]), and how many tones they share.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Creator {
+    #[serde(flatten)]
+    pub user: User,
+    pub tones_count: Option<u64>,
 }
 
 /// A tone: a capture someone shared (one or more model files).
@@ -166,6 +184,8 @@ impl Gear {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Search {
     pub query: String,
+    /// Only this creator's tones (TONE3000 looks for `query` in the tones, never in who made them).
+    pub creator: Option<User>,
     pub format: Format,
     /// NAM A2 captures only (ignored for IRs).
     pub a2: bool,
@@ -180,16 +200,25 @@ impl Search {
     /// Results per page: TONE3000's maximum.
     pub const PAGE_SIZE: u32 = 25;
 
+    /// The words to look for in the tones: none when they are just the creator's name.
+    pub fn words(&self) -> &str {
+        let words = self.query.trim();
+        match &self.creator {
+            Some(c) if c.is_called(words) => "",
+            _ => words,
+        }
+    }
+
     /// The request's path and query, under [`API`].
     pub fn path(&self) -> String {
         let mut q = format!(
             "/tones/search?query={}&format={}&page={}&page_size={}&sort={}",
-            crypto::url_encode(self.query.trim()),
+            crypto::url_encode(self.words()),
             self.format.param(),
             self.page.max(1),
             Self::PAGE_SIZE,
             // "Best match" needs words: with none, TONE3000's own default (trending).
-            if self.query.trim().is_empty() && self.sort == Sort::BestMatch { Sort::Trending.param() } else { self.sort.param() }
+            if self.words().is_empty() && self.sort == Sort::BestMatch { Sort::Trending.param() } else { self.sort.param() }
         );
         if self.a2 && self.format == Format::Nam {
             q.push_str("&architecture=2");
@@ -202,6 +231,10 @@ impl Search {
             // Underscore-separated, as TONE3000 documents (comma-separated is deprecated).
             q.push_str("&gears=");
             q.push_str(&gears.iter().map(|g| g.param()).collect::<Vec<_>>().join("_"));
+        }
+        if let Some(c) = &self.creator {
+            q.push_str("&creators=");
+            q.push_str(&crypto::url_encode(&c.username));
         }
         q
     }
@@ -233,62 +266,44 @@ pub fn provenance(file: &Path) -> Option<Provenance> {
 /// Keeps the sign-in in one file, readable only by this user: encrypted with DPAPI on Windows;
 /// on macOS and Linux the file only points at the app's item in the login Keychain / desktop
 /// keyring (its [`Vault`]). Without a keyring nothing is written: the sign-in lasts the session.
-pub struct TokenStore {
-    path: PathBuf,
-    vault: Vault,
-}
+pub struct TokenStore(SealedFile);
 
 impl TokenStore {
     /// A store in the generic app's vault (`fun.askit.openrig.tone3000`).
     pub fn new(path: PathBuf) -> TokenStore {
-        TokenStore { path, vault: Vault::default() }
+        TokenStore(SealedFile::new(path, Vault::default()))
     }
 
     /// A store in `app`'s own vault (`<vault_id>.tone3000`).
     pub fn for_app(path: PathBuf, app: &AppInfo) -> TokenStore {
-        TokenStore { path, vault: Vault::for_app(app) }
+        TokenStore(SealedFile::new(path, Vault::for_app(app)))
     }
 
     pub fn vault(&self) -> &Vault {
-        &self.vault
+        self.0.vault()
     }
 
     /// Whether a sign-in is saved, answered without unlocking it where unlocking could prompt
     /// the user (the macOS Keychain, the desktop keyring); on Windows it is unlocked and parsed,
     /// as `load` does. Safe on the UI thread; `load` is not.
     pub fn is_saved(&self) -> bool {
-        let Ok(sealed) = std::fs::read(&self.path) else { return false };
-        self.vault.saved_without_unlocking(&sealed).unwrap_or_else(|| self.load().is_some())
+        self.0.saved_without_unlocking().unwrap_or_else(|| self.load().is_some())
     }
 
     /// The saved sign-in. May ask the user to unlock the Keychain / keyring: call it off the UI
     /// thread (a worker), and use [`is_saved`](TokenStore::is_saved) to draw "signed in".
     pub fn load(&self) -> Option<Tokens> {
-        let plain = self.vault.unprotect(&std::fs::read(&self.path).ok()?)?;
-        serde_json::from_slice(&plain).ok()
+        self.0.load()
     }
 
-    /// Saves the sign-in. The file is replaced in one step (written beside it, then renamed),
-    /// so a crash mid-write never leaves a broken sign-in behind.
+    /// Saves the sign-in, replacing the last one in one step.
     pub fn save(&self, tokens: &Tokens) -> Result<(), Error> {
-        let plain = serde_json::to_vec(tokens).expect("tokens serialize");
-        let sealed = self.vault.protect(&plain).ok_or_else(|| Error::Other("couldn't encrypt the sign-in".into()))?;
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let mut tmp = self.path.as_os_str().to_owned();
-        tmp.push(".part");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, sealed).and_then(|_| std::fs::rename(&tmp, &self.path)).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::Other(format!("couldn't save the sign-in: {e}"))
-        })
+        self.0.save(tokens)
     }
 
     /// Signs out: removes the file and the app's Keychain / keyring item. Returns at once.
     pub fn clear(&self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.vault.forget();
+        self.0.clear();
     }
 }
 
@@ -365,6 +380,11 @@ impl Client {
         self.get_json(&s.path())
     }
 
+    /// The people whose username has `name` in it, the ones who share most first.
+    pub fn creators(&mut self, name: &str) -> Result<Vec<Creator>, Error> {
+        Ok(self.get_json::<Page<Creator>>(&creators_path(name))?.data)
+    }
+
     /// The user's favorites or downloads on TONE3000 (`list`: "favorited", "downloaded").
     pub fn list(&mut self, list: &str, page: u32) -> Result<Page<Tone>, Error> {
         self.get_json(&format!("/tones/{list}?page={page}&page_size=50"))
@@ -390,6 +410,12 @@ impl Client {
         let _ = std::fs::write(provenance_path(&file), serde_json::to_vec_pretty(&note).expect("note serializes"));
         Ok(file)
     }
+}
+
+/// A username has no spaces: "amalgam audio" is looked up as "amalgamaudio".
+fn creators_path(name: &str) -> String {
+    let name: String = name.split_whitespace().collect();
+    format!("/users?query={}&sort=tones&page=1&page_size=10", crypto::url_encode(&name))
 }
 
 /// Letters, digits, spaces, `-` and `_` (others become `_`), trimmed and kept short.
@@ -489,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_search_sends_its_sort_gears_and_page() {
-        let s = Search { query: "plexi crunch".into(), format: Format::Nam, a2: true, gears: vec![Gear::Amp, Gear::FullRig, Gear::Cab], sort: Sort::MostDownloaded, page: 2 };
+        let s = Search { query: "plexi crunch".into(), format: Format::Nam, a2: true, gears: vec![Gear::Amp, Gear::FullRig, Gear::Cab], sort: Sort::MostDownloaded, page: 2, ..Search::default() };
         assert_eq!(s.path(), "/tones/search?query=plexi%20crunch&format=nam&page=2&page_size=25&sort=downloads-all-time&architecture=2&gears=amp-cab_amp");
         // IRs: no architecture, only IR gear.
         let ir = Search { query: "v30".into(), format: Format::Ir, a2: true, gears: vec![Gear::Amp, Gear::Cab], ..Search::default() };
@@ -497,6 +523,23 @@ mod tests {
         assert!(Search::default().path().contains("&sort=trending"), "no words: trending");
         assert_eq!(Gear::from_param("amp-cab"), Some(Gear::FullRig));
         assert_eq!(Gear::from_param("experimental"), None);
+    }
+
+    /// GitHub #154: TONE3000 finds words in tones, not in who made them.
+    #[test]
+    fn a_creators_tones_are_asked_for_by_username() {
+        let c = User { username: "amalgam_audio".into(), display_name: Some("AmalgamAudio".into()), ..User::default() };
+        for typed in ["amalgamaudio", " Amalgam Audio ", "amalgam_audio", "AMALGAM-AUDIO"] {
+            assert!(c.is_called(typed), "{typed}");
+        }
+        assert!(!c.is_called("amalgam") && !c.is_called("") && !User::default().is_called("--"));
+        let s = |query: &str| Search { query: query.into(), creator: Some(c.clone()), ..Search::default() };
+        // The name itself isn't a word to look for; anything else is, within their tones.
+        assert_eq!(s("amalgam audio").path(), "/tones/search?query=&format=nam&page=1&page_size=25&sort=trending&creators=amalgam_audio");
+        assert_eq!(s("plexi").path(), "/tones/search?query=plexi&format=nam&page=1&page_size=25&sort=best-match&creators=amalgam_audio");
+        assert_eq!(creators_path(" amalgam  audio"), "/users?query=amalgamaudio&sort=tones&page=1&page_size=10");
+        let page: Page<Creator> = serde_json::from_str(r#"{"data":[{"id":3,"username":"amalgamaudio","display_name":null,"tones_count":213,"bio":null}],"page":1,"total":1,"total_pages":1}"#).unwrap();
+        assert_eq!((page.data[0].user.name(), page.data[0].tones_count), ("amalgamaudio", Some(213)));
     }
 
     #[test]

@@ -311,7 +311,9 @@ pub fn apply(
         // "tone3000-list": the results alone (a phone shows the tone over the list).
         // "tone3000-local": "On this computer", with stars, the file the slot holds and one the
         // pedal can't play.
-        "tone3000" | "tone3000-list" | "tone3000-local" => {
+        // "tone3000-creators": words a creator's name has too, the creators offered above the
+        // results. "tone3000-by-creator": narrowed to one creator.
+        "tone3000" | "tone3000-list" | "tone3000-local" | "tone3000-creators" | "tone3000-by-creator" => {
             ui.tone3000.open_for(Format::Nam, openrig_tone3000::Placement { slot: tonex.selected_slot as usize, unit: 0 });
             ui.tone3000.query = "jcm800".into();
             ui.tone3000.gears = vec![pod_tone3000::Gear::FullRig];
@@ -320,7 +322,7 @@ pub fn apply(
             tone3000.key = Some("t3k_pub_demo".into());
             tone3000.signed_in = true;
             tone3000.replace_local(demo_downloads());
-            let tones = vec![
+            let mut tones = vec![
                     Tone {
                         id: 1001,
                         title: "1983 Marshall JCM800 2203 — Crunch & Lead (A2-Lite)".into(),
@@ -392,9 +394,27 @@ pub fn apply(
             if scene != "tone3000-list" {
                 tone3000.opened = Some((tones[0].clone(), models));
             }
+            let creator = |name: &str, tones: u64| openrig_tone3000::Creator {
+                user: User { username: name.into(), display_name: None, url: None },
+                tones_count: Some(tones),
+            };
+            if scene == "tone3000-creators" {
+                ui.tone3000.query = "studio".into();
+                tone3000.creators = vec![creator("StudioCaptures", 213), creator("HomeStudioTones", 12)];
+            }
+            let mut search = ui.tone3000.search();
+            let mut total = 48;
+            if scene == "tone3000-by-creator" {
+                ui.tone3000.query.clear();
+                search = openrig_tone3000::Search { query: String::new(), creator: Some(creator("StudioCaptures", 213).user), ..search };
+                total = 213;
+                for t in &mut tones {
+                    t.user.clone_from(&search.creator);
+                }
+            }
             tone3000.search = Some(openrig_tone3000::Listing {
-                source: openrig_tone3000::Source::Search(ui.tone3000.search()),
-                total: 48,
+                source: openrig_tone3000::Source::Search(search),
+                total,
                 total_pages: 2,
                 page: 1,
                 tones,

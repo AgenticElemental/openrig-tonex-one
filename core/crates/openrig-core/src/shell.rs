@@ -20,6 +20,18 @@ use crate::views::support::{self as support_view, SupportModalAction, WelcomeAct
 use crate::views::updater::{self as updater_view, UpdaterAction};
 use crate::window_state::{self, WindowState};
 
+/// The "OpenRig" name in the top bar's brand badge.
+fn brand_name() -> egui::text::LayoutJob {
+    egui::text::LayoutJob::single_section(
+        "OpenRig".to_owned(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(15.0),
+            color: theme::TEXT,
+            ..Default::default()
+        },
+    )
+}
+
 /// Shared application-shell services owned by `openrig-core` and passed into a [`RigModule`] each frame.
 pub struct CoreShell {
     pub meta: AppMeta,
@@ -107,6 +119,7 @@ impl CoreShell {
     }
 
     /// Renders the OpenRig top-bar brand badge (`● OpenRig <subtitle>`) + heart button.
+    /// `status_extra` adds read-outs in between; [`Self::badge_readout`] keeps them level with the name.
     pub fn show_brand_badge(
         &mut self,
         ui: &mut egui::Ui,
@@ -117,16 +130,7 @@ impl CoreShell {
         let dot_col = if connected { theme::OK } else { theme::MUTED };
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 4.5, dot_col);
-        let mut brand = egui::text::LayoutJob::default();
-        brand.append(
-            "OpenRig",
-            0.0,
-            egui::TextFormat {
-                font_id: egui::FontId::proportional(15.0),
-                color: theme::TEXT,
-                ..Default::default()
-            },
-        );
+        let mut brand = brand_name();
         if !self.meta.target_subtitle.is_empty() {
             brand.append(
                 &format!("  {}", self.meta.target_subtitle),
@@ -143,6 +147,17 @@ impl CoreShell {
         if support_view::top_bar_heart_button(ui, self.support.open) {
             self.open_support(ctx);
         }
+    }
+
+    /// One read-out inside the brand badge: `add` draws one line of text in `font`, on the text
+    /// line of the "OpenRig" name.
+    pub fn badge_readout<R>(
+        ui: &mut egui::Ui,
+        font: egui::FontId,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let name = ui.fonts(|f| f.layout_job(brand_name()));
+        crate::baseline::beside(ui, &name, &font, add)
     }
 
     /// Renders the top-bar Update pill whenever a newer GitHub release is available or downloading.
@@ -235,7 +250,8 @@ impl CoreShell {
     }
 
     /// Renders the right-aligned footer controls (`by askit.fun | Updates | <shortcuts_hint>`).
-    /// On touch screens the zoom read-out moves to [`Self::show_size_row`] (in the app's "more" sheet).
+    /// On touch screens the zoom read-out moves to [`Self::show_size_row`] (in the app's "more"
+    /// sheet), and the running version stands beside `Updates`: Android has no window title to show it.
     pub fn show_footer_right(
         &mut self,
         ui: &mut egui::Ui,
@@ -246,6 +262,15 @@ impl CoreShell {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             self.footer_links_rtl(ui, ctx);
             ui.separator();
+            if touch && !self.meta.version.is_empty() {
+                ui.label(
+                    RichText::new(self.meta.version_tag())
+                        .size(11.5)
+                        .color(theme::MUTED),
+                )
+                .on_hover_text(format!("The {} version you are running", self.meta.product_name));
+                ui.separator();
+            }
             crate::status_widgets::show_status_clock_and_battery(ui, None);
             if !touch {
                 ui.separator();

@@ -1242,12 +1242,20 @@ impl RigApp {
                                                     part.label, part.percent
                                                 ));
                                             }
-                                            ui.label(
-                                                RichText::new(format!("{prefix}{pct:.0}% CPU"))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(col),
+                                            CoreShell::badge_readout(
+                                                ui,
+                                                egui::FontId::monospace(12.0),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{prefix}{pct:.0}% CPU"
+                                                        ))
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(col),
+                                                    )
+                                                },
                                             )
                                             .on_hover_text(tip);
                                         }

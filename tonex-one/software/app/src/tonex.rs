@@ -3229,7 +3229,7 @@ impl TonexManager {
             mgr.drafts_store = Some(store);
             mgr.restore_drafts(file);
         }
-        mgr.show_shown_slot_when_replaced();
+        mgr.show_shown_slot();
         if !offline {
             // Automatic pre-upgrade full backup on first launch of a new app version, BEFORE
             // any migration or save can touch `tonex_presets.json`.
@@ -3927,14 +3927,21 @@ impl TonexManager {
     /// plays that preset (the draft replay re-sends captures and IRs too).
     fn restore_drafts(&mut self, file: crate::drafts_store::DraftFile) {
         for sl in file.setlists {
-            if sl.setlist >= self.setlists.len() {
-                continue;
-            }
+            let Some(saved) = self.setlists.get(sl.setlist) else { continue };
             let mut drafts: Vec<Option<SavedSnapshot>> = vec![None; MAX_NUM_SLOTS];
             for d in sl.slots {
-                if (d.slot as usize) < MAX_NUM_SLOTS {
-                    drafts[d.slot as usize] = Some(snapshot_of(&d.preset, d.slot));
+                let Some(saved) = saved.slots.get(d.slot as usize).filter(|_| (d.slot as usize) < MAX_NUM_SLOTS) else {
+                    continue;
+                };
+                let draft = snapshot_of(&d.preset, d.slot);
+                // The app opens on the first preset, so only that one was ever kept by mistake.
+                if d.slot == 0 && self.snapshots_equal(&draft, &start_up_state(saved, d.slot)) {
+                    continue;
                 }
+                drafts[d.slot as usize] = Some(draft);
+            }
+            if drafts.iter().all(Option::is_none) {
+                continue;
             }
             self.drafts_from_disk = true;
             if sl.setlist == self.active_setlist {
@@ -3942,12 +3949,6 @@ impl TonexManager {
             } else {
                 self.setlist_drafts.insert(sl.setlist, drafts);
             }
-        }
-        // Until the pedal reports, show the active preset's draft against its saved copy.
-        let slot = self.active_slot.min(self.slot_count().saturating_sub(1) as u8);
-        if let Some(draft) = self.unsaved_drafts[slot as usize].clone() {
-            self.set_from_snapshot(&draft);
-            self.baseline = Some(self.preset_snapshot(slot));
         }
     }
 
@@ -3965,6 +3966,19 @@ impl TonexManager {
                 store.store(&file);
             }
         }
+    }
+}
+
+/// What v1.5.14 to v1.6.0-rc.17 kept as an unsaved edit of `saved` when the app opened without a
+/// pedal: the app's start-up settings around the preset's own captures and IRs. Nobody made it.
+fn start_up_state(saved: &TonexPreset, slot: u8) -> SavedSnapshot {
+    let own = snapshot_of(saved, slot);
+    SavedSnapshot {
+        nam: own.nam,
+        cab_ir: own.cab_ir,
+        cab_ir_name: own.cab_ir_name,
+        cab1_ir_long: own.cab1_ir_long,
+        ..snapshot_of(&TonexPreset::default(), slot)
     }
 }
 
@@ -11144,13 +11158,11 @@ impl TonexManager {
         name
     }
 
-    /// With [`PedalSetlist::Replaced`] the app browses from the start: no pedal report will fill
-    /// the live preset, so it is the shown slot's (its draft, else its saved copy) at once. Else
-    /// the live state stays the start-up defaults, which would read as unsaved edits.
-    fn show_shown_slot_when_replaced(&mut self) {
-        if !self.pedal_setlist.is_replaced() {
-            return;
-        }
+    /// The app opens on the shown slot: its draft, else its saved copy, against the saved copy. A
+    /// pedal that connects takes over from here ([`Self::finish_connect`]). Without this the live
+    /// state stays the start-up defaults, which read as unsaved edits: they were kept for the next
+    /// start and played on the pedal.
+    fn show_shown_slot(&mut self) {
         let max_slot = self
             .setlists
             .get(self.active_setlist)
@@ -14464,7 +14476,7 @@ mod undo_tests {
         m.setlists[m.active_setlist].slots[0].fx[FX_REVERB].enabled = true;
         m.setlists[m.active_setlist].slots[0].fx[FX_EQ].enabled = false;
         assert!(!m.snapshots_equal(&m.effective_baseline(0), &m.live_snapshot()), "defaults differ from the preset");
-        m.show_shown_slot_when_replaced();
+        m.show_shown_slot();
         assert!(m.snapshots_equal(&m.effective_baseline(0), &m.live_snapshot()), "no false unsaved edit after a restart");
         // Then the pedal reads back its own slot 01 (the old setlist's preset): it isn't the
         // shown slot's saved copy, so it neither shows nor leaves a draft.
@@ -14809,6 +14821,55 @@ mod undo_tests {
         assert!(m.is_dirty());
     }
 
+    /// Opened without a pedal, the app shows the saved preset, and that is no unsaved edit: nothing
+    /// is marked and nothing is kept for the next start.
+    #[test]
+    fn opening_without_a_pedal_is_not_an_edit() {
+        let mut m = mgr();
+        // The live state is still the start-up one; the first preset saved is another sound.
+        m.presets_mut()[0].fx[FX_DELAY].p[1] ^= 1;
+        m.presets_mut()[0].route_mode = 128;
+        m.show_shown_slot();
+        let saved = m.preset_snapshot(m.active_slot);
+        assert!(m.snapshots_equal(&saved, &m.live_snapshot()), "the saved preset is what shows");
+        assert!(!m.is_dirty());
+        assert!(m.unsaved_changes().is_none());
+        assert!(m.draft_file().is_empty(), "nothing to keep");
+    }
+
+    /// v1.5.14 to v1.6.0-rc.17 kept the app's start-up settings as an edit of the first preset.
+    /// Those files are still around: that entry goes, real edits stay.
+    #[test]
+    fn a_start_up_state_kept_by_an_older_version_is_dropped() {
+        use crate::drafts_store::{DraftFile, SetlistDrafts, SlotDraft};
+        let mut m = mgr();
+        let mut saved = m.presets()[0].clone();
+        saved.capture_path = Some("C:/caps/saved.nam".into());
+        saved.fx[FX_DELAY].p[1] ^= 1;
+        m.presets_mut()[0] = saved.clone();
+        m.show_shown_slot();
+
+        let mut start_up = saved.clone();
+        snapshot_into_preset(&mut start_up, &start_up_state(&saved, 0));
+        let mut edited = start_up.clone();
+        edited.fx[FX_REVERB].p[0] ^= 1;
+        let kept = |preset: &TonexPreset| DraftFile {
+            version: 1,
+            setlists: vec![SetlistDrafts { setlist: m.active_setlist, slots: vec![SlotDraft { slot: 0, preset: preset.clone() }] }],
+        };
+        let (phantom, real) = (kept(&start_up), kept(&edited));
+
+        m.restore_drafts(phantom);
+        m.show_shown_slot();
+        assert!(m.unsaved_drafts[0].is_none() && !m.drafts_from_disk);
+        assert!(!m.is_dirty() && m.draft_file().is_empty());
+
+        m.restore_drafts(real);
+        m.show_shown_slot();
+        assert!(m.is_dirty(), "an edit someone made is kept");
+        assert_eq!(m.fx[FX_REVERB].p[0], edited.fx[FX_REVERB].p[0]);
+    }
+
     /// Unsaved edits outlive the app (`tonex_drafts.json`): the next start knows the preset as
     /// unsaved instead of taking what the pedal plays for the saved one.
     #[test]
@@ -14831,6 +14892,7 @@ mod undo_tests {
         next.presets_mut()[idx].capture_path = Some("C:/caps/saved.nam".into());
         next.sync_live_ir_from_preset(slot);
         next.restore_drafts(file);
+        next.show_shown_slot();
         let draft = next.unsaved_drafts[idx].as_ref().expect("the draft is back");
         assert_eq!(draft.nam[0].path.as_deref(), Some("C:/caps/test.nam"));
         assert_eq!(draft.fx[FX_DELAY].p[1], v);

@@ -73,7 +73,9 @@ impl RigModule for GenericRig {
                         } else {
                             "(No hardware module loaded)"
                         };
-                        ui.label(egui::RichText::new(status).size(12.0).color(theme::MUTED));
+                        CoreShell::badge_readout(ui, egui::FontId::proportional(12.0), |ui| {
+                            ui.label(egui::RichText::new(status).size(12.0).color(theme::MUTED))
+                        });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         shell.show_update_button(ui, ctx);

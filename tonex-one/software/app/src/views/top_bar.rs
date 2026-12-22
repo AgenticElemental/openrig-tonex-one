@@ -69,6 +69,8 @@ fn desktop_bar(
                     let connected = tonex.is_connected();
                     let meters_paused = openrig_core::ui_prefs::live_meters_paused(ctx);
                     shell.show_brand_badge(ui, ctx, connected, |ui| {
+                        // Every read-out on the text line of the "OpenRig" name beside it.
+                        let mono = |size| egui::FontId::monospace(size);
                         if connected {
                             let cpu_col = if tonex.cpu_pct >= 88 {
                                 theme::ERR
@@ -77,32 +79,38 @@ fn desktop_bar(
                             } else {
                                 Color32::from_rgb(75, 200, 225)
                             };
-                            let cpu_resp = ui.label(
-                                RichText::new(format!("{}% CPU", tonex.cpu_pct))
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong()
-                                    .color(cpu_col),
-                            );
+                            let cpu_resp = CoreShell::badge_readout(ui, mono(12.0), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}% CPU", tonex.cpu_pct))
+                                        .monospace()
+                                        .size(12.0)
+                                        .strong()
+                                        .color(cpu_col),
+                                )
+                            });
                             if !meters_paused {
                                 cpu_resp.on_hover_text(
                                     "Live meters & spectrum active (pause under Controllers -> MIDI for DAWs)",
                                 );
                             }
                             if let Some(temp_c) = tonex.temp_c {
-                                openrig_core::status_widgets::show_die_temp(ui, temp_c, 12.0, Color32::from_rgb(75, 200, 225));
+                                CoreShell::badge_readout(ui, mono(12.0), |ui| {
+                                    openrig_core::status_widgets::show_die_temp(ui, temp_c, 12.0, Color32::from_rgb(75, 200, 225))
+                                });
                             }
                             if tonex.is_ble_transport() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("BLE-MIDI")
-                                            .monospace()
-                                            .size(10.5)
-                                            .strong()
-                                            .color(Color32::from_rgb(75, 215, 235)),
+                                CoreShell::badge_readout(ui, mono(10.5), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("BLE-MIDI")
+                                                .monospace()
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(75, 215, 235)),
+                                        )
+                                        .sense(egui::Sense::hover()),
                                     )
-                                    .sense(egui::Sense::hover()),
-                                )
+                                })
                                 .on_hover_text("Connected to pedal over Bluetooth LE MIDI adapter (Beta)");
                             }
                         } else {
@@ -111,9 +119,13 @@ fn desktop_bar(
                             let pct = est.percent();
                             let col = if pct >= 88 { theme::ERR } else if pct >= 72 { theme::WARN } else { theme::MUTED };
                             let tip = cpu_estimate_tip(&est);
-                            ui.label(RichText::new(format!("≈{pct}% CPU")).monospace().size(12.0).strong().color(col))
-                                .on_hover_text(tip);
-                            ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED));
+                            CoreShell::badge_readout(ui, mono(12.0), |ui| {
+                                ui.label(RichText::new(format!("≈{pct}% CPU")).monospace().size(12.0).strong().color(col))
+                            })
+                            .on_hover_text(tip);
+                            CoreShell::badge_readout(ui, egui::FontId::proportional(12.0), |ui| {
+                                ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED))
+                            });
                         }
                         if meters_paused {
                             if ui

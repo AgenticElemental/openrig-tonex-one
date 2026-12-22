@@ -2,6 +2,55 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.0] - 2026-12-22 (Bundled Firmware v1.4.14)
+
+Everything since v1.5.20 (bundled firmware v1.3.83), tested in the pre-releases v1.6.0-rc.1 to rc.17.
+
+### New: on the pedal
+- **Much lower latency.** The converters now run at 192 kHz and the effects in blocks of 12 samples, on both the ToneX One and the TONEX Pedal. A ToneX One measured 1.0 ms from input to output with one NAM capture playing; it was 3.9 ms. (AgenticElemental #146 #147; danielrigler #74 #129, who also measured it; FatherYamal, who tested the Rev 1 TONEX Pedal)
+- **150 presets.** 50 banks of three (A / B / C) instead of 16 presets, with a bank selector, a search field, and bank names you can change. Previous / next bank can be mapped to a key or a MIDI button. The presets you have now move over by themselves the first time the new firmware starts.
+- **More room on the processor.** NAM captures, pitch effects, reverbs and preset switches cost less, so heavier presets fit. (AgenticElemental #118 #119 #120 #144 #145)
+- **Preset changes without gaps or stutters**, also on presets that use 86 to 90 % of the CPU, and on the TONEX Pedal. (highway11 #143, SeRo75 #150)
+- **Tails ring out.** Delay and reverb tails carry on into the next preset, also when that preset has no matching effect. (sleeping-curse #100)
+- **More for the footswitch.** Pick which footswitch modes the pedal offers and in what order, and choose what a hold does: clear the looper or a momentary stutter, for example.
+- **Looper before or after the effects.** Record dry and change the sound under the loop, or record what you hear.
+- **Knob pickup (off by default).** A pedal knob does nothing until it passes the value that's set, so sounds don't jump after a preset change. (The Gear Forum)
+- **Input Pad (off by default).** Turns the input down before the converter, for very hot pickups: 6 dB on the ToneX One, 12 dB on the TONEX Pedal. (The Gear Forum)
+- **Level trigger.** Per preset, how hard you play can switch or move an effect.
+- **Beat 1 button.** Puts tempo-synced Tremolo and Pattern Slicer back on the first beat, also from a MIDI button. The beat no longer drifts. (highway11 #141)
+
+### New: effects and sound
+- **12 new effects.** Pattern Slicer, Bitcrusher, Tape Cassette (Airwindows ToTape9), Dynamic Voltage Sag, Auto Swell, Sample Grabber, Lo-Fi / Glitch Delay, Lo-Fi Reverb, String Resonator, FX Feedback Looper, Airwindows Galactic, and Airwindows kCyberCity with a kRockstar voicing. (danielrigler #107, FernandoBertino #112, The Gear Forum)
+- **Spring reverb that sounds like a spring,** with a Drip control. (FernandoBertino #76)
+- **Better reverbs.** A longer, richer Ambient Shimmer, modulation on the plates, and all reverbs together in one list. (danielrigler #116 #122)
+- **Drive at a sensible level.** "Unity Output Scale" (per preset) makes 50 % on a Drive's level match bypass. (splisp #84)
+- **Log Mix Taper** (per preset) for Delay and Reverb, so the usable part of the Mix slider is no longer all at the bottom. (thuneau #95)
+- **Output Level on every effect block,** the reverbs included. (aaronflynt #93)
+- **4-Tap delay:** louder taps, and Kill Dry per delay block. (highway11 #90)
+- **Smoother noise gate,** down to -96 dB, with a live meter. (danielrigler #126)
+- **Acoustic Sim:** richer body and a Pick Attack control. (FernandoBertino #77)
+- **Tremolo wave shape:** one slider from triangle through sine to square. (steve-sander #64)
+
+### New: in the app
+- **TONEX Pedal banks.** The app shows slots as 01A to 50C, like the pedal does. (FatherYamal #142)
+- **Bigger Starter Pack:** 18 presets in six banks of three, with two bass amps. (FatherYamal #142)
+- **EQ drag handles.** Drag a band's side handles to make it wider or narrower; in the Dynamic EQ, drag the diamond to set its range.
+- **TONE3000: find a creator.** Type a name and matching creators show above the results; one click lists their tones. "Browse on tone3000.com" stays on offer after a search. (splisp #154 #155)
+- **The version number in Android's status bar.** (splisp #50)
+- **Start the firmware from RAM on its own (off by default):** when a pedal shows up in loader mode, OpenRig starts the firmware and can send a setlist to it. (sturanb92 #101)
+- **Pedal over Bluetooth MIDI (beta),** with an adapter such as the WIDI UHost. Installing firmware still needs USB-C.
+- **Effects sorted like a signal chain** in the list. (danielrigler #127)
+- **New effects show without a pedal connected** too. (danielrigler #136)
+
+### Fixed
+- **Android: signing in to TONE3000 returns to the app.** Android could freeze OpenRig while you were in the browser, so the sign-in never finished. The browser now hands you straight back. (danielrigler, splisp #110)
+- **No more false "unsaved" marks.** Opened without a pedal, the app took its own start-up settings for an edit of your first preset, and kept that for the next start (since v1.5.14). A false edit left by an older version is cleaned up.
+- **Saving the 4-Tap and the new effects' settings** works every time. (danielrigler #124)
+- **Importing a preset, setlist or backup** with EQ settings in it no longer fails. (sleeping-curse #135)
+- **No stutter while the EQ spectrum shows.** (sleeping-curse #138)
+- **Phones:** every Edit panel fits a narrow screen, scrolling no longer moves sliders, lists scroll inside their own popup, and unsaved marks don't resize buttons. (danielrigler #114 #128 #130, FernandoBertino #77)
+- **Smaller ones:** "Duplicate to slot..." scrolls and has a filter (sleeping-curse #121), the mouse wheel works on the new sliders (#123), 4-Tap pan reads L 100 to R 100 (#125), the CPU estimate without a pedal is right again (#117), a 2048-sample cab IR shows its real length (#134), Tape Cassette no longer adds 2 ms (#133, all danielrigler), and the CPU read-out lines up with the name.
+
 ## [v1.5.20] - 2026-12-19 (Bundled Firmware v1.3.83)
 
 Everything since v1.5.16 (bundled firmware v1.3.75). Versions v1.5.17 to v1.5.19 were local test builds and were not published.

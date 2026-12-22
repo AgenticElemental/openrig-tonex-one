@@ -285,6 +285,8 @@ pub struct FileKeeper {
     write_fn: KeeperWriteFn,
     inbox: std::sync::Arc<(std::sync::Mutex<KeeperInbox>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// How long [`Self::keep_now`] waits for the disk: [`Self::FLUSH_TIMEOUT`], except in tests.
+    flush_timeout: std::time::Duration,
 }
 
 impl FileKeeper {
@@ -312,6 +314,7 @@ impl FileKeeper {
                     std::sync::Condvar::new(),
                 )),
                 worker: None,
+                flush_timeout: Self::FLUSH_TIMEOUT,
             },
             bytes,
         )
@@ -405,7 +408,7 @@ impl FileKeeper {
                 box_.flush = Some((bytes, ack_tx));
                 self.inbox.1.notify_one();
             }
-            let _ = ack_rx.recv_timeout(Self::FLUSH_TIMEOUT);
+            let _ = ack_rx.recv_timeout(self.flush_timeout);
         } else {
             self.write_sync(&bytes);
         }
@@ -825,6 +828,9 @@ mod tests {
 mod file_keeper_tests {
     use super::FileKeeper;
 
+    /// For tests about order and content: a busy build runner may take seconds to write a file.
+    const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
     #[test]
     fn keeps_the_newest_bytes_and_removes_the_file_when_empty() {
         let dir = std::env::temp_dir().join(format!("openrig-keeper-{}", std::process::id()));
@@ -833,6 +839,7 @@ mod file_keeper_tests {
         let _ = std::fs::remove_file(&path);
         let (mut k, first) = FileKeeper::open(path.clone());
         assert!(first.is_empty());
+        k.flush_timeout = PATIENT;
         for i in 0..50u8 {
             k.keep(vec![b'a' + (i % 26)]);
         }
@@ -877,6 +884,7 @@ mod file_keeper_tests {
         let path = dir.join("state.json");
         let _ = std::fs::remove_file(&path);
         let (mut k, _) = FileKeeper::open_with_writer(path, writer);
+        k.flush_timeout = PATIENT;
 
         // Start first write and block the worker inside it so subsequent Keep calls queue up.
         k.keep(b"first".to_vec());
@@ -967,6 +975,7 @@ mod file_keeper_tests {
         // Now unblock the sole worker and verify "slow-old" lands before "newer-final" (no stale overwrite).
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
+        k.flush_timeout = PATIENT;
         k.keep_now(b"newer-final".to_vec());
 
         assert_eq!(
@@ -1000,6 +1009,7 @@ mod file_keeper_tests {
         let path = dir.join("state.json");
         let _ = std::fs::remove_file(&path);
         let (mut k, _) = FileKeeper::open_with_writer(path.clone(), writer);
+        k.flush_timeout = PATIENT;
 
         k.keep_now(b"pending".to_vec());
         assert_eq!(k.desired_bytes(), b"pending");

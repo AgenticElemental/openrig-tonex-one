@@ -3,8 +3,11 @@
 //! the network calls (and the Keychain / keyring unlock), a short-lived thread lists the files
 //! already on this computer, and [`Browser::poll`] takes in what they finished.
 
+use crate::catalog::{self, Found, Names};
 use openrig_core::eframe::egui;
-use pod_tone3000::{key, AppInfo, Client, Error, Filter, Format, Model, Provenance, Search, TokenStore, Tone};
+use pod_tone3000::app_link::{self, PendingSignIn};
+use pod_tone3000::oauth::{self, Callback, Selected};
+use pod_tone3000::{key, AppInfo, Client, Creator, Error, Filter, Format, Model, Provenance, Search, TokenStore, Tone, User};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,19 +15,20 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// The path of the link that brings the app back after signing in (`<package>://tone3000`).
+/// The path of the link the browser returns to after signing in (`<package>://tone3000`, Android).
 pub const RETURN_LINK_PATH: &str = "tone3000";
 
-/// Who calls TONE3000: the app's name (the "Back to …" page) and user agent, with the link back
-/// into the app on Android. The vault stays the generic one (`fun.askit.openrig.tone3000`), so
-/// a sign-in saved by an earlier version still works.
+/// Who calls TONE3000: the app's name (the "Back to …" page) and user agent, and on Android the
+/// app's own link, which the sign-in comes back through. The vault stays the generic one
+/// (`fun.askit.openrig.tone3000`), so a sign-in saved by an earlier version still works.
 pub fn app_info(meta: &openrig_core::AppMeta) -> AppInfo {
     AppInfo::new(meta.product_name.clone(), meta.user_agent.clone(), AppInfo::GENERIC_VAULT_ID).with_return_link(openrig_core::platform::app_link(RETURN_LINK_PATH))
 }
 
-/// Whether an app link (Android) is the one TONE3000's page opens after signing in.
+/// Whether a link into the app (Android) is a TONE3000 sign-in coming back, for the app to show
+/// the window. [`Browser::poll`] finishes the sign-in itself.
 pub fn is_return_link(link: &str) -> bool {
-    link.split_once("://").is_some_and(|(_, rest)| rest.trim_end_matches('/') == RETURN_LINK_PATH)
+    openrig_core::platform::link_path(link) == RETURN_LINK_PATH
 }
 
 /// The app's data folder. Preserve the original file names so existing sign-ins still work.
@@ -62,6 +66,11 @@ impl Dirs {
 
     fn store(&self, app: &AppInfo) -> TokenStore {
         TokenStore::for_app(self.session_file(), app)
+    }
+
+    /// The sign-in the browser is out on, where it comes back as a link.
+    fn pending(&self, app: &AppInfo) -> PendingSignIn {
+        PendingSignIn::for_app(self.data.join("tone3000-sign-in.bin"), app)
     }
 }
 
@@ -312,10 +321,14 @@ pub enum PackEnd {
 }
 
 enum Job {
-    /// Sign in only: no tone picker (a pack needs the account, not a pick).
-    SignIn,
+    /// Sign in, with TONE3000's tone picker after it given what it offers.
+    SignIn(Option<Filter>),
+    /// A sign-in came back to an app that was closed meanwhile.
+    Resume(Callback),
     Pack(Vec<(u64, Option<String>)>),
-    Pick(Filter),
+    /// A new search.
+    Search(Search),
+    /// A page of a list, or the next one of a search.
     Page { source: Source, page: u32, append: bool },
     Open(u64),
     Download(Box<(Tone, Model)>, Placement),
@@ -330,6 +343,8 @@ enum Event {
     NothingPicked,
     SignedOut,
     Listing(Listing, bool),
+    /// Creators whose name has the words searched for in it.
+    Creators(Vec<Creator>),
     Opened(Box<(Tone, Vec<Model>)>),
     Loaded(Loaded),
     Info(String),
@@ -357,6 +372,8 @@ pub struct Browser {
     /// A note that isn't an error ("signed in, nothing picked").
     pub info: Option<String>,
     pub search: Option<Listing>,
+    /// Creators whose name has the last search's words in it.
+    pub creators: Vec<Creator>,
     pub favorites: Option<Listing>,
     pub downloads: Option<Listing>,
     /// The tone open in the right pane, with its files.
@@ -380,6 +397,10 @@ pub struct Browser {
     pack: Vec<PackEvent>,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
+    /// The links that bring a sign-in back (Android).
+    links: Option<Receiver<String>>,
+    /// Their replies, for the worker waiting on one.
+    replies: Option<Sender<Callback>>,
     cancel: Arc<AtomicBool>,
     ctx: egui::Context,
     app: AppInfo,
@@ -434,6 +455,7 @@ impl Browser {
     pub fn new(ctx: egui::Context, app: AppInfo, dirs: Dirs, check: Option<Check>) -> Browser {
         let key = key::built_in().map(str::to_string).or_else(|| std::fs::read_to_string(dirs.key_file()).ok().and_then(|k| check_key(&k).ok()));
         let signed_in = dirs.store(&app).is_saved();
+        let links = app.return_link.as_ref().and_then(|_| openrig_core::platform::watch_links(RETURN_LINK_PATH));
         let mut b = Browser {
             key,
             signed_in,
@@ -444,6 +466,7 @@ impl Browser {
             error: None,
             info: None,
             search: None,
+            creators: Vec::new(),
             favorites: None,
             downloads: None,
             opened: None,
@@ -458,6 +481,8 @@ impl Browser {
             pack: Vec::new(),
             jobs: None,
             events: None,
+            links,
+            replies: None,
             cancel: Arc::new(AtomicBool::new(false)),
             ctx,
             app,
@@ -604,17 +629,19 @@ impl Browser {
         if self.jobs.is_none() {
             let (jobs, rx) = channel();
             let (tx, events) = channel();
+            let (replies, replied) = channel();
             let cancel = self.cancel.clone();
             let ctx = self.ctx.clone();
             let app = self.app.clone();
             let dirs = self.dirs.clone();
-            let spawned = std::thread::Builder::new().name("tone3000".into()).spawn(move || run(app, dirs, key, rx, tx, cancel, ctx));
+            let spawned = std::thread::Builder::new().name("tone3000".into()).spawn(move || run(app, dirs, key, rx, replied, tx, cancel, ctx));
             if spawned.is_err() {
                 self.error = Some("couldn't start TONE3000's worker".into());
                 return None;
             }
             self.jobs = Some(jobs);
             self.events = Some(events);
+            self.replies = Some(replies);
         }
         self.jobs.as_ref()
     }
@@ -649,17 +676,14 @@ impl Browser {
             },
             Request::SignIn => {
                 self.picking = false;
-                self.start("Waiting for the TONE3000 sign-in in your browser…", Job::SignIn)
+                self.start("Waiting for the TONE3000 sign-in in your browser…", Job::SignIn(None))
             }
             Request::DownloadPack(items) => self.start("Downloading the pack…", Job::Pack(items)),
             Request::Pick(filter) => {
                 self.picking = true;
-                self.start("Opening TONE3000 in your browser…", Job::Pick(filter))
+                self.start("Opening TONE3000 in your browser…", Job::SignIn(Some(filter)))
             }
-            Request::Search(s) => {
-                let page = s.page.max(1);
-                self.start("Searching…", Job::Page { source: Source::Search(s), page, append: false });
-            }
+            Request::Search(s) => self.start("Searching…", Job::Search(s)),
             Request::More(tab) => {
                 if let Some(l) = self.listing(tab).filter(|l| l.has_more()) {
                     let job = Job::Page { source: l.source.clone(), page: l.page + 1, append: true };
@@ -694,9 +718,32 @@ impl Browser {
                 self.dirs.store(&self.app).clear();
                 self.signed_in = false;
                 self.search = None;
+                self.creators.clear();
                 self.favorites = None;
                 self.downloads = None;
                 self.opened = None;
+            }
+        }
+    }
+
+    /// The creator the search results are narrowed to.
+    pub fn search_creator(&self) -> Option<&User> {
+        match &self.search.as_ref()?.source {
+            Source::Search(s) => s.creator.as_ref(),
+            Source::List(_) => None,
+        }
+    }
+
+    /// Passes a sign-in's reply on to the worker waiting for it. With none waiting, the app was
+    /// closed while the browser was open and this link started it: finish what was pending.
+    fn take_replies(&mut self) {
+        let (Some(links), Some(address)) = (&self.links, &self.app.return_link) else { return };
+        for cb in links.try_iter().filter_map(|l| app_link::reply(&l, address)).collect::<Vec<_>>() {
+            if self.busy.is_none() {
+                self.picking = false;
+                self.start("Finishing the TONE3000 sign-in…", Job::Resume(cb));
+            } else if let Some(replies) = &self.replies {
+                let _ = replies.send(cb);
             }
         }
     }
@@ -724,6 +771,7 @@ impl Browser {
                 }
             }
         }
+        self.take_replies();
         let mut loads = Vec::new();
         let Some(events) = &self.events else { return loads };
         for e in events.try_iter().collect::<Vec<_>>() {
@@ -735,7 +783,11 @@ impl Browser {
                     self.signed_in = false;
                     self.error = Some(Error::SignedOut.to_string());
                 }
+                Event::Creators(c) => self.creators = c,
                 Event::Listing(l, append) => {
+                    if l.tab() == Tab::Search && !append {
+                        self.creators.clear(); // the ones for these words follow
+                    }
                     let slot = self.listing_mut(l.tab());
                     match slot {
                         Some(old) if append && old.source == l.source => {
@@ -781,45 +833,59 @@ impl Browser {
 }
 
 /// The worker: one job at a time, each followed by `Done`.
-fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<AtomicBool>, ctx: egui::Context) {
+#[allow(clippy::too_many_arguments)]
+fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, replies: Receiver<Callback>, events: Sender<Event>, cancel: Arc<AtomicBool>, ctx: egui::Context) {
     let mut client = dirs.store(&app).load().map(|t| Client::with_app(app.clone(), key.clone(), t, dirs.store(&app)));
+    let mut names = Names::default();
     let send = |e: Event| {
         let _ = events.send(e);
         ctx.request_repaint();
+    };
+    // Signed in: keep the sign-in, and open the tone picked with it.
+    let signed_in = |client: &mut Option<Client>, s: Selected| -> Result<(), Error> {
+        if let Err(e) = dirs.store(&app).save(&s.tokens) {
+            // E.g. no desktop keyring: signed in for this session, and say why it won't last.
+            send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+        }
+        let c = client.insert(Client::with_app(app.clone(), key.clone(), s.tokens, dirs.store(&app)));
+        send(Event::SignedIn);
+        match s.tone_id {
+            Some(id) => send(Event::Opened(Box::new((c.tone(id)?, c.models(id)?)))),
+            None if s.picking => send(Event::NothingPicked),
+            None => {}
+        }
+        Ok(())
+    };
+    let tones = |f: Found| match f {
+        Found::Tones(s, p) => send(Event::Listing(Listing { source: Source::Search(s), tones: p.data, page: 1, total: p.total, total_pages: p.total_pages }, false)),
+        Found::Creators(c) => send(Event::Creators(c)),
     };
     for job in jobs {
         let is_pack = matches!(job, Job::Pack(_));
         // A panic in a job must not leave the window "busy" for good: report it, then `Done`.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Error> {
-            if let Job::SignIn = job {
-                let tokens = pod_tone3000::oauth::sign_in_for(&app, &key, &cancel, |url| send(Event::Waiting(url.to_string())))?;
-                if let Err(e) = dirs.store(&app).save(&tokens) {
-                    send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+            let job = match job {
+                Job::SignIn(pick) => {
+                    let opened = |url: &str| send(Event::Waiting(url.to_string()));
+                    let selected = match &app.return_link {
+                        Some(link) => app_link::sign_in(&app, &key, pick, link, &replies, &dirs.pending(&app), &cancel, opened)?,
+                        None => oauth::sign_in(&app, &key, pick, &cancel, opened)?,
+                    };
+                    return signed_in(&mut client, selected);
                 }
-                client = Some(Client::with_app(app.clone(), key.clone(), tokens, dirs.store(&app)));
-                send(Event::SignedIn);
-                return Ok(());
-            }
-            if let Job::Pick(filter) = job {
-                let picked = pod_tone3000::oauth::select_tone_for(&app, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
-                if let Err(e) = dirs.store(&app).save(&picked.tokens) {
-                    // E.g. no desktop keyring: signed in for this session, and say why it won't last.
-                    send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+                Job::Resume(cb) => {
+                    return match app_link::resume(&app, &key, cb, &dirs.pending(&app)) {
+                        Some(selected) => signed_in(&mut client, selected?),
+                        None if client.is_none() => Err(Error::Other("That sign-in is over: sign in again.".into())),
+                        None => Ok(()), // an old link: signed in already
+                    };
                 }
-                client = Some(Client::with_app(app.clone(), key.clone(), picked.tokens, dirs.store(&app)));
-                send(Event::SignedIn);
-                match picked.tone_id {
-                    Some(id) => {
-                        let c = client.as_mut().expect("just signed in");
-                        send(Event::Opened(Box::new((c.tone(id)?, c.models(id)?))));
-                    }
-                    None => send(Event::NothingPicked),
-                }
-                return Ok(());
-            }
+                job => job,
+            };
             let c = client.as_mut().ok_or(Error::SignedOut)?;
             match job {
-                Job::Pick(_) | Job::SignIn => unreachable!(),
+                Job::SignIn(_) | Job::Resume(_) => unreachable!(),
+                Job::Search(s) => catalog::search(c, &mut names, s, tones)?,
                 Job::Pack(items) => {
                     let staging = dirs.pack_staging();
                     let _ = std::fs::remove_dir_all(&staging);
@@ -857,16 +923,21 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
                     send(Event::Loaded(Loaded { path, kind, credit, into }));
                 }
                 Job::TopMatch(search, into, local) => {
-                    let p = c.search_with(&Search { page: 1, ..search.clone() })?;
-                    let tones = p.data.clone();
-                    send(Event::Listing(Listing { source: Source::Search(search.clone()), tones: p.data, page: 1, total: p.total, total_pages: p.total_pages }, false));
+                    let (format, a2) = (search.format, search.a2);
+                    let mut first = Vec::new();
+                    catalog::search(c, &mut names, search, |f| {
+                        if let Found::Tones(_, p) = &f {
+                            first = p.data.iter().take(5).cloned().collect();
+                        }
+                        tones(f);
+                    })?;
                     // The first few results: the first with a file this app loads.
-                    for tone in tones.iter().take(5) {
+                    for tone in &first {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(Error::Canceled);
                         }
                         let models = c.models(tone.id)?;
-                        let Some(best) = crate::pick::best(tone, &models, search.format, search.a2).cloned() else { continue };
+                        let Some(best) = crate::pick::best(tone, &models, format, a2).cloned() else { continue };
                         send(Event::Opened(Box::new((tone.clone(), models))));
                         let loaded = match local.get(&best.id) {
                             Some(l) if l.path.is_file() => Loaded::from_local(l, into),
@@ -880,7 +951,7 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
                         send(Event::Loaded(loaded));
                         return Ok(());
                     }
-                    send(Event::Info(if tones.is_empty() { "Nothing found.".into() } else { "None of the first results has a file this app loads: pick one below.".into() }));
+                    send(Event::Info(if first.is_empty() { "Nothing found.".into() } else { "None of the first results has a file this app loads: pick one below.".into() }));
                 }
             }
             Ok(())
@@ -955,7 +1026,7 @@ mod tests {
             };
             frame(&b, &mut st, vec![]);
             b.request(Request::SignIn);
-            assert!(matches!(rx.try_recv(), Ok(Job::SignIn)));
+            assert!(matches!(rx.try_recv(), Ok(Job::SignIn(None))));
             tx.send(Event::Waiting("https://example.org".into())).unwrap();
             b.poll();
             frame(&b, &mut st, vec![]);
@@ -1107,9 +1178,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dirs.data);
     }
 
+    /// GitHub #110: the reply comes back as a link, which must reach the sign-in waiting for it,
+    /// or finish the pending one if the app was closed meanwhile.
+    #[test]
+    fn a_link_with_a_reply_goes_to_the_waiting_sign_in_or_starts_the_pending_one() {
+        let dirs = temp_dirs("reply");
+        let app = AppInfo::new("OpenRig", "OpenRig/test", "test").with_return_link(Some("fun.askit.openrig.test://tone3000".into()));
+        let mut b = Browser::new(egui::Context::default(), app, dirs.clone(), None);
+        b.key = Some("t3k_pub_test".into());
+        let (link, links) = channel();
+        let (jobs, job) = channel();
+        let (events, rx) = channel();
+        let (replies, reply) = channel();
+        (b.links, b.jobs, b.events, b.replies) = (Some(links), Some(jobs), Some(rx), Some(replies));
+        b.request(Request::SignIn);
+        assert!(matches!(job.try_recv(), Ok(Job::SignIn(None))));
+        // The bare link only shows the app.
+        link.send("fun.askit.openrig.test://tone3000".into()).unwrap();
+        link.send("fun.askit.openrig.test://tone3000?code=c1&state=s1".into()).unwrap();
+        b.poll();
+        assert_eq!(reply.try_iter().map(|cb: Callback| cb.code.unwrap()).collect::<Vec<_>>(), ["c1"]);
+        events.send(Event::Done).unwrap();
+        b.poll();
+        assert!(b.busy.is_none() && job.try_recv().is_err());
+        // Nothing is waiting: this link started the app.
+        link.send("fun.askit.openrig.test://tone3000?code=c2&state=s2".into()).unwrap();
+        b.poll();
+        assert!(matches!(job.try_recv(), Ok(Job::Resume(cb)) if cb.code.as_deref() == Some("c2")));
+        assert!(b.busy.is_some() && reply.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dirs.data);
+    }
+
     #[test]
     fn the_sign_in_link_is_recognised() {
         assert!(is_return_link("fun.askit.openrig.test://tone3000/"));
+        assert!(is_return_link("fun.askit.openrig.test://tone3000?code=a/b&state=c"));
         assert!(!is_return_link("fun.askit.openrig.test://other"));
     }
 }

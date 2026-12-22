@@ -20,10 +20,13 @@ All calls block: run them on a worker thread.
 | Open the browser | `ShellExecuteW` | `/usr/bin/open` | `xdg-open` | the app's (`ACTION_VIEW`) |
 
 Android: everything goes through openrig-core's platform calls (its only dependency on
-openrig-core, Android only), so the app wires nothing. An app whose manifest takes its own links
-sets `AppInfo::with_return_link(openrig_core::platform::app_link("tone3000"))` so the browser's
-page after signing in leads back into the app. The sign-in still returns to
-the loopback listener; Android's browser reaches it like a desktop one. If the Keystore can't
+openrig-core, Android only). The sign-in comes back as a **link into the app**
+(`<package>://tone3000?code=…`, `app_link`), not to the loopback listener: Android freezes an app
+the user has left and cuts off its network, so the browser would find nobody listening (GitHub
+#110). The app's manifest must take its own links (see `openrig_core::platform::app_link`), and its
+`AppInfo` carries the address: `with_return_link(platform::app_link("tone3000"))`.
+`openrig-tone3000` does all of this for the apps that use it. If Android closed the app meanwhile,
+the link starts it again and the sign-in still finishes (`PendingSignIn`). If the Keystore can't
 seal the sign-in, it lasts the session, as on Linux without a keyring.
 
 What the app needs at runtime on Linux: `curl` and `xdg-open`, plus a Secret Service provider for

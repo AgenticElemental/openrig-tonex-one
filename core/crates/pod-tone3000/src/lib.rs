@@ -14,12 +14,14 @@
 mod android;
 pub mod api;
 pub mod app;
+pub mod app_link;
 pub mod crypto;
 pub mod http;
 pub mod key;
 pub mod oauth;
+mod sealed;
 
-pub use api::{Client, Gear, Model, Page, Provenance, Search, Sort, Tone, TokenStore};
+pub use api::{Client, Creator, Gear, Model, Page, Provenance, Search, Sort, Tone, TokenStore, User};
 pub use app::AppInfo;
 pub use crypto::Vault;
 pub use key::KeyError;

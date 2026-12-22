@@ -8,12 +8,13 @@
 //! credit ([`credit_note`]). [`Browser`] runs the blocking calls on a worker thread.
 
 pub mod browser;
+mod catalog;
 pub mod pick;
 pub mod trash;
 pub mod window;
 
 pub use browser::{app_info, is_return_link, starred, unstage, Browser, Check, Dirs, FileKind, Listing, Loaded, Local, PackEnd, PackEvent, Placement, Request, Source, Tab};
-pub use pod_tone3000::{Format, Gear, Provenance, Search, Sort};
+pub use pod_tone3000::{Creator, Format, Gear, Provenance, Search, Sort, User};
 pub use window::{Action, BrowserUi, TargetSpec};
 
 /// The credit a loaded capture adds to the preset's notes: tone, creator, licence and link.

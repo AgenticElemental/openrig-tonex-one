@@ -11,7 +11,7 @@ use crate::pick;
 use openrig_core::eframe::egui::{self, text::LayoutJob, text::TextWrapping, Align, Color32, FontId, Layout, RichText, Sense, Stroke, StrokeKind, TextFormat};
 use openrig_core::text_field::TextField;
 use openrig_core::theme;
-use pod_tone3000::{Filter, Format, Gear, Model, Search, Sort, Tone};
+use pod_tone3000::{Creator, Filter, Format, Gear, Model, Search, Sort, Tone, User};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -176,7 +176,15 @@ impl BrowserUi {
 
     /// The search the controls describe.
     pub fn search(&self) -> Search {
-        Search { query: self.query.trim().to_string(), format: self.format, a2: self.a2, gears: self.gears.clone(), sort: self.sort, page: 1 }
+        Search { query: self.query.trim().to_string(), creator: None, format: self.format, a2: self.a2, gears: self.gears.clone(), sort: self.sort, page: 1 }
+    }
+
+    /// Everything by one creator, with the filters as they are.
+    fn search_by(&mut self, creator: &User) -> Search {
+        self.query.clear();
+        self.tab = Tab::Search;
+        self.detail = false;
+        Search { creator: Some(creator.clone()), ..self.search() }
     }
 
     pub fn filter(&self) -> Filter {
@@ -489,6 +497,9 @@ fn sign_in(ui: &mut egui::Ui, b: &Browser, target: &TargetSpec, out: &mut Vec<Ac
 fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action>) {
     let idle = b.busy.is_none();
     let before = st.search();
+    // Words typed while the results are one creator's look in that creator's tones.
+    let creator = b.search_creator();
+    let typed = |st: &BrowserUi| Search { creator: creator.cloned(), ..st.search() };
     ui.horizontal(|ui| {
         let buttons = 196.0;
         let w = (ui.available_width() - buttons).clamp(140.0, 520.0);
@@ -506,13 +517,24 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
             .add_enabled(idle && !st.query.trim().is_empty(), egui::Button::new("Load top match"))
             .on_hover_text("Shift+Enter: loads the first result's suggested file straight away (the middle of a gain ladder)");
         if idle && (top.clicked() || (field.submitted && shift && !st.query.trim().is_empty())) {
-            out.push(Action::Request(Request::TopMatch { search: st.search(), into: st.into }));
+            out.push(Action::Request(Request::TopMatch { search: typed(st), into: st.into }));
             st.tab = Tab::Search;
         } else if idle && (search.clicked() || (field.submitted && !shift)) {
-            out.push(Action::Request(Request::Search(st.search())));
+            out.push(Action::Request(Request::Search(typed(st))));
             st.detail = false;
         }
     });
+    if let Some(c) = creator {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Only tones by").color(theme::MUTED));
+            if ui.add_enabled(idle, egui::Button::new(format!("{}  ×", c.name()))).on_hover_text("Search everyone's tones again").clicked() {
+                if c.is_called(&st.query) {
+                    st.query.clear();
+                }
+                out.push(Action::Request(Request::Search(st.search())));
+            }
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if openrig_core::widgets::choice_chip(ui, st.format == Format::Nam, "Captures", theme::CYAN)
@@ -557,6 +579,10 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
                 ui.selectable_value(&mut st.sort, s, s.label());
             }
         });
+        ui.label(RichText::new("·").color(theme::MUTED));
+        if ui.add_enabled(idle, egui::Button::new("Browse on tone3000.com…")).on_hover_text("TONE3000's own picker in your browser, with sound samples").clicked() {
+            out.push(Action::Request(Request::Pick(st.filter())));
+        }
     });
     if st.format != before.format {
         st.gears.clear();
@@ -565,16 +591,22 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
     let after = st.search();
     if after != before && idle {
         if let Some(Source::Search(shown)) = b.search.as_ref().map(|l| &l.source) {
-            out.push(Action::Request(Request::Search(Search { query: shown.query.clone(), ..after })));
+            out.push(Action::Request(Request::Search(Search { query: shown.query.clone(), creator: shown.creator.clone(), ..after })));
         }
     }
     ui.add_space(4.0);
 }
 
 fn listing_title(l: &Listing) -> String {
+    let words = match &l.source {
+        Source::Search(s) => s.words(),
+        Source::List(_) => "",
+    };
     match &l.source {
-        Source::Search(s) if s.query.trim().is_empty() => format!("{} on TONE3000 · {}", if s.sort == Sort::BestMatch { "Trending" } else { s.sort.label() }, count(l.total)),
-        Source::Search(s) => format!("“{}” · {} found", s.query.trim(), count(l.total)),
+        Source::Search(Search { creator: Some(c), .. }) if words.is_empty() => format!("By {} · {} found", c.name(), count(l.total)),
+        Source::Search(Search { creator: Some(c), .. }) => format!("“{}” by {} · {} found", words, c.name(), count(l.total)),
+        Source::Search(s) if words.is_empty() => format!("{} on TONE3000 · {}", if s.sort == Sort::BestMatch { "Trending" } else { s.sort.label() }, count(l.total)),
+        Source::Search(_) => format!("“{words}” · {} found", count(l.total)),
         Source::List("favorited") => format!("Your favorites · {}", count(l.total)),
         Source::List(_) => format!("Your TONE3000 downloads · {}", count(l.total)),
     }
@@ -615,8 +647,16 @@ fn results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSp
         }
     });
     ui.add_space(4.0);
+    if st.tab == Tab::Search {
+        creators(ui, b, st, out);
+    }
     if l.tones.is_empty() {
-        ui.label(RichText::new(if st.tab == Tab::Search { "Nothing found. Fewer words, or fewer filters?" } else { "Nothing here yet." }).color(theme::MUTED));
+        let why = match (st.tab, b.search_creator()) {
+            (Tab::Search, Some(c)) => format!("Nothing by {} with these filters.", c.name()),
+            (Tab::Search, None) => "Nothing found. Fewer words, or fewer filters?".to_string(),
+            _ => "Nothing here yet.".to_string(),
+        };
+        ui.label(RichText::new(why).color(theme::MUTED));
     }
     for tone in &l.tones {
         let here = b.local_of(tone.id);
@@ -642,6 +682,29 @@ fn results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSp
     }
 }
 
+/// The creators whose name has the words searched for in it: a click shows their tones.
+fn creators(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action>) {
+    let shown = b.search_creator().map(|c| &c.username);
+    let mut others = b.creators.iter().filter(|c| Some(&c.user.username) != shown).take(5).peekable();
+    if others.peek().is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("Creators:").color(theme::MUTED));
+        for Creator { user: c, tones_count } in others {
+            let label = match tones_count {
+                Some(n) => format!("{} · {}", c.name(), count(*n)),
+                None => c.name().to_string(),
+            };
+            if ui.add_enabled(b.busy.is_none(), egui::Button::new(label)).on_hover_text(format!("Everything {} shares", c.name())).clicked() {
+                out.push(Action::Request(Request::Search(st.search_by(c))));
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
 fn empty_results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action>) {
     let idle = b.busy.is_none();
     ui.add_space(6.0);
@@ -656,9 +719,6 @@ fn empty_results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut V
                 }
                 if ui.add_enabled(idle, egui::Button::new("Most downloaded")).clicked() {
                     out.push(Action::Request(Request::Search(Search { query: String::new(), sort: Sort::MostDownloaded, ..st.search() })));
-                }
-                if ui.add_enabled(idle, egui::Button::new("Browse on tone3000.com…")).on_hover_text("TONE3000's own picker in your browser, with sound samples").clicked() {
-                    out.push(Action::Request(Request::Pick(st.filter())));
                 }
             });
         }
@@ -756,7 +816,17 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
             ui.label(RichText::new(format!("· {pop}")).color(theme::MUTED));
         }
     });
-    ui.hyperlink_to("Open on TONE3000 ↗", tone.page()).on_hover_text("Its page: sound samples, comments, all its files");
+    ui.horizontal_wrapped(|ui| {
+        ui.hyperlink_to("Open on TONE3000 ↗", tone.page()).on_hover_text("Its page: sound samples, comments, all its files");
+        // Not while the list beside it is theirs already.
+        let listed = b.search_creator().filter(|_| st.tab == Tab::Search).map(|c| c.username.as_str());
+        if let Some(c) = tone.user.as_ref().filter(|c| !c.username.is_empty() && Some(c.username.as_str()) != listed) {
+            ui.label(RichText::new("·").color(theme::MUTED));
+            if ui.add_enabled(b.busy.is_none(), egui::Button::new("More by this creator")).on_hover_text(format!("Everything {} shares, here", c.name())).clicked() {
+                out.push(Action::Request(Request::Search(st.search_by(c))));
+            }
+        }
+    });
     if let Some(d) = tone.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         ui.add_space(4.0);
         let d: String = if d.chars().count() > 700 { d.chars().take(700).chain(['…']).collect() } else { d.to_string() };
@@ -1582,6 +1652,97 @@ mod tests {
         assert_eq!(count(1000), "1k");
         assert_eq!(count(34_200), "34k");
         assert_eq!(count(1_250_000), "1.2M");
+    }
+
+    /// Clicks the button (or anything) whose text starts with `text`; `None` when it isn't there.
+    fn click(ctx: &egui::Context, size: egui::Vec2, b: &Browser, st: &mut BrowserUi, text: &str) -> Option<Vec<Action>> {
+        click_that(ctx, size, b, st, |t| t.starts_with(text), false)
+    }
+
+    /// The last thing drawn with exactly this text ("Search": the button, not the tab above it).
+    fn click_last(ctx: &egui::Context, size: egui::Vec2, b: &Browser, st: &mut BrowserUi, text: &str) -> Option<Vec<Action>> {
+        click_that(ctx, size, b, st, |t| t == text, true)
+    }
+
+    fn click_that(ctx: &egui::Context, size: egui::Vec2, b: &Browser, st: &mut BrowserUi, is_it: impl Fn(&str) -> bool, last: bool) -> Option<Vec<Action>> {
+        let slots = vec!["Preset".to_string(); 16];
+        let target = TargetSpec { device: "Test Rig", slots: &slots, units: UNITS, note: None, loaded: [None, None], sending: false };
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+            shapes = ctx.run(raw, |ctx| show(ctx, b, st, &target, &mut Vec::new())).shapes;
+        }
+        let mut hits = shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if is_it(t.galley.text()) => Some(t.pos + t.galley.rect.center().to_vec2()),
+            _ => None,
+        });
+        let at = if last { hits.last() } else { hits.next() }?;
+        Some(frame(ctx, size, b, st, &slots, Some(at)))
+    }
+
+    fn searched(out: Vec<Action>) -> Search {
+        out.into_iter()
+            .find_map(|a| match a {
+                Action::Request(Request::Search(s)) => Some(s),
+                _ => None,
+            })
+            .expect("a search was asked for")
+    }
+
+    fn found(s: Search, tones: Vec<Tone>) -> Listing {
+        Listing { source: Source::Search(s), total: tones.len() as u64, tones, page: 1, total_pages: 1 }
+    }
+
+    /// GitHub #155: it was only there before the first search.
+    #[test]
+    fn browsing_on_tone3000_stays_on_offer_after_a_search() {
+        for (name, size, touch) in [("browse-desktop", egui::vec2(1000.0, 700.0), false), ("browse-phone", egui::vec2(390.0, 820.0), true)] {
+            let (mut b, data) = browser(name);
+            b.signed_in = true;
+            let ctx = egui::Context::default();
+            openrig_core::theme::apply(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), openrig_core::layout::Layout::classify(size, touch)));
+            let mut st = BrowserUi { open: true, ..BrowserUi::default() };
+            for listing in [None, Some(found(Search { query: "plexi".into(), ..Search::default() }, vec![Tone { id: 1, title: "Plexi".into(), ..Tone::default() }]))] {
+                b.search = listing;
+                let out = click(&ctx, size, &b, &mut st, "Browse on tone3000.com").unwrap_or_else(|| panic!("{name}: no Browse button"));
+                assert!(out.iter().any(|a| matches!(a, Action::Request(Request::Pick(f)) if *f == st.filter())), "{name}: {out:?}");
+            }
+            let _ = std::fs::remove_dir_all(data);
+        }
+    }
+
+    /// GitHub #154: from a name to that creator's tones, words within them, and back.
+    #[test]
+    fn a_creator_is_one_click_away_and_can_be_let_go_again() {
+        let (mut b, data) = browser("creators");
+        b.signed_in = true;
+        let ctx = egui::Context::default();
+        openrig_core::theme::apply(&ctx);
+        let size = egui::vec2(1000.0, 700.0);
+        let amalgam = User { username: "amalgamaudio".into(), display_name: Some("AmalgamAudio".into()), ..User::default() };
+        let tone = Tone { id: 1, title: "Plexi".into(), user: Some(amalgam.clone()), ..Tone::default() };
+        let mut st = BrowserUi { open: true, query: "amalgam".into(), ..BrowserUi::default() };
+        b.search = Some(found(st.search(), vec![]));
+        b.creators = vec![Creator { user: amalgam.clone(), tones_count: Some(213) }];
+        let theirs = searched(click(&ctx, size, &b, &mut st, "AmalgamAudio · 213").expect("the creator is offered"));
+        assert_eq!((theirs.creator.as_ref(), theirs.query.as_str(), st.query.as_str()), (Some(&amalgam), "", ""));
+        // Their tones: no longer offered, words look in them, and × lets go.
+        b.search = Some(found(theirs, vec![tone.clone()]));
+        assert_eq!(listing_title(b.search.as_ref().unwrap()), "By AmalgamAudio · 1 found");
+        assert!(click(&ctx, size, &b, &mut st, "AmalgamAudio · 213").is_none());
+        st.query = "plexi".into();
+        let within = searched(click_last(&ctx, size, &b, &mut st, "Search").expect("the Search button"));
+        assert_eq!((within.query.as_str(), within.creator.as_ref()), ("plexi", Some(&amalgam)));
+        let all = searched(click(&ctx, size, &b, &mut st, "AmalgamAudio  ×").expect("the creator can be let go"));
+        assert_eq!((all.query.as_str(), all.creator.as_ref()), ("plexi", None));
+        // From an open tone too, unless the list is theirs already.
+        b.opened = Some((tone, vec![]));
+        st.selected = Some(1);
+        assert!(click(&ctx, size, &b, &mut st, "More by this creator").is_none());
+        b.search = Some(found(all, vec![]));
+        assert_eq!(searched(click(&ctx, size, &b, &mut st, "More by this creator").unwrap()).creator, Some(amalgam));
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

@@ -6,10 +6,10 @@
 //! - The saved sign-in: sealed with an Android Keystore key named after the app's vault
 //!   ([`crate::Vault::service`], `openrig_core::platform::vault`) in the app-private token file.
 //!   When sealing fails, the sign-in lasts the session and nothing is written.
-//! - The browser: `openrig_core::platform::open_url`. The sign-in comes back to the loopback
-//!   listener as on desktop; an app whose manifest takes its own links sets
-//!   [`crate::AppInfo::with_return_link`] (`openrig_core::platform::app_link`) so the page after
-//!   signing in leads back into the app.
+//! - The browser: `openrig_core::platform::open_url`. The sign-in comes back as a link into the
+//!   app ([`crate::app_link`]): a loopback listener goes silent once Android freezes the app
+//!   behind the browser. The app's manifest must take its own links, and [`crate::AppInfo`]
+//!   carries the address (`openrig_core::platform::app_link`).
 
 use crate::http::Response;
 use openrig_core::platform::{http, vault};

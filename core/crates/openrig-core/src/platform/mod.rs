@@ -9,7 +9,7 @@
 //! | [`window`], [`haptic`], [`share_text`], [`motion`] | — | — | — | `OpenRigWindow`, `OpenRigShare`, `OpenRigMotion` |
 //! | [`prompt`] | — (an egui field) | — | — | Android's text dialog (`OpenRigPrompt`) |
 //! | [`vault`] | — (the app's own: DPAPI, …) | — | — | Android Keystore (`OpenRigVault`) |
-//! | [`take_links`], [`app_link`] | — | — | — | `VIEW` of the app's scheme (`OpenRigLinks`) |
+//! | [`take_links`], [`watch_links`], [`app_link`] | — | — | — | `VIEW` of the app's scheme (`OpenRigLinks`) |
 //!
 //! Every call here returns at once; nothing waits on the OS on the caller's thread except
 //! [`http`]'s and [`vault`]'s, which are for worker threads.
@@ -70,9 +70,11 @@ pub fn url_for_log(url: &str) -> &str {
     &url[..end]
 }
 
-/// A link a web page can use to bring the app back to the front (an `intent://` URL for the
-/// app's own scheme, its package name), carrying `path` (`"tone3000/done"`), which arrives in
-/// [`take_links`] as `<package>://<path>`. The manifest needs the intent filter on the activity:
+/// The app's own link to `path` (`<package>://<path>`, its scheme being its package name): opening
+/// it anywhere brings the app to the front, or starts it, and the link arrives in [`take_links`]
+/// and [`watch_links`] with whatever query was added to it. The address a browser returns to
+/// after a sign-in (an OAuth `redirect_uri`), say. The manifest needs the intent filter on the
+/// activity:
 /// `<intent-filter><action android:name="android.intent.action.VIEW" /><category
 /// android:name="android.intent.category.DEFAULT" /><category
 /// android:name="android.intent.category.BROWSABLE" /><data android:scheme="<package>"
@@ -84,10 +86,29 @@ pub fn app_link(path: &str) -> Option<String> {
             return None;
         }
         let pkg = crate::android::links::package()?;
-        Some(format!(
-            "intent://{path}#Intent;scheme={pkg};package={pkg};end"
-        ))
+        Some(format!("{pkg}://{path}"))
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The path of a link into the app: `tone3000` in `<package>://tone3000?code=…`.
+pub fn link_path(link: &str) -> &str {
+    let rest = link.split_once("://").map_or("", |(_, rest)| rest);
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    rest[..end].trim_end_matches('/')
+}
+
+/// The links into the app whose [`link_path`] is `path`, as they come in, for a shared part that
+/// opened something and waits for the way back. The app still gets every link from
+/// [`take_links`]. One that came in earlier and wasn't taken yet (it started the app) comes
+/// first. `None` where there are no links ([`app_link`]).
+pub fn watch_links(path: &str) -> Option<std::sync::mpsc::Receiver<String>> {
+    #[cfg(target_os = "android")]
+    return crate::android::links::available().then(|| crate::android::links::watch(path));
     #[cfg(not(target_os = "android"))]
     {
         let _ = path;
@@ -188,6 +209,14 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_links_path_is_read_with_or_without_what_it_carries() {
+        for link in ["com.example.app://tone3000", "com.example.app://tone3000/", "com.example.app://tone3000?code=1&state=2", "com.example.app://tone3000/?code=1#x"] {
+            assert_eq!(super::link_path(link), "tone3000", "{link}");
+        }
+        assert_eq!(super::link_path("tone3000"), "", "not a link");
+    }
+
     #[test]
     fn logged_urls_keep_scheme_and_host_only() {
         assert_eq!(

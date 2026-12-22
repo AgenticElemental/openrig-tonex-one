@@ -21,9 +21,9 @@ pub struct AppInfo {
     /// Reverse-DNS id of the app. The saved sign-in lives in the macOS Keychain / Secret
     /// Service under `<vault_id>.tone3000`, so each app keeps (and signs out of) its own.
     pub vault_id: String,
-    /// A link that brings the app back to the front (Android: `openrig_core::platform::app_link`).
-    /// The browser's "Back to …" page after signing in follows it at once and offers it as a
-    /// button. `None` (desktop): the page just says the tab can be closed.
+    /// The app's own link (Android: `openrig_core::platform::app_link`), for the browser to come
+    /// back through after signing in ([`crate::app_link`]). `None` (desktop): it comes back to a
+    /// loopback listener ([`crate::oauth`]).
     pub return_link: Option<String>,
 }
 
@@ -38,7 +38,7 @@ impl AppInfo {
         AppInfo { name: name.into(), user_agent: user_agent.into(), vault_id: vault_id.into(), return_link: None }
     }
 
-    /// The same app, its "Back to …" page leading back through `link` ([`AppInfo::return_link`]).
+    /// The same app, signing in through `link` ([`AppInfo::return_link`]).
     pub fn with_return_link(mut self, link: Option<String>) -> AppInfo {
         self.return_link = link;
         self
