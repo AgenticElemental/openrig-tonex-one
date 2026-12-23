@@ -16881,6 +16881,13 @@ mod undo_tests {
         assert!(mgr.supports_fs_opts());
         assert_eq!(mgr.fs_opts_cfg, opts);
         mgr.apply_intent(TonexIntent::SetV16FsOptsCfg(TonexFsOptsCfg {
+            trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_INSTANT,
+            active_action: pod_midi::tonex::FS_ACTIVE_BYPASS,
+            ext_cycle_bank: 4,
+        }));
+        assert_eq!(mgr.fs_opts_cfg.ext_cycle_bank, 4);
+        assert_eq!(mgr.fs_opts_cfg.bank_cycle_limit(), Some(4));
+        mgr.apply_intent(TonexIntent::SetV16FsOptsCfg(TonexFsOptsCfg {
             trigger_mode: 99,
             active_action: 99,
             ext_cycle_bank: 99,

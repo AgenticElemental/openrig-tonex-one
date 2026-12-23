@@ -224,7 +224,7 @@ typedef struct {
     uint8_t    input_pad;       /* v1.4.6 (#209): 1 = opt-in Hardware Analog Input Pad ON */
     uint8_t    fs_trigger_mode; /* 0 = Release (default), 1 = Press (keep chords), 2 = Press (instant) */
     uint8_t    fs_active_action;/* TONEX Pedal active switch: 0 = Bypass, 1 = No Bypass, 2 = Reload */
-    uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (15 slots) */
+    uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (all 15), 2..14 = First N in bank */
 } dsp_state_t;
 
 /* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */

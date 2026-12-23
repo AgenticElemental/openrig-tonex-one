@@ -141,7 +141,20 @@ static void test_sanitizers_and_decisions(void) {
 
     CHECK(fs_cycle_bank_sanitize(0u) == FS_CYCLE_CUSTOM);
     CHECK(fs_cycle_bank_sanitize(1u) == FS_CYCLE_CURRENT_BANK);
-    CHECK(fs_cycle_bank_sanitize(2u) == FS_CYCLE_CUSTOM);
+    CHECK(fs_cycle_bank_sanitize(2u) == 2u);
+    CHECK(fs_cycle_bank_sanitize(4u) == 4u);
+    CHECK(fs_cycle_bank_sanitize(14u) == 14u);
+    CHECK(fs_cycle_bank_sanitize(15u) == FS_CYCLE_CURRENT_BANK);
+    CHECK(fs_cycle_bank_sanitize(16u) == FS_CYCLE_CUSTOM);
+    CHECK(fs_cycle_bank_sanitize(99u) == FS_CYCLE_CUSTOM);
+
+    CHECK(fs_cycle_bank_limit(0u) == 0u);
+    CHECK(fs_cycle_bank_limit(1u) == 15u);
+    CHECK(fs_cycle_bank_limit(2u) == 2u);
+    CHECK(fs_cycle_bank_limit(4u) == 4u);
+    CHECK(fs_cycle_bank_limit(14u) == 14u);
+    CHECK(fs_cycle_bank_limit(15u) == 15u);
+    CHECK(fs_cycle_bank_limit(16u) == 0u);
 
     /* Active-switch decisions */
     CHECK(fs_ik129_active_decision(FS_ACTIVE_BYPASS, 0u) == FS_ACTIVE_DEC_TOGGLE_BYPASS);
@@ -464,6 +477,50 @@ static void test_tonex_one_bank_relative_cycle(void) {
     g_st.active_slot = 29u;
     ui_run(1u);
     CHECK(g_led[0] == -1 && g_led[1] == -1 && g_led[2] == 3 && g_led[3] == -1);
+
+    /* First-N bank range: First 4 Slots in Bank 02 (slots 15..18) ignores valid slots 25 & 29 */
+    g_slot_valid[17] = 1u;
+    g_slot_valid[25] = 1u;
+    g_st.ext_cycle_bank = 4u;
+    g_st.active_slot = 15u;
+    g_ctrl.stomp_pressed = 1; ui_run(1u); g_ctrl.stomp_pressed = 0; ui_run(1u);
+    CHECK(g_st.active_slot == 17u);
+    g_ctrl.stomp_pressed = 1; ui_run(1u); g_ctrl.stomp_pressed = 0; ui_run(1u);
+    CHECK(g_st.active_slot == 18u);
+    g_ctrl.stomp_pressed = 1; ui_run(1u); g_ctrl.stomp_pressed = 0; ui_run(1u);
+    CHECK(g_st.active_slot == 15u);
+
+    /* Active slot outside First 4 (slot 27, pos=12, even when only slot 15 is valid in 0..3) enters at first valid slot 15 */
+    g_slot_valid[17] = 0u;
+    g_slot_valid[18] = 0u;
+    g_slot_valid[27] = 1u;
+    g_st.active_slot = 27u;
+    g_ctrl.stomp_pressed = 1; ui_run(1u); g_ctrl.stomp_pressed = 0; ui_run(1u);
+    CHECK(g_st.active_slot == 15u);
+
+    /* Active slot outside First 3 when first 3 slots of bank are all empty stays put (never jumps banks) */
+    g_slot_valid[50] = 1u;
+    g_st.ext_cycle_bank = 3u;
+    g_st.active_slot = 50u;
+    before = g_select_count;
+    g_ctrl.stomp_pressed = 1; ui_run(1u); g_ctrl.stomp_pressed = 0; ui_run(1u);
+    CHECK(g_st.active_slot == 50u && g_select_count == before && g_next_valid_count == 0);
+
+    /* Out-of-range bank slot falls back to normal preset LED on ALT instead of reading unused bank colors */
+    g_st.ext_cycle_bank = 4u;
+    g_st.ext_led_mode = 1u;
+    g_st.color_idx = 5u;
+    g_st.out_peak = 0.0f;
+    g_st.active_slot = 19u; /* Bank 02, pos 4 >= limit 4 */
+    CHECK(fs_tonex_one_ext_led_step(g_st.ext_cycle_bank, g_st.ext_step, g_st.active_slot) == -1);
+    ui_run(1u);
+    CHECK(g_led[LED_BASS] == -1 && g_led[LED_MID] == -1 && g_led[LED_TREB] == -1 && g_led[LED_ALT] == 5);
+
+    /* Non-multiple-of-15 total_slots clamps cleanly without reading past total_slots */
+    g_slot_valid[15] = 1u;
+    g_slot_valid[16] = 1u;
+    CHECK(fs_tonex_one_bank_next(15u, 17u, FS_CYCLE_CURRENT_BANK, dsp_slot_is_valid) == 16);
+    CHECK(fs_tonex_one_bank_next(16u, 17u, FS_CYCLE_CURRENT_BANK, dsp_slot_is_valid) == 15);
 }
 
 int main(void) {

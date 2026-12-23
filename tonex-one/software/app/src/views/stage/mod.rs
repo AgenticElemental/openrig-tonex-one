@@ -149,10 +149,10 @@ pub fn footswitch(tonex: &TonexManager) -> Footswitch {
 }
 
 pub(super) fn cycle_slots(tonex: &TonexManager) -> Vec<usize> {
-    if tonex.fs_opts_cfg.ext_cycle_bank != 0 {
+    if let Some(limit) = tonex.fs_opts_cfg.bank_cycle_limit() {
         let total = tonex.slot_count();
         let bank_start = ((tonex.active_slot as usize) / crate::tonex::BANK_SIZE) * crate::tonex::BANK_SIZE;
-        let bank_end = (bank_start + crate::tonex::BANK_SIZE).min(total);
+        let bank_end = (bank_start + limit).min(total);
         return (bank_start..bank_end).collect();
     }
     let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
@@ -4158,5 +4158,15 @@ mod tests {
         assert_eq!(super::neighbour_slot(&m, false), Some(29));
         m.active_slot = 29;
         assert_eq!(super::preset_step(&m, true), Some(15));
+
+        // First 4 Slots of Bank 02 (slots 15..=18) skips slot 29 and enters at 15 from outside range
+        m.fs_opts_cfg.ext_cycle_bank = 4;
+        m.active_slot = 15;
+        assert_eq!(super::neighbour_slot(&m, true), Some(18));
+        assert_eq!(super::neighbour_slot(&m, false), Some(18));
+        m.active_slot = 18;
+        assert_eq!(super::neighbour_slot(&m, true), Some(15));
+        m.active_slot = 29;
+        assert_eq!(super::neighbour_slot(&m, true), Some(15));
     }
 }

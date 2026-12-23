@@ -1145,7 +1145,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         } else {
                             raw_name.clone()
                         };
-                        let (dot_color, cycle_step_info) = slot_pedal_led_color(tonex, s_u8);
+                        let (dot_color, _) = slot_pedal_led_color(tonex, s_u8);
 
                         let fill = if is_dirty {
                             Color32::from_rgb(62, 34, 36)
@@ -1270,8 +1270,6 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         let dot_center = pos2(rect.left() + 13.0, top_cy);
                         let effective_dot = if !loaded_hw {
                             Color32::from_rgb(55, 58, 64)
-                        } else if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 && cycle_step_info.is_none() {
-                            Color32::from_rgb(72, 76, 86)
                         } else {
                             dot_color
                         };
@@ -2249,7 +2247,11 @@ pub fn show_workspace(
                         RichText::new("Cycle: Not in Cycle").size(11.0),
                         theme::CYAN,
                     )
-                    .on_hover_text("Assign this slot to a Cycle Step to give it a bank LED color")
+                    .on_hover_text(if let Some(limit) = tonex.fs_opts_cfg.bank_cycle_limit() {
+                        format!("Outside the active Current Bank range (First {limit} Slots) — click to adjust Bank Range")
+                    } else {
+                        "Assign this slot to a Cycle Step to give it a bank LED color".into()
+                    })
                     .clicked()
                     {
                         tonex.show_hardware_drawer = true;
@@ -2274,7 +2276,10 @@ pub fn show_workspace(
                 let mode_summary = match tonex.stomp_mode {
                     0 => format!("Footswitch: A/B ({:02}↔{:02})", tonex.ab_slot_a + 1, tonex.ab_slot_b + 1),
                     1 => "Footswitch: Stomp Bypass".into(),
-                    2 if tonex.fs_opts_cfg.ext_cycle_bank != 0 => "Footswitch: Cycle (Current Bank)".into(),
+                    2 if tonex.fs_opts_cfg.bank_cycle_limit().is_some() => match tonex.fs_opts_cfg.bank_cycle_limit() {
+                Some(n) if n < crate::tonex::BANK_SIZE => format!("Footswitch: Cycle (Bank 1–{n})"),
+                _ => "Footswitch: Cycle (Current Bank)".into(),
+            },
                     2 => format!("Footswitch: Cycle ({})", tonex.ext_count),
                     3 => "Footswitch: Looper".into(),
                     _ => "Footswitch: Pedalboard".into(),
@@ -3076,11 +3081,14 @@ fn show_tuner_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
 /// `Some((cycle_step, led_mask))` when Extended Cycle 4-LED indicator mode governs that slot.
 pub(super) fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
     if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
-        if tonex.fs_opts_cfg.ext_cycle_bank != 0 {
+        if let Some(limit) = tonex.fs_opts_cfg.bank_cycle_limit() {
             let step = (slot as usize) % crate::tonex::BANK_SIZE;
-            let (mask, col) = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors);
-            let shown = if pod_midi::tonex::ext_step_lights(step, tonex.ext_led_mode).alt_preset { slot_preset_color(tonex, slot) } else { col };
-            return (shown, Some((step, mask)));
+            if step < limit {
+                let (mask, col) = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors);
+                let shown = if pod_midi::tonex::ext_step_lights(step, tonex.ext_led_mode).alt_preset { slot_preset_color(tonex, slot) } else { col };
+                return (shown, Some((step, mask)));
+            }
+            return (slot_preset_color(tonex, slot), None);
         }
         let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
         if let Some(step) = (0..count).find(|&i| tonex.ext_slots[i] == slot) {
@@ -3999,7 +4007,8 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     let mut bank_colors = tonex.ext_bank_colors;
     let mut slots = tonex.ext_slots;
     let mut changed = false;
-    let bank_cycle = tonex.fs_opts_cfg.ext_cycle_bank != 0;
+    let bank_limit = tonex.fs_opts_cfg.bank_cycle_limit();
+    let bank_cycle = bank_limit.is_some();
 
     egui::Frame::default()
         .fill(Color32::from_rgb(24, 26, 32))
@@ -4012,21 +4021,59 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
             ui.horizontal_wrapped(|ui| {
                 openrig_core::widgets::choice_label(ui, "Cycle Scope:");
                 ui.add_enabled_ui(opts_ok, |ui| {
-                    let c0 = chip_value(ui, &mut opts.ext_cycle_bank, pod_midi::tonex::FS_CYCLE_CUSTOM, "Custom List", theme::CYAN)
+                    let c0 = openrig_core::widgets::choice_chip(ui, !bank_cycle, "Custom List", theme::CYAN)
                         .on_hover_text("Cycle through the fixed 2..16 preset list configured below.");
-                    let c1 = chip_value(ui, &mut opts.ext_cycle_bank, pod_midi::tonex::FS_CYCLE_CURRENT_BANK, "Current Bank (15 slots)", theme::CYAN)
+                    if c0.clicked() {
+                        opts.ext_cycle_bank = pod_midi::tonex::FS_CYCLE_CUSTOM;
+                    }
+                    let c1 = openrig_core::widgets::choice_chip(ui, bank_cycle, "Current Bank", theme::CYAN)
                         .on_hover_text("Cycle valid presets within the active preset's current 15-slot bank (Bank 01..10), skipping empty slots.");
+                    if c1.clicked() && !bank_cycle {
+                        opts.ext_cycle_bank = pod_midi::tonex::FS_CYCLE_CURRENT_BANK;
+                    }
                     if !opts_ok {
                         let tip = "Requires OpenRig firmware with Footswitch Options support.";
                         c0.on_disabled_hover_text(tip);
                         c1.on_disabled_hover_text(tip);
                     }
                 });
-                if opts != prev_opts {
-                    out.push(Intent::Tonex(TonexIntent::SetV16FsOptsCfg(opts)));
-                }
 
-                if !bank_cycle {
+                if bank_cycle {
+                    ui.separator();
+                    openrig_core::widgets::choice_label(ui, "Range:");
+                    let cur_val = opts.sanitized().ext_cycle_bank;
+                    let range_label = |v: u8| -> String {
+                        if v == pod_midi::tonex::FS_CYCLE_CURRENT_BANK {
+                            format!("All {} Slots", crate::tonex::BANK_SIZE)
+                        } else {
+                            format!("First {v} Slots")
+                        }
+                    };
+                    ui.add_enabled_ui(opts_ok, |ui| {
+                        let cb = egui::ComboBox::from_id_salt("tonex_ext_bank_range")
+                            .selected_text(range_label(cur_val))
+                            .fit_width(ui, 118.0)
+                            .show_ui(ui, |ui| {
+                                for n in pod_midi::tonex::FS_CYCLE_BANK_MIN..crate::tonex::BANK_SIZE as u8 {
+                                    if ui.selectable_label(cur_val == n, range_label(n)).clicked() {
+                                        opts.ext_cycle_bank = n;
+                                    }
+                                }
+                                if ui
+                                    .selectable_label(
+                                        cur_val == pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+                                        range_label(pod_midi::tonex::FS_CYCLE_CURRENT_BANK),
+                                    )
+                                    .clicked()
+                                {
+                                    opts.ext_cycle_bank = pod_midi::tonex::FS_CYCLE_CURRENT_BANK;
+                                }
+                            });
+                        if !opts_ok {
+                            cb.response.on_disabled_hover_text("Requires OpenRig firmware with Footswitch Options support.");
+                        }
+                    });
+                } else {
                     ui.separator();
                     openrig_core::widgets::choice_label(ui, "Cycle Steps:");
                     if ui.add_enabled(count > 2, egui::Button::new("−").min_size(vec2(22.0, 20.0))).clicked() {
@@ -4038,6 +4085,9 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                         count += 1;
                         changed = true;
                     }
+                }
+                if opts != prev_opts {
+                    out.push(Intent::Tonex(TonexIntent::SetV16FsOptsCfg(opts)));
                 }
             });
 
@@ -4077,7 +4127,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                     });
 
                 if led_mode != 0 {
-                    let eff_count = if bank_cycle { crate::tonex::BANK_SIZE } else { count as usize };
+                    let eff_count = bank_limit.unwrap_or(count as usize);
                     let banks_needed = match led_mode {
                         1 | 4 => (eff_count + 3) / 4,
                         2 => (eff_count + 4) / 5,
@@ -4111,19 +4161,24 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                 }
             });
 
-            if bank_cycle {
+            if let Some(limit) = bank_limit {
                 ui.add_space(4.0);
                 let cur_bank = (tonex.active_slot as usize) / crate::tonex::BANK_SIZE + 1;
                 let bank_start = (cur_bank - 1) * crate::tonex::BANK_SIZE + 1;
-                let bank_end = (cur_bank * crate::tonex::BANK_SIZE).min(tonex.slot_count());
+                let bank_end = (bank_start - 1 + limit).min(tonex.slot_count());
                 let range_str = if bank_start == bank_end {
                     format!("slot {bank_start:02}")
                 } else {
                     format!("slots {bank_start:02}–{bank_end:02}")
                 };
+                let scope_desc = if limit < crate::tonex::BANK_SIZE {
+                    format!("the first {limit} slots of the active bank")
+                } else {
+                    "the active bank".to_string()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Cycling valid presets inside the active bank (currently Bank {cur_bank:02}, {range_str}). Switch banks from the sidebar or MIDI to cycle that bank's presets."
+                        "Cycling valid presets in {scope_desc} (currently Bank {cur_bank:02}, {range_str}). Switch banks from the sidebar or MIDI to cycle that bank's presets."
                     ))
                     .size(11.0)
                     .color(theme::MUTED),
@@ -10395,6 +10450,14 @@ mod tests {
         // Bank 02 slot 29 (index 14 in Bank 02) -> step 14, mask 0b0100
         let (_, info29) = super::slot_pedal_led_color(&tonex, 29);
         assert_eq!(info29, Some((14, 1 << 2)));
+
+        // Range First 4 Slots -> slot 18 (pos 3) stays mapped; slot 19 (pos 4) falls back to preset color
+        tonex.fs_opts_cfg.ext_cycle_bank = 4;
+        let (_, info18_r4) = super::slot_pedal_led_color(&tonex, 18);
+        assert_eq!(info18_r4, Some((3, 1 << 3)));
+        let (col19_r4, info19_r4) = super::slot_pedal_led_color(&tonex, 19);
+        assert_eq!(info19_r4, None);
+        assert_eq!(col19_r4, super::slot_preset_color(&tonex, 19));
     }
 }
 

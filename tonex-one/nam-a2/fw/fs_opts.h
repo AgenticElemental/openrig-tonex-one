@@ -15,7 +15,9 @@
 
 #define FS_CYCLE_CUSTOM        0u
 #define FS_CYCLE_CURRENT_BANK  1u
-#define FS_CYCLE_MAX           1u
+#define FS_CYCLE_BANK_MIN      2u
+#define FS_CYCLE_BANK_MAX      15u
+#define FS_CYCLE_MAX           FS_CYCLE_BANK_MAX
 
 /* 100 Hz ticks (4 ticks = 40 ms) to allow A+B / B+C chords before firing on press. */
 #define FS_PRESS_CHORD_TICKS   4u
@@ -44,7 +46,16 @@ static inline uint8_t fs_active_action_sanitize(uint8_t v) {
 }
 
 static inline uint8_t fs_cycle_bank_sanitize(uint8_t v) {
-    return (v <= FS_CYCLE_MAX) ? v : FS_CYCLE_CUSTOM;
+    if (v == FS_CYCLE_CURRENT_BANK || v == FS_CYCLE_BANK_MAX) return FS_CYCLE_CURRENT_BANK;
+    if (v >= FS_CYCLE_BANK_MIN && v < FS_CYCLE_BANK_MAX) return v;
+    return FS_CYCLE_CUSTOM;
+}
+
+static inline uint8_t fs_cycle_bank_limit(uint8_t ext_cycle_bank) {
+    uint8_t s = fs_cycle_bank_sanitize(ext_cycle_bank);
+    if (s == FS_CYCLE_CUSTOM) return 0u;
+    if (s == FS_CYCLE_CURRENT_BANK) return FS_TONEX_ONE_BANK_SIZE;
+    return s;
 }
 
 static inline void fs_ik129_pend_reset(fs_ik129_pend_t *p) {
@@ -176,24 +187,40 @@ static inline int fs_ik129_active_decision(uint8_t active_action, uint8_t is_byp
     }
 }
 
-/* Returns next valid slot in active_slot's 15-slot bank, or -1 if no other valid slot exists. */
+/* Returns next valid slot in active_slot's 15-slot bank (capped to the first N slots when
+ * ext_cycle_bank is 2..14), or -1 if no other valid slot exists in that range. */
 static inline int fs_tonex_one_bank_next(uint8_t active_slot, uint8_t total_slots,
+                                         uint8_t ext_cycle_bank,
                                          int (*is_valid)(int slot)) {
-    if (total_slots == 0u || active_slot >= total_slots || !is_valid) return -1;
+    uint8_t limit = fs_cycle_bank_limit(ext_cycle_bank);
+    if (limit == 0u || total_slots == 0u || active_slot >= total_slots || !is_valid) return -1;
     uint8_t bank_start = (uint8_t)((active_slot / FS_TONEX_ONE_BANK_SIZE) * FS_TONEX_ONE_BANK_SIZE);
     uint8_t rem = (uint8_t)(total_slots - bank_start);
     uint8_t bank_len = (rem < FS_TONEX_ONE_BANK_SIZE) ? rem : FS_TONEX_ONE_BANK_SIZE;
+    uint8_t eff_len = (limit < bank_len) ? limit : bank_len;
     uint8_t pos = (uint8_t)(active_slot - bank_start);
-    for (uint8_t step = 1u; step < bank_len; step++) {
-        uint8_t cand = (uint8_t)(bank_start + ((pos + step) % bank_len));
+    if (pos >= eff_len) {
+        for (uint8_t i = 0u; i < eff_len; i++) {
+            uint8_t cand = (uint8_t)(bank_start + i);
+            if (is_valid((int)cand)) return (int)cand;
+        }
+        return -1;
+    }
+    for (uint8_t step = 1u; step < eff_len; step++) {
+        uint8_t cand = (uint8_t)(bank_start + ((pos + step) % eff_len));
         if (is_valid((int)cand)) return (int)cand;
     }
     return -1;
 }
 
-static inline uint8_t fs_tonex_one_ext_led_step(uint8_t ext_cycle_bank, uint8_t ext_step, uint8_t active_slot) {
-    if (ext_cycle_bank != 0u) return (uint8_t)(active_slot % FS_TONEX_ONE_BANK_SIZE);
-    return ext_step;
+/* Returns step index 0..15 for the 4-LED indicator, or -1 if active_slot is outside the Current Bank range. */
+static inline int fs_tonex_one_ext_led_step(uint8_t ext_cycle_bank, uint8_t ext_step, uint8_t active_slot) {
+    uint8_t limit = fs_cycle_bank_limit(ext_cycle_bank);
+    if (limit != 0u) {
+        uint8_t pos = (uint8_t)(active_slot % FS_TONEX_ONE_BANK_SIZE);
+        return (pos < limit) ? (int)pos : -1;
+    }
+    return (int)ext_step;
 }
 
 #endif /* TONEX_FS_OPTS_H */

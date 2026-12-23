@@ -2702,6 +2702,8 @@ pub const FS_ACTIVE_RELOAD: u8 = 2;
 
 pub const FS_CYCLE_CUSTOM: u8 = 0;
 pub const FS_CYCLE_CURRENT_BANK: u8 = 1;
+pub const FS_CYCLE_BANK_MIN: u8 = 2;
+pub const FS_CYCLE_BANK_MAX: u8 = 15;
 
 /// Per-preset Envelope / Level Trigger wire constants (`fw/env_trig.h`, FW v1.4.4+).
 pub const ENV_TRIG_WIRE_LEN: usize = 11;
@@ -2979,7 +2981,20 @@ impl TonexFsOptsCfg {
         Self {
             trigger_mode: if self.trigger_mode <= FS_TRIG_PRESS_INSTANT { self.trigger_mode } else { FS_TRIG_RELEASE },
             active_action: if self.active_action <= FS_ACTIVE_RELOAD { self.active_action } else { FS_ACTIVE_BYPASS },
-            ext_cycle_bank: if self.ext_cycle_bank <= FS_CYCLE_CURRENT_BANK { self.ext_cycle_bank } else { FS_CYCLE_CUSTOM },
+            ext_cycle_bank: match self.ext_cycle_bank {
+                FS_CYCLE_CURRENT_BANK | FS_CYCLE_BANK_MAX => FS_CYCLE_CURRENT_BANK,
+                FS_CYCLE_BANK_MIN..=14 => self.ext_cycle_bank,
+                _ => FS_CYCLE_CUSTOM,
+            },
+        }
+    }
+
+    /// Slot limit inside the active 15-slot bank (`None` = Custom List, `Some(2..=15)` = First N / All 15).
+    pub fn bank_cycle_limit(self) -> Option<usize> {
+        match self.sanitized().ext_cycle_bank {
+            FS_CYCLE_CUSTOM => None,
+            FS_CYCLE_CURRENT_BANK => Some(FS_CYCLE_BANK_MAX as usize),
+            n => Some(n as usize),
         }
     }
 }
@@ -10236,8 +10251,30 @@ mod master_volume_tests {
         );
         let opts_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 1, 2, 1, 0xF7];
         assert_eq!(parse_incoming(&opts_rx), Some(TonexEvent::V16FsOptsCfg(opts_cfg)));
-        let opts_bad = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 9, 9, 9, 0xF7];
+        assert_eq!(opts_cfg.bank_cycle_limit(), Some(15));
+        let opts_range = TonexFsOptsCfg {
+            trigger_mode: FS_TRIG_PRESS_INSTANT,
+            active_action: FS_ACTIVE_BYPASS,
+            ext_cycle_bank: 4,
+        };
+        assert_eq!(
+            TonexMidi::v16_set_fs_opts_cfg_msg(&opts_range),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 2, 0, 4, 0xF7]
+        );
+        let opts_range_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 2, 0, 4, 0xF7];
+        assert_eq!(parse_incoming(&opts_range_rx), Some(TonexEvent::V16FsOptsCfg(opts_range)));
+        assert_eq!(opts_range.bank_cycle_limit(), Some(4));
+        let opts_15_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 0, 0, 15, 0xF7];
+        assert_eq!(
+            parse_incoming(&opts_15_rx),
+            Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg {
+                ext_cycle_bank: FS_CYCLE_CURRENT_BANK,
+                ..TonexFsOptsCfg::default()
+            }))
+        );
+        let opts_bad = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 9, 9, 99, 0xF7];
         assert_eq!(parse_incoming(&opts_bad), Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg::default())));
+        assert_eq!(TonexFsOptsCfg::default().bank_cycle_limit(), None);
 
         // Bulk extras (0x07) for stored slot 149
         let mut bulk_rx = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 21, 0x03, 0x00, 1];

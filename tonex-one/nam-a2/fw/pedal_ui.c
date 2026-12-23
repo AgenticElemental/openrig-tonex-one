@@ -343,8 +343,9 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
                 board_led_color_idx(LED_TREB, 2u);
             }
         }
-    } else if (st->stomp_mode == 2u && st->ext_led_mode != 0u) {
-        uint8_t step = fs_tonex_one_ext_led_step(st->ext_cycle_bank, st->ext_step, st->active_slot);
+    } else if (st->stomp_mode == 2u && st->ext_led_mode != 0u &&
+               fs_tonex_one_ext_led_step(st->ext_cycle_bank, st->ext_step, st->active_slot) >= 0) {
+        uint8_t step = (uint8_t)fs_tonex_one_ext_led_step(st->ext_cycle_bank, st->ext_step, st->active_slot);
         uint8_t mask = 0u;
         uint8_t col  = st->ext_bank_colors[0];
         if (st->ext_led_mode == 1u) {
@@ -513,7 +514,8 @@ COLD_TEXT static void pedal_ui_run_stomp_tap(dsp_state_t *st) {
             st->bypass = 0u;
             g_host.send_param_report(PARAM_BYPASS, 0u);
         } else if (st->ext_cycle_bank != FS_CYCLE_CUSTOM) {
-            int cand = fs_tonex_one_bank_next(st->active_slot, (uint8_t)DSP_NUM_SLOTS, dsp_slot_is_valid);
+            int cand = fs_tonex_one_bank_next(st->active_slot, (uint8_t)DSP_NUM_SLOTS,
+                                              st->ext_cycle_bank, dsp_slot_is_valid);
             if (cand >= 0) g_host.select_slot_and_notify(cand);
         } else {
             uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
