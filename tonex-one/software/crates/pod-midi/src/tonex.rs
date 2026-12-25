@@ -67,9 +67,9 @@ impl Board {
     pub const fn can_install(self, board_build: u8) -> bool {
         match self {
             // A ToneX One test build (the hardware check, pedal.8) is for RAM only.
-            Board::ToneXOne => board_build == 0,
+            Board::ToneXOne | Board::ToneXOnePlus => board_build == 0,
             Board::ToneXPedal => board_build == 0 || board_build >= 6,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 
@@ -87,9 +87,9 @@ impl Board {
 
     pub const fn can_back_up(self, board_build: u8) -> bool {
         match self {
-            Board::ToneXOne => true,
+            Board::ToneXOne | Board::ToneXOnePlus => true,
             Board::ToneXPedal => board_build == 0 || board_build >= 2,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 

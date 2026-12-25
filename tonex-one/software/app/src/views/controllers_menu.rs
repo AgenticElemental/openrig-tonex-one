@@ -140,7 +140,7 @@ pub fn section(
         .unwrap_or_default();
     if !ble_candidates.is_empty() || ble_pedal_port.is_some() {
         ui.label(
-            RichText::new("Pedal via Bluetooth MIDI Adapter (Beta, e.g. WIDI UHost):")
+            RichText::new("Pedal via Bluetooth (ToneX One+ built-in BLE or WIDI UHost):")
                 .size(11.5)
                 .strong()
                 .color(theme::MUTED),

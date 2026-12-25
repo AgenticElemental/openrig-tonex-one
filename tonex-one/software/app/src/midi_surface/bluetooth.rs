@@ -100,17 +100,24 @@ impl BluetoothControllers {
             || self.bt.as_ref().is_some_and(|bt| bt.state().links.iter().any(|l| !l.name.is_empty() && l.name == name))
     }
 
-    /// Drains the events: what to tell the user, and whether the state changed (`generation`).
-    pub fn poll(&mut self) -> (Vec<String>, bool) {
-        let Some(bt) = self.bt.as_mut() else { return (Vec::new(), false) };
+    /// Drains the events: what to tell the user, whether the state changed (`generation`), and any
+    /// newly connected native BLE pedal (e.g. ToneX One+) so the app can switch to it in one click.
+    pub fn poll(&mut self) -> (Vec<String>, bool, Option<(String, String)>) {
+        let Some(bt) = self.bt.as_mut() else { return (Vec::new(), false, None) };
         let before = bt.state().generation;
         let mut notes = Vec::new();
+        let mut connected_pedal = None;
         while let Some(ev) = bt.poll() {
+            if let BluetoothEvent::Connected { id, name } = &ev {
+                if pod_midi::tonex::pedal_of_port(name) == Some(pod_midi::tonex::Board::ToneXOnePlus) {
+                    connected_pedal = Some((id.clone(), name.clone()));
+                }
+            }
             if let Some(n) = notice(&ev, &mut self.failed) {
                 notes.push(n);
             }
         }
-        (notes, bt.state().generation != before)
+        (notes, bt.state().generation != before, connected_pedal)
     }
 }
 

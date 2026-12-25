@@ -80,6 +80,12 @@ use store::{Remembered, Store};
 pub const MIDI_SERVICE_UUID: &str = "03b80e5a-ede8-4b33-a751-6ce34ec4c700";
 /// The BLE-MIDI I/O characteristic UUID.
 pub const MIDI_IO_UUID: &str = "7772e5db-3868-4112-a1a9-f2669d106bf3";
+/// TONEX ONE+ onboard CYBT-343026-01 raw GATT UART service UUID.
+pub const TONEX_ONE_PLUS_SERVICE_UUID: &str = "19438ac1-3f08-4e1a-86b8-8b4e9b6d0db5";
+/// TONEX ONE+ GATT write characteristic (Host -> Pedal).
+pub const TONEX_ONE_PLUS_WRITE_UUID: &str = "9a47e9d3-9059-4a42-8b00-cfbacb7da421";
+/// TONEX ONE+ GATT notify characteristic (Pedal -> Host).
+pub const TONEX_ONE_PLUS_NOTIFY_UUID: &str = "7c600189-2966-4519-ae4b-cec7d308b5b3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothConfig {

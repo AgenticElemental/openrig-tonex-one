@@ -5332,6 +5332,8 @@ impl TonexManager {
     fn ram_persist_note(&self) -> &'static str {
         if self.ram_only_board() && self.board == Some(tonex::Board::ToneXPedal) {
             " (RAM only - the ToneX Pedal test build keeps it until power-off)"
+        } else if self.ram_only_board() && self.board == Some(tonex::Board::ToneXOnePlus) {
+            " (RAM only - the ToneX One+ build keeps it until power-off)"
         } else if self.ram_only_board() {
             " (RAM only - the hardware check build keeps it until power-off)"
         } else {

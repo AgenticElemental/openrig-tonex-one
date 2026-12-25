@@ -98,6 +98,8 @@ pub struct MidiSurface {
     /// Port key (e.g. `ble:<id>`) currently claimed as the pedal link so it is never
     /// double-opened as an external controller.
     claimed_pedal_port: Option<String>,
+    /// Newly connected ToneX One+ onboard BLE link `(link_id, name)` ready for 1-click auto-attach.
+    connected_ble_pedal: Option<(String, String)>,
     /// The wired controller picked (port name), open or opening.
     wired_pick: Option<String>,
     /// The pick made from the very first port list: its connection is no news.
@@ -167,6 +169,7 @@ impl MidiSurface {
             ignored_ports: selection.ignored_ports,
             preferred_wired: selection.preferred_wired_port,
             claimed_pedal_port: None,
+            connected_ble_pedal: None,
             wired_pick: None,
             quiet_pick: None,
             quiet_unplug: false,
@@ -480,6 +483,19 @@ impl MidiSurface {
             .is_some_and(|l| l.state == openrig_midi::bluetooth::LinkState::Connected)
     }
 
+    /// Returns `true` once Bluetooth is running and `link_id` has been explicitly disconnected
+    /// (`!enabled` / `LinkState::Idle`) or forgotten (removed from remembered links).
+    /// Stays `false` while the link is connected or actively reconnecting (`Lost`/`Waiting`/`Connecting`/`Failed`).
+    pub fn is_bluetooth_link_disabled_or_gone(&self, link_id: &str) -> bool {
+        let Some(bt) = self.bluetooth.as_ref().and_then(|b| b.handle()) else {
+            return false;
+        };
+        !bt.state()
+            .links
+            .iter()
+            .any(|l| l.id == link_id && l.enabled && l.state != openrig_midi::bluetooth::LinkState::Idle)
+    }
+
     fn is_claimed_pedal_port(&self, device: &DeviceId) -> bool {
         self.claimed_pedal_port.as_deref().is_some_and(|k| k == device.key())
     }
@@ -663,6 +679,11 @@ impl MidiSurface {
 
     // --- Each frame -----------------------------------------------------------------------
 
+    /// Takes a newly connected onboard BLE pedal `(link_id, name)` once so `app.rs` can attach to it.
+    pub fn take_connected_ble_pedal(&mut self) -> Option<(String, String)> {
+        self.connected_ble_pedal.take()
+    }
+
     /// Takes in controllers plugged in or out and Bluetooth news, runs their messages and holds,
     /// saves changed maps and lights the pads. Returns the actions and when to wake for a hold.
     pub fn pump(&mut self, tonex_state: Option<&pod_midi::tonex::TonexLedState>) -> (Vec<TonexAction>, Option<Instant>) {
@@ -670,9 +691,12 @@ impl MidiSurface {
         let mut actions = Vec::new();
 
         if let Some(b) = self.bluetooth.as_mut() {
-            let (notes, changed) = b.poll();
+            let (notes, changed, ble_pedal) = b.poll();
             if let Some(n) = notes.into_iter().last() {
                 self.notice = Some(n);
+            }
+            if ble_pedal.is_some() {
+                self.connected_ble_pedal = ble_pedal;
             }
             if changed {
                 self.repick();
