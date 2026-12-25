@@ -39,7 +39,7 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Devices::Enumeration::{DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingRequestedEventArgs, DevicePairingResultStatus};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
-use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Foundation::{AsyncOperationCompletedHandler, EventRegistrationToken, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 const MIDI_SERVICE: GUID = GUID::from_u128(0x03B80E5A_EDE8_4B33_A751_6CE34EC4C700);
@@ -164,9 +164,20 @@ impl GattWriter for Writer {
             let w = DataWriter::new()?;
             w.WriteBytes(packet)?;
             let buf = w.DetachBuffer()?;
-            self.ch
-                .WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithoutResponse)?
-                .get()
+            let op = self.ch.WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithoutResponse)?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            op.SetCompleted(&AsyncOperationCompletedHandler::new(move |info, _| {
+                let res = info.as_ref().ok_or_else(windows::core::Error::empty).and_then(|o| o.GetResults());
+                let _ = tx.try_send(res);
+                Ok(())
+            }))?;
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = op.Cancel();
+                    Ok(GattCommunicationStatus::Unreachable)
+                }
+            }
         })();
         matches!(r, Ok(GattCommunicationStatus::Success))
     }
@@ -569,7 +580,7 @@ fn open(
             dbg_bt!("{id}: RawMidi uncached GAP 0x2A00 name={gap_name:?}");
             match gap_name {
                 Some(name) if is_tonex_one_plus_adv_name(&name) => Some(name),
-                _ => {
+                other => {
                     if let Some(p) = &params {
                         let _ = p.Close();
                     }
@@ -578,7 +589,12 @@ fn open(
                         let _ = s.Close();
                     }
                     let _ = device.Close();
-                    return Err("not running OpenRig firmware (stock TONEX ONE+ detected)".into());
+                    let msg = if other.is_some() {
+                        "not running OpenRig firmware (stock TONEX ONE+ detected)"
+                    } else {
+                        "could not verify Bluetooth device name (try again)"
+                    };
+                    return Err(msg.into());
                 }
             }
         } else {

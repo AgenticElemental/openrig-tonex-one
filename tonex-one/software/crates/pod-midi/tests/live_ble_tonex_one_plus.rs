@@ -197,12 +197,29 @@ fn live_tonex_one_plus_ble_roundtrip() {
     }
     assert!(verified_ir, "CAB1 IR upload readback failed over Rust BLE");
 
-    // Cleanly unbypass and reboot back to SDP over Bluetooth!
+    // Security boundary negative controls: flash and SDP reboot MUST be refused over BLE.
     dev.set_param(CC_BYPASS, 0).unwrap();
     std::thread::sleep(Duration::from_millis(60));
-    println!("[Rust BLE] Sending reboot_to_sdp() over Bluetooth...");
+    while dev.poll().is_some() {}
+    println!("[Rust BLE] Verifying flash info (0x40) and reboot_to_sdp (0x7F) are refused over BLE...");
+    dev.request_flash_info().unwrap();
     dev.reboot_to_sdp().unwrap();
-    std::thread::sleep(Duration::from_millis(800));
+    let mut refused_flash = false;
+    let mut refused_sdp = false;
+    let sec_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < sec_deadline && !(refused_flash && refused_sdp) {
+        if let Some(TonexEvent::PedalError { cmd, code }) = dev.poll_timeout(Duration::from_millis(200)) {
+            if cmd == 0x40 && code == pod_midi::tonex::PedalErrorCode::NotAllowed {
+                refused_flash = true;
+            } else if cmd == 0x7F && code == pod_midi::tonex::PedalErrorCode::NotAllowed {
+                refused_sdp = true;
+            }
+        }
+    }
+    assert!(refused_flash, "FLASH_RO_INFO (0x40) was not refused over BLE");
+    assert!(refused_sdp, "REBOOT_TO_SDP (0x7F) was not refused over BLE");
+    println!("[Rust BLE] Verified 0x40 and 0x7F refused over BLE with NotAllowed");
+
     drop(dev);
     bt.disconnect(&id);
     drop(bt);

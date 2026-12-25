@@ -163,44 +163,76 @@ static inline float cc_to_f(uint8_t v) {
     return (float)(v & 0x7Fu) * (1.0f / 127.0f);
 }
 
-/* The USB host's session (controller_proto.h): its role (none / controller / editor), the streams
- * it subscribed to and the block records it last heard. Ends at a USB reset, unplug or suspend. */
-static proto_session_t g_proto;
+/* Per-transport protocol session (controller_proto.h): role (none / controller / editor),
+ * subscribed streams, and block shadow. USB and BLE maintain independent sessions on TONEX ONE+
+ * so concurrent links cannot demote or promote each other. */
 #ifdef TONEX_ONE_PLUS
+static proto_session_t g_proto_usb;
+static proto_session_t g_proto_ble;
+static proto_session_t *g_proto_cur = &g_proto_usb;
+#define g_proto (*g_proto_cur)
 static uint8_t  g_sysex_rx_src = USB_MIDI_DST_USB;
-static uint8_t  g_proto_usb_active = 0u;
-static uint32_t g_proto_usb_gen = 0u;
-static uint8_t  g_proto_ble_active = 0u;
-static uint32_t g_proto_ble_gen = 0u;
+static uint8_t  g_in_sysex_dispatch = 0u;
 
-COLD_TEXT static void proto_bind_session_src(void) {
-    if (g_sysex_rx_src == USB_MIDI_DST_BLE) {
-        g_proto_ble_active = 1u;
-        g_proto_ble_gen = cold_code_ready() ? bt_cybt_disconnect_gen() : 0u;
-    } else {
-        const usb_stats_t *us = usb_dev_stats();
-        g_proto_usb_active = 1u;
-        g_proto_usb_gen = us->bus_resets + us->suspends;
-    }
-}
+#define PROTO_EACH_TARGET(body) do { \
+    if (g_in_sysex_dispatch) { \
+        body \
+    } else if (cold_code_ready()) { \
+        g_in_sysex_dispatch = 1u; \
+        if (usb_dev_stats()->configured) { \
+            g_proto_cur = &g_proto_usb; \
+            usb_midi_set_tx_dst(USB_MIDI_DST_USB); \
+            body \
+        } \
+        if (bt_cybt_connected()) { \
+            g_proto_cur = &g_proto_ble; \
+            usb_midi_set_tx_dst(USB_MIDI_DST_BLE); \
+            body \
+        } \
+        g_in_sysex_dispatch = 0u; \
+        g_proto_cur = &g_proto_usb; \
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL); \
+    } \
+} while (0)
 
-COLD_TEXT static uint32_t proto_watch_transports_cold(void) {
+COLD_TEXT static void send_tuner_sysex(void);
+COLD_TEXT static void send_meters_sysex(void);
+COLD_TEXT static void proto_tick(uint32_t now);
+
+COLD_TEXT static void proto_watch_and_tick_cold(uint32_t tick_count, int allow_streams) {
     const usb_stats_t *us = usb_dev_stats();
-    uint32_t usb_gen = us->bus_resets + us->suspends;
-    if (g_proto_usb_active && (!us->configured || usb_gen != g_proto_usb_gen)) {
-        g_proto_usb_active = 0u;
-    }
     uint32_t ble_up = bt_cybt_connected() ? 1u : 0u;
-    uint32_t ble_gen = bt_cybt_disconnect_gen();
-    if (g_proto_ble_active && (!ble_up || ble_gen != g_proto_ble_gen)) {
-        g_proto_ble_active = 0u;
+    proto_session_watch(&g_proto_usb, us->configured, us->bus_resets + us->suspends);
+    proto_session_watch(&g_proto_ble, ble_up, bt_cybt_disconnect_gen());
+    if (!allow_streams) return;
+    proto_session_t *sessions[2] = { &g_proto_usb, &g_proto_ble };
+    uint8_t dsts[2] = { USB_MIDI_DST_USB, USB_MIDI_DST_BLE };
+    uint32_t ups[2] = { us->configured, ble_up };
+    g_in_sysex_dispatch = 1u;
+    for (int ti = 0; ti < 2; ti++) {
+        if (!ups[ti]) continue;
+        g_proto_cur = sessions[ti];
+        usb_midi_set_tx_dst(dsts[ti]);
+        if (g_proto.role == PROTO_ROLE_EDITOR) {
+            if (usb_midi_tx_idle() && (uint32_t)(tick_count - g_proto.last_rx) < 400u) {
+                if (tuner_state()->active) {
+                    if ((tick_count & 3u) == 0u) send_tuner_sysex();
+                    else if ((tick_count & 3u) == 2u) send_meters_sysex();
+                } else if ((tick_count & 3u) == 0u) {
+                    send_meters_sysex();
+                }
+            }
+        } else {
+            proto_tick(tick_count);
+        }
     }
-    uint32_t any = (g_proto_usb_active || g_proto_ble_active) ? 1u : 0u;
-    proto_session_watch(&g_proto, any, 0u);
-    return any;
+    g_in_sysex_dispatch = 0u;
+    g_proto_cur = &g_proto_usb;
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
 }
 #else
-static inline void proto_bind_session_src(void) {}
+static proto_session_t g_proto;
+#define PROTO_EACH_TARGET(body) do { body } while (0)
 #endif
 
 /* A change made on the pedal, for the USB host (param_sysex.h). Before v1.3.46: CC <param> on
@@ -209,7 +241,12 @@ static void send_param_report(uint8_t param, uint8_t val) {
     uint8_t msg[PARAM_REPORT_LEN];
     param_report_sysex(msg, param, val);
     usb_midi_send_sysex(msg, sizeof(msg));
+#ifdef TONEX_ONE_PLUS
+    g_proto_usb.blocks_dirty = 1u;
+    g_proto_ble.blocks_dirty = 1u;
+#else
     g_proto.blocks_dirty = 1u;
+#endif
 }
 
 static int g_ext_slot_override = -1;
@@ -324,7 +361,6 @@ COLD_TEXT static void send_meters_sysex(void) {
 
 /* 0x49 TUNER: to the editor, or to a host that subscribed to the tuner (controller_proto.h). */
 COLD_TEXT static void send_tuner_sysex(void) {
-    if (!proto_stream_on(&g_proto, PROTO_STREAM_TUNER)) return;
     const tuner_state_t *ts = tuner_state();
     int c64 = (int)ts->cents + 64;
     if (c64 < 0) c64 = 0;
@@ -337,7 +373,11 @@ COLD_TEXT static void send_tuner_sysex(void) {
         ts->locked & 1u,
         0xF7
     };
-    usb_midi_send_sysex(msg, sizeof(msg));
+    PROTO_EACH_TARGET({
+        if (proto_stream_on(&g_proto, PROTO_STREAM_TUNER)) {
+            usb_midi_send_sysex(msg, sizeof(msg));
+        }
+    });
 }
 
 /* 1 when this firmware was started from flash (it is the installed one), 0 when loaded into RAM. */
@@ -615,11 +655,13 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
 /* The live preset's blocks changed (on the pedal, or as the editor asked): the editor gets the
  * private 0x73 dump; any other host gets BLOCK (0x71) records for what changed (proto_tick). */
 static void send_fx_state_reply(void) {
-    if (g_proto.role != PROTO_ROLE_EDITOR) {
-        g_proto.blocks_dirty = 1u;
-        return;
-    }
-    if (cold_code_ready()) send_fx_state(dsp_state(), 0x73u, 0); /* an editor session implies it */
+    PROTO_EACH_TARGET({
+        if (g_proto.role != PROTO_ROLE_EDITOR) {
+            g_proto.blocks_dirty = 1u;
+        } else if (cold_code_ready()) {
+            send_fx_state(dsp_state(), 0x73u, 0);
+        }
+    });
 }
 
 /* TYPE_MEM (0x1B, v1.3.55): the per-type memory of a slot or of the live preset (`wire` 0x7F), in
@@ -654,8 +696,10 @@ COLD_TEXT static void send_type_mem(uint8_t wire) {
  * the preset's new state and the live per-type memory, other hosts their BLOCK records. */
 COLD_TEXT static void type_switch_notify(int result) {
     if (result != PT_OK && result != PT_SAME) return;
-    send_fx_state_reply();
-    if (result == PT_OK && g_proto.role == PROTO_ROLE_EDITOR) send_type_mem(PT_WIRE_LIVE);
+    PROTO_EACH_TARGET({
+        send_fx_state_reply();
+        if (result == PT_OK && g_proto.role == PROTO_ROLE_EDITOR) send_type_mem(PT_WIRE_LIVE);
+    });
 }
 
 COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
@@ -2222,6 +2266,9 @@ COLD_TEXT static void tempo_tap_now(void) {
  * when the USB MIDI line is idle. Anyone else, or no request for 3 s, turns it off. */
 static uint32_t g_spec_until;
 static uint32_t g_spec_next_tick;
+#ifdef TONEX_ONE_PLUS
+static uint8_t  g_spec_dst = USB_MIDI_DST_USB;
+#endif
 
 COLD_TEXT static void spectrum_request(uint8_t blk) {
     if (blk >= FX_NUM_BLOCKS) {
@@ -2235,12 +2282,20 @@ COLD_TEXT static void spectrum_request(uint8_t blk) {
         g_spec_block = blk;
         g_spec_next_tick = g_ui_tick;
     }
+#ifdef TONEX_ONE_PLUS
+    g_spec_dst = g_sysex_rx_src;
+#endif
     g_spec_until = g_ui_tick + 300u;
 }
 
 COLD_TEXT static void spectrum_check_timeout(uint32_t now) {
     if (g_spec_block == SPEC_OFF) return;
-    if ((int32_t)(now - g_spec_until) >= 0 || g_proto.role != PROTO_ROLE_EDITOR) {
+#ifdef TONEX_ONE_PLUS
+    uint8_t role = (g_spec_dst == USB_MIDI_DST_BLE) ? g_proto_ble.role : g_proto_usb.role;
+#else
+    uint8_t role = g_proto.role;
+#endif
+    if ((int32_t)(now - g_spec_until) >= 0 || role != PROTO_ROLE_EDITOR) {
         g_spec_block = SPEC_OFF;
         spectrum_reset();
     }
@@ -2249,13 +2304,29 @@ COLD_TEXT static void spectrum_check_timeout(uint32_t now) {
 COLD_TEXT static void spectrum_tick(uint32_t now) {
     spectrum_check_timeout(now);
     if (g_spec_block == SPEC_OFF) return;
-    if ((int32_t)(now - g_spec_next_tick) < 0 || !usb_midi_tx_idle() || !ext_itcm_ready()) return;
+#ifdef TONEX_ONE_PLUS
+    usb_midi_set_tx_dst(g_spec_dst);
+#endif
+    if ((int32_t)(now - g_spec_next_tick) < 0 || !usb_midi_tx_idle() || !ext_itcm_ready()) {
+#ifdef TONEX_ONE_PLUS
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
+        return;
+    }
     uint8_t msg[6u + 2u * SPEC_BANDS + 1u];
     msg[0] = 0xF0u; msg[1] = 0x7Du; msg[2] = 0x4Eu; msg[3] = 0x32u; msg[4] = 0x7Au;
     msg[5] = g_spec_block;
-    if (!spectrum_step(&msg[6], &msg[6u + SPEC_BANDS])) return;
+    if (!spectrum_step(&msg[6], &msg[6u + SPEC_BANDS])) {
+#ifdef TONEX_ONE_PLUS
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
+        return;
+    }
     msg[sizeof msg - 1u] = 0xF7u;
     usb_midi_send_sysex(msg, (int)sizeof msg);
+#ifdef TONEX_ONE_PLUS
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
     g_spec_next_tick = now + 4u; /* max 25 fps */
 }
 
@@ -2598,24 +2669,30 @@ COLD_TEXT static void proto_send_presets(void) {
  * any other host gets the public PARAMS + BLOCKS. */
 COLD_TEXT static void preset_changed_reports(int pedal_slot) {
     if (pedal_slot >= 0) send_slot_report((uint8_t)pedal_slot);
-    if (g_proto.role == PROTO_ROLE_EDITOR) {
-        send_ping_reply();
-        send_fx_state_reply();
-    } else {
-        proto_send_params();
-        proto_send_blocks();
-    }
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) {
+            send_ping_reply();
+            send_fx_state_reply();
+        } else {
+            proto_send_params();
+            proto_send_blocks();
+        }
+    });
 }
 
 /* Looper state from the pedal's Looper mode (pedal_ui, 5 per second): the editor's stream. A
  * subscribed controller gets the same from proto_tick, in every footswitch mode. */
 COLD_TEXT static void looper_report_editor(void) {
-    if (g_proto.role == PROTO_ROLE_EDITOR) looper_send_state();
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) looper_send_state();
+    });
 }
 
 /* A looper change made through a mapping: to whoever follows the looper. */
 COLD_TEXT static void looper_report_change(void) {
-    if (proto_stream_on(&g_proto, PROTO_STREAM_LOOPER)) looper_send_state();
+    PROTO_EACH_TARGET({
+        if (proto_stream_on(&g_proto, PROTO_STREAM_LOOPER)) looper_send_state();
+    });
 }
 
 /* 100 Hz while a host other than the editor is connected (fw_main): block reports for changes made
@@ -2668,14 +2745,12 @@ COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
         if (role < 0) {
             proto_send_error(cmd, PROTO_ERR_BUSY);
         } else {
-            proto_bind_session_src();
             if (role == PROTO_WIRE_EDITOR) autosave_host_ping(); /* like PING: the app owns saving */
             proto_send_hello_reply((uint8_t)role);
         }
         return 1;
     }
     case PROTO_CMD_SUBSCRIBE:
-        proto_bind_session_src();
         proto_on_subscribe(&g_proto, p[0], g_ui_tick);
         return 1;
     case PROTO_CMD_PARAMS_GET:
@@ -3027,15 +3102,19 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
 
 COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
 #ifdef TONEX_ONE_PLUS
+    /* Block raw QSPI flash, reboot-to-SDP/RUN, USB audio mode switch, and raw codec/GPIO bench
+     * commands over BLE; those remain USB-C only. */
     if (g_sysex_rx_src == USB_MIDI_DST_BLE &&
-        (cmd == 0x2Eu || cmd == 0x2Fu || (cmd >= 0x40u && cmd <= 0x49u))) {
+        (cmd == 0x03u || cmd == 0x04u || cmd == 0x05u ||
+         cmd == 0x2Eu || cmd == 0x2Fu ||
+         (cmd >= 0x40u && cmd <= 0x49u) ||
+         cmd == 0x51u || cmd == 0x7Fu)) {
         proto_send_error(cmd, PROTO_ERR_ROLE);
         return;
     }
 #endif
     if (cmd == 0x01u) { /* PING / INFO: the OpenRig app, an editor session */
         proto_on_ping(&g_proto);
-        proto_bind_session_src();
         autosave_host_ping(); /* the OpenRig app is connected: it owns saving */
         send_ping_reply();
     } else if (cmd == 0x09u) {
@@ -4640,6 +4719,8 @@ static void sysex_dispatch_frame(const uint8_t *buf, int len, uint8_t reply_dst)
     usb_midi_set_tx_dst(reply_dst);
 #ifdef TONEX_ONE_PLUS
     g_sysex_rx_src = reply_dst;
+    g_proto_cur = (reply_dst == USB_MIDI_DST_BLE) ? &g_proto_ble : &g_proto_usb;
+    g_in_sysex_dispatch = 1u;
 #endif
     uint8_t mmc = midi_mmc_cmd(buf, len);
     if (mmc) {
@@ -4651,6 +4732,10 @@ static void sysex_dispatch_frame(const uint8_t *buf, int len, uint8_t reply_dst)
     } else {
         handle_sysex(buf, len);
     }
+#ifdef TONEX_ONE_PLUS
+    g_in_sysex_dispatch = 0u;
+    g_proto_cur = &g_proto_usb;
+#endif
     usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
 }
 
@@ -4807,7 +4892,7 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
     }
 }
 
-static int mapping_state(const midi_map_entry_t *e);
+COLD_TEXT static int mapping_state(const midi_map_entry_t *e);
 
 /* arg1 bit of an on/off entry (v1.3.46, MM_ARG1_BY_VALUE in midi_map.h): follow the value (127 / Note On = on,
  * 0 / Note Off = off) instead of flipping on every press, for latching switches. Set by OpenRig per mapping. */
@@ -4924,7 +5009,9 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
     case MM_ACT_TOGGLE_BYPASS:
         st->bypass = st->bypass ? 0u : 1u;
         send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
-        if (g_proto.role == PROTO_ROLE_EDITOR) send_ping_reply();
+        PROTO_EACH_TARGET({
+            if (g_proto.role == PROTO_ROLE_EDITOR) send_ping_reply();
+        });
         return;
     case MM_ACT_TOGGLE_TUNER: {
         int next = tuner_state()->active ? 0 : 1;
@@ -5155,7 +5242,9 @@ static void autosave_apply_and_chase(int enabled) {
     g_autosave_chase_on = autosave_enabled() ? 1u : 0u;
     g_autosave_chase = (uint8_t)AUTOSAVE_CHASE_TICKS;
     (void)persist_save_header_settings(); /* survives power-off (installed firmware only) */
-    if (g_proto.role == PROTO_ROLE_EDITOR) send_autosave_state(); /* OpenRig shows the new setting (private 0x62) */
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) send_autosave_state(); /* OpenRig shows the new setting (private 0x62) */
+    });
 }
 
 static void autosave_toggle_on_pedal(void) {
@@ -5194,7 +5283,7 @@ static void autosave_write(void) {
 /* What a mapping's LED shows: 1 on, 0 off, -1 nothing (momentary or continuous functions).
  * Bypass is "on" while the pedal plays, lit like a stompbox LED. OpenRig's target_is_on()
  * (pod-midi) answers the same when the controller is plugged into the computer. */
-static int mapping_state(const midi_map_entry_t *e) {
+COLD_TEXT static int mapping_state(const midi_map_entry_t *e) {
     dsp_state_t *st = dsp_state();
     switch (e->action) {
     case MM_ACT_SELECT_SLOT:   return st->active_slot == midi_map_slot_arg(e);
@@ -5218,7 +5307,7 @@ static int mapping_state(const midi_map_entry_t *e) {
 
 /* 100 Hz: sends a mapping's LED value (its note / CC back, value = colour) whenever it changes,
  * and everything again when a controller is (re)connected. */
-static void controller_feedback_tick(void) {
+COLD_TEXT static void controller_feedback_tick(void) {
     if (!usb_role_is_host()) return;
     uint32_t gen = usb_host_midi_generation();
     if (gen != g_fb_generation) {
@@ -5353,6 +5442,24 @@ void fw_main(void) {
     /* External 16 MB SDRAM (SEMC). Failure is non-fatal: audio keeps working;
      * looper / cold-code / Acoustic Sim / Freeze / Align Delay simply stay unavailable. */
     (void)sdram_init();
+    if (!cold_code_ready()) {
+        /* Safe OCRAM-only recovery path when SDRAM self-test fails (e.g., 32 MB image RAM-booted
+         * onto a 16 MB ToneX One). Never enters .text.cold, codec unmute, flash, or BLE; stays
+         * muted and reachable on USB MIDI so the host can reboot back to SDP. */
+        usb_dev_init(0, 0, on_midi_rx);
+        uint32_t last_cyc = board_cycles();
+        uint8_t phase = 0u;
+        for (;;) {
+            usb_dev_poll();
+            board_led_pwm_tick();
+            uint32_t now = board_cycles();
+            if ((uint32_t)(now - last_cyc) >= (250u * 600000u)) {
+                last_cyc = now;
+                phase ^= 1u;
+                board_led_set(LED_ALT, phase, 0, 0);
+            }
+        }
+    }
     /* The ALT LED's colour order from its fingerprint (v1.3.76, #25), before the first light; an
      * order the user saved replaces it when the persisted header loads below. */
     if (cold_code_ready()) {
@@ -5426,7 +5533,7 @@ void fw_main(void) {
             dsp_set_input_trim_cc(st->input_trim_cc);
         }
     }
-    codec_unmute();
+    if (codec_board_confirmed()) codec_unmute();
 
     /* Initial knob/button baseline delegated to pedal_ui */
     board_controls_t init_ctrl, cur_ctrl;
@@ -5522,8 +5629,8 @@ void fw_main(void) {
             g_ui_tick = tick_count;
 
             midi_press_tick(tick_count);
-            controller_feedback_tick();
             if (cold_code_ready()) {
+                controller_feedback_tick();
                 tempmon_tick(tick_count);
                 tempo_tick();
                 spectrum_check_timeout(tick_count);
@@ -5555,12 +5662,15 @@ void fw_main(void) {
             }
 
 #ifdef TONEX_ONE_PLUS
-            uint32_t link_up = cold_code_ready() ? proto_watch_transports_cold() : 0u;
+            if (cold_code_ready()) {
+                proto_watch_and_tick_cold(
+                    tick_count,
+                    g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u);
+            }
 #else
             const usb_stats_t *us = usb_dev_stats();
             proto_session_watch(&g_proto, us->configured, us->bus_resets + us->suspends);
             uint32_t link_up = us->configured;
-#endif
             if (link_up && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
                 if (g_proto.role == PROTO_ROLE_EDITOR) {
                     /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
@@ -5581,6 +5691,7 @@ void fw_main(void) {
                     proto_tick(tick_count); /* any other host: block reports, the streams it asked for */
                 }
             }
+#endif
             (void)pump_audio_if_ready();
             /* Safety invariant: never leave codec eDMA paused without an active backup/install watchdog. */
             if (g_backup_led_mode == 0u && g_bk_codec_held) {

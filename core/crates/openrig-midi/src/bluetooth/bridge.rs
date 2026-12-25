@@ -166,11 +166,7 @@ impl OutputPort for BridgeOutput {
             WireMode::BleMidi => {
                 let ms = dev.epoch.elapsed().as_millis() as u32;
                 let pkts = encode(bytes, ms, dev.writer.max_payload());
-                if pkts.len() <= 1 {
-                    pkts.iter().all(|p| dev.alive.load(Ordering::SeqCst) && dev.writer.write(p))
-                } else {
-                    pkts.iter().all(|p| dev.alive.load(Ordering::SeqCst) && dev.writer.write_paced(p))
-                }
+                pkts.iter().all(|p| dev.alive.load(Ordering::SeqCst) && dev.writer.write(p))
             }
             WireMode::RawMidi => {
                 let max_chunk = dev.writer.max_payload().max(20);

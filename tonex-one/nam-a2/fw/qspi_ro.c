@@ -288,7 +288,10 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     const int w25q128jv = jedec[0] == 0xEFu && jedec[1] == 0x70u && jedec[2] == 0x18u;
     if (w25q128jv ||
         ((jedec[0] == 0xEFu || jedec[0] == 0xC8u) && g_sr[1] != 0xFFu && ((g_sr[1] & 0x02u) == 0u))) {
-        (void)qspi_ro_set_mode(QSPI_MODE_1BIT_FAST);
+        if (!qspi_ro_set_mode(QSPI_MODE_1BIT_FAST)) {
+            g_info.ready = 0u;
+            return 0;
+        }
     }
 
     g_info.openrig_installed = (uint8_t)qspi_is_openrig_installed();

@@ -18,6 +18,7 @@
 static uint8_t  g_bt_rx_ring[BT_RX_RING_SIZE] __attribute__((section(".dtcm")));
 static volatile uint32_t g_bt_rx_wr __attribute__((section(".dtcm")));
 static volatile uint32_t g_bt_rx_rd __attribute__((section(".dtcm")));
+static volatile uint8_t  g_bt_rx_ovf __attribute__((section(".dtcm")));
 
 static uint8_t  g_bt_tx_ring[BT_TX_RING_SIZE] __attribute__((section(".dtcm")));
 static uint32_t g_bt_tx_wr __attribute__((section(".dtcm")));
@@ -87,6 +88,9 @@ EXT_ITCM static void lpuart3_isr(void) {
 
 EXT_ITCM static void lpuart7_isr(void) {
     uint32_t st = LPUART7_STAT;
+    if (st & LPUART_STAT_OR) {
+        g_bt_rx_ovf = 1u;
+    }
     if (st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE)) {
         LPUART7_STAT = st & (LPUART_STAT_OR | LPUART_STAT_FE | LPUART_STAT_NF | LPUART_STAT_PF | LPUART_STAT_IDLE);
     }
@@ -97,7 +101,13 @@ EXT_ITCM static void lpuart7_isr(void) {
             g_bt_rx_ring[wr & BT_RX_RING_MASK] = b;
             __asm__ volatile("" ::: "memory");
             g_bt_rx_wr = wr + 1u;
+        } else {
+            g_bt_rx_ovf = 1u;
         }
+    }
+    /* Deassert CYBT HCI UART_CTS (SD_B1_07 HIGH) above 768 B so CYBT pauses TX before ring overflow. */
+    if ((uint32_t)(g_bt_rx_wr - g_bt_rx_rd) >= 768u) {
+        GPIO3_DR |= (1u << 7);
     }
     __asm__ volatile("dsb" ::: "memory");
 }
@@ -160,6 +170,7 @@ COLD_TEXT static void lpu7_disable_irq_cold(void) {
 COLD_TEXT static void lpu7_stop_idle_high_cold(void) {
     if (!g_bt_lpu7_on) return;
     lpu7_disable_irq_cold();
+    GPIO3_DR |= (1u << 7); /* Deassert CYBT HCI UART_CTS while disconnected */
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_08 = 0x15u;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_08 = 0xF030u;
     GPIO3_DR   |= (1u << 8);
@@ -216,6 +227,7 @@ COLD_TEXT static void lpu7_start(void) {
 
     g_bt_rx_wr = 0u;
     g_bt_rx_rd = 0u;
+    g_bt_rx_ovf = 0u;
     g_bt_tx_wr = 0u;
     g_bt_tx_rd = 0u;
     g_bt_in_sysex = 0u;
@@ -229,6 +241,7 @@ COLD_TEXT static void lpu7_start(void) {
     ((volatile uint32_t *)0xE000E280u)[IRQ_LPUART7 >> 5] = (1u << (IRQ_LPUART7 & 31u));
     ((volatile uint32_t *)0xE000E100u)[IRQ_LPUART7 >> 5] = (1u << (IRQ_LPUART7 & 31u));
     LPUART7_CTRL = LPUART_CTRL_TE | LPUART_CTRL_RE | LPUART_CTRL_RIE | LPUART_CTRL_ORIE;
+    GPIO3_DR &= ~(1u << 7); /* Assert CYBT HCI UART_CTS LOW (ready to receive) */
     __asm__ volatile("cpsie i" ::: "memory");
     g_bt_lpu7_on = 1u;
 }
@@ -542,8 +555,24 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
     bt_cybt_tx_pump();
     if (!g_bt_connected || !g_bt_lpu7_on) return;
 
+    if (g_bt_rx_ovf) {
+        /* Overflow or UART overrun: atomically flush the ring and drop any in-flight SysEx/MIDI
+         * frame so truncated bytes can never be stitched into a valid message. */
+        __asm__ volatile("cpsid i" ::: "memory");
+        g_bt_rx_rd = g_bt_rx_wr;
+        g_bt_rx_ovf = 0u;
+        GPIO3_DR &= ~(1u << 7);
+        __asm__ volatile("cpsie i" ::: "memory");
+        g_bt_in_sysex = 0u;
+        g_bt_sysex_ovf = 0u;
+        g_bt_sysex_len = 0;
+        bt_midi_reset_cold();
+        return;
+    }
+
     /* Process up to 128 RX bytes per poll so long incoming bursts interleave cleanly with audio. */
     for (unsigned n = 0u; n < 128u && g_bt_connected && g_bt_lpu7_on && g_bt_rx_rd != g_bt_rx_wr; n++) {
+        if (g_bt_rx_ovf) break;
         if (g_bt_link_seq != g_bt_link_seq_applied) {
             bt_sync_link_cold();
             break;
@@ -592,6 +621,15 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
             continue;
         }
         bt_midi_feed_cold(b, on_midi);
+    }
+
+    /* Reassert CYBT HCI UART_CTS LOW once RX ring drains below 256 B. */
+    if (g_bt_connected && g_bt_lpu7_on) {
+        __asm__ volatile("cpsid i" ::: "memory");
+        if (!g_bt_rx_ovf && (uint32_t)(g_bt_rx_wr - g_bt_rx_rd) < 256u) {
+            GPIO3_DR &= ~(1u << 7);
+        }
+        __asm__ volatile("cpsie i" ::: "memory");
     }
 
     bt_cybt_tx_pump();

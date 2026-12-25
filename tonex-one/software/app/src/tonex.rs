@@ -2548,6 +2548,9 @@ pub struct TonexManager {
     /// Non-blocking background USB-MIDI connect probe so WinMM `midiInOpen`/`midiOutOpen`
     /// can never freeze the UI thread if ToneX One's USB driver is wedged.
     connect_probe: Option<std::sync::mpsc::Receiver<Result<(TonexMidi, Vec<TonexEvent>), String>>>,
+    /// True once at least one USB-C probe finished (prevents background BLE auto-attach from beating
+    /// a plugged-in USB-C cable on launch).
+    usb_probe_completed: bool,
     /// The connect probe has hung long enough that Windows' MIDI layer is stuck: said once.
     probe_stuck_reported: bool,
     last_probe: Instant,
@@ -3049,6 +3052,7 @@ impl TonexManager {
             wake: openrig_core::wake::WakeGate::new(),
             device: None,
             connect_probe: None,
+            usb_probe_completed: false,
             probe_stuck_reported: false,
             last_probe: Instant::now() - Duration::from_secs(5),
             ble_pedal_port: None,
@@ -4905,6 +4909,12 @@ impl TonexManager {
         self.job_has_pedal() || self.fw_boot_active
     }
 
+    /// True while USB-C is still running (or has not yet finished) its initial probe, so background
+    /// BLE auto-attach yields to a plugged-in USB-C cable instead of winning the launch race.
+    pub fn usb_auto_connect_pending(&self) -> bool {
+        self.ble_pedal_port.is_none() && (self.connect_probe.is_some() || !self.usb_probe_completed)
+    }
+
     /// A backup, install, pull or push that runs in the background has the pedal now.
     fn job_has_pedal(&self) -> bool {
         self.backup_running() || self.flash_op_running() || self.pedal_pull_job.is_some() || self.auto_push_job.is_some()
@@ -5177,6 +5187,7 @@ impl TonexManager {
         match rx.try_recv() {
             Ok(Ok((dev, events))) => {
                 self.connect_probe = None;
+                self.usb_probe_completed = true;
                 self.probe_stuck_reported = false;
                 self.finish_connect(dev);
                 // What the pedal said while the probe checked it was this window's (its PING).
@@ -5184,6 +5195,9 @@ impl TonexManager {
             }
             Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.connect_probe = None;
+                if self.ble_pedal_port.is_none() {
+                    self.usb_probe_completed = true;
+                }
                 self.last_probe = Instant::now();
                 self.hw_in_peak = 0.0;
                 self.hw_out_peak = 0.0;

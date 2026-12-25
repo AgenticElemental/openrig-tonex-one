@@ -35,6 +35,8 @@ pub struct TonexOneRig {
     /// radio reconnect does not hijack the pedal transport back to Bluetooth. Cleared when the user
     /// selects the BLE pedal again or disconnects/forgets it in the Bluetooth panel.
     ble_auto_attach_suppressed: std::collections::HashSet<String>,
+    /// Remembered BLE pedal waiting for an in-progress USB-C launch probe to finish before attaching.
+    pending_ble_auto_attach: Option<(String, String)>,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
 }
@@ -140,6 +142,7 @@ impl RigModule for TonexOneRig {
             starter_pack: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             ble_auto_attach_suppressed: std::collections::HashSet::new(),
+            pending_ble_auto_attach: None,
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
         };
@@ -276,11 +279,17 @@ impl RigModule for TonexOneRig {
                     self.tonex.set_ble_pedal_port_with_key(None, None);
                 }
             }
-            if !self.tonex.ble_switch_blocked() {
-                if let Some((link_id, name)) = m.take_connected_ble_pedal() {
-                    if !self.tonex.is_connected()
-                        && self.tonex.ble_pedal_port().is_none()
-                        && !self.ble_auto_attach_suppressed.contains(&link_id)
+            if let Some((link_id, name)) = m.take_connected_ble_pedal() {
+                if !self.ble_auto_attach_suppressed.contains(&link_id) {
+                    self.pending_ble_auto_attach = Some((link_id, name));
+                }
+            }
+            if self.tonex.is_connected() || self.tonex.ble_pedal_port().is_some() {
+                self.pending_ble_auto_attach = None;
+            } else if !self.tonex.ble_switch_blocked() && !self.tonex.usb_auto_connect_pending() {
+                if let Some((link_id, name)) = self.pending_ble_auto_attach.take() {
+                    if !self.ble_auto_attach_suppressed.contains(&link_id)
+                        && !m.is_bluetooth_link_disabled_or_gone(&link_id)
                     {
                         let key = m.resolve_bluetooth_port_key(&link_id);
                         m.set_claimed_pedal_port(key.clone());
@@ -1182,6 +1191,7 @@ impl TonexOneRig {
                 self.tone3000.rescan();
             }
             Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(port)) => {
+                self.pending_ble_auto_attach = None;
                 if !self.tonex.ble_switch_blocked() {
                     match &port {
                         None => {
