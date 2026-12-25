@@ -413,7 +413,11 @@ static inline void run_looper_with_crossfade(uint8_t run_pos) {
 static spill_t     g_tails                       __attribute__((section(".dtcm")));
 #define TAIL_LOAD_BLOCKS 4u  /* a cab spreads its work over 4 blocks */
 #define TAIL_FITS        (BLK_CYC_BUDGET - BLK_CYC_BUDGET / 10u) /* the converters and USB take ~7 % next to it */
+#if DSP_BLOCK_SIZE <= 12
+#define TAIL_ON_TIME     (3u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c: 48 - 12) */
+#else
 #define TAIL_ON_TIME     (2u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c) */
+#endif
 static uint32_t    g_cyc_last[TAIL_LOAD_BLOCKS]  __attribute__((section(".dtcm")));
 static uint8_t     g_cyc_at                      __attribute__((section(".dtcm")));
 
@@ -558,7 +562,12 @@ typedef struct {
     float    pend_bright;
 } ks_voice_t;
 
-static ks_voice_t g_ks[KS_VOICES] __attribute__((section(".dtcm")));
+#ifdef __arm__
+static ks_voice_t *g_ks;
+#else
+static ks_voice_t g_ks_host[KS_VOICES];
+static ks_voice_t * const g_ks = g_ks_host;
+#endif
 static uint32_t   g_ks_rng        = 0x13579BDFu;
 static uint32_t   g_ks_step_samp  = 0;
 static uint32_t   g_ks_step_idx   = 0;
@@ -711,8 +720,12 @@ COLD_TEXT static void ks_advance_step(void) {
 }
 
 COLD_TEXT static void ks_generate_48(float out[DSP_BLOCK_SIZE]) {
+    if (!g_ks) {
+        memset(out, 0, sizeof(float) * (size_t)DSP_BLOCK_SIZE);
+        return;
+    }
     if (!g_ks_inited) {
-        memset(g_ks, 0, sizeof(g_ks));
+        memset(g_ks, 0, sizeof(ks_voice_t) * KS_VOICES);
         g_ks_step_samp = 0;
         g_ks_step_idx  = 0;
         g_ks_dc_x1 = g_ks_dc_y1 = 0.0f;
@@ -4014,6 +4027,10 @@ void dsp_init(void) {
     cab_ir_init();
     freeze_init();
     tuner_init();
+#ifdef __arm__
+    if (!g_ks && sdram_ok()) g_ks = (ks_voice_t *)sdram_alloc(KS_VOICES * sizeof(ks_voice_t));
+#endif
+    if (cold_code_ready()) spectrum_init();
     for (int u = 0; u < 2; u++) {
         if (!g_nam_dly[u] && sdram_ok()) {
             g_nam_dly[u] = (float *)sdram_alloc(NAM_ALIGN_BUF_LEN * sizeof(float));
@@ -4129,6 +4146,7 @@ static inline nam_gain_t nam_gain_of(int nam_idx, const fx_block_t *b) {
     return g;
 }
 
+__attribute__((section(".itcm")))
 static void run_nam_block(int unit, const nam_gain_t *to, float dly_k, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
     const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
     nam_gain_t *G = &g_nam_gain[unit & 1];
@@ -4301,6 +4319,7 @@ static inline void apply_env(float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
     }
 }
 
+__attribute__((section(".itcm"), noinline))
 static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
                            float br[DSP_BLOCK_SIZE], const fx_run_t *fb, uint8_t nam1_ok, uint8_t nam2_ok);
 
@@ -4443,6 +4462,7 @@ static void run_time_fx(int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE],
 }
 
 /* Returns 1 when the block's output volume is in already (a block turning on or off). */
+__attribute__((section(".itcm"), optimize("O2")))
 static int run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                           const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                           const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
@@ -4517,7 +4537,8 @@ static __attribute__((noinline)) void run_nam(int u, const fx_run_t *fb, float l
     run_nam_block(eng, &g, fb->k[3], l, r);
 }
 
-static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
+__attribute__((section(".itcm"), noinline))
+static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
                                                      float br[DSP_BLOCK_SIZE], const fx_run_t *fb,
                                                      uint8_t nam1_ok, uint8_t nam2_ok) {
 
@@ -4641,7 +4662,8 @@ COLD_TEXT static void tails_fit(uint32_t cyc, uint32_t buffered) {
 
 /* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it,
  * and active blocks record their post-block output peak for live per-block chain meters (v1.3.59). */
-static __attribute__((noinline)) void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+__attribute__((section(".itcm"), noinline))
+static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                              const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
     fx_block_t fb_ov;
@@ -4765,9 +4787,7 @@ static void merge_paths(const split_cfg_t *sp) {
     }
 }
 
-#ifdef TONEX_PEDAL_IK129
-__attribute__((section(".itcm"), noinline))
-#endif
+__attribute__((section(".itcm"), noinline, optimize("O2")))
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
                               float *dac_l, float *dac_r, const float *hold_env) {
     uint32_t t0 = board_cycles();
@@ -5219,6 +5239,7 @@ COLD_TEXT void dsp_usb_out_events_clear(void) {
     g_usb_out_dry = g_usb_out_slips = g_usb_out_recentres = 0u;
 }
 
+__attribute__((section(".itcm"), optimize("O2")))
 void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     g_hw_clock_seen = 1;
