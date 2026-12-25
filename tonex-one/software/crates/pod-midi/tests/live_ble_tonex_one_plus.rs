@@ -21,6 +21,7 @@ fn live_tonex_one_plus_ble_roundtrip() {
         auto_connect: false,
         scan_time: Duration::from_secs(12),
         low_latency: true,
+        raw_gatt_profiles: vec![pod_midi::tonex::tonex_one_plus_raw_gatt_profile()],
     };
     let mut bt = Bluetooth::start(config, Arc::clone(&waker));
 

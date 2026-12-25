@@ -65,7 +65,11 @@ impl BluetoothControllers {
     /// Starts Bluetooth (returns at once; does nothing if it runs).
     pub fn start(&mut self) {
         if self.bt.is_none() {
-            let config = BluetoothConfig { store: Some(self.store.clone()), ..Default::default() };
+            let config = BluetoothConfig {
+                store: Some(self.store.clone()),
+                raw_gatt_profiles: vec![pod_midi::tonex::tonex_one_plus_raw_gatt_profile()],
+                ..Default::default()
+            };
             self.bt = Some(Bluetooth::start(config, self.waker.clone()));
         }
     }

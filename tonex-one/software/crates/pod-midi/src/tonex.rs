@@ -104,6 +104,20 @@ impl Board {
     }
 }
 
+/// Returns the raw byte-stream GATT profile for OpenRig firmware running on TONEX ONE+
+/// (`CYBT-343026-01`, stock IK BLE bridge). Case-sensitive `"ToneX One+"` matching ensures
+/// stock `"TONEX ONE+"` firmware is rejected cleanly.
+pub fn tonex_one_plus_raw_gatt_profile() -> openrig_midi::bluetooth::RawGattProfile {
+    openrig_midi::bluetooth::RawGattProfile {
+        service_uuid: 0x19438AC1_3F08_4E1A_86B8_8B4E9B6D0DB5,
+        write_uuid: 0x9A47E9D3_9059_4A42_8B00_CFBACB7DA421,
+        notify_uuid: 0x7C600189_2966_4519_AE4B_CEC7D308B5B3,
+        adv_name_contains: "ToneX One+".into(),
+        gap_name_contains: "ToneX One+".into(),
+        incompatible_fw_error: "not running OpenRig firmware (stock TONEX ONE+ detected)".into(),
+    }
+}
+
 /// The pedal a MIDI port or audio device belongs to, by the USB name in it ([`Board::usb_name`],
 /// case-sensitive): the longest match, so "ToneX One+" is never taken for a "ToneX One".
 pub fn pedal_of_port(name: &str) -> Option<Board> {

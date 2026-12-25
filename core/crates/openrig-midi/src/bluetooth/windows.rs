@@ -21,7 +21,7 @@
 
 use super::bridge::{self, GattWriter, WireMode};
 use super::platform::{Platform, PlatformEvent, PlatformTx};
-use super::{Adapter, Route};
+use super::{Adapter, RawGattProfile, Route};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,16 +44,13 @@ use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 const MIDI_SERVICE: GUID = GUID::from_u128(0x03B80E5A_EDE8_4B33_A751_6CE34EC4C700);
 const MIDI_IO: GUID = GUID::from_u128(0x7772E5DB_3868_4112_A1A9_F2669D106BF3);
-const TONEX_SERVICE: GUID = GUID::from_u128(0x19438AC1_3F08_4E1A_86B8_8B4E9B6D0DB5);
-const TONEX_WRITE: GUID = GUID::from_u128(0x9A47E9D3_9059_4A42_8B00_CFBACB7DA421);
-const TONEX_NOTIFY: GUID = GUID::from_u128(0x7C600189_2966_4519_AE4B_CEC7D308B5B3);
 const GAP_SERVICE: GUID = GUID::from_u128(0x00001800_0000_1000_8000_00805F9B34FB);
 const GAP_DEVICE_NAME: GUID = GUID::from_u128(0x00002A00_0000_1000_8000_00805F9B34FB);
 
-/// Advertised local names emitted by OpenRig firmware on TONEX ONE+ (`"ToneX One+ XXXX (Data)"`).
-/// Intentionally case-sensitive so stock `"TONEX ONE+ ..."` firmware (IK binary protocol) is ignored.
-fn is_tonex_one_plus_adv_name(name: &str) -> bool {
-    name.contains("ToneX One+")
+fn matching_raw_profile<'a>(profiles: &'a [RawGattProfile], name: &str) -> Option<&'a RawGattProfile> {
+    profiles
+        .iter()
+        .find(|p| !p.adv_name_contains.is_empty() && name.contains(p.adv_name_contains.as_str()))
 }
 
 fn debug() -> bool {
@@ -88,7 +85,7 @@ fn bytes_of(buf: &IBuffer) -> windows::core::Result<Vec<u8>> {
 struct Heard {
     name: String,
     midi: bool,
-    tonex_raw: bool,
+    raw_profile: Option<RawGattProfile>,
     random: Option<bool>,
 }
 
@@ -189,6 +186,7 @@ impl GattWriter for Writer {
 
 pub(crate) struct WinRt {
     tx: PlatformTx,
+    raw_profiles: Arc<[RawGattProfile]>,
     adapter: Option<BluetoothAdapter>,
     radio: Option<Radio>,
     next_adapter_lookup: Instant,
@@ -199,9 +197,10 @@ pub(crate) struct WinRt {
 }
 
 impl WinRt {
-    pub fn new(tx: PlatformTx) -> Self {
+    pub fn new(tx: PlatformTx, raw_profiles: Vec<RawGattProfile>) -> Self {
         WinRt {
             tx,
+            raw_profiles: raw_profiles.into(),
             adapter: None,
             radio: None,
             next_adapter_lookup: Instant::now(),
@@ -275,6 +274,7 @@ impl Platform for WinRt {
         w.SetScanningMode(BluetoothLEScanningMode::Active).map_err(err)?;
         let heard = self.heard.clone();
         let tx = self.tx.clone();
+        let profiles = self.raw_profiles.clone();
         w.Received(&TypedEventHandler::new(move |_, args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
             let Some(args) = args.as_ref() else { return Ok(()) };
             let addr = args.BluetoothAddress()?;
@@ -289,13 +289,13 @@ impl Platform for WinRt {
                 let has_name = !name.is_empty();
                 if has_name {
                     e.name = name;
-                    e.tonex_raw = is_tonex_one_plus_adv_name(&e.name);
+                    e.raw_profile = matching_raw_profile(&profiles, &e.name).cloned();
                 }
                 e.midi |= midi;
                 if random.is_some() {
                     e.random = random;
                 }
-                (e.midi || (e.tonex_raw && has_name)).then(|| e.name.clone())
+                (e.midi || (e.raw_profile.is_some() && has_name)).then(|| e.name.clone())
             };
             if let Some(name) = report {
                 tx(PlatformEvent::Seen { id: fmt_addr(addr), name, rssi });
@@ -342,16 +342,16 @@ impl Platform for WinRt {
             .heard
             .lock()
             .ok()
-            .and_then(|h| h.get(&addr).map(|e| (e.random, e.tonex_raw)))
-            .unwrap_or((None, false));
-        let prefer_raw = heard_raw || is_tonex_one_plus_adv_name(name);
+            .and_then(|h| h.get(&addr).map(|e| (e.random, e.raw_profile.clone())))
+            .unwrap_or((None, None));
+        let raw_profile = heard_raw.or_else(|| matching_raw_profile(&self.raw_profiles, name).cloned());
         let slot = Arc::new(Slot { cancelled: AtomicBool::new(false), conn: Mutex::new(None) });
         self.slots.insert(id.to_string(), slot.clone());
         let (id_t, name, tx, heard) = (id.to_string(), name.to_string(), self.tx.clone(), self.heard.clone());
         let spawned = std::thread::Builder::new().name("openrig-bluetooth-connect".into()).spawn(move || {
             let id = id_t;
             let t0 = Instant::now();
-            match open(&id, addr, random, prefer_raw, low_latency, &slot, &tx, &heard) {
+            match open(&id, addr, random, raw_profile.as_ref(), low_latency, &slot, &tx, &heard) {
                 Ok((conn, writer, wire_mode, dev_name)) => {
                     let name = if dev_name.is_empty() || (dev_name.starts_with("Bluetooth ") && !name.is_empty()) {
                         name
@@ -437,13 +437,15 @@ fn pair(device: &BluetoothLEDevice) -> Result<(), String> {
 
 fn find_gatt_chars(
     device: &BluetoothLEDevice,
-    prefer_raw: bool,
+    raw_profile: Option<&RawGattProfile>,
     mode: BluetoothCacheMode,
 ) -> Result<Option<(GattCharacteristic, GattCharacteristic, WireMode)>, (String, bool)> {
     let e = |e: windows::core::Error| (e.message().to_string(), false);
-    // Strict protocol match: never fall back to ToneX raw GATT unless the device was explicitly
-    // matched as OpenRig ToneX One+, so stock IK firmware or arbitrary BLE devices cannot attach.
-    let svc_uuid = if prefer_raw { TONEX_SERVICE } else { MIDI_SERVICE };
+    // Strict protocol match: never fall back to a raw GATT profile unless the device matched it.
+    let svc_uuid = match raw_profile {
+        Some(p) => GUID::from_u128(p.service_uuid),
+        None => MIDI_SERVICE,
+    };
     let r = device.GetGattServicesForUuidWithCacheModeAsync(svc_uuid, mode).and_then(|op| op.get()).map_err(e)?;
     let status = r.Status().map_err(e)?;
     if status != GattCommunicationStatus::Success {
@@ -451,10 +453,10 @@ fn find_gatt_chars(
         return Err((status_err("services", status), unreachable));
     }
     let Some(service) = r.Services().ok().and_then(|s| s.into_iter().next()) else {
-        let msg = if prefer_raw { "it has no ToneX One+ BLE service" } else { "it has no MIDI service" };
+        let msg = if raw_profile.is_some() { "it has no matching raw BLE service" } else { "it has no MIDI service" };
         return Err((msg.into(), false));
     };
-    if !prefer_raw {
+    let Some(profile) = raw_profile else {
         let c = service.GetCharacteristicsForUuidWithCacheModeAsync(MIDI_IO, mode).and_then(|op| op.get()).map_err(e)?;
         match c.Status().map_err(e)? {
             GattCommunicationStatus::Success => {}
@@ -463,26 +465,31 @@ fn find_gatt_chars(
         if let Some(ch) = c.Characteristics().ok().and_then(|v| v.into_iter().next()) {
             return Ok(Some((ch.clone(), ch, WireMode::BleMidi)));
         }
-        Err(("it has no MIDI I/O characteristic".into(), false))
-    } else {
-        let cw = service.GetCharacteristicsForUuidWithCacheModeAsync(TONEX_WRITE, mode).and_then(|op| op.get()).map_err(e)?;
-        match cw.Status().map_err(e)? {
-            GattCommunicationStatus::Success => {}
-            s => return Err((status_err("write characteristic", s), s == GattCommunicationStatus::Unreachable)),
-        }
-        let cn = service.GetCharacteristicsForUuidWithCacheModeAsync(TONEX_NOTIFY, mode).and_then(|op| op.get()).map_err(e)?;
-        match cn.Status().map_err(e)? {
-            GattCommunicationStatus::Success => {}
-            s => return Err((status_err("notify characteristic", s), s == GattCommunicationStatus::Unreachable)),
-        }
-        if let (Some(w), Some(n)) = (
-            cw.Characteristics().ok().and_then(|v| v.into_iter().next()),
-            cn.Characteristics().ok().and_then(|v| v.into_iter().next()),
-        ) {
-            return Ok(Some((w, n, WireMode::RawMidi)));
-        }
-        Err(("it has no ToneX One+ write/notify characteristics".into(), false))
+        return Err(("it has no MIDI I/O characteristic".into(), false));
+    };
+    let cw = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(GUID::from_u128(profile.write_uuid), mode)
+        .and_then(|op| op.get())
+        .map_err(e)?;
+    match cw.Status().map_err(e)? {
+        GattCommunicationStatus::Success => {}
+        s => return Err((status_err("write characteristic", s), s == GattCommunicationStatus::Unreachable)),
     }
+    let cn = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(GUID::from_u128(profile.notify_uuid), mode)
+        .and_then(|op| op.get())
+        .map_err(e)?;
+    match cn.Status().map_err(e)? {
+        GattCommunicationStatus::Success => {}
+        s => return Err((status_err("notify characteristic", s), s == GattCommunicationStatus::Unreachable)),
+    }
+    if let (Some(w), Some(n)) = (
+        cw.Characteristics().ok().and_then(|v| v.into_iter().next()),
+        cn.Characteristics().ok().and_then(|v| v.into_iter().next()),
+    ) {
+        return Ok(Some((w, n, WireMode::RawMidi)));
+    }
+    Err(("it has no raw BLE write/notify characteristics".into(), false))
 }
 
 /// Reads the live GAP Device Name (`0x1800` / `0x2A00`) bypassing Windows' BLE name cache.
@@ -521,7 +528,7 @@ fn open(
     id: &str,
     addr: u64,
     random: Option<bool>,
-    prefer_raw: bool,
+    raw_profile: Option<&RawGattProfile>,
     low_latency: bool,
     slot: &Arc<Slot>,
     tx: &PlatformTx,
@@ -556,14 +563,14 @@ fn open(
             if slot.cancelled.load(Ordering::SeqCst) {
                 return Err("cancelled".into());
             }
-            match find_gatt_chars(&device, prefer_raw, mode) {
+            match find_gatt_chars(&device, raw_profile, mode) {
                 Ok(Some(triple)) => {
                     dbg_bt!("{id}: {:?} GATT ready ({mode:?}) {} ms", triple.2, t0.elapsed().as_millis());
                     found = Some(triple);
                     break;
                 }
                 Ok(None) => {
-                    last = "no supported MIDI or ToneX One+ GATT service".into();
+                    last = "no supported MIDI or raw BLE GATT service".into();
                 }
                 Err((msg, unreachable)) => {
                     last = msg;
@@ -575,11 +582,11 @@ fn open(
         }
         let Some((write_ch, notify_ch, wire_mode)) = found else { return Err(last) };
 
-        let verified_gap_name = if wire_mode == WireMode::RawMidi {
+        let verified_gap_name = if let Some(profile) = raw_profile.filter(|_| wire_mode == WireMode::RawMidi) {
             let gap_name = read_gap_device_name(&device);
             dbg_bt!("{id}: RawMidi uncached GAP 0x2A00 name={gap_name:?}");
             match gap_name {
-                Some(name) if is_tonex_one_plus_adv_name(&name) => Some(name),
+                Some(name) if name.contains(profile.gap_name_contains.as_str()) => Some(name),
                 other => {
                     if let Some(p) = &params {
                         let _ = p.Close();
@@ -590,11 +597,11 @@ fn open(
                     }
                     let _ = device.Close();
                     let msg = if other.is_some() {
-                        "not running OpenRig firmware (stock TONEX ONE+ detected)"
+                        profile.incompatible_fw_error.clone()
                     } else {
-                        "could not verify Bluetooth device name (try again)"
+                        "could not verify Bluetooth device name (try again)".into()
                     };
-                    return Err(msg.into());
+                    return Err(msg);
                 }
             }
         } else {
@@ -681,15 +688,22 @@ fn open(
 
 #[cfg(test)]
 mod tests {
-    use super::is_tonex_one_plus_adv_name;
+    use super::{matching_raw_profile, RawGattProfile};
 
     #[test]
-    fn adv_name_matches_openrig_tonex_one_plus_only() {
-        assert!(is_tonex_one_plus_adv_name("ToneX One+ 0624 (Data)"));
-        assert!(is_tonex_one_plus_adv_name("ToneX One+"));
-        assert!(!is_tonex_one_plus_adv_name("TONEX ONE+ 0624 (Data)"));
-        assert!(!is_tonex_one_plus_adv_name("TONEX ONE+"));
-        assert!(!is_tonex_one_plus_adv_name("M-VAVE Chocolate"));
-        assert!(!is_tonex_one_plus_adv_name(""));
+    fn raw_profile_matches_case_sensitive_adv_name_only() {
+        let profiles = [RawGattProfile {
+            service_uuid: 1,
+            write_uuid: 2,
+            notify_uuid: 3,
+            adv_name_contains: "OpenRig Bridge".into(),
+            gap_name_contains: "OpenRig Bridge".into(),
+            incompatible_fw_error: "stock firmware detected".into(),
+        }];
+        assert!(matching_raw_profile(&profiles, "OpenRig Bridge 0624 (Data)").is_some());
+        assert!(matching_raw_profile(&profiles, "OpenRig Bridge").is_some());
+        assert!(matching_raw_profile(&profiles, "OPENRIG BRIDGE 0624 (Data)").is_none());
+        assert!(matching_raw_profile(&profiles, "M-VAVE Chocolate").is_none());
+        assert!(matching_raw_profile(&profiles, "").is_none());
     }
 }
