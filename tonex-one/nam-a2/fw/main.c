@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "../deps/imxrt.h"
 #include "board.h"
+#include "bt_cybt.h"
 #include "chip_uid.h"
 #include "tempmon.h"
 #include "sdram.h"
@@ -108,10 +109,12 @@ static uint32_t g_fw_start = 0u;
 static uint32_t g_fw_total = 0u;
 static uint32_t g_fw_done_bytes = 0u;
 
+#ifndef TONEX_ONE_PLUS
 /* Saved FlexSPI1A SD_B1_10/11 mux/pad state to coexist cleanly with AK4619VN bit-banged I2C */
 static uint32_t g_qspi_mux10 = 0u, g_qspi_pad10 = 0u;
 static uint32_t g_qspi_mux11 = 0u, g_qspi_pad11 = 0u;
 static uint8_t  g_qspi_pins_saved = 0u;
+#endif
 
 /* The MIDI map (midi_map.h): the only way a controller reaches the pedal's functions (v1.3.46). */
 
@@ -163,6 +166,42 @@ static inline float cc_to_f(uint8_t v) {
 /* The USB host's session (controller_proto.h): its role (none / controller / editor), the streams
  * it subscribed to and the block records it last heard. Ends at a USB reset, unplug or suspend. */
 static proto_session_t g_proto;
+#ifdef TONEX_ONE_PLUS
+static uint8_t  g_sysex_rx_src = USB_MIDI_DST_USB;
+static uint8_t  g_proto_usb_active = 0u;
+static uint32_t g_proto_usb_gen = 0u;
+static uint8_t  g_proto_ble_active = 0u;
+static uint32_t g_proto_ble_gen = 0u;
+
+COLD_TEXT static void proto_bind_session_src(void) {
+    if (g_sysex_rx_src == USB_MIDI_DST_BLE) {
+        g_proto_ble_active = 1u;
+        g_proto_ble_gen = cold_code_ready() ? bt_cybt_disconnect_gen() : 0u;
+    } else {
+        const usb_stats_t *us = usb_dev_stats();
+        g_proto_usb_active = 1u;
+        g_proto_usb_gen = us->bus_resets + us->suspends;
+    }
+}
+
+COLD_TEXT static uint32_t proto_watch_transports_cold(void) {
+    const usb_stats_t *us = usb_dev_stats();
+    uint32_t usb_gen = us->bus_resets + us->suspends;
+    if (g_proto_usb_active && (!us->configured || usb_gen != g_proto_usb_gen)) {
+        g_proto_usb_active = 0u;
+    }
+    uint32_t ble_up = bt_cybt_connected() ? 1u : 0u;
+    uint32_t ble_gen = bt_cybt_disconnect_gen();
+    if (g_proto_ble_active && (!ble_up || ble_gen != g_proto_ble_gen)) {
+        g_proto_ble_active = 0u;
+    }
+    uint32_t any = (g_proto_usb_active || g_proto_ble_active) ? 1u : 0u;
+    proto_session_watch(&g_proto, any, 0u);
+    return any;
+}
+#else
+static inline void proto_bind_session_src(void) {}
+#endif
 
 /* A change made on the pedal, for the USB host (param_sysex.h). Before v1.3.46: CC <param> on
  * channel 1. Parameters can move block settings too (Gain, Bass..), so block reports follow. */
@@ -1115,17 +1154,20 @@ COLD_TEXT static void qspi_tx_keepalive(void) {
 }
 
 static void qspi_save_pins(void) {
+#ifndef TONEX_ONE_PLUS
     g_qspi_mux10 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10;
     g_qspi_pad10 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10;
     g_qspi_mux11 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11;
     g_qspi_pad11 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11;
     g_qspi_pins_saved = 1u;
+#endif
 }
 
 COLD_TEXT static int qspi_ensure_ready(void) {
     if (!qspi_ro_get_info()->ready) {
         if (!qspi_ro_init(NULL)) return 0;
         qspi_save_pins();
+#ifndef TONEX_ONE_PLUS
     } else if (g_qspi_pins_saved &&
                (IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 != g_qspi_mux10 ||
                 IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 != g_qspi_pad10 ||
@@ -1136,6 +1178,7 @@ COLD_TEXT static int qspi_ensure_ready(void) {
         IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = g_qspi_mux11;
         IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = g_qspi_pad11;
         qspi_ro_reclaim_pins();
+#endif
     }
     return qspi_ro_get_info()->ready ? 1 : 0;
 }
@@ -1163,10 +1206,12 @@ static uint32_t fw_image_len(void) {
 COLD_TEXT static void fw_compare_finish(uint8_t status) {
     g_fwcmp.active = 0u;
     (void)flash_owner_release(&g_flash_owner, FLASH_COMPARE);
+#ifndef TONEX_ONE_PLUS
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = g_fwcmp.mux10; /* codec I2C pins back */
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = g_fwcmp.pad10;
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = g_fwcmp.mux11;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = g_fwcmp.pad11;
+#endif
     uint8_t r[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x6F, status, 0xF7 };
     usb_midi_send_sysex(r, sizeof(r));
 }
@@ -1177,10 +1222,12 @@ COLD_TEXT static void fw_compare_start(void) {
         usb_midi_send_sysex(r, sizeof(r));
         return;
     }
+#ifndef TONEX_ONE_PLUS
     g_fwcmp.mux10 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10;
     g_fwcmp.pad10 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10;
     g_fwcmp.mux11 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11;
     g_fwcmp.pad11 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11;
+#endif
     if (!qspi_ensure_ready()) { fw_compare_finish(3u); return; }
     if (qspi_is_openrig_installed() != 1) { fw_compare_finish(2u); return; }
     uint32_t meta[4];
@@ -1661,8 +1708,16 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                 leg_hdr.version == PERSIST_HDR_VERSION &&
                 leg_hdr.pool_size == QSPI_PERSIST_POOL_LEN &&
                 qspi_crc32((const uint8_t *)&leg_hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == leg_hdr.hdr_crc32) {
-                legacy_pool_ok = (qspi_crc32((const uint8_t *)(0x60000000u + QSPI_PERSIST_POOL_OFF),
-                                             QSPI_PERSIST_POOL_LEN) == leg_hdr.pool_crc32);
+                {
+                    uint32_t crc = 0xFFFFFFFFu;
+                    for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
+                        const volatile uint32_t *src = (const volatile uint32_t *)(0x60000000u + QSPI_PERSIST_POOL_OFF + off);
+                        uint32_t *dst = (uint32_t *)g_fw_sec_buf;
+                        for (uint32_t j = 0u; j < 1024u; j++) dst[j] = src[j];
+                        crc = qspi_crc32_update(crc, g_fw_sec_buf, 4096u);
+                    }
+                    legacy_pool_ok = ((~crc) == leg_hdr.pool_crc32);
+                }
                 if (!v2_settings_ok) {
                     *hdr = leg_hdr;
                     hdr_ok = 1;
@@ -2613,12 +2668,14 @@ COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
         if (role < 0) {
             proto_send_error(cmd, PROTO_ERR_BUSY);
         } else {
+            proto_bind_session_src();
             if (role == PROTO_WIRE_EDITOR) autosave_host_ping(); /* like PING: the app owns saving */
             proto_send_hello_reply((uint8_t)role);
         }
         return 1;
     }
     case PROTO_CMD_SUBSCRIBE:
+        proto_bind_session_src();
         proto_on_subscribe(&g_proto, p[0], g_ui_tick);
         return 1;
     case PROTO_CMD_PARAMS_GET:
@@ -2969,8 +3026,16 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
 }
 
 COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
+#ifdef TONEX_ONE_PLUS
+    if (g_sysex_rx_src == USB_MIDI_DST_BLE &&
+        (cmd == 0x2Eu || cmd == 0x2Fu || (cmd >= 0x40u && cmd <= 0x49u))) {
+        proto_send_error(cmd, PROTO_ERR_ROLE);
+        return;
+    }
+#endif
     if (cmd == 0x01u) { /* PING / INFO: the OpenRig app, an editor session */
         proto_on_ping(&g_proto);
+        proto_bind_session_src();
         autosave_host_ping(); /* the OpenRig app is connected: it owns saving */
         send_ping_reply();
     } else if (cmd == 0x09u) {
@@ -2990,7 +3055,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                   ((uint32_t)(p[9] & 0x7Fu) << 28);
         }
         uint32_t free_b = (uint32_t)sdram_bytes_free();
-        uint32_t errs = sdram_ok() ? sdram_march(off, len) : 0xFFFFFFFFu;
+        uint32_t errs = (sdram_ok() && cold_code_ready()) ? sdram_march(off, len) : 0xFFFFFFFFu;
         uint8_t msg[18];
         int k = 0;
         msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x59;
@@ -3983,7 +4048,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             codec_pause_for_flash();
             g_bk_codec_held = 1u;
         }
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            backup_release_codec();
+            (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
         g_backup_led_ticks = 300u; /* 3s watchdog */
@@ -4012,7 +4081,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         if (!already_bk && !flash_owner_try_acquire(&g_flash_owner, FLASH_BACKUP)) return;
         uint32_t off = unpack_u32_5(p);
         uint32_t len = ((uint32_t)(p[5] & 0x7Fu) << 7) | (uint32_t)(p[6] & 0x7Fu);
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            if (!already_bk) (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         send_flash_chunk_reply(off, len);
         if (!already_bk) (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
     } else if (cmd == 0x43u && plen >= 6) { /* FLASH_RO_READ_BURST: <off_5B> <count 1..16 x 512B> */
@@ -4029,7 +4101,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             codec_pause_for_flash();
             g_bk_codec_held = 1u;
         }
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            backup_release_codec();
+            (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
         g_backup_led_ticks = 300u; /* 3s watchdog */
@@ -4300,6 +4376,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
          * group 4 = SD_B1 (GPIO3, pin 0-11,  mux base 0x1D4)
          * group 5 = AD_B1 (GPIO1, pin 16-31, mux base 0x0FC, gpio_pin = pin+16)
          * value: 0=LOW, 1=HIGH, 2=restore (input, hi-Z) */
+#ifdef TONEX_ONE_PLUS
+        uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x45,
+                            p[0] & 0x7Fu, p[1] & 0x7Fu, p[2] & 0x7Fu, 0x7Fu, 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
+#else
         gpio_probe_pin_t gp;
         int is_ik129 = 0;
 #ifdef TONEX_PEDAL_IK129
@@ -4329,6 +4410,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x45, grp, pin_idx, val, readback, 0xF7 };
             usb_midi_send_sysex(ack, sizeof(ack));
         }
+#endif
     } else if (cmd == 0x06u && plen >= 1) { /* LED_SET: <color_idx> [duration_hi7 duration_lo7]
          * color_idx 0-6 sets all LEDs to palette color. 7 = release override (back to normal).
          * duration: 0 = hold until released, >0 = auto-release after N×10ms */
@@ -4548,6 +4630,30 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     if (edits_blocks && g_proto.role != PROTO_ROLE_EDITOR) proto_report_blocks(0); /* not echoed */
 }
 
+static void sysex_dispatch_frame(const uint8_t *buf, int len, uint8_t reply_dst) {
+    /* Editor, backup and preset commands run from SDRAM. SDP reboot
+     * stays here so a failed memory start can still be replaced. */
+    if (!cold_code_ready()) {
+        if (sysex_is_sdp_reboot(buf, len)) board_reboot_to_sdp();
+        return;
+    }
+    usb_midi_set_tx_dst(reply_dst);
+#ifdef TONEX_ONE_PLUS
+    g_sysex_rx_src = reply_dst;
+#endif
+    uint8_t mmc = midi_mmc_cmd(buf, len);
+    if (mmc) {
+        /* An MMC command from the computer (a DAW's transport): the MIDI map, like a
+         * Note or CC from the computer (v1.3.47). */
+        midi_map_msg_t m;
+        midi_map_mmc_msg(mmc, &m);
+        dispatch_midi_map(&m);
+    } else {
+        handle_sysex(buf, len);
+    }
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+}
+
 static void sysex_push(uint8_t b) {
     if (b == 0xF0u) {
         g_in_sysex = 1;
@@ -4558,25 +4664,7 @@ static void sysex_push(uint8_t b) {
         if (b == 0xF7u) {
             if (!g_sysex_ovf && g_sysex_len < (int)sizeof(g_sysex_buf)) {
                 g_sysex_buf[g_sysex_len++] = b;
-                /* Editor, backup and preset commands run from SDRAM. SDP reboot
-                 * stays here so a failed memory start can still be replaced. */
-                if (!cold_code_ready()) {
-                    /* Editor commands live in SDRAM. SDP reboot stays here so a
-                     * failed copy can still be replaced. Power-cycle also returns
-                     * the installed firmware. */
-                    if (sysex_is_sdp_reboot(g_sysex_buf, g_sysex_len)) board_reboot_to_sdp();
-                } else {
-                    uint8_t mmc = midi_mmc_cmd(g_sysex_buf, g_sysex_len);
-                    if (mmc) {
-                        /* An MMC command from the computer (a DAW's transport): the MIDI map, like a
-                         * Note or CC from the computer (v1.3.47). */
-                        midi_map_msg_t m;
-                        midi_map_mmc_msg(mmc, &m);
-                        dispatch_midi_map(&m);
-                    } else {
-                        handle_sysex(g_sysex_buf, g_sysex_len);
-                    }
-                }
+                sysex_dispatch_frame(g_sysex_buf, g_sysex_len, USB_MIDI_DST_USB);
             }
             g_in_sysex = 0;
             g_sysex_ovf = 0;
@@ -4588,6 +4676,12 @@ static void sysex_push(uint8_t b) {
         }
     }
 }
+
+#ifdef TONEX_ONE_PLUS
+static void on_ble_sysex(const uint8_t *buf, int len) {
+    sysex_dispatch_frame(buf, len, USB_MIDI_DST_BLE);
+}
+#endif
 
 COLD_TEXT static void apply_out_lim_param(uint8_t param, uint8_t val) {
     dsp_state_t *st = dsp_state();
@@ -5283,9 +5377,20 @@ void fw_main(void) {
     }
     looper_init();
 
-    /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
-     * On RAM-only SDP boot, this returns immediately without touching FlexSPI! */
-    persist_load_from_flash();
+    /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted presets via AHB BEFORE
+     * codec_init() muxes shared SD_B1_10/11 I2C pins. On RAM boot, run codec_init() FIRST so
+     * codec_board_confirmed() gates qspi_ro_init() and a cross-board RAM boot never drives the
+     * wrong FlexSPI1 pinmux onto another pedal's pins. */
+    int from_flash_boot = (*(const volatile uint32_t *)COLD_FLASH_FLAG_ADDR == COLD_FLASH_FLAG_MAGIC);
+    if (!from_flash_boot) codec_init();
+    if (from_flash_boot) {
+        persist_load_from_flash();
+    } else if (codec_board_confirmed()) {
+        codec_pause_for_flash();
+        persist_load_from_flash();
+        codec_restore_i2c_pins();
+        codec_resume_after_flash();
+    }
     dsp_set_draft_bits(g_draft_bits);
     autosave_init_bits(g_booted_from_flash, g_boot_autosave_en, g_boot_autosave_bits);
 
@@ -5295,10 +5400,13 @@ void fw_main(void) {
     usb_role_init(dsp_on_usb_audio_rx, dsp_on_usb_audio_tx, on_midi_rx, on_controller_midi);
 
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
-    codec_init();
+    if (from_flash_boot) codec_init();
     /* Flash writes only on the pedal this build is for (v1.3.74): RAM-booted onto another pedal
      * (e.g. the full-size TONEX Pedal), presets, installs and backups can never touch its flash. */
-    qspi_ro_allow_writes(codec_board_confirmed());
+    if (cold_code_ready()) qspi_ro_allow_writes(codec_board_confirmed());
+#ifdef TONEX_ONE_PLUS
+    if (codec_board_confirmed() && cold_code_ready() && ext_itcm_ready()) bt_cybt_init();
+#endif
     /* The full-size TONEX Pedal's front panel (a no-op in ToneX One builds): its pins are only driven
      * once this build's own codec answered, never on another pedal. */
     if (codec_board_confirmed()) ik125_panel_init();
@@ -5357,6 +5465,9 @@ void fw_main(void) {
         usb_role_poll();
         (void)pump_audio_if_ready();
         board_din_midi_poll(on_controller_midi);
+#ifdef TONEX_ONE_PLUS
+        if (cold_code_ready()) bt_cybt_poll(on_ble_sysex, on_midi_rx);
+#endif
         ik125_panel_poll();
         board_led_pwm_tick();
         fw_compare_step();
@@ -5416,6 +5527,7 @@ void fw_main(void) {
                 tempmon_tick(tick_count);
                 tempo_tick();
                 spectrum_check_timeout(tick_count);
+                bt_cybt_tick_100hz();
             }
             (void)pump_audio_if_ready();
             {
@@ -5442,9 +5554,14 @@ void fw_main(void) {
                 else            board_reboot_to_flash();
             }
 
+#ifdef TONEX_ONE_PLUS
+            uint32_t link_up = cold_code_ready() ? proto_watch_transports_cold() : 0u;
+#else
             const usb_stats_t *us = usb_dev_stats();
             proto_session_watch(&g_proto, us->configured, us->bus_resets + us->suspends);
-            if (us->configured && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
+            uint32_t link_up = us->configured;
+#endif
+            if (link_up && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
                 if (g_proto.role == PROTO_ROLE_EDITOR) {
                     /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
                      * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener
