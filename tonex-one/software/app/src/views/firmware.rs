@@ -1035,7 +1035,11 @@ pub fn show(
                             out.push(Intent::Tonex(crate::tonex::TonexIntent::RunInstalledFirmware));
                         }
                     } else {
-                        let text = format!("To go back to {what}, unplug the pedal and plug it back in.");
+                        let text = if is_ble {
+                            format!("To go back to {what}, connect over USB-C or power-cycle the pedal.")
+                        } else {
+                            format!("To go back to {what}, unplug the pedal and plug it back in.")
+                        };
                         ui.add(egui::Label::new(RichText::new(text).size(11.5).color(theme::MUTED)).wrap());
                     }
                 }

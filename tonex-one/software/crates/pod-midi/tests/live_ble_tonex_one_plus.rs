@@ -176,10 +176,14 @@ fn live_tonex_one_plus_ble_roundtrip() {
     assert!(verified_page, "PresetsPage readback missing over Rust BLE");
     assert!(verified_sdram, "SdramStatus readback missing over Rust BLE");
 
-    // Sustained multi-packet host->pedal BLE streaming test: upload a 1024-sample CAB1 IR (2.6 KB across 15 SysEx frames)
-    // and verify cab1_ir_ready flips true via FxState readback (validates paced WinRT GATT writes + CYBT RTS flow control).
+    // Sustained multi-packet host->pedal BLE streaming test: upload a patterned 1024-sample CAB1 IR
+    // (2.6 KB across 15 SysEx frames) and verify BOTH FxState readiness AND bit-exact content readback
+    // via SlotAssetChunk (validates paced WinRT GATT writes + CYBT RTS flow control + contiguous upload).
     let mut impulse = [0i16; CAB_IR_SAMPLES];
-    impulse[0] = i16::MAX / 2;
+    impulse[0] = 0x4123;
+    impulse[1] = -0x2345;
+    impulse[17] = 0x1357;
+    impulse[CAB_IR_SAMPLES - 1] = -0x0BEE;
     let t_ir = Instant::now();
     dev.upload_ir_unit(0, 0, "BLE-Test-IR", &impulse, 1.0, false)
         .expect("upload_ir_unit over BLE failed");
@@ -197,28 +201,63 @@ fn live_tonex_one_plus_ble_roundtrip() {
     }
     assert!(verified_ir, "CAB1 IR upload readback failed over Rust BLE");
 
-    // Security boundary negative controls: flash and SDP reboot MUST be refused over BLE.
+    // Read back head and tail chunks of the uploaded CAB1 IR (kind=2 returns int16 PCM samples)
+    // and check exact payload bytes!
+    let mut expected_pcm = Vec::with_capacity(CAB_IR_SAMPLES * 2);
+    for &s in &impulse {
+        expected_pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    for &(off, len) in &[(0u16, 64u16), ((expected_pcm.len() - 64) as u16, 64u16)] {
+        dev.request_slot_asset_chunk(0, 2, off, len).unwrap();
+        let mut got_chunk = None;
+        let c_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < c_deadline && got_chunk.is_none() {
+            if let Some(TonexEvent::SlotAssetChunk { ok, slot, kind, offset, data, .. }) =
+                dev.poll_timeout(Duration::from_millis(200))
+            {
+                if slot == 0 && kind == 2 && offset == off {
+                    assert!(ok, "SlotAssetChunk CRC/read failed at offset {off}");
+                    got_chunk = Some(data);
+                }
+            }
+        }
+        let got = got_chunk.unwrap_or_else(|| panic!("missing CAB1 IR chunk readback at offset {off}"));
+        assert_eq!(
+            got.as_slice(),
+            &expected_pcm[off as usize..(off + len) as usize],
+            "CAB1 IR payload mismatch at offset {off}"
+        );
+    }
+    println!("[Rust BLE] Verified bit-exact CAB1 IR head + tail readback via SlotAssetChunk");
+
+    // Security boundary negative controls: flash (0x40), USB audio (0x51), and SDP reboot (0x7F)
+    // MUST be refused over BLE.
     dev.set_param(CC_BYPASS, 0).unwrap();
     std::thread::sleep(Duration::from_millis(60));
     while dev.poll().is_some() {}
-    println!("[Rust BLE] Verifying flash info (0x40) and reboot_to_sdp (0x7F) are refused over BLE...");
+    println!("[Rust BLE] Verifying flash info (0x40), usb audio (0x51), and reboot_to_sdp (0x7F) are refused over BLE...");
     dev.request_flash_info().unwrap();
+    dev.request_usb_audio().unwrap();
     dev.reboot_to_sdp().unwrap();
     let mut refused_flash = false;
+    let mut refused_usb_audio = false;
     let mut refused_sdp = false;
     let sec_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < sec_deadline && !(refused_flash && refused_sdp) {
+    while Instant::now() < sec_deadline && !(refused_flash && refused_usb_audio && refused_sdp) {
         if let Some(TonexEvent::PedalError { cmd, code }) = dev.poll_timeout(Duration::from_millis(200)) {
             if cmd == 0x40 && code == pod_midi::tonex::PedalErrorCode::NotAllowed {
                 refused_flash = true;
+            } else if cmd == 0x51 && code == pod_midi::tonex::PedalErrorCode::NotAllowed {
+                refused_usb_audio = true;
             } else if cmd == 0x7F && code == pod_midi::tonex::PedalErrorCode::NotAllowed {
                 refused_sdp = true;
             }
         }
     }
     assert!(refused_flash, "FLASH_RO_INFO (0x40) was not refused over BLE");
+    assert!(refused_usb_audio, "USB_AUDIO (0x51) was not refused over BLE");
     assert!(refused_sdp, "REBOOT_TO_SDP (0x7F) was not refused over BLE");
-    println!("[Rust BLE] Verified 0x40 and 0x7F refused over BLE with NotAllowed");
+    println!("[Rust BLE] Verified 0x40, 0x51, and 0x7F refused over BLE with NotAllowed");
 
     drop(dev);
     bt.disconnect(&id);

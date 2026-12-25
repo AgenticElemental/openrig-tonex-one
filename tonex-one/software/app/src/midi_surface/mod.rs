@@ -475,6 +475,11 @@ impl MidiSurface {
         self.bluetooth.as_ref()?.resolve_port_key(link_id)
     }
 
+    /// Returns an already-connected native BLE pedal `(link_id, name)` not in `suppressed`.
+    pub fn connected_ble_pedal(&self, suppressed: &std::collections::HashSet<String>) -> Option<(String, String)> {
+        self.bluetooth.as_ref()?.connected_ble_pedal(suppressed)
+    }
+
     /// Returns `true` when Bluetooth has a connected link owning `port_key`.
     pub fn is_bluetooth_port_connected(&self, port_key: &str) -> bool {
         self.bluetooth

@@ -58,6 +58,7 @@ static volatile uint8_t  g_bt_connected = 0u;
 static uint8_t  g_bt_lpu3_on = 0u;
 static uint8_t  g_bt_lpu7_on = 0u;
 static uint32_t g_bt_disc_gen = 0u;
+static uint32_t g_bt_rx_err_gen = 0u;
 static uint32_t g_bt_rts_hi_cyc = 0u;
 static uint8_t  g_bt_rts_waiting = 0u;
 
@@ -260,6 +261,7 @@ COLD_TEXT static void bt_sync_link_cold(void) {
         if (g_bt_connected) {
             g_bt_connected = 0u;
             g_bt_disc_gen++;
+            g_bt_rx_err_gen++;
         }
         lpu7_stop_idle_high_cold();
         g_bt_rx_rd = g_bt_rx_wr;
@@ -273,6 +275,7 @@ COLD_TEXT static void bt_sync_link_cold(void) {
         if (g_bt_connected) {
             /* Rapid disconnect+reconnect cycle before main loop ran: bump disconnect_gen & reset UART. */
             g_bt_disc_gen++;
+            g_bt_rx_err_gen++;
         }
         lpu7_start();
         g_bt_connected = 1u;
@@ -305,6 +308,10 @@ COLD_TEXT int bt_cybt_connected(void) {
 
 COLD_TEXT uint32_t bt_cybt_disconnect_gen(void) {
     return g_bt_disc_gen;
+}
+
+COLD_TEXT uint32_t bt_cybt_rx_err_gen(void) {
+    return g_bt_rx_err_gen;
 }
 
 COLD_TEXT int bt_cybt_tx_idle(void) {
@@ -431,6 +438,7 @@ COLD_TEXT void bt_cybt_init(void) {
     g_bt_inited = 1u;
     g_bt_retries = 0u;
     g_bt_disc_gen = 0u;
+    g_bt_rx_err_gen = 0u;
     bt_begin_power_cycle();
 }
 
@@ -563,6 +571,7 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
         g_bt_rx_ovf = 0u;
         GPIO3_DR &= ~(1u << 7);
         __asm__ volatile("cpsie i" ::: "memory");
+        g_bt_rx_err_gen++;
         g_bt_in_sysex = 0u;
         g_bt_sysex_ovf = 0u;
         g_bt_sysex_len = 0;
@@ -586,6 +595,7 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
             continue; /* Real-time bytes ignored without disturbing active SysEx */
         }
         if (b == 0xF0u) {
+            if (g_bt_in_sysex) g_bt_rx_err_gen++;
             g_bt_in_sysex = 1u;
             g_bt_sysex_ovf = 0u;
             g_bt_sysex_len = 0;
@@ -607,6 +617,7 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
             }
             if (b & 0x80u) {
                 /* Unterminated SysEx interrupted by another status byte: abort SysEx cleanly. */
+                g_bt_rx_err_gen++;
                 g_bt_in_sysex = 0u;
                 g_bt_sysex_ovf = 0u;
                 g_bt_sysex_len = 0;
@@ -617,6 +628,7 @@ COLD_TEXT void bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) {
                 g_bt_sysex_buf[g_bt_sysex_len++] = b;
             } else {
                 g_bt_sysex_ovf = 1u;
+                g_bt_rx_err_gen++;
             }
             continue;
         }

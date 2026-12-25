@@ -90,6 +90,22 @@ impl BluetoothControllers {
             .and_then(|l| l.ports.first().cloned())
     }
 
+    /// Returns an already-connected native BLE pedal `(link_id, name)` not in `suppressed`
+    /// (for fallback after USB unplug when the BLE link was already connected).
+    pub fn connected_ble_pedal(&self, suppressed: &HashSet<String>) -> Option<(String, String)> {
+        self.bt
+            .as_ref()?
+            .state()
+            .links
+            .iter()
+            .find(|l| {
+                l.state == openrig_midi::bluetooth::LinkState::Connected
+                    && !suppressed.contains(&l.id)
+                    && pod_midi::tonex::pedal_of_port(&l.name) == Some(pod_midi::tonex::Board::ToneXOnePlus)
+            })
+            .map(|l| (l.id.clone(), l.name.clone()))
+    }
+
     /// Whether this MIDI port (key, name) is a Bluetooth controller's: one of a link's ports, a
     /// port of the bridge OpenRig runs itself on a computer (keyed `ble:`), or named as a
     /// remembered controller (the OS's own port can be listed a moment before its link says it

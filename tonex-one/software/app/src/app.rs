@@ -287,7 +287,11 @@ impl RigModule for TonexOneRig {
             if self.tonex.is_connected() || self.tonex.ble_pedal_port().is_some() {
                 self.pending_ble_auto_attach = None;
             } else if !self.tonex.ble_switch_blocked() && !self.tonex.usb_auto_connect_pending() {
-                if let Some((link_id, name)) = self.pending_ble_auto_attach.take() {
+                let candidate = self
+                    .pending_ble_auto_attach
+                    .take()
+                    .or_else(|| m.connected_ble_pedal(&self.ble_auto_attach_suppressed));
+                if let Some((link_id, name)) = candidate {
                     if !self.ble_auto_attach_suppressed.contains(&link_id)
                         && !m.is_bluetooth_link_disabled_or_gone(&link_id)
                     {

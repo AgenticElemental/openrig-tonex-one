@@ -29,6 +29,7 @@ COLD_TEXT void     bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi);
 
 COLD_TEXT int      bt_cybt_connected(void);
 COLD_TEXT uint32_t bt_cybt_disconnect_gen(void);
+COLD_TEXT uint32_t bt_cybt_rx_err_gen(void);
 
 COLD_TEXT int      bt_cybt_send_sysex(const uint8_t *data, int len);
 COLD_TEXT int      bt_cybt_tx_idle(void);
@@ -43,6 +44,7 @@ static inline void     bt_cybt_tick_100hz(void) {}
 static inline void     bt_cybt_poll(bt_sysex_cb_t on_sysex, bt_midi_cb_t on_midi) { (void)on_sysex; (void)on_midi; }
 static inline int      bt_cybt_connected(void) { return 0; }
 static inline uint32_t bt_cybt_disconnect_gen(void) { return 0u; }
+static inline uint32_t bt_cybt_rx_err_gen(void) { return 0u; }
 static inline int      bt_cybt_send_sysex(const uint8_t *data, int len) { (void)data; (void)len; return 0; }
 static inline int      bt_cybt_tx_idle(void) { return 1; }
 static inline int      bt_cybt_tx_has_room(int len) { (void)len; return 1; }
