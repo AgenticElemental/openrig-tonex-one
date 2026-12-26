@@ -12,7 +12,7 @@ use crate::tonex::{KnobMode, TonexIntent, TonexManager};
 use eframe::egui::{self, RichText};
 use pod_midi::tonex::{
     fx_effective_block, knob_ext_label, TonexKnobMap, TonexKnobTarget, FX_ACOUSTIC, FX_CAB1,
-    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
+    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FXFLT_RINGMOD, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
     FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_COUNT,
     KNOB_LAYER_NAMES, KNOB_NAMES,
 };
@@ -309,6 +309,7 @@ pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str
         FXMOD_MODERN_STEREO, FXMOD_STEREO_EXPANDER,
     };
     match (eff_blk, sub) {
+        (FX_FILTER, FXFLT_RINGMOD) => ["Frequency", "Unused", "Level", "Mix"],
         (FX_DELAY, 4 | 6 | DELAY_TWIN) => ["Time", "Feedback", "Mix", "Mod Depth"],
         (FX_MOD, FXMOD_MODERN_STEREO) => ["Width", "Depth", "Low Cut", "High Cut"],
         (FX_MOD, FXMOD_CLASSIC_STEREO) => ["Width", "Phase Rev", "Delayed Lvl", "Direct Lvl"],
@@ -528,4 +529,21 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
             ui.end_row();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_mod_knob_labels_hide_unused_p1() {
+        assert_eq!(
+            default_param_labels_for(FX_FILTER, FXFLT_RINGMOD),
+            ["Frequency", "Unused", "Level", "Mix"]
+        );
+        assert!(!param_used(FX_FILTER, FXFLT_RINGMOD, 1));
+        assert!(param_used(FX_FILTER, FXFLT_RINGMOD, 0));
+        assert!(param_used(FX_FILTER, FXFLT_RINGMOD, 2));
+        assert!(param_used(FX_FILTER, FXFLT_RINGMOD, 3));
+    }
 }

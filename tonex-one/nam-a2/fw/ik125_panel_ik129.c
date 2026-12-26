@@ -368,7 +368,7 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     case FXCAT_DRIVE:    return "DRV ";
     case FXCAT_DRIVE2:   return "DRV2";
     case FXCAT_EQ:       return "EQ  ";
-    case FXCAT_FILTER:   return "FILT";
+    case FXCAT_FILTER:   return fx_sub_model(st->fx[blk].model) == FXFLT_RINGMOD ? "RING" : "FILT";
     case FXCAT_MOD:      return "MOD1";
     case FXCAT_MOD2:     return "MOD2";
     case FXCAT_PITCH:    return "PTCH";
@@ -445,7 +445,7 @@ COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t b
         case FXCAT_DRIVE:    p = "DRV"; break;
         case FXCAT_DRIVE2:   p = "DR2"; break;
         case FXCAT_EQ:       p = "EQP"; break;
-        case FXCAT_FILTER:   p = "FLT"; break;
+        case FXCAT_FILTER:   p = fx_sub_model(st->fx[blk].model) == FXFLT_RINGMOD ? "RNG" : "FLT"; break;
         case FXCAT_MOD:      p = "M1P"; break;
         case FXCAT_MOD2:     p = "M2P"; break;
         case FXCAT_PITCH:    p = "PTC"; break;

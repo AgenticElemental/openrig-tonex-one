@@ -49,7 +49,7 @@ use pod_midi::tonex::{
 };
 
 use extra_rows::{
-    delay_duck_row, freeze_motion_row, shimmer_interval_row, twin_echo_rows, v143_ext_p_slider, v148_ext_p_slider, v16_ext_p_chips,
+    delay_duck_row, freeze_motion_row, ring_mod_rows, shimmer_interval_row, twin_echo_rows, v143_ext_p_slider, v148_ext_p_slider, v16_ext_p_chips,
     v16_ext_p_slider, v16_ext_p_slider_gated, v16_out_vol_row, wet_cuts_row,
 };
 
@@ -5234,6 +5234,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             2 => "Classic Wah".into(),
             3 => "Env Bandpass".into(),
             4 => "LFO Filter".into(),
+            5 => "Ring Mod".into(),
             _ => "Auto-Wah".into(),
         },
         FX_DRIVE => match sub_m {
@@ -5858,28 +5859,46 @@ fn block_inspector_card(
                     v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_FILTER => {
+                    let has_rm = tonex.supports_ring_mod();
+                    let filter_models = if has_rm {
+                        &tm::FILTER_MODELS[..]
+                    } else {
+                        &tm::FILTER_MODELS[..pod_midi::tonex::FXFLT_RINGMOD as usize]
+                    };
                     model_picker(
                         ui,
                         blk,
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &tm::FILTER_MODELS,
+                        filter_models,
                         out,
                     );
-                    let p0_lbl = match sub_m {
-                        2 => "Wah Pedal (Heel→Toe)",
-                        4 => "LFO Rate",
-                        _ => "Sensitivity",
-                    };
-                    if sub_m == 4 {
-                        fx_slider(ui, blk, 0, p0_lbl, fb.p[0], |v| format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)), out);
+                    if sub_m == pod_midi::tonex::FXFLT_RINGMOD {
+                        if !has_rm {
+                            rig::note(ui, "The pedal's firmware plays this as Auto-Wah: update it to v1.4.22 or newer for Ring Modulator.");
+                        }
+                        fx_slider(ui, blk, 0, "Frequency", fb.p[0], |v| {
+                            format!("{:.0} Hz", 20.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0)))
+                        }, out);
+                        fx_slider(ui, blk, 2, "Level", fb.p[2], centered_12db_fmt, out);
+                        fx_slider(ui, blk, 3, "Wet / Dry Mix", fb.p[3], pct_fmt, out);
+                        ring_mod_rows(ui, tonex, blk, has_rm, out);
                     } else {
-                        fx_slider(ui, blk, 0, p0_lbl, fb.p[0], pct_fmt, out);
+                        let p0_lbl = match sub_m {
+                            2 => "Wah Pedal (Heel→Toe)",
+                            4 => "LFO Rate",
+                            _ => "Sensitivity",
+                        };
+                        if sub_m == 4 {
+                            fx_slider(ui, blk, 0, p0_lbl, fb.p[0], |v| format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)), out);
+                        } else {
+                            fx_slider(ui, blk, 0, p0_lbl, fb.p[0], pct_fmt, out);
+                        }
+                        fx_slider(ui, blk, 1, "Resonance (Q)", fb.p[1], pct_fmt, out);
+                        fx_slider(ui, blk, 2, "Sweep Range",   fb.p[2], pct_fmt, out);
+                        fx_slider(ui, blk, 3, "Wet / Dry Mix", fb.p[3], pct_fmt, out);
                     }
-                    fx_slider(ui, blk, 1, "Resonance (Q)", fb.p[1], pct_fmt, out);
-                    fx_slider(ui, blk, 2, "Sweep Range",   fb.p[2], pct_fmt, out);
-                    fx_slider(ui, blk, 3, "Wet / Dry Mix", fb.p[3], pct_fmt, out);
                     v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_ACOUSTIC => {
@@ -8149,7 +8168,12 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             }
             _ => pct_fmt(v),
         },
-        FX_FILTER if sub_m == 4 && pidx == 0 => format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)),
+        FX_FILTER => match (sub_m, pidx) {
+            (4, 0) => format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)),
+            (5, 0) => format!("{:.0} Hz", 20.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0))),
+            (5, 2) => centered_12db_fmt(v),
+            _ => pct_fmt(v),
+        },
         FX_ACOUSTIC => match pidx {
             1 => if v < 64 { "Dark".into() } else if v > 64 { "Bright".into() } else { "Center".into() },
             3 => centered_12db_fmt(v),

@@ -20,8 +20,8 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Eq => assignable(8, |s| s),
         // FXCAT_EXT: sub 0..7 are implemented (dyneq + 6 v1.6 FX + attack doubler).
         Family::Ext => assignable(8, |s| s),
-        // fx_process_filter: 2 = pedal, 4 = LFO, 1 = env down, 2 | 3 band-pass, else auto-wah.
-        Family::Filter => assignable(5, |_| 0),
+        // fx_process_filter: 0..4 wah/filter, 5 ringmod (fw/fx_ringmod.c).
+        Family::Filter => assignable(6, |_| 0),
         // fx_process_mod + fx_v16: 0..4 mod1, 5 modern stereo, 6 classic stereo, 7 stereo expander.
         Family::Mod => assignable(8, |s| s),
         // fx_process_mod2: <= 2 phasers / vibe, 3, 4, 6 slicer, else rotary.
@@ -100,7 +100,7 @@ const IDS: &[&str] = &[
     "feedback.hold_fundamental", "feedback.hold_octave", "feedback.hold_octave_fifth", "feedback.hold_two_octaves",
     "eq.three_band", "eq.mid_scoop", "eq.british", "eq.tilt", "eq.param3", "eq.graphic10", "eq.param10", "eq.mesa5",
     "ext.dyneq", "ext.aw_galactic", "ext.aw_cybercity", "ext.lofi_delay", "ext.lofi_reverb", "ext.resonator", "ext.fb_looper", "ext.doubler",
-    "filter.autowah", "filter.funk_wah", "filter.crybaby", "filter.qtron", "filter.lfo",
+    "filter.autowah", "filter.funk_wah", "filter.crybaby", "filter.qtron", "filter.lfo", "filter.ringmod",
     "mod.chorus", "mod.tri_chorus", "mod.flanger", "mod.jet_flanger", "mod.vibrato",
     "mod.modern_stereo", "mod.classic_stereo", "mod.stereo_expander",
     "mod2.phaser4", "mod2.phaser8", "mod2.univibe", "mod2.opto_trem", "mod2.harmonic_trem", "mod2.rotary", "mod2.slicer",
@@ -150,9 +150,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 8), (Filter, 5), (Mod, 8), (Mod2, 7), (Pitch, 8), (Delay, 9), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 8), (Filter, 6), (Mod, 8), (Mod2, 7), (Pitch, 8), (Delay, 9), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 137);
+    assert_eq!(models().count(), 138);
 }
 
 /// Every knob of every model and every setting outside the knobs.

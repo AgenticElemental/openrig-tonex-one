@@ -85,6 +85,9 @@ enum {
 #define FXDLY_TWIN 8u /* Twin Echo (fx_twin.h) */
 #define FX_MODEL_TWIN_ECHO ((uint8_t)((FXCAT_GATE << 3) | 3u))
 
+/* Filter sub-model 5 is the ring modulator (fx_ringmod.h), dispatched apart from fx_process_filter. */
+#define FXFLT_RINGMOD 5u
+
 #define FX_ASSIGNABLE_SLOTS 10
 /* Delay, Reverb and Pitch keep their own memory: a preset can hold this many of each (v1.3.3).
  * Instance 0 = the one in the lower slot (fx_slot_index order), 1 = the other. */

@@ -16,7 +16,12 @@ const fn filter(sub: u8, id: &'static str, name: &'static str, short: &'static s
     ModelSpec::new(Family::Filter, sub, id, name, short, blurb, [p0, Q, RANGE, MIX])
 }
 
-const MODELS: [ModelSpec; 5] = [
+/// Manual carrier, `20 * 2^(7.965784 p0 / 127)` Hz (20 Hz .. 5 kHz); used with tracking off or no note yet.
+const CARRIER: ParamSpec = p("Frequency", "Freq", num(Curve::Exp2 { base: 20.0, oct: 7.965784, div: 127.0, pow2: Pow2::Fast }, Unit::Hz));
+/// -12 .. +12 dB, 64 = 0 dB.
+const LEVEL: ParamSpec = p("Level", "Level", num(Curve::CenteredDb { range: 12.0 }, Unit::SignedDb));
+
+const MODELS: [ModelSpec; 6] = [
     filter(0, "filter.autowah", "Auto-Wah (Env Up)", "Auto-Wah", "Envelope wah: the harder you pick, the higher it sweeps, then it falls back.", SENS)
         .defaults([68, 78, 64, 108])
         .presets(&[preset("70s Funk Auto-Wah", [74, 84, 68, 112])]),
@@ -46,6 +51,16 @@ const MODELS: [ModelSpec; 5] = [
     )
     .defaults([26, 78, 76, 104])
     .presets(&[preset("Space LFO Filter Sweep", [26, 78, 76, 104])]),
+    ModelSpec::new(
+        Family::Filter,
+        5,
+        "filter.ringmod",
+        "Ring Modulator",
+        "Ring Mod",
+        "Sine ring modulator that follows the played note: metallic, dissonant tones.",
+        [CARRIER, unused(), LEVEL, MIX],
+    )
+    .defaults([64, 64, 64, 127]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

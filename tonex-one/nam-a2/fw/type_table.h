@@ -82,7 +82,7 @@ TT_RO static const tt_info_t TT_FX[16][8] = {
         { {  62,  76,  58, 102 }, 0x01, 0 },
         { {  72,  92,  72, 118 }, 0x01, 0 },
         { {  26,  78,  76, 104 }, 0x01, 0 },
-        { { 0, 0, 0, 0 }, 0x00, 0 },
+        { {  64,  64,  64, 127 }, 0x01, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
     },
@@ -252,6 +252,8 @@ typedef struct {
 
 TT_RO static const tt_extra_t TT_EXTRA[] = {
     {  10u, 0u, 0u }, /* gate.expander: Max Reduction */
+    {  45u, 0u, 1u }, /* filter.ringmod: Ratio */
+    {  45u, 2u, 2u }, /* filter.ringmod: Carrier Mode */
     {  59u, 0u, 1u }, /* mod2.opto_trem: Shape */
     {  60u, 0u, 1u }, /* mod2.harmonic_trem: Shape */
     {  62u, 0u, 1u }, /* mod2.slicer: Attack / Duty */

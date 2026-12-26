@@ -23,8 +23,8 @@ pub const CAT_CAB: u8 = 33;
 pub const GATE_MODELS: [&str; 3] = ["Classic Gate", "Hard Metal Gate", "Downward Expander"];
 pub const DRIVE_MODELS: [&str; 7] =
     ["Green 808 Overdrive", "Mythic Centaur OD", "Rodent Distortion", "Big Pi Fuzz", "Brit Blues OD", "Treble Booster", "Yellow Super OD"];
-pub const FILTER_MODELS: [&str; 5] =
-    ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter"];
+pub const FILTER_MODELS: [&str; 6] =
+    ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter", "Ring Modulator"];
 pub const MOD_MODELS: [&str; 8] = [
     "Stereo Chorus",
     "Tri-Chorus",
@@ -271,6 +271,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_FILTER, 2, "filter.crybaby"),
     (FXCAT_FILTER, 3, "filter.qtron"),
     (FXCAT_FILTER, 4, "filter.lfo"),
+    (FXCAT_FILTER, 5, "filter.ringmod"),
     (FXCAT_MOD, 0, "mod.chorus"),
     (FXCAT_MOD, 1, "mod.tri_chorus"),
     (FXCAT_MOD, 2, "mod.flanger"),

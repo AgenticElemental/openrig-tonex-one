@@ -288,6 +288,8 @@ pub const FXCAT_COMP: u8 = 2;
 pub const FXCAT_DRIVE: u8 = 3;
 pub const FXCAT_EQ: u8 = 4;
 pub const FXCAT_FILTER: u8 = 5;
+/// Filter sub-model 5: Ring Modulator (`RING_MOD_FW`).
+pub const FXFLT_RINGMOD: u8 = 5;
 pub const FXCAT_MOD: u8 = 6;
 /// Mod 1 sub-models 5..7: stereo expanding blocks (per-slot SDRAM in fx_v16).
 pub const FXMOD_MODERN_STEREO: u8 = 5;
@@ -758,6 +760,9 @@ pub const fn mod1_circuit_defaults(sub: u8) -> [u8; 4] {
 /// Mod 2 Pattern Slicer defaults: Rate, Depth, Mix, Pattern.
 pub const MOD2_SLICER_DEFAULTS: [u8; 4] = [44, 100, 127, 0];
 
+/// Filter Ring Modulator defaults: Frequency, unused, Level (0 dB), Mix (100%).
+pub const FILTER_RINGMOD_DEFAULTS: [u8; 4] = [64, 64, 64, 127];
+
 /// The knobs a model switch loads when the old and the new model's knobs mean different things
 /// (another circuit); `None` keeps them.
 pub const fn circuit_switch_defaults(eff_blk: usize, prev_sub: u8, sub: u8) -> Option<[u8; 4]> {
@@ -771,6 +776,9 @@ pub const fn circuit_switch_defaults(eff_blk: usize, prev_sub: u8, sub: u8) -> O
         FX_DYNEQ if prev_sub != sub => Some(ext_circuit_defaults(sub)),
         FX_PITCH if (prev_sub == PITCH_GLIDE) != (sub == PITCH_GLIDE) => {
             Some(if sub == PITCH_GLIDE { PITCH_GLIDE_DEFAULTS } else { default_fx_params_for_category(FX_PITCH).1 })
+        }
+        FX_FILTER if (prev_sub == FXFLT_RINGMOD) != (sub == FXFLT_RINGMOD) => {
+            Some(if sub == FXFLT_RINGMOD { FILTER_RINGMOD_DEFAULTS } else { default_fx_params_for_category(FX_FILTER).1 })
         }
         _ => None,
     }
@@ -2588,6 +2596,9 @@ pub const SHIMMER_PLATE_FW: (u8, u8, u8) = (1, 3, 71);
 
 /// Delay type Twin Echo ([`FX_MODEL_TWIN_ECHO`]). Older firmware plays that number as a Gate.
 pub const TWIN_ECHO_FW: (u8, u8, u8) = (1, 4, 16);
+
+/// Filter sub-model 5 Ring Modulator ([`FXFLT_RINGMOD`]). Older firmware plays it as Auto-Wah.
+pub const RING_MOD_FW: (u8, u8, u8) = (1, 4, 22);
 
 /// Is the pedal's knob lock ([`CC_PEDAL_LOCK`]) on?
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.7] - 2026-12-26
+
+Test build with firmware **v1.4.22**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Ring Modulator (`FILTER/5`, PR #159 by `@sleeping-curse`):** Sine ring modulator with smooth 10 ms pitch tracking (continuous `x0.05` to `x4.00` carrier ratio slider or manual `20 Hz` to `5 kHz` frequency), Level (`-12` to `+12 dB`), Mix, and input DC blocker. Runs from SDRAM `COLD_TEXT` (0 B ITCM/OCRAM cost), resets cleanly on silent handover (click-free Filter <-> Ring Mod switches), handles `12`/`48`-sample runtime Audio mode and NaN/overload clamping cleanly, is gated on firmware `v1.4.22+` in the app (including copy/paste and Stage/Pedal Knob labels), and includes `openrig-fx` Standalone DSP (default `x0.5` pitch tracking; Ratio/Manual `Settings` wiring pending next Standalone build).
+
 ## [v1.6.3-rc.6] - 2026-12-26
 
 Test build with firmware **v1.4.21**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

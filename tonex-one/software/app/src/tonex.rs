@@ -4531,6 +4531,11 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::STEREO_EXPANDERS_FW)
     }
 
+    /// True offline or when connected to OpenRig firmware with Ring Modulator (`FILTER/5`).
+    pub fn supports_ring_mod(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::RING_MOD_FW)
+    }
+
     /// Effective Delay Kill Dry state for block `blk` (per-block override on FW v1.4.8+, else global).
     pub fn delay_kill_dry_for(&self, blk: usize) -> bool {
         if !self.supports_v148() {
@@ -10333,6 +10338,10 @@ impl TonexManager {
                     self.status = Some("Needs pedal firmware v1.4.18 or newer (Firmware window).".into());
                     return;
                 }
+                if eff_blk == FX_FILTER && sub == pod_midi::tonex::FXFLT_RINGMOD && !self.supports_ring_mod() {
+                    self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
+                    return;
+                }
                 let label = format!("{} type", block_category_title(fx_effective_block(block, self.fx[block].model)));
                 self.switch_type_on_pedal(block, model, false, label);
             }
@@ -10345,6 +10354,10 @@ impl TonexManager {
                         || (eff_blk == FX_DYNEQ && sub == pod_midi::tonex::FXEXT_DOUBLER);
                     if needs_stereo_fw && !self.supports_stereo_expanders() {
                         self.status = Some("Needs pedal firmware v1.4.18 or newer (Firmware window).".into());
+                        return;
+                    }
+                    if eff_blk == FX_FILTER && sub == pod_midi::tonex::FXFLT_RINGMOD && !self.supports_ring_mod() {
+                        self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
                         return;
                     }
                     if fx_is_assignable(block) {
@@ -10504,6 +10517,10 @@ impl TonexManager {
                         || (eff_blk == FX_DYNEQ && model == pod_midi::tonex::FXEXT_DOUBLER);
                     if needs_stereo_fw && !self.supports_stereo_expanders() {
                         self.status = Some("Needs pedal firmware v1.4.18 or newer (Firmware window).".into());
+                        return;
+                    }
+                    if eff_blk == FX_FILTER && model == pod_midi::tonex::FXFLT_RINGMOD && !self.supports_ring_mod() {
+                        self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
                         return;
                     }
                     if fx_is_assignable(block) {
@@ -12089,6 +12106,24 @@ impl TonexManager {
     ) -> Result<String, (String, String)> {
         if let Some(why) = self.fx_limit_reason(block, target_cat_block, sub_model) {
             return Err(why);
+        }
+        if target_cat_block == FX_FILTER
+            && sub_model == pod_midi::tonex::FXFLT_RINGMOD
+            && !self.supports_ring_mod()
+        {
+            return Err((
+                "Ring Modulator requires newer firmware".into(),
+                "Ring Modulator requires OpenRig firmware v1.4.22+ on the pedal.\n\nUpdate firmware from the Firmware window to paste this block.".into(),
+            ));
+        }
+        let needs_stereo_fw = (target_cat_block == FX_MOD
+            && sub_model >= pod_midi::tonex::FXMOD_MODERN_STEREO)
+            || (target_cat_block == FX_DYNEQ && sub_model == pod_midi::tonex::FXEXT_DOUBLER);
+        if needs_stereo_fw && !self.supports_stereo_expanders() {
+            return Err((
+                "Stereo effect requires newer firmware".into(),
+                "Stereo Expanders and Attack Doubler require OpenRig firmware v1.4.18+ on the pedal.\n\nUpdate firmware from the Firmware window to paste this block.".into(),
+            ));
         }
 
         let prev_model = self.fx[block].model;
@@ -18099,6 +18134,44 @@ mod undo_tests {
         mgr.fw_ver = Some(pod_midi::tonex::STEREO_EXPANDERS_FW);
         mgr.apply(TonexIntent::SetFxModel { block: FX_MOD, model: classic_stereo });
         assert_eq!(mgr.fx[FX_MOD].model, classic_stereo);
+    }
+
+    #[test]
+    fn ring_mod_gated_on_fw_1_4_22() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        assert!(mgr.supports_ring_mod());
+        mgr.fw_ver = Some((1, 4, 21));
+        assert!(!mgr.supports_ring_mod());
+        let start = fx_encode_model(FX_FILTER, FX_FILTER, 0);
+        let rm = fx_encode_model(FX_FILTER, FX_FILTER, pod_midi::tonex::FXFLT_RINGMOD);
+        mgr.fx[FX_FILTER].model = start;
+        mgr.apply(TonexIntent::SetFxModel { block: FX_FILTER, model: rm });
+        assert_eq!(mgr.fx[FX_FILTER].model, start, "Ring Mod must be rejected on v1.4.21");
+
+        mgr.fw_ver = Some(pod_midi::tonex::RING_MOD_FW);
+        assert!(mgr.supports_ring_mod());
+        mgr.apply(TonexIntent::SetFxModel { block: FX_FILTER, model: rm });
+        assert_eq!(mgr.fx[FX_FILTER].model, rm);
+
+        // Copying Ring Mod and pasting onto another slot must be rejected on FW < v1.4.22.
+        mgr.apply(TonexIntent::CopyFxBlock(FX_FILTER));
+        mgr.fw_ver = Some((1, 4, 21));
+        let dst = FX_DRIVE;
+        let orig_dst = mgr.fx[dst].model;
+        mgr.limit_prompt = None;
+        mgr.apply(TonexIntent::PasteFxBlock(dst));
+        assert_eq!(mgr.fx[dst].model, orig_dst, "pasting Ring Mod must be rejected on v1.4.21");
+        assert!(mgr.limit_prompt.is_some(), "expected limit_prompt when pasting Ring Mod on v1.4.21");
+
+        // Also check circuit_switch_defaults doesn't carry Auto-Wah Range into Ring Mod Level.
+        assert_eq!(
+            pod_midi::tonex::circuit_switch_defaults(FX_FILTER, 0, pod_midi::tonex::FXFLT_RINGMOD),
+            Some(pod_midi::tonex::FILTER_RINGMOD_DEFAULTS)
+        );
+        assert_eq!(
+            pod_midi::tonex::circuit_switch_defaults(FX_FILTER, pod_midi::tonex::FXFLT_RINGMOD, 0),
+            Some(pod_midi::tonex::default_fx_params_for_category(FX_FILTER).1)
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 #include "fx_v16.h"
 #include "feedback.h"
 #include "dyneq.h"
+#include "fx_ringmod.h"
 #include "looper.h"
 #include "sdram.h"
 #include "preset_store.h"
@@ -4451,6 +4452,9 @@ static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, f
     } else if (tgt > 0.0f && g_blk_on[blk] == 0.0f && cat == FXCAT_MOD && sub == FXMOD_STEREO_EXPANDER && cold_code_ready()) {
         int sidx = fx_slot_index(blk);
         if (sidx >= 0) fx_v16_reset_stereo_slot(sidx, FXMOD_STEREO_EXPANDER);
+    } else if (tgt > 0.0f && g_blk_on[blk] == 0.0f && cat == FXCAT_FILTER && sub == FXFLT_RINGMOD && cold_code_ready()) {
+        int sidx = fx_slot_index(blk);
+        if (sidx >= 0) ringmod_reset_slot(sidx);
     }
     run_block_xfade(blk, bl, br, nam1_ok, nam2_ok, tgt, in_t);
     return 1;
@@ -4591,7 +4595,10 @@ static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_
     case FXCAT_GATE:   fx_process_gate(sidx, bl, br, fb); break;
     case FXCAT_COMP:   fx_process_comp(sidx, bl, br, fb); break;
     case FXCAT_PITCH:  fx_process_pitch(sidx, inst, bl, br, fb); break;
-    case FXCAT_FILTER: fx_process_filter(sidx, bl, br, fb); break;
+    case FXCAT_FILTER:
+        if (fx_sub_model(fb->model) != FXFLT_RINGMOD) fx_process_filter(sidx, bl, br, fb);
+        else if (cold_code_ready()) ringmod_process(sidx, bl, br, fb, blk_ext_p(blk));
+        break;
     case FXCAT_DRIVE:  fx_process_drive(sidx, bl, br, fb); break;
     case FXCAT_DRIVE2: {
         uint8_t sub = fx_sub_model(fb->model);

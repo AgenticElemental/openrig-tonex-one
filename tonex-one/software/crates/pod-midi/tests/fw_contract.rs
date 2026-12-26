@@ -519,6 +519,8 @@ fn the_twin_echo_is_offered_from_a_firmware_that_exists() {
     let tree = (c_u8(&env, "FW_VERSION_MAJOR"), c_u8(&env, "FW_VERSION_MINOR"), c_u8(&env, "FW_VERSION_PATCH"));
     assert_eq!(c_u8(&env, "FX_MODEL_TWIN_ECHO"), tonex::FX_MODEL_TWIN_ECHO, "this firmware has the type");
     assert!(tonex::TWIN_ECHO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::TWIN_ECHO_FW);
+    assert_eq!(c_u8(&env, "FXFLT_RINGMOD"), tonex::FXFLT_RINGMOD, "this firmware has Ring Modulator");
+    assert!(tonex::RING_MOD_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::RING_MOD_FW);
 }
 
 #[test]
@@ -725,6 +727,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FXCAT_DRIVE", tonex::FXCAT_DRIVE),
         ("FXCAT_EQ", tonex::FXCAT_EQ),
         ("FXCAT_FILTER", tonex::FXCAT_FILTER),
+        ("FXFLT_RINGMOD", tonex::FXFLT_RINGMOD),
         ("FXCAT_MOD", tonex::FXCAT_MOD),
         ("FXMOD_MODERN_STEREO", tonex::FXMOD_MODERN_STEREO),
         ("FXMOD_CLASSIC_STEREO", tonex::FXMOD_CLASSIC_STEREO),

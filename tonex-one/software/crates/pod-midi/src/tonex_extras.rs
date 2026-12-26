@@ -10,7 +10,7 @@
 
 use crate::tonex::{
     fx_block_to_cat, fx_effective_block, fx_is_assignable, fx_sub_model, DELAY_TWIN, FXCAT_ACOUSTIC, FXCAT_DELAY, FXCAT_DRIVE2,
-    FXCAT_EQ, FXCAT_EXT, FXCAT_FREEZE, FXCAT_GATE, FXCAT_MOD2, FXCAT_REVERB, FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE,
+    FXCAT_EQ, FXCAT_EXT, FXCAT_FILTER, FXCAT_FREEZE, FXCAT_GATE, FXCAT_MOD2, FXCAT_REVERB, FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE,
     FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC, FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR,
     FXFRZ_AUTO_SWELL, FXFRZ_GRABBER, FXMOD2_SLICER, FX_DELAY, TWIN_RATE_DEFAULT, TWIN_SAT_DEFAULT,
 };
@@ -106,6 +106,9 @@ use ExtraRange::{Choice, FromOne, Full, Switch};
 
 /// `(category, its sub-models, setting)`; no sub-models listed = all of the category's.
 const EXTRAS: &[(u8, &[u8], Extra)] = &[
+    // Ring Modulator: code 64 is a ratio of 0.5, which the stored 0 plays too.
+    (FXCAT_FILTER, &[5], extra(0, "Ratio", FromOne, 64)),
+    (FXCAT_FILTER, &[5], extra(2, "Carrier Mode", Switch, 0)),
     (FXCAT_GATE, &[2], extra(0, "Max Reduction", Full, 0)),
     (FXCAT_ACOUSTIC, &[0, 1, 2, 3, 4, 5], extra(0, "Body Chamber", FromOne, 64)),
     (FXCAT_ACOUSTIC, &[0, 1, 2, 3, 4, 5], extra(1, "Pick Attack", FromOne, 64)),
@@ -223,7 +226,12 @@ mod tests {
         // (type, setting, the firmware's own number for 0, how it reads 1..=127)
         let from_one = |v: u8| f32::from(v - 1) / 126.0;
         let of_127 = |v: u8| f32::from(v) / 127.0;
+        let ratio = |v: u8| {
+            let v = f32::from(v);
+            if v < 64.0 { 0.05 * ((v - 1.0) * (std::f32::consts::LOG2_10 / 63.0)).exp2() } else { 0.5 * ((v - 64.0) * (3.0 / 63.0)).exp2() }
+        };
         let defaults: &[(u8, u8, u8, f32, &dyn Fn(u8) -> f32)] = &[
+            (FXCAT_FILTER, 5, 0, 0.5, &ratio),
             (FXCAT_ACOUSTIC, 0, 0, 0.5, &from_one),
             (FXCAT_ACOUSTIC, 0, 1, 1.0, &|v| from_one(v) * 2.0),
             (FXCAT_FREEZE, 0, EXTRA_MOTION, f32::from(crate::tonex::FRZ_MOTION_DEFAULT_PCT) / 100.0, &from_one),

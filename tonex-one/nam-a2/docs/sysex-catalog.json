@@ -1096,6 +1096,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 5,
+          "id": "filter.ringmod",
+          "name": "Ring Modulator",
+          "short": "Ring Mod",
+          "params": [
+            {
+              "label": "Frequency",
+              "short": "Freq",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Unused",
+              "short": "-",
+              "default": 64,
+              "used": false
+            },
+            {
+              "label": "Level",
+              "short": "Level",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 127,
+              "used": true
+            }
+          ]
         }
       ]
     },
