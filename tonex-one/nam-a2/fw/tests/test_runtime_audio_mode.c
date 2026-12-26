@@ -352,34 +352,51 @@ static void test_freeze_and_spillover_runtime_switch(void) {
     memset(&sp, 0, sizeof sp);
 
     const fx_block_t fb = { 1u, (uint8_t)((FXCAT_FREEZE << 3) | 0u), { 64, 64, 96, 32 } };
+    const fx_block_t db = { 1u, (uint8_t)((FXCAT_DELAY << 3) | 0u), { 50, 90, 96, 0 } };
+    const uint8_t zero_ep[4] = { 0, 0, 0, 0 };
     fx_run_t fr = *still(&fb);
+    fx_run_t dr = *still(&db);
     fx_run_t last_dly[FX_TIME_INSTANCES] = { 0 };
     fx_run_t last_rev[FX_TIME_INSTANCES] = { 0 };
+    last_dly[0] = dr;
 
     const uint8_t modes[3] = { AUDIO_MODE_LOW_LATENCY, AUDIO_MODE_HIGH_HEADROOM, AUDIO_MODE_LOW_LATENCY };
     for (int m_idx = 0; m_idx < 3; m_idx++) {
         dsp_audio_mode_set_vars(modes[m_idx]);
+        fx_on_audio_mode_change();
+        setup_delay(zero_ep);
         freeze_reset();
         memset(&sp, 0, sizeof sp);
         int out_blks = spill_out_blocks(1000u, 800u, 4800u);
         CHECK(out_blks >= (int)SPILL_OUT_MIN && out_blks <= (int)SPILL_OUT_MAX,
               "spill_out_blocks=%d mode=%u", out_blks, modes[m_idx]);
         int blk = DSP_BLOCK_SIZE;
+        int saw_tail = 0;
         for (int b = 0; b < 400; b++) {
             float l[DSP_MAX_BLOCK_SIZE], r[DSP_MAX_BLOCK_SIZE];
             for (int i = 0; i < blk; i++) {
                 float t = (float)(b * blk + i) / 48000.0f;
-                l[i] = 0.3f * sinf(2.0f * (float)PI * 440.0f * t);
-                r[i] = 0.3f * sinf(2.0f * (float)PI * 660.0f * t);
+                float amp = (b < 80) ? 0.3f : 0.0f;
+                l[i] = amp * sinf(2.0f * (float)PI * 440.0f * t);
+                r[i] = amp * sinf(2.0f * (float)PI * 660.0f * t);
             }
             if (b == 20) freeze_set_trigger(1u);
             if (b == 300) freeze_set_trigger(0u);
             freeze_process(l, r, &fr, 32u);
+            spill_begin(&sp, 1.0f, 1.0f);
+            if (b < 120) {
+                spill_play(&sp, 0, l, r, &dr, 1, 1);
+            } else {
+                spill_play(&sp, 0, l, r, &dr, 0, 0);
+                if (b == 200) spill_send_out(&sp, 1u, out_blks);
+            }
+            if (spill_has_tail(0)) saw_tail = 1;
             spillover_finish_tails(&sp, 1u, l, r, last_dly, last_rev, stub_clock);
             for (int i = 0; i < blk; i++) {
                 CHECK(isfinite(l[i]) && isfinite(r[i]), "freeze/spillover non-finite at mode=%u b=%d i=%d", modes[m_idx], b, i);
             }
         }
+        CHECK(saw_tail, "spillover delay tail stayed active in mode=%u", modes[m_idx]);
     }
 }
 

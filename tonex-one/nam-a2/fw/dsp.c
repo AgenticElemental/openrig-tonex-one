@@ -4186,7 +4186,7 @@ static inline nam_gain_t nam_gain_of(int nam_idx, const fx_block_t *b) {
 
 __attribute__((section(".itcm"), optimize("O2", "fast-math")))
 static void run_nam_block(int unit, const nam_gain_t *to, float dly_k, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
-    const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
+    const float per_smp = DSP_BLK_INV;
     nam_gain_t *G = &g_nam_gain[unit & 1];
     if (G->in < 0.0f) *G = *to;
     nam_gain_t g = *G; /* this block's gains, sample by sample; G: where they end */
@@ -4403,8 +4403,8 @@ static void blk_vol_apply(uint8_t blk, float on, float bl[DSP_MAX_BLOCK_SIZE], f
 static __attribute__((noinline)) void run_block_xfade(uint8_t blk, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
                                                       uint8_t nam1_ok, uint8_t nam2_ok, float tgt, float in_t) {
     float dl[DSP_MAX_BLOCK_SIZE], dr[DSP_MAX_BLOCK_SIZE];
-    memcpy(dl, bl, sizeof(dl));
-    memcpy(dr, br, sizeof(dr));
+    memcpy(dl, bl, (size_t)DSP_BLOCK_SIZE * sizeof(float));
+    memcpy(dr, br, (size_t)DSP_BLOCK_SIZE * sizeof(float));
     if (in_t < 0.0f) in_t = 0.0f;
     for (int i = 0; i < DSP_BLOCK_SIZE && in_t < 1.0f; i++) {
         in_t = fx_onoff_step(in_t, 1.0f);
@@ -4864,7 +4864,7 @@ static void merge_paths(const split_cfg_t *sp) {
     G->ar = dsp_gain_step(g.ar, to.ar);
     G->bl = dsp_gain_step(g.bl, to.bl);
     G->br = dsp_gain_step(g.br, to.br);
-    const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
+    const float per_smp = DSP_BLK_INV;
     const merge_gain_t d = { (G->al - g.al) * per_smp, (G->ar - g.ar) * per_smp,
                              (G->bl - g.bl) * per_smp, (G->br - g.br) * per_smp };
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -5621,7 +5621,9 @@ COLD_TEXT void dsp_on_audio_mode_change(void) {
     blk_changes_snap(g_dsp.fx);
     if (g_ps_slots && g_dsp.active_slot < (uint8_t)DSP_NUM_SLOTS) {
         const preset_slot_t *s = &g_ps_slots[g_dsp.active_slot].base;
-        apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
+        if (s->valid == SLOT_VALID_MAGIC) {
+            apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
+        }
     }
     g_sw_carry = saved_carry;
     g_sw_seamless = saved_seamless;

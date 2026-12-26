@@ -193,7 +193,7 @@ static inline void spill_play(spill_t *s, int t, float l[DSP_MAX_BLOCK_SIZE], fl
         __builtin_memset(s->r, 0, sizeof(s->r));
     }
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        const float g = sw_fade_shape(from + (to - from) * (float)(i + 1) * (1.0f / (float)DSP_BLOCK_SIZE));
+        const float g = sw_fade_shape(from + (to - from) * (float)(i + 1) * DSP_BLK_INV);
         const float wl = g * (l[i] - dl[i]), wr = g * (r[i] - dr[i]);
         s->l[i] += side * wl;
         s->r[i] += side * wr;

@@ -201,7 +201,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[D
         float z1l = bs->z1l, z2l = bs->z2l, z1r = bs->z1r, z2r = bs->z2r;
         float env = bs->env;
         float g = bs->g;
-        const float gs = (g_new - g) * (1.0f / (float)DSP_BLOCK_SIZE);
+        const float gs = (g_new - g) * DSP_BLK_INV;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float xl = l[i], xr = r[i];
             float yl = b0 * xl + z1l;           /* band-pass: b1 = 0 */
@@ -228,7 +228,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[D
 
     if (!any && lvl_new == 1.0f && st->lvl == 1.0f) return;
 
-    const float ls = (lvl_new - st->lvl) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float ls = (lvl_new - st->lvl) * DSP_BLK_INV;
     float lv = st->lvl;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         l[i] = (l[i] + dl[i]) * lv;

@@ -1289,6 +1289,16 @@ COLD_TEXT int codec_set_audio_mode(uint8_t mode) {
     I2S1_RCSR = 0u;
     __asm__ volatile("cpsie i" ::: "memory");
 
+#if CODEC_USE_EDMA
+    for (uint32_t ch = 0u; ch < 5u; ch++) {
+        for (uint32_t spin = 0u;
+             spin < 2000u && (IMXRT_DMA_TCD[ch].CSR & DMA_TCD_CSR_ACTIVE);
+             spin++) {
+            __asm__ volatile("");
+        }
+    }
+#endif
+
     g_codec_osr           = new_osr;
     g_hw_tx_target_frames = new_tx_fr;
     g_hw_tx_target_hw     = new_tx_hw;

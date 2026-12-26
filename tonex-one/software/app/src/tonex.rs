@@ -4491,7 +4491,25 @@ impl TonexManager {
 
     /// True while awaiting an initial `0x53 0x0A` reply after connecting.
     pub fn audio_mode_probing(&self) -> bool {
-        self.audio_mode.is_none() && self.audio_mode_probe_next.is_some()
+        self.audio_mode.is_none()
+            && (self.audio_mode_probe_next.is_some()
+                || (self.is_connected() && self.fw_ver.is_none()))
+    }
+
+    fn poll_audio_mode_probe(&mut self, now: Instant) {
+        if let Some(next_at) = self.audio_mode_probe_next {
+            if self.audio_mode.is_none() && now >= next_at {
+                if self.audio_mode_probe_retries > 0 {
+                    self.audio_mode_probe_retries -= 1;
+                    self.audio_mode_probe_next = Some(now + Duration::from_secs(1));
+                    if let Some(dev) = self.device.as_mut() {
+                        let _ = dev.get_v16_audio_mode();
+                    }
+                } else {
+                    self.audio_mode_probe_next = None;
+                }
+            }
+        }
     }
 
     /// True while a live DSP audio mode switch is awaiting pedal acknowledgement.
@@ -5888,22 +5906,13 @@ impl TonexManager {
         if self.audio_mode_switch_pending.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
             self.audio_mode_switch_pending = None;
             self.error = Some(
-                "Didn't receive confirmation after changing audio mode — re-checking the pedal.".into(),
+                "Didn't receive confirmation after changing audio mode - re-checking the pedal.".into(),
             );
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.get_v16_audio_mode();
             }
         }
-        if let Some(next_at) = self.audio_mode_probe_next {
-            if self.audio_mode.is_none() && self.audio_mode_probe_retries > 0 && Instant::now() >= next_at {
-                self.audio_mode_probe_retries -= 1;
-                self.audio_mode_probe_next = (self.audio_mode_probe_retries > 0)
-                    .then(|| Instant::now() + Duration::from_secs(1));
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.get_v16_audio_mode();
-                }
-            }
-        }
+        self.poll_audio_mode_probe(Instant::now());
         if let Some((retry_start, count)) = self.presets_page_discovery.poll_timeout(Instant::now()) {
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_presets_page(retry_start, count);
@@ -6273,7 +6282,7 @@ impl TonexManager {
                         if self.audio_mode_switch_pending.take().is_some() {
                             self.error = Some(match code {
                                 pod_midi::tonex::PedalErrorCode::Busy => {
-                                    "The pedal is busy — try switching audio mode again once the current operation finishes.".into()
+                                    "The pedal is busy - try switching audio mode again once the current operation finishes.".into()
                                 }
                                 pod_midi::tonex::PedalErrorCode::NotAllowed => {
                                     "The pedal refused the audio mode switch (not in editor session). Please try again.".into()
@@ -17074,6 +17083,24 @@ mod undo_tests {
         assert_eq!(mgr.fs_opts_cfg, TonexFsOptsCfg::default());
 
         assert!(mgr.audio_mode.is_none());
+        // Connected before first PING telemetry (`fw_ver == None`) counts as probing (no premature WARN).
+        mgr.demo_connected = true;
+        mgr.fw_ver = None;
+        assert!(mgr.audio_mode_probing());
+        mgr.fw_ver = Some((1, 4, 20));
+        mgr.demo_connected = false;
+        assert!(!mgr.audio_mode_probing());
+        // Final retry window stays probing for 1s after retries reach 0 until the deadline expires.
+        let t0 = Instant::now();
+        mgr.audio_mode_probe_retries = 1;
+        mgr.audio_mode_probe_next = Some(t0);
+        mgr.poll_audio_mode_probe(t0);
+        assert_eq!(mgr.audio_mode_probe_retries, 0);
+        assert!(mgr.audio_mode_probing(), "still probing during final retry reply window");
+        mgr.poll_audio_mode_probe(t0 + Duration::from_millis(500));
+        assert!(mgr.audio_mode_probing(), "still probing before final 1s window expires");
+        mgr.poll_audio_mode_probe(t0 + Duration::from_secs(1));
+        assert!(!mgr.audio_mode_probing(), "stops probing once final 1s reply window expires");
         let am = pod_midi::tonex::DspAudioModeReport {
             mode: pod_midi::tonex::DspAudioMode::HighHeadroom,
             block_size: 48,

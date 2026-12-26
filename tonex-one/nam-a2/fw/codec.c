@@ -1228,6 +1228,8 @@ COLD_TEXT int codec_set_audio_mode(uint8_t mode) {
         board_delay_ms(6);
     }
 
+    int ok = i2c_write_reg(0x10u, 0x00u, 0x36u); /* RSTN=0 standby before stopping SAI1 clocks */
+
     __asm__ volatile("cpsid i" ::: "memory");
 #if CODEC_USE_EDMA
     g_edma_paused = 1u;
@@ -1242,7 +1244,13 @@ COLD_TEXT int codec_set_audio_mode(uint8_t mode) {
     I2S1_RCSR = 0u;
     __asm__ volatile("cpsie i" ::: "memory");
 
-    int ok = i2c_write_reg(0x10u, 0x00u, 0x36u); /* RSTN=0 standby */
+#if CODEC_USE_EDMA
+    for (uint32_t spin = 0u;
+         spin < 2000u && ((DMA_TCD0_CSR | DMA_TCD1_CSR) & DMA_TCD_CSR_ACTIVE);
+         spin++) {
+        __asm__ volatile("");
+    }
+#endif
     g_codec_osr           = new_osr;
     g_hw_tx_target_frames = new_tx_fr;
     g_hw_tx_target_hw     = new_tx_hw;

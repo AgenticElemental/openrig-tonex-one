@@ -536,26 +536,27 @@ COLD_TEXT int usb_uac2_class_request(uint8_t bm, uint8_t req, uint16_t value, ui
 COLD_TEXT void usb_uac2_set_hold(int hold) {
     irq_off();
     if (hold) {
-        if (!s_hold) {
-            s_hold = 1u;
+        if (s_hold == 0u) {
             float f = (float)U2_NOM_FRAMES + s_fb_int;
             if (f > 6.5f) f = 6.5f;
             if (f < 5.5f) f = 5.5f;
             s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
         }
-    } else if (s_hold) {
-        if (s_dsp && s_in_on) s_dsp->in_align(s_st.in_target);
-        s_in_sum = 0u;
-        s_in_n = 0u;
-        s_in_adj = 0;
-        s_in_avg_q8 = (int32_t)(s_st.in_target << 8);
-        s_out_sum = 0u;
-        s_out_n = 0u;
-        s_out_low = 0u;
-        s_out_got = 0u;
-        s_out_bump_cd = 250u;
-        s_out_avg = s_out_target;
-        s_hold = 0u;
+        if (s_hold < 255u) s_hold++;
+    } else if (s_hold > 0u) {
+        if (--s_hold == 0u) {
+            if (s_dsp && s_in_on) s_dsp->in_align(s_st.in_target);
+            s_in_sum = 0u;
+            s_in_n = 0u;
+            s_in_adj = 0;
+            s_in_avg_q8 = (int32_t)(s_st.in_target << 8);
+            s_out_sum = 0u;
+            s_out_n = 0u;
+            s_out_low = 0u;
+            s_out_got = 0u;
+            s_out_bump_cd = 250u;
+            s_out_avg = s_out_target;
+        }
     }
     if (s_out_on || s_in_on) irq_on();
 }

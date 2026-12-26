@@ -175,7 +175,7 @@ COLD_TEXT void feedback_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float
     /* Output gain: a share of the note's level here, capped well below clipping */
     float g = lvl * lvl * 1.6f * st->loc_pk * st->amp * st->amp * breath;
     if (g > 0.9f) g = 0.9f;
-    float g0 = st->g, dg = (g - g0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    float g0 = st->g, dg = (g - g0) * DSP_BLK_INV;
     st->g = g;
     if (g0 < 1e-6f && g < 1e-6f) return;
 

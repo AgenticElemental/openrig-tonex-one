@@ -5107,7 +5107,7 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     });
 }
 
-/// Global runtime DSP audio mode (`0x6B 0x0A`): trades ~2–3 ms of extra latency for ~15% more
+/// Global runtime DSP audio mode (`0x6B 0x0A`): trades ~2-3 ms of extra latency for ~15% more
 /// CPU headroom on heavy dual-NAM + reverb presets without reflashing.
 fn show_dsp_audio_mode(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
     let pedal = tonex.pedal_name();
@@ -5127,12 +5127,12 @@ fn show_dsp_audio_mode(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, ou
                 (
                     DspAudioMode::HighHeadroom,
                     "High Headroom",
-                    "Extra headroom (~15% less CPU load) for heavy dual-NAM + reverb rigs, at ~2–3 ms more latency",
+                    "Extra headroom (~15% less CPU load) for heavy dual-NAM + reverb rigs, at ~2-3 ms more latency",
                 ),
             ];
             for (m, label, hint) in choices {
                 let tip = format!(
-                    "{hint}.\nGlobal pedal setting: audio mutes briefly only when you change this setting — normal preset switching stays gapless."
+                    "{hint}.\nGlobal pedal setting: audio mutes briefly only when you change this setting - normal preset switching stays gapless."
                 );
                 if openrig_core::widgets::choice_chip(ui, cur == Some(m), label, theme::CYAN)
                     .on_hover_text(tip)
@@ -5153,10 +5153,10 @@ fn show_dsp_audio_mode(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, ou
             if r.can_switch() {
                 let summary = match r.mode {
                     DspAudioMode::LowLatency => {
-                        "Now: Low Latency — snappiest feel, less headroom for heavy rigs"
+                        "Now: Low Latency - snappiest feel, less headroom for heavy rigs"
                     }
                     DspAudioMode::HighHeadroom => {
-                        "Now: High Headroom — extra headroom for heavy rigs (~2–3 ms more latency)"
+                        "Now: High Headroom - extra headroom for heavy rigs (~2-3 ms more latency)"
                     }
                 };
                 if r.saved == Some(3) {
@@ -9206,7 +9206,7 @@ mod tests {
         );
         assert!((low.y - name.y).abs() <= 0.5 && (high.y - name.y).abs() <= 0.5, "one centre line");
         assert!(
-            texts.iter().any(|(t, _)| t.contains("Low Latency — snappiest feel, less headroom for heavy rigs")),
+            texts.iter().any(|(t, _)| t.contains("Low Latency - snappiest feel, less headroom for heavy rigs")),
             "shows plain-English active mode summary"
         );
         assert!(out.is_empty());

@@ -293,9 +293,9 @@ def check_dtcm_stack_headroom(elf_path: str, min_bytes: int = 12288) -> None:
             bss_end = int(parts[0], 16)
         elif len(parts) >= 3 and parts[2] == "__data_end":
             data_end = int(parts[0], 16)
-    if bss_end is None:
-        raise SystemExit(f"ERROR: __bss_end not found in {elf_path}")
-    dtcm_end = max(bss_end, data_end or 0)
+    if bss_end is None or data_end is None:
+        raise SystemExit(f"ERROR: __bss_end or __data_end not found in {elf_path}")
+    dtcm_end = max(bss_end, data_end)
     sp_top = 0x2005FF00
     headroom = sp_top - dtcm_end
     print(f"DTCM stack headroom: {headroom} bytes (dtcm_end=0x{dtcm_end:08X}, SP=0x{sp_top:08X}, min={min_bytes})")

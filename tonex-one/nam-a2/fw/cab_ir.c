@@ -14,7 +14,7 @@ extern int   memcmp(const void *a, const void *b, size_t n);
 #define CAB_NUPC          1
 #define CAB_NUPC_ACTIVE() (DSP_IS_LOW_LATENCY)
 #define CAB_HEAD_LEN      96u
-#define CAB_SUB_COUNT     (48u / (uint32_t)DSP_BLOCK_SIZE)
+#define CAB_SUB_COUNT     DSP_BLK_PER_MS
 #define CAB_FFT_N         128u
 #define CAB_FFT_HALF      64u
 #define CAB_FFT_Q         32u
@@ -1322,7 +1322,9 @@ void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK
         } else {
             e->sb = (uint8_t)(sb + 1u);
         }
-    } else {
+    }
+#if CAB_RUNTIME_DUAL
+    else {
         for (uint32_t i = 0u; i < CAB_PART_LEN; i++) {
             g_time_out[i] = 0.5f * (l[i] + r[i]);
         }
@@ -1334,6 +1336,7 @@ void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK
         e->fdl_pos = (pos + 1u >= np) ? 0u : (pos + 1u);
         rfft128_inv(e->acc_re, e->acc_im, g_time_out);
     }
+#endif
 #else
     for (uint32_t i = 0u; i < CAB_PART_LEN; i++) {
         g_time_out[i] = 0.5f * (l[i] + r[i]);
@@ -1363,13 +1366,13 @@ void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK
     }
     float gain = e->gain;
     e->gain = dsp_gain_step(gain, gain_tgt);
-    const float dgain = (e->gain - gain) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float dgain = (e->gain - gain) * DSP_BLK_INV;
 
     uint8_t slopes = (e->mic_cfg.reserved >> CAB_FLAG_LO_SLOPE_SH) & 0x0Fu;
     if (!e->cut_valid || e->cut_lo != b->k[0] || e->cut_hi != b->k[1] || e->cut_slopes != slopes) {
         cab_update_cuts(e, b, hp_on, lp_on, slopes);
     }
-    const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
+    const float per_smp = DSP_BLK_INV;
     float hp_m = e->hp_mix, lp_m = e->lp_mix;
     int do_hp0 = e->hp_bq[0].active, do_hp1 = e->hp_bq[1].active;
     int do_lp0 = e->lp_bq[0].active, do_lp1 = e->lp_bq[1].active;

@@ -3149,7 +3149,7 @@ pub enum DspAudioMode {
     /// 12-sample DSP blocks, 192 kHz codec oversampling (`OSR=4`), lowest latency.
     #[default]
     LowLatency = 0,
-    /// 48-sample DSP blocks, 48 kHz codec (`OSR=1`), ~15% extra CPU headroom (~2–3 ms extra latency).
+    /// 48-sample DSP blocks, 48 kHz codec (`OSR=1`), ~15% extra CPU headroom (~2-3 ms extra latency).
     HighHeadroom = 1,
 }
 
@@ -6615,6 +6615,9 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         let mode = DspAudioMode::from_wire(p[1])?;
                         let block_size = p[2] & 0x7F;
                         let codec_osr = p[3] & 0x7F;
+                        if block_size == 0 || codec_osr == 0 {
+                            return None;
+                        }
                         let tx_target_frames = ((p[4] & 0x7F) as u16) | (((p[5] & 0x7F) as u16) << 7);
                         let supported_mask = p[6] & 0x7F;
                         let saved_raw = p[7] & 0x7F;
@@ -10625,9 +10628,13 @@ mod master_volume_tests {
         assert_eq!((am_hi.block_size, am_hi.codec_osr, am_hi.tx_target_frames, am_hi.saved), (48, 1, 144, Some(0)));
         assert!(am_hi.can_switch());
         assert!(am_hi.supports(DspAudioMode::LowLatency) && am_hi.supports(DspAudioMode::HighHeadroom));
-        // Invalid mode byte and truncated payload are rejected
+        // Invalid mode byte, zero block/OSR, and truncated payload are rejected
         let am_bad_mode = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 2, 12, 4, 48, 0, 0x03, 0x7F, 0xF7];
         assert_eq!(parse_incoming(&am_bad_mode), None);
+        let am_zero_blk = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 0, 4, 48, 0, 0x03, 0x7F, 0xF7];
+        assert_eq!(parse_incoming(&am_zero_blk), None);
+        let am_zero_osr = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 12, 0, 48, 0, 0x03, 0x7F, 0xF7];
+        assert_eq!(parse_incoming(&am_zero_osr), None);
         let am_short = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 12, 4, 48, 0, 0x03, 0xF7];
         assert_eq!(parse_incoming(&am_short), None);
 

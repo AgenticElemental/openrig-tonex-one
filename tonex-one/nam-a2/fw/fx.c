@@ -1867,7 +1867,7 @@ EXT_ITCM static void pitch_glide_block(pitch_inst_t *P, float l[DSP_MAX_BLOCK_SI
         if (r0 > 0.99999f) r0 = 0.99999f;
         if (r1 > 0.99999f) r1 = 0.99999f;
     }
-    const float dr = (r1 - r0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float dr = (r1 - r0) * DSP_BLK_INV;
 
     /* the wet fade: up while on or away from unison, down only once back at rest */
     const float env_tgt = (b->enabled || s1 != 0.0f) ? 1.0f : 0.0f;
@@ -2253,7 +2253,7 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_MAX_BLOCK_SIZE], float
             float r0 = fast_exp2(semi0 * (1.0f / 12.0f));
             float r1 = fast_exp2(semi1 * (1.0f / 12.0f));
             ratio = r0;
-            dr    = (r1 - r0) * (1.0f / (float)DSP_BLOCK_SIZE);
+            dr    = (r1 - r0) * DSP_BLK_INV;
             float mix = b->k[1] * (1.0f / 127.0f);
             wet_g = mix;
             dry_g = 1.0f - mix;
@@ -3321,7 +3321,7 @@ static float dly_duck(dly_inst_t *D, const float l[DSP_MAX_BLOCK_SIZE], const fl
     }
     *gain = duck_g;
     if (D->out > 0.0f) duck_tgt *= sw_fade_shape(1.0f - D->out);
-    return (duck_tgt - duck_g) * (1.0f / (float)DSP_BLOCK_SIZE);
+    return (duck_tgt - duck_g) * DSP_BLK_INV;
 }
 
 /* A tail ends after 10 s at the latest: its echoes fade out over 50 ms and the line forgets them */
@@ -3375,7 +3375,7 @@ EXT_ITCM __attribute__((optimize("Os"))) static void dly_twin_trails(dly_inst_t 
     const float pace = (float)DSP_BLOCK_SIZE / ((float)DSP_BLOCK_SIZE + 125.0f); /* ~2.6 ms */
     const float fb0 = D->fb_slew, fb1 = fb0 + pace * (b->k[1] * (0.96f / 127.0f) - fb0);
     float mix = D->mix_slew, ins = D->in_slew, in_pk = 0.0f, wet_pk = 0.0f;
-    const float dmix = pace * (fx_time_mix_tgt(b->k[2], 1.0f) - mix) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float dmix = pace * (fx_time_mix_tgt(b->k[2], 1.0f) - mix) * DSP_BLK_INV;
     float in_l[DSP_MAX_BLOCK_SIZE], in_r[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         mix    += dmix;
@@ -3502,7 +3502,7 @@ static inline DSP_ALWAYS_INLINE void dly_line_trails(dly_inst_t *D, const mtap_r
                 float d0 = base + lfo_sin_approx(tph0) * span;
                 float d1 = base + lfo_sin_approx(tph1) * span;
                 mt_dm[k]  = d0;
-                mt_ddm[k] = (d1 - d0) * (1.0f / (float)DSP_BLOCK_SIZE);
+                mt_ddm[k] = (d1 - d0) * DSP_BLK_INV;
             } else {
                 mt_dm[k]  = base;
                 mt_ddm[k] = 0.0f;
@@ -3742,7 +3742,7 @@ COLD_TEXT __attribute__((optimize("Os"))) static uint8_t dly_turn(dly_inst_t *D,
     D->out     = rings ? dly_turn_step(out0, type != D->type ? 1.0f : 0.0f) : 0.0f;
     D->cut_ph  = rings ? dly_turn_step(D->cut_ph, kill) : kill;
     if (!rings) D->cut = kill;
-    D->dcut    = (sw_fade_shape(D->cut_ph) - D->cut) * (1.0f / (float)DSP_BLOCK_SIZE);
+    D->dcut    = (sw_fade_shape(D->cut_ph) - D->cut) * DSP_BLK_INV;
     return D->type;
 }
 
@@ -3750,7 +3750,7 @@ COLD_TEXT __attribute__((optimize("Os"))) static uint8_t dly_turn(dly_inst_t *D,
  * different things into it, and a step there is a click one Time later. */
 COLD_TEXT __attribute__((optimize("Os"))) static void dly_turn_line(dly_inst_t *D, int inst, float out0) {
     fxs_t *const *own = g_twin_sdram[inst & (FX_TIME_INSTANCES - 1)];
-    const float g0 = sw_fade_shape(1.0f - out0), dg = (sw_fade_shape(1.0f - D->out) - g0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float g0 = sw_fade_shape(1.0f - out0), dg = (sw_fade_shape(1.0f - D->out) - g0) * DSP_BLK_INV;
     for (int k = 0; k < (D->type == FXDLY_TWIN ? 4 : 2); k++) {
         fxs_t *b = (k >= 2) ? own[k - 2] : (k ? D->buf_r : D->buf_l) + D->anchor;
         const int32_t s = (k >= 2) ? 1 : D->dir;

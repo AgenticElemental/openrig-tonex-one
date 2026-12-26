@@ -2031,7 +2031,9 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
         if (!picked) dsp_init();
     }
 #ifdef DSP_RUNTIME_AUDIO_MODE
-    if (persist_amode_valid(&g_persist_sec.amode) && g_persist_sec.amode.mode != DSP_AUDIO_MODE) {
+    if (persist_amode_valid(&g_persist_sec.amode) &&
+        (dsp_audio_mode_supported_mask() & (uint8_t)(1u << g_persist_sec.amode.mode)) != 0u &&
+        g_persist_sec.amode.mode != DSP_AUDIO_MODE) {
         g_boot_audio_mode = g_persist_sec.amode.mode;
         dsp_audio_mode_set_vars(g_boot_audio_mode);
         dsp_on_audio_mode_change();

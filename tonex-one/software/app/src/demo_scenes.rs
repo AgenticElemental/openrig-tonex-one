@@ -210,6 +210,16 @@ pub fn apply(
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
+            if tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: Some(0),
+                });
+            }
         }
         "duplicate" => {
             tonex.dup_modal = Some(DuplicateDraft {
@@ -885,6 +895,16 @@ pub fn maintain(tonex: &mut TonexManager) {
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
+            if tonex.demo_connected && tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: Some(0),
+                });
+            }
         }
         // The OUT card's USB audio and DSP audio mode rows: a live pedal's own report wins.
         "fx-output" if tonex.demo_connected => {
