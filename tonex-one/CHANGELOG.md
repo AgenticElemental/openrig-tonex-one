@@ -2,6 +2,17 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.6] - 2026-12-26
+
+Test build with firmware **v1.4.21**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Global runtime DSP Audio mode switch (PR #176, #157):** Switch between **Low Latency** (12-sample blocks, 192 kHz codec oversampling) and **High Headroom** (48-sample blocks, 48 kHz codec, ~15% extra CPU headroom for heavy dual-NAM + reverb rigs at ~2-3 ms extra latency) right from the **Output** card without reflashing, persisted across power cycles via SysEx `0x6B 0x0A`. Contributed by `@AgenticElemental`, with `@highway11`'s `TWIN_WINDOW` stack-buffer fix for 24/48-sample blocks.
+
+### Fixed
+- **Post-Reverb/Delay nonlinear block bypass noise-floor shift (#171):** Made `volume_before_time_fx()` (`fw/vol_split.h`) depend strictly on chain layout rather than block enable state, so bypassing a post-Reverb nonlinear block (such as Tape Cassette) no longer flips the pre/post preset volume split and momentarily boosts the Reverb tank noise floor/tails over ~0.5 s. Full-pedal bypass continues to honor block enable state for trails.
+- **Audio mode probe & codec safety polish (PR #176):** Added proper AK4619VN `RSTN=0` ordering and bounded eDMA drain polls (`codec.c`, `codec_ik129.c`), nested `usb_uac2` hold depth counter, `DSP_BLK_INV` reciprocal optimization, zero block/OSR wire validation, and premature firmware-warning guards while probing.
+
 ## [v1.6.3-rc.5] - 2026-12-26
 
 Test build with firmware **v1.4.20**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
