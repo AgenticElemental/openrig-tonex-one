@@ -2500,7 +2500,7 @@ pub fn show_workspace(
         });
     }
 
-    if tonex.cpu_pct >= 90 && !edit_only {
+    if tonex.cpu_pct >= 90 && !tonex.cpu_warn_suppressed() && !edit_only {
         ui.add_space(6.0);
         let blk_ms = dsp_block_budget_label(tonex);
         let hint = if tonex

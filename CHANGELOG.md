@@ -2,6 +2,14 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.13] - 2026-12-27
+
+Test build with firmware **v1.4.28**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **4-Tap Delay 127% CPU spike and chirp on preset switch (`#182`):** Fixed an unbounded silence-zeroing loop in the 4-Tap Delay prefetch path (`fw/fx.c`) that iterated `mt_off[k] - heard` times per tap per audio block whenever a newly switched 4-Tap preset had `heard < mt_off[k]` (spinning 60,000-120,000+ iterations per block and starving the DAC with both Trails ON and Trails OFF). The prefetch path now skips SDRAM fetches and uses `memset` when the entire window predates `heard`, and only loops over `[0..zero_end]` otherwise. Added `test_prefetch_zero_heard_exact()` in `fw/tests/test_multitap.c` (reported by `@danielrigler`).
+- **Inline High DSP CPU banner grace window (`#182`):** Gated the inline High DSP CPU banner (`views/tonex.rs`) with `cpu_warn_suppressed()` so it shares the same 1500 ms preset-switch grace window as the popup modal.
+
 ## [v1.6.3-rc.12] - 2026-12-27
 
 Test build with firmware **v1.4.27**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

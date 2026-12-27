@@ -338,6 +338,50 @@ static void test_prefetch_sounds_the_same(void) {
     }
 }
 
+/* Regression (#182): when a 4-Tap delay starts with heard = 0 (or heard straddling a tap's
+ * prefetch window) and long tap times, the prefetch silence-zeroing path must match per-sample
+ * reads bit-for-bit without looping mt_off[k] - heard times per block. */
+static void test_prefetch_zero_heard_exact(void) {
+    printf("4-Tap: prefetch with heard = 0 and straddling window matches per-sample reads\n");
+    fx_block_t b = block(100, 70, 127, 40); /* long delay time (> 1 s) */
+    uint32_t base = (uint32_t)(dly_time_ms(&b) * 48.0f);
+    uint32_t heard_cases[] = {
+        0u,
+        12u,
+        base / 4u,
+        base - 20u,
+        base + 2u,
+        base + 200u,
+    };
+    for (unsigned c = 0; c < sizeof heard_cases / sizeof heard_cases[0]; c++) {
+        float al[BLK], ar[BLK], bl[BLK], br[BLK];
+        for (int pf = 0; pf < 2; pf++) {
+            setup();
+            /* Fill SDRAM line with non-zero garbage so any missed silence zeroing fails loudly */
+            for (uint32_t i = 0; i < DELAY_SDRAM_SAMPLES; i++) {
+                g_dly_sdram_l[0][i] = (fxs_t)((i & 1u) ? 12345 : -12345);
+                g_dly_sdram_r[0][i] = (fxs_t)((i & 1u) ? -9876 : 9876);
+            }
+            fx_set_mtap(0, NULL);
+            fx_set_delay_needs(fx_delay_need(&b, 0), 0u);
+            g_dly[0].wr = 5000u;
+            g_dly[0].heard = heard_cases[c];
+            g_dly[0].at = g_dly[0].to = base;
+            g_dly[0].swap = 0u;
+            g_dly[0].drain_blocks = 100u;
+            g_dly[0].in_slew = 1.0f;
+            g_mt_prefetch = pf;
+            float l[BLK], r[BLK];
+            for (int j = 0; j < BLK; j++) { l[j] = 0.25f; r[j] = -0.15f; }
+            fx_process_delay(0, l, r, still(&b));
+            memcpy(pf ? bl : al, l, sizeof l);
+            memcpy(pf ? br : ar, r, sizeof r);
+        }
+        g_mt_prefetch = 1;
+        CHECK(memcmp(al, bl, sizeof al) == 0 && memcmp(ar, br, sizeof ar) == 0);
+    }
+}
+
 int main(void) {
     test_no_settings_is_the_original();
     test_editable_defaults_sound_the_same();
@@ -348,6 +392,7 @@ int main(void) {
     test_settings_reach_the_runtime_only_when_changed();
     test_delay_ducking_ducks_while_playing_and_blooms_in_pauses();
     test_prefetch_sounds_the_same();
+    test_prefetch_zero_heard_exact();
     printf(g_failed ? "test_multitap: FAILED\n" : "test_multitap: all passed\n");
     return g_failed;
 }

@@ -3560,11 +3560,17 @@ static inline DSP_ALWAYS_INLINE void dly_line_trails(dly_inst_t *D, const mtap_r
         uint32_t n = (uint32_t)((DSP_BLOCK_SIZE + 1) + id_hi - id_lo);
         if (n > MT_WIN) { mt_pf = 0; break; }
         mt_off[k] = id_hi + 1;
-        int32_t st = (int32_t)wr - mt_off[k];
-        mt_ring_fetch(dl, len, st, n, mt_wl[k]);
-        mt_ring_fetch(dr, len, st, n, mt_wr[k]);
-        for (int32_t j = mt_off[k] - (int32_t)heard - 1; j >= 0; j--) { /* before it played: silence */
-            if (j < (int32_t)n) mt_wl[k][j] = mt_wr[k][j] = 0.0f;
+        int32_t zero_end = mt_off[k] - (int32_t)heard - 1;
+        if (zero_end >= (int32_t)n - 1) {
+            memset(mt_wl[k], 0, n * sizeof(float));
+            memset(mt_wr[k], 0, n * sizeof(float));
+        } else {
+            int32_t st = (int32_t)wr - mt_off[k];
+            mt_ring_fetch(dl, len, st, n, mt_wl[k]);
+            mt_ring_fetch(dr, len, st, n, mt_wr[k]);
+            for (int32_t j = zero_end; j >= 0; j--) { /* before it played: silence */
+                mt_wl[k][j] = mt_wr[k][j] = 0.0f;
+            }
         }
     }
 #endif

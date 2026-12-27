@@ -3743,6 +3743,13 @@ impl TonexManager {
         self.cpu_warn_streak = 0;
     }
 
+    /// True during the brief grace window right after a preset switch so transient spikes do not
+    /// flash the High DSP CPU banner or modal.
+    pub fn cpu_warn_suppressed(&self) -> bool {
+        self.cpu_warn_suppress_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// The preset's values every status answer (PING reply) of the pedal repeats.
     fn status_values(&self) -> [u8; 7] {
         [self.gain, self.bass, self.mid, self.treble, self.volume, self.color_idx, self.route_mode]
@@ -6459,9 +6466,7 @@ impl TonexManager {
         }
         self.cpu_pct = t.cpu_pct;
         self.temp_c = t.temp_c;
-        let cpu_suppressed = self
-            .cpu_warn_suppress_until
-            .is_some_and(|until| Instant::now() < until);
+        let cpu_suppressed = self.cpu_warn_suppressed();
         if cpu_suppressed {
             self.cpu_warn_streak = 0;
         } else if t.cpu_pct >= 90 {
@@ -18195,8 +18200,9 @@ mod undo_tests {
         mgr.apply_telemetry(mk(84));
         assert!(mgr.cpu_warn_armed);
 
-        // During preset-switch grace window, transient >= 90% pings do not trip the popup.
+        // During preset-switch grace window, transient >= 90% pings do not trip the popup or banner.
         mgr.arm_cpu_warn_suppress(1500);
+        assert!(mgr.cpu_warn_suppressed());
         mgr.apply_telemetry(mk(98));
         mgr.apply_telemetry(mk(99));
         assert!(!mgr.cpu_warn_popup);
@@ -18204,6 +18210,7 @@ mod undo_tests {
 
         // Once the grace window expires, steady >= 90% triggers it again.
         mgr.cpu_warn_suppress_until = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!mgr.cpu_warn_suppressed());
         mgr.apply_telemetry(mk(92));
         assert!(!mgr.cpu_warn_popup);
         mgr.apply_telemetry(mk(95));
