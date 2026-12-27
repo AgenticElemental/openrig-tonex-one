@@ -44,13 +44,36 @@ use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 const MIDI_SERVICE: GUID = GUID::from_u128(0x03B80E5A_EDE8_4B33_A751_6CE34EC4C700);
 const MIDI_IO: GUID = GUID::from_u128(0x7772E5DB_3868_4112_A1A9_F2669D106BF3);
+const SINCO_CTRL_SERVICE: GUID = GUID::from_u128(0x75F2370B_B752_4C38_92F0_D9D7F4FB984B);
 const GAP_SERVICE: GUID = GUID::from_u128(0x00001800_0000_1000_8000_00805F9B34FB);
 const GAP_DEVICE_NAME: GUID = GUID::from_u128(0x00002A00_0000_1000_8000_00805F9B34FB);
+
+const KNOWN_CTRL_NAMES: &[&str] = &[
+    "footctrl", "chocolate", "m-vave", "mvave", "cuvave", "sinco",
+    "airstep", "xsonic", "widi", "blueboard",
+];
 
 fn matching_raw_profile<'a>(profiles: &'a [RawGattProfile], name: &str) -> Option<&'a RawGattProfile> {
     profiles
         .iter()
         .find(|p| !p.adv_name_contains.is_empty() && name.contains(p.adv_name_contains.as_str()))
+}
+
+/// Known BLE MIDI controllers that omit the standard BLE MIDI UUID from primary advertisements
+/// (e.g. M-VAVE / Sinco Chocolate `"FootCtrl"` / `"FootCtrlPlus"`).
+fn is_known_ble_midi_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    KNOWN_CTRL_NAMES.iter().any(|kw| lower.contains(kw))
+}
+
+fn has_sinco_mfg_tag(company_id: u16, data: &[u8]) -> bool {
+    let mut raw = Vec::with_capacity(2 + data.len());
+    raw.extend_from_slice(&company_id.to_le_bytes());
+    raw.extend_from_slice(data);
+    raw.windows(5).any(|w| w.eq_ignore_ascii_case(b"sinco"))
 }
 
 fn debug() -> bool {
@@ -279,8 +302,23 @@ impl Platform for WinRt {
             let Some(args) = args.as_ref() else { return Ok(()) };
             let addr = args.BluetoothAddress()?;
             let ad = args.Advertisement()?;
-            let midi = ad.ServiceUuids().map(|u| u.into_iter().any(|g| g == MIDI_SERVICE)).unwrap_or(false);
+            let midi_uuid = ad
+                .ServiceUuids()
+                .map(|u| u.into_iter().any(|g| g == MIDI_SERVICE || g == SINCO_CTRL_SERVICE))
+                .unwrap_or(false);
+            let sinco_mfg = ad
+                .ManufacturerData()
+                .map(|list| {
+                    list.into_iter().any(|m| {
+                        let Ok(cid) = m.CompanyId() else { return false };
+                        let Ok(buf) = m.Data() else { return false };
+                        let Ok(bytes) = bytes_of(&buf) else { return false };
+                        has_sinco_mfg_tag(cid, &bytes)
+                    })
+                })
+                .unwrap_or(false);
             let name = ad.LocalName().map(|n| n.to_string()).unwrap_or_default();
+            let midi = midi_uuid || sinco_mfg || is_known_ble_midi_name(&name);
             let random = args.BluetoothAddressType().ok().map(|t| t == BluetoothAddressType::Random);
             let rssi = args.RawSignalStrengthInDBm().unwrap_or(0);
             let report = {
@@ -693,7 +731,7 @@ fn open(
 
 #[cfg(test)]
 mod tests {
-    use super::{matching_raw_profile, RawGattProfile};
+    use super::{has_sinco_mfg_tag, is_known_ble_midi_name, matching_raw_profile, RawGattProfile};
 
     #[test]
     fn raw_profile_matches_case_sensitive_adv_name_only() {
@@ -710,5 +748,28 @@ mod tests {
         assert!(matching_raw_profile(&profiles, "OPENRIG BRIDGE 0624 (Data)").is_none());
         assert!(matching_raw_profile(&profiles, "M-VAVE Chocolate").is_none());
         assert!(matching_raw_profile(&profiles, "").is_none());
+    }
+
+    #[test]
+    fn known_ble_midi_name_matches_controllers_only() {
+        assert!(is_known_ble_midi_name("FootCtrl"));
+        assert!(is_known_ble_midi_name("FootCtrlPlus"));
+        assert!(is_known_ble_midi_name("M-VAVE Chocolate"));
+        assert!(is_known_ble_midi_name("WIDI Master"));
+        assert!(is_known_ble_midi_name("AIRSTEP Lite"));
+        assert!(!is_known_ble_midi_name("Humidifier Pro"));
+        assert!(!is_known_ble_midi_name("OpenRig Bridge 0624 (Data)"));
+        assert!(!is_known_ble_midi_name("Living Room TV"));
+        assert!(!is_known_ble_midi_name(""));
+    }
+
+    #[test]
+    fn sinco_mfg_tag_matches_chocolate_adv_bytes() {
+        // M-VAVE Chocolate advertises 0xFF 73 69 6E 63 6F -> company_id = 0x6973 ("si"), data = b"nco".
+        assert!(has_sinco_mfg_tag(0x6973, b"nco"));
+        assert!(has_sinco_mfg_tag(0x6973, b"NCO\x01\x02"));
+        assert!(has_sinco_mfg_tag(0xFFFF, b"xxSincoYY"));
+        assert!(!has_sinco_mfg_tag(0x004C, b"\x02\x15\x00\x00"));
+        assert!(!has_sinco_mfg_tag(0x6973, b"nc"));
     }
 }
