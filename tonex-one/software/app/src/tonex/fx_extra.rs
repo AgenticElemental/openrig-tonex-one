@@ -66,9 +66,10 @@ mod tests {
     #[test]
     fn a_controller_moves_exactly_the_setting_it_is_mapped_to() {
         let mut moved = 0;
+        let ctx = egui::Context::default();
         for &(cat, sub, id) in pod_midi::tonex_models::CATALOG_IDS.iter().filter(|e| e.0 <= 15) {
             for e in tonex_extras::of_type(cat, sub).chain([&tonex_extras::OUTPUT_LEVEL]) {
-                let mut m = TonexManager::new(egui::Context::default());
+                let mut m = TonexManager::new(ctx.clone());
                 let block = FX_DRIVE;
                 m.fx[block].model = tonex::fx_type_byte(cat, sub);
                 let read = |m: &TonexManager| {

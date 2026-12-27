@@ -59,6 +59,7 @@ def restore_mtime(target_dir: Path | None) -> int:
 
     changed: set[str] = set()
     cache_mtime: float | None = None
+    cached_sha: str | None = None
     if target_dir is not None:
         sha_path = target_dir / SHA_FILE
         if not sha_path.is_file():
@@ -126,6 +127,73 @@ def restore_mtime(target_dir: Path | None) -> int:
                 stamped += 1
         except OSError:
             pass
+
+    def git_path(name: str) -> Path | None:
+        rp = subprocess.run(
+            ["git", "rev-parse", "--git-path", name],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        if rp.returncode != 0:
+            return None
+        p = Path(rp.stdout.decode("utf-8", errors="surrogateescape").strip())
+        return p if p.is_absolute() else (repo_root / p)
+
+    if cache_mtime is not None and cached_sha is not None:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        head_sha = head_proc.stdout.decode("utf-8", errors="ignore").strip() if head_proc.returncode == 0 else ""
+        head_file = git_path("HEAD")
+        git_files = [p for p in (head_file, git_path("index"), git_path("packed-refs")) if p is not None]
+        if head_file is not None and head_file.is_file():
+            head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if head_text.startswith("ref: "):
+                ref_p = git_path(head_text[5:].strip())
+                if ref_p is not None:
+                    git_files.append(ref_p)
+        if head_sha and cached_sha == head_sha and not changed:
+            # Exact commit match: clamp git metadata below Cargo's earliest build/*/output timestamp
+            # and HEAD's committer timestamp so build scripts watching HEAD/index do not re-run.
+            ct_proc = subprocess.run(
+                ["git", "show", "-s", "--format=%ct", "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+            )
+            head_commit_ts: float | None = None
+            if ct_proc.returncode == 0:
+                try:
+                    head_commit_ts = float(ct_proc.stdout.decode("utf-8", errors="ignore").strip())
+                except ValueError:
+                    head_commit_ts = None
+            cap_candidates = [cache_mtime - 2.0]
+            if head_commit_ts is not None:
+                cap_candidates.append(head_commit_ts)
+            if target_dir is not None and target_dir.is_dir():
+                for root, dirs, files in os.walk(target_dir, followlinks=False):
+                    if "output" in files and os.path.basename(os.path.dirname(root)) == "build":
+                        try:
+                            cap_candidates.append(os.path.getmtime(os.path.join(root, "output")) - 2.0)
+                        except OSError:
+                            pass
+            git_cap = min(cap_candidates)
+            for gf in git_files:
+                if gf.is_file() and not gf.is_symlink():
+                    try:
+                        if gf.stat().st_mtime > git_cap:
+                            os.utime(gf, (git_cap, git_cap))
+                    except OSError:
+                        pass
+        elif head_file is not None and head_file.is_file() and not head_file.is_symlink():
+            # Different commit (even with empty file diff, e.g. empty commit or revert): keep HEAD
+            # newer than the restored cache so build scripts watching HEAD always refresh.
+            try:
+                if head_file.stat().st_mtime < fresh_ts:
+                    os.utime(head_file, (fresh_ts, fresh_ts))
+            except OSError:
+                pass
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     print(

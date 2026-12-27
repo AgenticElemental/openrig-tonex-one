@@ -162,7 +162,8 @@ pub struct AudioRouteHandle {
     policy: Arc<Mutex<RoutePolicy>>,
     telemetry: Arc<Mutex<RouteTelemetry>>,
     live: Arc<LiveAtomics>,
-    supervisor: Option<JoinHandle<()>>,
+    processor: Option<Arc<Mutex<Box<dyn AudioProcessor>>>>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AudioRouteHandle {
@@ -187,31 +188,61 @@ impl AudioRouteHandle {
         processor: Option<Arc<Mutex<Box<dyn AudioProcessor>>>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let start_now = initial.enabled;
         let live = Arc::new(LiveAtomics::new(initial.mix, initial.gain_db));
         let cfg = Arc::new(Mutex::new(initial));
-        let policy_arc = Arc::new(Mutex::new(policy.clone()));
+        let policy_arc = Arc::new(Mutex::new(policy));
         let telemetry = Arc::new(Mutex::new(RouteTelemetry::default()));
 
-        let s_stop = stop.clone();
-        let s_cfg = cfg.clone();
-        let s_policy = policy_arc.clone();
-        let s_tel = telemetry.clone();
-        let s_live = live.clone();
-
-        let thread_name = format!("openrig-sup-{}", policy.label);
-        let supervisor = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || supervisor_loop(s_stop, s_cfg, s_policy, s_tel, s_live, processor))
-            .ok();
-
-        Self {
+        let handle = Self {
             stop,
             cfg,
             policy: policy_arc,
             telemetry,
             live,
-            supervisor,
+            processor,
+            supervisor: Mutex::new(None),
+        };
+        if start_now {
+            handle.ensure_supervisor();
         }
+        handle
+    }
+
+    /// Spawns the background supervisor lazily when first enabled, or wakes it if running.
+    fn ensure_supervisor(&self) {
+        if let Ok(sup) = self.supervisor.lock() {
+            if let Some(h) = sup.as_ref() {
+                h.thread().unpark();
+                return;
+            }
+        }
+        let label = self
+            .policy
+            .lock()
+            .map(|g| g.label.clone())
+            .unwrap_or_default();
+        let processor = self.processor.clone();
+        let Ok(mut sup) = self.supervisor.lock() else {
+            return;
+        };
+        if let Some(h) = sup.as_ref() {
+            h.thread().unpark();
+            return;
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let s_stop = self.stop.clone();
+        let s_cfg = self.cfg.clone();
+        let s_policy = self.policy.clone();
+        let s_tel = self.telemetry.clone();
+        let s_live = self.live.clone();
+        let thread_name = format!("openrig-sup-{label}");
+        *sup = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || supervisor_loop(s_stop, s_cfg, s_policy, s_tel, s_live, processor))
+            .ok();
     }
 
     /// Applies updated route configuration.
@@ -219,12 +250,17 @@ impl AudioRouteHandle {
     /// Changes to `mix` or `gain_db` take effect instantaneously on the live audio thread
     /// with zero interruption; endpoint/mode/buffer changes cleanly reopen the stream.
     pub fn update_config(&self, new_cfg: RouteConfig) {
+        let enabled = new_cfg.enabled;
         self.live.set_mix_and_gain(new_cfg.mix, new_cfg.gain_db);
         if let Ok(mut g) = self.cfg.lock() {
             *g = new_cfg;
         }
-        if let Some(h) = &self.supervisor {
-            h.thread().unpark();
+        if enabled {
+            self.ensure_supervisor();
+        } else if let Ok(sup) = self.supervisor.lock() {
+            if let Some(h) = sup.as_ref() {
+                h.thread().unpark();
+            }
         }
     }
 
@@ -233,8 +269,10 @@ impl AudioRouteHandle {
         if let Ok(mut g) = self.policy.lock() {
             *g = new_policy;
         }
-        if let Some(h) = &self.supervisor {
-            h.thread().unpark();
+        if let Ok(sup) = self.supervisor.lock() {
+            if let Some(h) = sup.as_ref() {
+                h.thread().unpark();
+            }
         }
     }
 
@@ -288,7 +326,8 @@ fn join_with_timeout(handle: JoinHandle<()>, max_wait: Duration) {
 impl Drop for AudioRouteHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.supervisor.take() {
+        let handle = self.supervisor.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
             h.thread().unpark();
             join_with_timeout(h, Duration::from_millis(400));
         }
@@ -764,10 +803,23 @@ mod tests {
 
     #[test]
     fn idle_route_drop_is_prompt() {
+        // Disabled routes spawn no supervisor thread at all.
+        let disabled = AudioRouteHandle::start(RouteConfig::default(), RoutePolicy::default());
+        assert!(disabled.supervisor.lock().unwrap().is_none());
+        drop(disabled);
+
+        // Enabled routes with no source spawn and park in park_timeout(50ms); unpark() wakes promptly.
         let mut total_drop = Duration::ZERO;
+        let active_cfg = RouteConfig {
+            enabled: true,
+            source: None,
+            destination: None,
+            ..RouteConfig::default()
+        };
         for _ in 0..12 {
-            let handle = AudioRouteHandle::start(RouteConfig::default(), RoutePolicy::default());
-            // Let the supervisor park in park_timeout(40ms) before dropping so unpark() is exercised.
+            let handle = AudioRouteHandle::start(active_cfg.clone(), RoutePolicy::default());
+            assert!(handle.supervisor.lock().unwrap().is_some());
+            // Let the supervisor park in park_timeout(50ms) before dropping so unpark() is exercised.
             thread::sleep(Duration::from_millis(5));
             let start = Instant::now();
             drop(handle);
@@ -775,7 +827,7 @@ mod tests {
         }
         assert!(
             total_drop < Duration::from_millis(300),
-            "12 idle route drops took {:?} total (expected < 300 ms; sleep(40ms) takes ~420 ms)",
+            "12 parked route drops took {:?} total (expected < 300 ms; sleep(50ms) takes ~540 ms)",
             total_drop
         );
     }

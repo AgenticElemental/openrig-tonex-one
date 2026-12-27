@@ -1665,6 +1665,16 @@ struct PresetBank {
 
 impl PresetBank {
     fn default_bank() -> Self {
+        #[cfg(test)]
+        {
+            static CACHED: std::sync::OnceLock<PresetBank> = std::sync::OnceLock::new();
+            return CACHED.get_or_init(Self::build_default_bank).clone();
+        }
+        #[cfg(not(test))]
+        Self::build_default_bank()
+    }
+
+    fn build_default_bank() -> Self {
         PresetBank {
             slots: Vec::new(),
             setlists: vec![
@@ -14007,9 +14017,10 @@ mod preset_data_tests {
             );
         }
         assert_eq!(block_category_title(FX_DYNEQ), "Extended FX");
+        let ctx = egui::Context::default();
         for &slot in &pod_midi::tonex::ASSIGNABLE_FX_CATEGORIES {
             for &t in &offered {
-                let mut mgr = TonexManager::new(egui::Context::default());
+                let mut mgr = TonexManager::new(ctx.clone());
                 mgr.set_block_category(slot, t, true);
                 assert!(mgr.limit_prompt.is_none(), "{} on the {} slot hit a limit", block_category_title(t), block_category_title(slot));
                 assert_eq!(

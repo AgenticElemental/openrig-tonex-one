@@ -4,7 +4,7 @@
 # public openrig-tonex-one repository, whose root holds `core/` and `tonex-one/software/`. Copy it
 # there when publishing.
 #
-# Runs 3 parallel test shards alongside 2 parallel release build legs (arm64 + x86_64), then
+# Runs 4 parallel test shards alongside 2 parallel release build legs (arm64 + x86_64), then
 # combines both thin binaries in `package` (needs: [test, build]) into one universal .app/.dmg/.zip
 # (macOS 11+), attests, and attaches to the tag's GitHub release. Uses pruned mtime-aware Cargo
 # caching and turns off test debuginfo/tracing.
@@ -53,10 +53,14 @@ jobs:
             workspace: core
             cargo_args: -p openrig-core
             opt_level: "0"
-          - shard: software
+          - shard: software-crates
             workspace: tonex-one/software
-            cargo_args: --locked -p tonex-one-software -p pod-midi -p pod-store -p tonex-sdp
+            cargo_args: --locked -p pod-midi -p pod-store -p tonex-sdp
             opt_level: "0"
+          - shard: software-app
+            workspace: tonex-one/software
+            cargo_args: --locked -p tonex-one-software
+            opt_level: "1"
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -92,10 +96,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git/db
             ${{ matrix.workspace }}/target
-          key: v2-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
+          key: v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            v2-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
-            v2-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-
+            v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
+            v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-
 
       - name: Restore git mtimes for incremental cache reuse
         run: python3 core/packaging/ci_cache_prep.py restore-mtime "${{ matrix.workspace }}/target"
@@ -144,10 +148,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git/db
             tonex-one/software/target
-          key: v2-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
+          key: v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            v2-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
-            v2-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-
+            v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
+            v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-
 
       - name: Restore git mtimes for incremental cache reuse
         run: python3 core/packaging/ci_cache_prep.py restore-mtime "tonex-one/software/target"
