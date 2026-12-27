@@ -15843,7 +15843,56 @@ mod undo_tests {
                 connected: false,
             };
 
-            let mut trace: Vec<String> = Vec::new();
+            #[derive(Clone, Copy)]
+            enum TraceOp {
+                SetFxParam(usize, usize, u8),
+                SetFxEnable(usize, bool),
+                SetCc(u8, u8),
+                SelectSlot(u8),
+                SaveSlot(u8),
+                RevertSlot(u8),
+                Undo,
+                Redo,
+                SelectSetlist(usize),
+                NewSetlist,
+                CommitStarterPack(bool),
+                SetFxModel(usize, u8),
+                SetFreezeTrigger(bool),
+                SetEqExt(usize, u8),
+                SetDynEq(usize, u8),
+                ToggleAbCompare,
+                HandleDisconnect,
+                ApplyTelemetry(u8),
+            }
+            let format_trace = |ops: &[(usize, TraceOp)]| -> String {
+                let mut lines = Vec::with_capacity(ops.len());
+                for &(s, op) in ops {
+                    let msg = match op {
+                        TraceOp::SetFxParam(blk, pidx, v) => format!("{s}: SetFxParam(blk={blk}, p={pidx}, v={v})"),
+                        TraceOp::SetFxEnable(blk, en) => format!("{s}: SetFxEnable(blk={blk}, en={en})"),
+                        TraceOp::SetCc(cc, v) => format!("{s}: SetCc(cc={cc}, v={v})"),
+                        TraceOp::SelectSlot(sl) => format!("{s}: SelectSlot({sl})"),
+                        TraceOp::SaveSlot(sl) => format!("{s}: SaveSlot({sl})"),
+                        TraceOp::RevertSlot(sl) => format!("{s}: RevertSlot({sl})"),
+                        TraceOp::Undo => format!("{s}: Undo"),
+                        TraceOp::Redo => format!("{s}: Redo"),
+                        TraceOp::SelectSetlist(idx) => format!("{s}: SelectSetlist({idx})"),
+                        TraceOp::NewSetlist => format!("{s}: NewSetlist"),
+                        TraceOp::CommitStarterPack(rep) => format!("{s}: commit_starter_pack(replace={rep})"),
+                        TraceOp::SetFxModel(blk, m) => format!("{s}: SetFxModel(blk={blk}, m={m:#04x})"),
+                        TraceOp::SetFreezeTrigger(p) => format!("{s}: SetFreezeTrigger({p})"),
+                        TraceOp::SetEqExt(blk, g0) => format!("{s}: SetEqExt(blk={blk}, g0={g0})"),
+                        TraceOp::SetDynEq(blk, thr) => format!("{s}: SetDynEq(blk={blk}, thr={thr})"),
+                        TraceOp::ToggleAbCompare => format!("{s}: ToggleAbCompare"),
+                        TraceOp::HandleDisconnect => format!("{s}: handle_disconnect"),
+                        TraceOp::ApplyTelemetry(sl) => format!("{s}: apply_telemetry(slot={sl})"),
+                    };
+                    lines.push(msg);
+                }
+                lines.join("\n")
+            };
+            let trace_enabled = std::env::var_os("OPENRIG_TEST_TRACE").is_some_and(|v| !v.is_empty() && v != "0");
+            let mut trace: Vec<(usize, TraceOp)> = Vec::with_capacity(220);
             for step in 0..220 {
                 let op = rng.usize(16);
                 match op {
@@ -15851,30 +15900,30 @@ mod undo_tests {
                         let blk = rng.usize(FX_NUM_BLOCKS);
                         let pidx = rng.usize(4);
                         let v = rng.u8_7bit();
-                        trace.push(format!("{step}: SetFxParam(blk={blk}, p={pidx}, v={v})"));
+                        trace.push((step, TraceOp::SetFxParam(blk, pidx, v)));
                         mgr.apply(TonexIntent::SetFxParam { block: blk, pidx, value: v });
                     }
                     1 => {
                         let blk = rng.usize(FX_NUM_BLOCKS);
                         let en = (rng.next_u64() & 1) == 0;
-                        trace.push(format!("{step}: SetFxEnable(blk={blk}, en={en})"));
+                        trace.push((step, TraceOp::SetFxEnable(blk, en)));
                         mgr.apply(TonexIntent::SetFxEnable { block: blk, enabled: en });
                     }
                     2 => {
                         let cc = if (rng.next_u64() & 1) == 0 { CC_GAIN } else { CC_VOLUME };
                         let v = rng.u8_7bit();
-                        trace.push(format!("{step}: SetCc(cc={cc}, v={v})"));
+                        trace.push((step, TraceOp::SetCc(cc, v)));
                         mgr.apply(TonexIntent::SetCc { cc, value: v });
                     }
                     3 => {
                         let s = rng.usize(4) as u8;
-                        trace.push(format!("{step}: SelectSlot({s})"));
+                        trace.push((step, TraceOp::SelectSlot(s)));
                         mgr.apply(TonexIntent::SelectSlot(s));
                         ref_m.active_slot = s;
                     }
                     4 => {
                         let s = mgr.active_slot;
-                        trace.push(format!("{step}: SaveSlot({s})"));
+                        trace.push((step, TraceOp::SaveSlot(s)));
                         mgr.apply(TonexIntent::SaveSlot(s));
                         if mgr.ab_compare.is_none() {
                             ref_m.saved[mgr.active_setlist][s as usize] = mgr.live_snapshot();
@@ -15882,26 +15931,26 @@ mod undo_tests {
                     }
                     5 => {
                         let s = mgr.active_slot;
-                        trace.push(format!("{step}: RevertSlot({s})"));
+                        trace.push((step, TraceOp::RevertSlot(s)));
                         mgr.apply(TonexIntent::RevertSlot(s));
                     }
                     6 => {
-                        trace.push(format!("{step}: Undo"));
+                        trace.push((step, TraceOp::Undo));
                         mgr.apply(TonexIntent::Undo);
                     }
                     7 => {
-                        trace.push(format!("{step}: Redo"));
+                        trace.push((step, TraceOp::Redo));
                         mgr.apply(TonexIntent::Redo);
                     }
                     8 => {
                         let idx = rng.usize(mgr.setlists.len());
-                        trace.push(format!("{step}: SelectSetlist({idx})"));
+                        trace.push((step, TraceOp::SelectSetlist(idx)));
                         mgr.apply(TonexIntent::SelectSetlist(idx));
                         ref_m.active_setlist = idx;
                     }
                     9 => {
                         if mgr.setlists.len() < 4 {
-                            trace.push(format!("{step}: NewSetlist"));
+                            trace.push((step, TraceOp::NewSetlist));
                             mgr.apply(TonexIntent::NewSetlist);
                             let idx = mgr.active_setlist;
                             let sl = &mgr.setlists[idx];
@@ -15914,7 +15963,7 @@ mod undo_tests {
                         } else {
                             let target = mgr.starter_pack_target();
                             let pack = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
-                            trace.push(format!("{step}: commit_starter_pack(replace={})", target.is_some()));
+                            trace.push((step, TraceOp::CommitStarterPack(target.is_some())));
                             let replaced = target.as_ref().map(|t| t.index);
                             mgr.commit_starter_pack(pack, target.as_ref());
                             let idx = mgr.active_setlist;
@@ -15940,41 +15989,41 @@ mod undo_tests {
                             3 => (FX_MOD, fx_encode_model(FX_MOD, FX_DYNEQ, 0)),
                             _ => (FX_MOD, fx_encode_model(FX_MOD, FX_EQ, 5)),
                         };
-                        trace.push(format!("{step}: SetFxModel(blk={blk}, m={m:#04x})"));
+                        trace.push((step, TraceOp::SetFxModel(blk, m)));
                         mgr.apply(TonexIntent::SetFxModel { block: blk, model: m });
                     }
                     11 => {
                         let pressed = (rng.next_u64() & 1) == 0;
-                        trace.push(format!("{step}: SetFreezeTrigger({pressed})"));
+                        trace.push((step, TraceOp::SetFreezeTrigger(pressed)));
                         mgr.apply(TonexIntent::SetFreezeTrigger(pressed));
                     }
                     12 => {
                         let mut cfg = MultiBandEqCfg::default();
                         cfg.bands[0].gain_cc = rng.u8_7bit();
                         let blk = if (rng.next_u64() & 1) == 0 { FX_EQ } else { FX_MOD };
-                        trace.push(format!("{step}: SetEqExt(blk={blk}, g0={})", cfg.bands[0].gain_cc));
+                        trace.push((step, TraceOp::SetEqExt(blk, cfg.bands[0].gain_cc)));
                         mgr.apply(TonexIntent::SetEqExt { block: blk, cfg });
                     }
                     13 => {
                         let mut cfg = TonexDynEqCfg::default();
                         cfg.bands[0].thr_cc = rng.u8_7bit();
                         let blk = if (rng.next_u64() & 1) == 0 { FX_DELAY } else { FX_REVERB };
-                        trace.push(format!("{step}: SetDynEq(blk={blk}, thr={})", cfg.bands[0].thr_cc));
+                        trace.push((step, TraceOp::SetDynEq(blk, cfg.bands[0].thr_cc)));
                         mgr.apply(TonexIntent::SetDynEq { block: blk, cfg });
                     }
                     14 => {
-                        trace.push(format!("{step}: ToggleAbCompare"));
+                        trace.push((step, TraceOp::ToggleAbCompare));
                         mgr.apply(TonexIntent::ToggleAbCompare);
                     }
                     _ => {
                         if ref_m.connected && (rng.next_u64() % 3 == 0) {
-                            trace.push(format!("{step}: handle_disconnect"));
+                            trace.push((step, TraceOp::HandleDisconnect));
                             mgr.demo_connected = false;
                             mgr.handle_disconnect();
                             ref_m.connected = false;
                         } else {
                             let active_slot = rng.usize(4) as u8;
-                            trace.push(format!("{step}: apply_telemetry(slot={active_slot})"));
+                            trace.push((step, TraceOp::ApplyTelemetry(active_slot)));
                             mgr.demo_connected = true;
                             ref_m.connected = true;
                             let t = pod_midi::tonex::TonexTelemetry {
@@ -16005,13 +16054,16 @@ mod undo_tests {
                         }
                     }
                 }
+                if trace_enabled {
+                    eprintln!("{}", format_trace(&trace[trace.len() - 1..]));
+                }
 
                 // Structural invariants checked after every step.
                 let assert_ctx = |cond: bool, msg: &str| {
                     if !cond {
                         panic!(
                             "Stateful model invariant failed (seed=0x{seed:016X}, step={step}): {msg}\nTrace:\n{}",
-                            trace.join("\n")
+                            format_trace(&trace)
                         );
                     }
                 };

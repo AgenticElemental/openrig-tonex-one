@@ -223,12 +223,18 @@ impl AudioRouteHandle {
         if let Ok(mut g) = self.cfg.lock() {
             *g = new_cfg;
         }
+        if let Some(h) = &self.supervisor {
+            h.thread().unpark();
+        }
     }
 
     /// Updates route policy (such as capture mode override).
     pub fn update_policy(&self, new_policy: RoutePolicy) {
         if let Ok(mut g) = self.policy.lock() {
             *g = new_policy;
+        }
+        if let Some(h) = &self.supervisor {
+            h.thread().unpark();
         }
     }
 
@@ -257,9 +263,22 @@ impl AudioRouteHandle {
 /// Joins a background audio/supervisor thread up to `max_wait` so a wedged USB/WASAPI kernel
 /// driver call (`IAudioClient::Stop`, `GetBuffer`, etc.) can never freeze the UI thread on exit.
 fn join_with_timeout(handle: JoinHandle<()>, max_wait: Duration) {
-    let deadline = Instant::now() + max_wait;
+    let start = Instant::now();
+    let deadline = start + max_wait;
+    for _ in 0..8 {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        thread::yield_now();
+    }
     while !handle.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
+        let poll = if start.elapsed() < Duration::from_millis(10) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(5)
+        };
+        thread::sleep(poll);
     }
     if handle.is_finished() {
         let _ = handle.join();
@@ -270,6 +289,7 @@ impl Drop for AudioRouteHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.supervisor.take() {
+            h.thread().unpark();
             join_with_timeout(h, Duration::from_millis(400));
         }
     }
@@ -613,7 +633,7 @@ fn supervisor_loop(
             if let Ok(mut t) = tel_lock.lock() {
                 *t = RouteTelemetry::default();
             }
-            thread::sleep(Duration::from_millis(40));
+            thread::park_timeout(Duration::from_millis(40));
             continue;
         }
 
@@ -633,7 +653,7 @@ fn supervisor_loop(
                     ..Default::default()
                 };
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::park_timeout(Duration::from_millis(50));
             continue;
         };
 
@@ -730,10 +750,33 @@ fn supervisor_loop(
             }
         }
 
-        thread::sleep(Duration::from_millis(45));
+        thread::park_timeout(Duration::from_millis(45));
     }
 
     if let Some(sess) = active.take() {
         sess.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_route_drop_is_prompt() {
+        let mut total_drop = Duration::ZERO;
+        for _ in 0..12 {
+            let handle = AudioRouteHandle::start(RouteConfig::default(), RoutePolicy::default());
+            // Let the supervisor park in park_timeout(40ms) before dropping so unpark() is exercised.
+            thread::sleep(Duration::from_millis(5));
+            let start = Instant::now();
+            drop(handle);
+            total_drop += start.elapsed();
+        }
+        assert!(
+            total_drop < Duration::from_millis(300),
+            "12 idle route drops took {:?} total (expected < 300 ms; sleep(40ms) takes ~420 ms)",
+            total_drop
+        );
     }
 }

@@ -3,9 +3,9 @@
 # Copy to `.github/workflows/linux-tests.yml` in the public openrig-tonex-one repo
 # (root holds `core/` and `tonex-one/software/`).
 #
-# Runs on every PR and on pushes to main so Linux-only paths (TONE3000 PKCE SHA-256,
-# Secret Service compile, eframe/tonex-one-software unit tests, openrig-fx, openrig-midi)
-# are checked without a local WSL machine.
+# Runs 4 parallel shards on native ARM64 (`ubuntu-24.04-arm`, 4 vCPU / 16 GB RAM on
+# public repos) with pruned mtime-aware Cargo caching, `mold` linking, and test
+# debuginfo/tracing disabled.
 
 name: Linux tests
 
@@ -18,38 +18,92 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_LOG: "off"
+  RUST_BACKTRACE: "0"
+  OPENRIG_TEST_TRACE: "0"
+  RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: test (${{ matrix.shard }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core-dsp
+            workspace: core
+            cargo_args: -p openrig-audio -p openrig-fx -p openrig-midi -p openrig-usb -p pod-tone3000
+            opt_level: "1"
+            apt: libdbus-1-dev libasound2-dev pkg-config mold
+          - shard: core-ui
+            workspace: core
+            cargo_args: -p openrig-core
+            opt_level: "0"
+            apt: libdbus-1-dev libasound2-dev pkg-config mold
+          - shard: software-crates
+            workspace: tonex-one/software
+            cargo_args: --locked -p pod-midi -p pod-store -p tonex-sdp
+            opt_level: "0"
+            apt: libasound2-dev pkg-config mold
+          - shard: software-app
+            workspace: tonex-one/software
+            cargo_args: --locked -p tonex-one-software
+            opt_level: "0"
+            apt: libdbus-1-dev libasound2-dev pkg-config mold
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.opt_level }}
+      CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.opt_level }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Rust toolchain
         run: |
-          rustup update stable
-          rustup default stable
+          if ! command -v rustc >/dev/null 2>&1; then
+            rustup update stable --no-self-update
+            rustup default stable
+          else
+            minor=$(rustc --version | sed -E 's/^rustc [0-9]+\.([0-9]+).*/\1/')
+            if [ "${minor:-0}" -lt 88 ]; then
+              rustup update stable --no-self-update
+              rustup default stable
+            fi
+          fi
+          rustc --version
+          echo "RUSTC_KEY=$(rustc -vV | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
 
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            tonex-one/software/target
-            core/target
-          key: linux-cargo-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}
-          restore-keys: linux-cargo-
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            ${{ matrix.workspace }}/target
+          key: v2-linux-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            v2-linux-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
+            v2-linux-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-
 
-      - name: System deps (GTK / xkbcommon / udev / D-Bus / ALSA for eframe + zbus + midir)
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev libgtk-3-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Restore git mtimes for incremental cache reuse
+        run: python3 core/packaging/ci_cache_prep.py restore-mtime "${{ matrix.workspace }}/target"
 
-      - name: "Test shared crates (incl. TONE3000 Linux crypto in core pod-tone3000)"
-        working-directory: core
-        run: cargo test -p openrig-audio -p openrig-core -p openrig-fx -p openrig-midi -p openrig-usb -p pod-tone3000
+      - name: System deps (minimal per shard + mold linker)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
 
-      - name: Test app + MIDI + store + SDP
-        working-directory: tonex-one/software
-        run: cargo test --locked -p tonex-one-software -p pod-midi -p pod-store -p tonex-sdp
-        env:
-          # Publishable key optional for unit tests; empty is fine for crypto/oauth unit tests.
-          TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}
+      - name: Test ${{ matrix.shard }}
+        working-directory: ${{ matrix.workspace }}
+        run: cargo test ${{ matrix.cargo_args }}
+
+      - name: Prune cache before save
+        if: success()
+        run: python3 core/packaging/ci_cache_prep.py prune "${{ matrix.workspace }}/target" "$HOME/.cargo"

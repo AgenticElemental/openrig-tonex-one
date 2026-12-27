@@ -37,7 +37,10 @@ while :; do
     # cancelled, but the run as a whole says failure: judge by the jobs.
     if [ "$concl" = failure ]; then
       jobs=$(gh run view "$id" -R $R --json jobs --jq '[.jobs[].conclusion] | unique | join(",")' 2>/dev/null)
-      [ "$jobs" = cancelled ] && concl=cancelled
+      case ",$jobs," in
+        *,failure,*) ;;
+        *,cancelled,*) concl=cancelled ;;
+      esac
     fi
     case "$concl" in
       success)

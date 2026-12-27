@@ -45,7 +45,7 @@ jobs:
   guard:
     # A build that just succeeded needs no check.
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Check the latest release has its macOS build
