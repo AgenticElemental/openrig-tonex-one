@@ -7,8 +7,9 @@
 //! - 2 CryBaby Manual Wah: p0 is the pedal position (heel 0 .. toe 127). Vocal band-pass.
 //! - 3 Q-Tron Bandpass: envelope up, vocal band-pass.
 //! - 4 LFO Auto-Filter: p0 is the LFO rate (0.25 .. 7.75 Hz). Resonant low-pass + band-pass.
-//! - 5 Ring Modulator (firmware `fx_ringmod.c`): sine ring modulator with pitch tracking
-//!   (default ratio 0.5), 10 ms carrier/mix/level smoothing, and input DC blocker.
+//! - 5 Ring Modulator (firmware `fx_ringmod.c`): sine ring modulator with direct YIN pitch
+//!   tracking (default ratio 0.5, continuous phase), 10 ms mix/level/manual-freq smoothing,
+//!   and input DC blocker.
 //! - 6..7: no model of their own; the firmware runs them as 0 (Auto-Wah, Env Up).
 //!
 //! Knobs: wah p0 Sensitivity / Pedal / Rate, p1 Resonance, p2 Range, p3 Mix;
@@ -193,11 +194,13 @@ impl Filter {
             s.fresh = false;
             s.last_seq = ctx.pitch.seq0;
         }
+        let mut new_pitch = false;
         if ctx.pitch.seq != s.last_seq {
             s.last_seq = ctx.pitch.seq;
             if (38.0..=1350.0).contains(&ctx.pitch.freq_hz) {
                 s.tracked_hz = ctx.pitch.freq_hz;
                 s.tracking_valid = true;
+                new_pitch = true;
             }
         }
         let manual_hz = 20.0 * fast_exp2(b.p[0] as f32 * (7.965_784 / 127.0));
@@ -212,6 +215,9 @@ impl Filter {
             s.mix = t_mix;
             s.gain = t_gain;
             s.primed = true;
+        } else if new_pitch {
+            // Follow accepted YIN estimates directly with continuous phase (no pitch glide).
+            s.inc = t_inc;
         }
         let k = coef_ms(10.0);
         let mut ph = s.phase;
@@ -271,16 +277,12 @@ mod tests {
         assert!((l[0] - 0.25).abs() < 1e-6 && (r[0] + 0.25).abs() < 1e-6);
         assert!(!f.rm.tracking_valid);
 
-        // New pitch reading starts gliding smoothly toward 220 Hz instead of jumping.
+        // New pitch reading snaps directly to 220 Hz on the first block (no extra pitch glide).
         let b_wet = FxBlock::new(5, [64, 64, 64, 127]);
         ctx.pitch.seq = 6;
         f.process(&mut l, &mut r, &b_wet, &ctx);
         let after_one = f.rm.inc / RM_INC_PER_HZ;
-        assert!(after_one > 221.0 && after_one < 320.0, "expected smooth glide, got {after_one}");
-        for _ in 0..100 {
-            f.process(&mut l, &mut r, &b_wet, &ctx);
-        }
-        assert!((f.rm.inc / RM_INC_PER_HZ - 220.0).abs() < 0.5);
+        assert!((after_one - 220.0).abs() < 0.5, "expected direct snap to 220 Hz, got {after_one}");
 
         // NaN / Inf inputs recover cleanly; extreme finite samples clamp to +-16.0.
         l[0] = f32::NAN;

@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.9] - 2026-12-27
+
+Test build with firmware **v1.4.24**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Ring Modulator direct pitch tracking (PR `#159` feedback from `@sleeping-curse`):** Removed the extra 10 ms carrier glide on accepted YIN pitch updates so tracked notes switch directly with continuous phase, while keeping 10 ms smoothing on live Ratio sweeps, Manual Frequency knob changes, Mix, and Level. Mirrored in `openrig-fx` Standalone DSP.
+
 ## [v1.6.3-rc.8] - 2026-12-27
 
 Test build with firmware **v1.4.23**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

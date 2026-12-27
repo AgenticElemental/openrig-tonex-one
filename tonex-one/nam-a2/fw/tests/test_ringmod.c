@@ -1,10 +1,10 @@
 /* Host unit tests for fx_ringmod.c (PR #159 by @sleeping-curse):
  *   sh fw/tests/run_host_tests.sh
  * Covers sideband purity, dry unity, level endpoints, phase continuity across
- * carrier jumps, smooth 10 ms pitch-tracking glide, live Ratio updates without
- * a new tuner seq, stale seq ignored after reset and Manual -> Tracking toggle,
- * ext[0]==0x80 safety, overload clamping, NaN input recovery, and runtime
- * 12/48-sample equivalence. */
+ * carrier jumps, direct YIN pitch tracking (no glide on new seq) while keeping
+ * 10 ms smoothing on Manual Frequency / live Ratio / Mix / Level, stale seq
+ * ignored after reset and Manual -> Tracking toggle, ext[0]==0x80 safety,
+ * overload clamping, NaN input recovery, and runtime 12/48-sample equivalence. */
 #ifndef DSP_RUNTIME_AUDIO_MODE
 #define DSP_RUNTIME_AUDIO_MODE 1
 #endif
@@ -137,15 +137,21 @@ static void test_tracking_glide_and_ratio(void) {
     run_blocks(&b, track_half, 480);
     CHECK(fabs(g_rm[0].inc / RM_INC_PER_HZ - hz(64)) < 0.2);
 
-    /* New note after reset starts smoothing toward 220 Hz instead of jumping immediately. */
+    /* New note after reset snaps directly to 220 Hz on the first block (no extra pitch glide). */
     test_tuner_state.freq_hz = 440.0f;
     test_tuner_state.seq = 11;
     run_blocks(&b, track_half, DSP_BLOCK_SIZE);
-    float after_one = g_rm[0].inc / RM_INC_PER_HZ;
-    CHECK(after_one > 221.0f && after_one < (float)hz(64));
+    CHECK(fabsf(g_rm[0].inc / RM_INC_PER_HZ - 220.0f) < 0.5f);
 
-    /* Settle to 220 Hz. */
-    run_blocks(&b, track_half, 4800);
+    /* Subsequent accepted YIN estimates step directly on the first block as well. */
+    test_tuner_state.freq_hz = 330.0f;
+    test_tuner_state.seq = 12;
+    run_blocks(&b, track_half, DSP_BLOCK_SIZE);
+    CHECK(fabsf(g_rm[0].inc / RM_INC_PER_HZ - 165.0f) < 0.5f);
+
+    test_tuner_state.freq_hz = 440.0f;
+    test_tuner_state.seq = 13;
+    run_blocks(&b, track_half, DSP_BLOCK_SIZE);
     CHECK(fabsf(g_rm[0].inc / RM_INC_PER_HZ - 220.0f) < 0.5f);
 
     /* Live Ratio change without bumping seq glides smoothly toward ~880 Hz (440 * x2). */
@@ -163,7 +169,7 @@ static void test_tracking_glide_and_ratio(void) {
     run_blocks(&b, manual_ext, 4800);
     CHECK(fabs(g_rm[0].inc / RM_INC_PER_HZ - hz(64)) < 0.5);
     test_tuner_state.freq_hz = 660.0f;
-    test_tuner_state.seq = 12;
+    test_tuner_state.seq = 14;
     run_blocks(&b, manual_ext, 480);
     run_blocks(&b, track_half, 4800);
     CHECK(fabs(g_rm[0].inc / RM_INC_PER_HZ - hz(64)) < 0.5);

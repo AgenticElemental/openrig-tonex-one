@@ -1,6 +1,7 @@
 /* Ring modulator, see fx_ringmod.h. No libm, no allocation.
  * Contributed by @sleeping-curse (PR #159), hardened for COLD_TEXT, runtime
- * 12/48-sample audio mode, smooth pitch tracking, and NaN recovery. */
+ * 12/48-sample audio mode, direct YIN pitch tracking (continuous phase, 10 ms
+ * smoothing kept on Manual Frequency, live Ratio sweeps, Mix, and Level), and NaN recovery. */
 #include "fx_ringmod.h"
 #include "dsp_math.h"
 #include "tuner.h"
@@ -73,6 +74,7 @@ COLD_TEXT void ringmod_process(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DS
 
     float manual_hz = 20.0f * fast_exp2(b->k[0] * (7.965784f / 127.0f));
     float t_hz = manual_hz;
+    uint8_t new_pitch = 0u;
 
     if (tracking) {
         const tuner_state_t *ts = tuner_state();
@@ -82,6 +84,7 @@ COLD_TEXT void ringmod_process(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DS
             if (ts->freq_hz >= 38.0f && ts->freq_hz <= 1350.0f) {
                 s->tracked_hz = ts->freq_hz;
                 s->tracking_valid = 1u;
+                new_pitch = 1u;
             }
         }
         if (s->tracking_valid) {
@@ -107,6 +110,10 @@ COLD_TEXT void ringmod_process(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DS
         s->mix = t_mix;
         s->gain = t_gain;
         s->primed = 1u;
+    } else if (new_pitch) {
+        /* Follow each accepted YIN estimate directly with continuous phase (no pitch glide),
+         * while Manual Frequency, live Ratio sweeps, Mix, and Gain stay 10 ms smoothed. */
+        s->inc = t_inc;
     }
 
     const float k = coef_ms(10.0f);
