@@ -34,6 +34,7 @@
 #include "hdr_adc.h"
 #include "usb_mono.h"
 #include "out_hold.h"
+#include "out_lim.h"
 #include "usb_dev.h"
 #include "usb_uac2.h"
 #include "cold.h"
@@ -4789,8 +4790,7 @@ COLD_TEXT void dsp_set_out_limiter(uint8_t en, uint8_t ceil_cc) {
     if (lin > 0.99f) lin = 0.99f;
     g_out_lim_ceil = lin;
     if (!g_dsp.out_lim_en) {
-        g_out_lim_g = 1.0f;
-        g_out_lim_hold = 0u;
+        out_lim_reset(&g_out_lim_g, &g_out_lim_hold);
         g_meter_lim_min_g = 1.0f;
     }
 }
@@ -6205,19 +6205,17 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         float ar = fast_abs(yr);
         float am = (al > ar) ? al : ar;
         if (lim_en) {
-            float g_tgt = (am > lim_ceil) ? (lim_ceil / am) : 1.0f;
-            if (g_tgt < lim_g) {
-                lim_g += 0.35f * (g_tgt - lim_g); /* ~0.10 ms fast transparent attack */
-                lim_hold = 96u;                   /* 2.0 ms peak hold avoids LF ripple */
-            } else if (lim_hold > 0u) {
-                lim_hold--;
-            } else {
-                lim_g += 0.00032f * (g_tgt - lim_g); /* ~65 ms smooth release */
-            }
-            yl *= lim_g;
-            yr *= lim_g;
-            am *= lim_g;
-            if (lim_g < lim_min) lim_min = lim_g;
+#if OUT_LIM_IN_EXT_ITCM
+            float lg = ext_itcm_ready()
+                ? out_lim_step(am, lim_ceil, &lim_g, &lim_hold)
+                : ((am > lim_ceil && am > 0.0f) ? (lim_ceil / am) : 1.0f);
+#else
+            float lg = out_lim_step(am, lim_ceil, &lim_g, &lim_hold);
+#endif
+            yl *= lg;
+            yr *= lg;
+            am *= lg;
+            if (lg < lim_min) lim_min = lg;
         }
         if (am > pk_out) pk_out = am;
         if (am > blk_out_max) blk_out_max = am;
@@ -6264,6 +6262,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         fx_reset_state();
         g_time_fx_sig_ok = 0u;
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
+        out_lim_reset(&lim_g, &lim_hold);
     }
     g_out_lim_g     = lim_g;
     g_out_lim_hold  = lim_hold;
@@ -6618,6 +6617,7 @@ COLD_TEXT void dsp_on_audio_mode_change(void) {
     g_time_fx_sig_ok = 0u;
     g_usb_primed = 0u;
     fx_on_audio_mode_change();
+    while (fx_background_step()) {}
     (void)dsp_tempo_apply();
     freeze_reset();
     cab_ir_on_audio_mode_change();
