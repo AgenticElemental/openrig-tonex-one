@@ -22,7 +22,7 @@ All locally built opt-in outputs (`openrig_cybt.hcd`, `tonex_one_plus_cybt.{bin,
 
 The CYBT-343026-01's internal SFLASH holds IK Multimedia's factory Bluetooth firmware (`v2.0.2`). **This toolchain never erases or writes CYBT SFLASH:**
 
-- `build_cybt.py` builds with `DIRECT_LOAD=1` and `DLConfigTargeting:RAM runtime`, emitting only `0xFC4C` (`WRITE_RAM` below `0x01000000`) records and a single final `0xFC4E` (`LAUNCH_RAM`) record.
+- `build_cybt.py` builds with `DIRECT_LOAD=1` and `DLConfigTargeting:RAM runtime`, emitting only `0xFC4C` (`WRITE_RAM` below `0x01000000`) records and a single final `0xFC4E` (`LAUNCH_RAM` below `0x01000000` or the `0xFFFFFFFF` ROM default-entry sentinel) record.
 - **Four independent runtime/build auditors** reject any `.hcd` containing any non-RAM write range or any other HCI opcode (such as SFLASH erase/program):
   1. `tonex-one/nam-a2/fw/cybt/build_cybt.py` (`audit_hcd`) at build time.
   2. `tonex-one/nam-a2/fw/build_and_boot.py` (`_audit_cybt_hcd`) and `tonex-sdp` (`audit_cybt_hcd_ram_only`) before SDP RAM boot.
@@ -38,7 +38,7 @@ The CYBT-343026-01's internal SFLASH holds IK Multimedia's factory Bluetooth fir
 1. **BLE-MIDI Central (Direct Foot Controller Link):**
    - Active-scans (with duty cycling while idle) for:
      - Standard **BLE-MIDI 1.0** service UUID `03B80E5A-EDE8-4B33-A751-6CE34EC4C700`
-     - **M-VAVE / Sinco** and common BLE-MIDI controllers that omit the standard BLE-MIDI UUID from primary advertising packets (Sinco service UUID `75F2370B-B752-4C38-92F0-D9D7F4FB984B`, manufacturer data tag `"sinco"`, or firmware scanner name keywords `footctrl`, `chocolate`, `m-vave`, `mvave`, `cuvave`, `sinco`, `midi`, `airstep`, `xsonic`, `widi`, `blueboard`, `ampero`, `fs-1-wl`, `openrig` — excluding `"tonex"` so another pedal is never mistaken for a controller; the companion Windows desktop scanner in `openrig-midi` uses the Sinco UUID/manufacturer tag plus the 10 dedicated controller keywords)
+     - **M-VAVE / Sinco** and common BLE-MIDI controllers that omit the standard BLE-MIDI UUID from primary advertising packets (Sinco service UUID `75F2370B-B752-4C38-92F0-D9D7F4FB984B`, manufacturer data tag `"sinco"`, or firmware scanner name keywords `footctrl`, `chocolate`, `m-vave`, `mvave`, `cuvave`, `sinco`, `midi`, `airstep`, `xsonic`, `widi`, `blueboard`, `ampero`, `fs-1-wl`, `openrig`, excluding `"tonex"` so another pedal is never mistaken for a controller)
    - Connects directly, discovers the BLE-MIDI I/O characteristic (`7772E5DB-3868-4112-A1A9-F2669D106BF3`), enables notifications, decodes BLE-MIDI 1.0 timestamped packets (including running status and MMC), and forwards raw MIDI straight into OpenRig's on-pedal controller path (`on_controller_midi`).
    - Triggers the pedal's **3-blink blue ALT ready cue** on connect, supports **ALT + controller button** preset learning on the pedal, and runs the same **64-entry onboard flash MIDI map** as USB Host controllers.
    - Reconnects automatically when the controller or pedal is power-cycled.
@@ -81,7 +81,7 @@ python tonex-one/nam-a2/fw/cybt/build_cybt.py --sdk-dir ~/cybt_sdk
 
 *(Or set `CYBT_SDK_DIR=~/cybt_sdk` and omit `--sdk-dir`.)*
 
-This compiles `openrig_cybt.c` + `app_bt_cfg.c`, packs the RAM-only HCD, verifies every record is strictly `0xFC4C` (RAM `< 0x01000000`) + 1 final `0xFC4E` (`LAUNCH_RAM`), and writes the gitignored output to:
+This compiles `openrig_cybt.c` + `app_bt_cfg.c`, packs the RAM-only HCD, verifies every record is strictly `0xFC4C` (RAM `< 0x01000000`) + 1 final `0xFC4E` (`LAUNCH_RAM` `< 0x01000000` or `0xFFFFFFFF` ROM default-entry sentinel), and writes the gitignored output to:
 
 ```text
 tonex-one/software/assets/firmware/openrig_cybt.hcd
@@ -124,13 +124,13 @@ With this locally built app:
 
 ## Standalone Setup (Mapping Your BLE Foot Controller)
 
-OpenRig `v1.3.46+` has no hardcoded default PC/CC actions — unmapped controllers do nothing until mapped into the pedal's onboard flash table:
+OpenRig `v1.3.46+` has no hardcoded default PC/CC actions; unmapped controllers do nothing until mapped into the pedal's onboard flash table:
 
 1. Connect the TONEX ONE+ to your PC via **USB-C** (with installed Step 3 firmware).
-2. Map presets/controls on the **wired/pedal map** — for example: **MIDI pill → Quick setup → Map presets to Program Change 0–15** (channel 1) → **Apply**. Wait for the status bar to confirm the mappings synced to pedal onboard memory.
+2. Map presets/controls on the **wired/pedal map** (for example: **MIDI pill -> Quick setup -> Map presets to Program Change 0-15** (channel 1) -> **Apply**). Wait for the status bar to confirm the mappings synced to pedal onboard memory.
    *(Note: mappings learned while a Bluetooth controller is connected to the PC app stay app-only and are not written to the pedal.)*
 3. Alternatively, once your BLE controller connects standalone (ALT LED blinks blue 3 times), you can bind any preset directly on the pedal by selecting a preset, holding **ALT**, and pressing the desired footswitch button.
-4. Unplug USB-C and power the TONEX ONE+ from 9 V DC (or a USB wall adapter). Turn on your BLE-MIDI foot controller — the pedal connects automatically within a couple of seconds.
+4. Unplug USB-C and power the TONEX ONE+ from 9 V DC (or a USB wall adapter). Turn on your BLE-MIDI foot controller; the pedal connects automatically within a couple of seconds.
 
 ---
 
@@ -162,7 +162,7 @@ Bench RF walk-tests with the TONEX ONE+ and an original **M-VAVE Chocolate (`Cho
 - **SDP RAM-boot staging (OCRAM2):** `0x2020_8000..0x2021_FFFF` (`96 KB` max: 16-byte header `[magic="BDCH", len, crc32, 0]` + `.hcd`). Copied to SDRAM inside `sdram_init()` before `dsp_init()` claims FXRAM at `0x2020_0000`.
 - **QSPI Flash slot (Step 3):** `0x06_8000..0x07_FFFF` (`96 KB`, right after the `256 KB` `.cold.bin` at `0x02_8000..0x06_7FFF`). Total installed boot image grows from `416 KB` (`0x6_8000`) to `512 KB` (`0x8_0000`), leaving `512 KB` of margin before persisted presets at `0x10_0000`.
 
-### Multiplexed `LPUART7` Frame Format (`bt_cybt.c` ↔ `openrig_cybt.c`)
+### Multiplexed `LPUART7` Frame Format (`bt_cybt.c` <-> `openrig_cybt.c`)
 
 ```text
 [0xAA, 0x55, channel, len_lo, len_hi, payload[len]]   (len <= 252)
@@ -170,7 +170,7 @@ Bench RF walk-tests with the TONEX ONE+ and an original **M-VAVE Chocolate (`Cho
 
 - `0x01` (`CH_APP_DATA`): Raw OpenRig App GATT peripheral byte stream (bidirectional)
 - `0x02` (`CH_CTRL_MIDI`): Decoded raw MIDI messages from/to the connected BLE-MIDI controller
-- `0x03` (`CH_CONTROL`): Host→CYBT commands (`0x01 SET_CONFIG`, `0x02 CTRL_SCAN_MODE`, `0x03 CTRL_CONNECT`, `0x04 CTRL_DISCONNECT`, `0x05 PING`, `0x06 RADAR_SCAN`) and CYBT→Host events (`0x80 READY`, `0x81 APP_STATE`, `0x82 CTRL_STATE`, `0x83 APP_FLOW`, `0x84 CTRL_DIAG`, `0x85 RADAR_ENTRY`)
+- `0x03` (`CH_CONTROL`): Host->CYBT commands (`0x01 SET_CONFIG`, `0x02 CTRL_SCAN_MODE`, `0x03 CTRL_CONNECT`, `0x04 CTRL_DISCONNECT`, `0x05 PING`, `0x06 RADAR_SCAN`) and CYBT->Host events (`0x80 READY`, `0x81 APP_STATE`, `0x82 CTRL_STATE`, `0x83 APP_FLOW`, `0x84 CTRL_DIAG`, `0x85 RADAR_ENTRY`)
 
 ### On-Device Diagnostics (`0x6B 0x0B` SysEx, Editor Role Over USB Only)
 

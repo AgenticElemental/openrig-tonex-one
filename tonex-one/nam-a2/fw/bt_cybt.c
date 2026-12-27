@@ -375,6 +375,11 @@ COLD_TEXT static int bt_hcd_validate_cold(const uint8_t *ptr, uint32_t len, uint
             if (addr >= 0x01000000u || dlen > (0x01000000u - addr)) return 0;
         } else if (op == 0xFC4Eu) {
             if (plen != 4u || (off + 3u + (uint32_t)plen) != len) return 0;
+            uint32_t launch_addr = (uint32_t)ptr[off + 3u]
+                                 | ((uint32_t)ptr[off + 4u] << 8)
+                                 | ((uint32_t)ptr[off + 5u] << 16)
+                                 | ((uint32_t)ptr[off + 6u] << 24);
+            if (launch_addr >= 0x01000000u && launch_addr != 0xFFFFFFFFu) return 0;
             launches++;
         } else {
             return 0;

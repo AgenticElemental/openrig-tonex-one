@@ -313,6 +313,10 @@ fn audit_cybt_hcd_ram_only(data: &[u8]) -> Result<()> {
                 if plen != 4 || off != data.len() {
                     bail!("Refusing RAM boot: CYBT LAUNCH_RAM must be a 4-byte final record");
                 }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if addr >= 0x0100_0000 && addr != 0xFFFF_FFFF {
+                    bail!("Refusing RAM boot: forbidden non-RAM CYBT LAUNCH_RAM address 0x{addr:08X}");
+                }
                 launches += 1;
             }
             _ => bail!("Refusing RAM boot: forbidden CYBT HCD opcode 0x{op:04X}"),
@@ -464,6 +468,17 @@ mod bundled_version_tests {
         let mut bad_op = valid.clone();
         bad_op[0..2].copy_from_slice(&0xFCCEu16.to_le_bytes());
         assert!(audit_cybt_hcd_ram_only(&bad_op).is_err());
+
+        // Accept ROM default-entry sentinel 0xFFFF_FFFF emitted by Infineon cgs
+        let mut rom_sentinel = valid.clone();
+        let launch_off = rom_sentinel.len() - 4;
+        rom_sentinel[launch_off..].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        audit_cybt_hcd_ram_only(&rom_sentinel).expect("0xFFFF_FFFF ROM sentinel LAUNCH_RAM");
+
+        // Reject non-RAM LAUNCH_RAM address (>= 0x0100_0000, excluding 0xFFFF_FFFF)
+        let mut bad_launch = valid.clone();
+        bad_launch[launch_off..].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        assert!(audit_cybt_hcd_ram_only(&bad_launch).is_err());
 
         // Reject missing LAUNCH_RAM
         assert!(audit_cybt_hcd_ram_only(&valid[..9]).is_err());

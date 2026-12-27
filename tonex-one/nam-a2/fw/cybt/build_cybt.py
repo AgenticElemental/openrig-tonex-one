@@ -2,7 +2,7 @@
 """Build RAM-only (DIRECT_LOAD=1) dual-role CYW20706A2 firmware for TONEX ONE+ CYBT-343026-01.
 
 Produces openrig_cybt.hcd containing ONLY 0xFC4C (WRITE_RAM) and 0xFC4E (LAUNCH_RAM)
-records — zero SFLASH writes; power cycling always returns the module to stock IK firmware.
+records -- zero SFLASH writes; power cycling always returns the module to stock IK firmware.
 
 Requires Infineon public ModusToolbox BT SDK repos checked out under --sdk-dir (or CYBT_SDK_DIR):
   20706A2, TARGET_CYBT-343026-EVAL, btsdk-include, btsdk-tools
@@ -101,6 +101,9 @@ def audit_hcd(hcd_path: Path) -> None:
         elif op == 0xFC4E:
             if plen != 4 or off != len(data):
                 raise SystemExit("REFUSED: LAUNCH_RAM must be a 4-byte final record")
+            launch_addr = struct.unpack_from("<I", payload, 0)[0]
+            if launch_addr >= 0x01000000 and launch_addr != 0xFFFFFFFF:
+                raise SystemExit(f"REFUSED: non-RAM LAUNCH_RAM address 0x{launch_addr:08X}")
             launches += 1
         else:
             raise SystemExit(f"REFUSED: forbidden HCD opcode 0x{op:04X}")
@@ -272,6 +275,7 @@ def main():
 
     audit_hcd(hcd_file)
     out_path = Path(args.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(hcd_file, out_path)
     shutil.rmtree(build)
 

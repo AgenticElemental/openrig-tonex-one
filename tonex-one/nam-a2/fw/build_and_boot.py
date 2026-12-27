@@ -602,6 +602,9 @@ def _audit_cybt_hcd(data: bytes) -> None:
         elif op == 0xFC4E:
             if plen != 4 or off != len(data):
                 raise SystemExit("REFUSED: CYBT LAUNCH_RAM must be a 4-byte final record")
+            launch_addr = struct.unpack_from("<I", payload, 0)[0]
+            if launch_addr >= 0x01000000 and launch_addr != 0xFFFFFFFF:
+                raise SystemExit(f"REFUSED: non-RAM CYBT LAUNCH_RAM address 0x{launch_addr:08X}")
             launches += 1
         else:
             raise SystemExit(f"REFUSED: forbidden CYBT HCD opcode 0x{op:04X}")

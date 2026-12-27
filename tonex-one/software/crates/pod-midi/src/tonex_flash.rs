@@ -47,7 +47,8 @@ pub struct BundledImages<'a> {
 }
 
 /// Validates that a CYW20706A2 `.hcd` image contains strictly volatile RAM downloads (`0xFC4C`
-/// below `0x0100_0000`) and a single final `0xFC4E` RAM launch — never any SFLASH write opcode.
+/// below `0x0100_0000`) and a single final `0xFC4E` RAM launch (`< 0x0100_0000` or the
+/// `0xFFFF_FFFF` ROM default-entry sentinel) -- never any SFLASH write opcode.
 pub fn audit_cybt_hcd_ram_only(data: &[u8]) -> Result<(), String> {
     let mut off = 0usize;
     let mut launches = 0usize;
@@ -76,6 +77,10 @@ pub fn audit_cybt_hcd_ram_only(data: &[u8]) -> Result<(), String> {
             0xFC4E => {
                 if plen != 4 || off != data.len() {
                     return Err("CYBT LAUNCH_RAM must be a 4-byte final record.".into());
+                }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if addr >= 0x0100_0000 && addr != 0xFFFF_FFFF {
+                    return Err(format!("Forbidden non-RAM CYBT LAUNCH_RAM address 0x{addr:08X}."));
                 }
                 launches += 1;
             }
@@ -1617,6 +1622,17 @@ mod tests {
         bad_hcd[3..7].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
         let bad_imgs = BundledImages { cybt_hcd: Some(&bad_hcd), ..imgs };
         assert!(build_openrig_qspi_image(&fcb, &bad_imgs).is_err());
+
+        let mut sentinel_hcd = valid_hcd.clone();
+        let launch_off = sentinel_hcd.len() - 4;
+        sentinel_hcd[launch_off..].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let sentinel_imgs = BundledImages { cybt_hcd: Some(&sentinel_hcd), ..imgs };
+        assert!(build_openrig_qspi_image(&fcb, &sentinel_imgs).is_ok());
+
+        let mut bad_launch = valid_hcd.clone();
+        bad_launch[launch_off..].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        let bad_launch_imgs = BundledImages { cybt_hcd: Some(&bad_launch), ..imgs };
+        assert!(build_openrig_qspi_image(&fcb, &bad_launch_imgs).is_err());
     }
 
     pub(super) fn synthetic_stock_dump() -> Vec<u8> {
