@@ -1,4 +1,4 @@
-﻿//! OpenRig for ToneX One: the app as a library. The desktop binary (`main.rs`) calls
+//! OpenRig for ToneX One: the app as a library. The desktop binary (`main.rs`) calls
 //! [`run_desktop`]; on Android, `scripts/build-android-app.ps1` links this crate as the APK's native
 //! library (`libtonex_one_software.so`) and the activity enters at [`android_main`].
 
@@ -102,5 +102,3 @@ mod data_dir_tests {
         assert_eq!(crate::app::TonexOneRig::meta().data_dir(), pod_store::data_dir());
     }
 }
-
-// ci incremental benchmark
