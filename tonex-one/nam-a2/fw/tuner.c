@@ -10,13 +10,20 @@
  * ============================================================================ */
 
 #define TUNER_N              1024u
-#define TUNER_W              512u   /* correlation window length */
+#define TUNER_W              512u   /* correlation window length (visual tuner) */
+#define TUNER_W_TRACK        320u   /* 26.7 ms (> TUNER_TAU_MAX=310, >= 1 cycle down to 38.7 Hz, /4 unrolled) */
+#define TUNER_SNAP_TRACK     640u   /* TUNER_W_TRACK + TUNER_TAU_MAX + 10 headroom <= TUNER_N */
 #define TUNER_TAU_MIN        9u     /* 12000 / 9   = 1333 Hz */
 #define TUNER_TAU_MAX        310u   /* 12000 / 310 = 38.7 Hz (below low Bass E1!) */
 #define TUNER_LAGS_PER_BLOCK 14u    /* visual tuner UI active */
-#define TUNER_LAGS_TRACK     4u     /* background Feedbacker tracking: ~3.5x lower peak CPU */
+#define TUNER_LAGS_TRACK     12u    /* 12 * 320 = 3,840 MACs/ms (~2.6% CPU in ITCM, ~half of visual tuner) */
 #define TUNER_PERIOD_ACTIVE  35u    /* ms between YIN starts when visual tuner is open */
-#define TUNER_PERIOD_TRACK   60u    /* ms between YIN starts when only Feedbacker tracks */
+#define TUNER_PERIOD_TRACK   12u    /* ms between background YIN starts while playing */
+#define TUNER_IDLE_RECHECK   2u     /* ms between noise-gate checks while silent */
+
+_Static_assert((TUNER_W_TRACK % 4u) == 0u, "TUNER_W_TRACK must be a multiple of 4");
+_Static_assert(TUNER_SNAP_TRACK <= TUNER_N, "TUNER_SNAP_TRACK must fit in g_snap");
+_Static_assert(TUNER_SNAP_TRACK >= TUNER_W_TRACK + TUNER_TAU_MAX, "TUNER_SNAP_TRACK must cover W_TRACK + TAU_MAX");
 
 /* The sample buffers (9.4 KB) live in zero-wait ITCM, uninitialised (tuner_init clears the ring;
  * the snapshot and the difference row are written before they're read). They used to sit in OCRAM
@@ -37,6 +44,7 @@ static float    g_lp2              __attribute__((section(".dtcm")));
 /* Incremental YIN search state */
 static uint8_t  g_yin_busy         __attribute__((section(".dtcm")));
 static uint8_t  g_yin_valley       __attribute__((section(".dtcm"))); /* entered first valley < 0.18 */
+static uint8_t  g_yin_track_mode   __attribute__((section(".dtcm"))); /* 1 when current scan uses fast background window */
 static uint16_t g_yin_tau          __attribute__((section(".dtcm")));
 static uint16_t g_yin_end_tau      __attribute__((section(".dtcm"))); /* last lag populated (early exit) */
 static float    g_yin_run_sum      __attribute__((section(".dtcm")));
@@ -77,9 +85,11 @@ void tuner_init(void) {
     g_lp1 = g_lp2 = 0.0f;
     g_yin_busy = 0u;
     g_yin_valley = 0u;
+    g_yin_track_mode = 0u;
     g_yin_end_tau = TUNER_TAU_MAX;
     g_hold_blocks = 0u;
     g_cents_smooth = 0.0f;
+    g_track = 0u;
 }
 
 void tuner_set_active(int on) {
@@ -91,6 +101,7 @@ void tuner_set_active(int on) {
     g_ts.freq_hz = 0.0f;
     g_yin_busy = 0u;
     g_yin_valley = 0u;
+    g_yin_track_mode = 0u;
     g_yin_end_tau = TUNER_TAU_MAX;
     g_since_start = 0u;
     g_hold_blocks = 0u;
@@ -167,7 +178,14 @@ void tuner_track(void) {
 
 void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
     if (!g_ts.active) {
-        if (!g_track) { g_ts.level = 0.0f; return; }
+        if (!g_track) {
+            g_ts.level = 0.0f;
+            g_yin_busy = 0u;
+            g_yin_valley = 0u;
+            g_yin_track_mode = 0u;
+            g_yin_end_tau = TUNER_TAU_MAX;
+            return;
+        }
         g_track--;
     }
 
@@ -202,23 +220,53 @@ void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
     uint32_t period = (g_ts.active ? TUNER_PERIOD_ACTIVE : TUNER_PERIOD_TRACK) * DSP_BLK_PER_MS;
     g_since_start++;
     if (!g_yin_busy && g_since_start >= period) {
-        g_since_start = 0u;
-        /* Unroll ring into linear snapshot & compute RMS energy */
-        float energy = 0.0f;
-        uint32_t start = wr - TUNER_N;
-        for (uint32_t i = 0; i < TUNER_N; i++) {
-            float s = g_ring[(start + i) & (TUNER_N - 1u)];
-            g_snap[i] = s;
-            if (i < TUNER_W) energy += s * s;
-        }
-        /* Noise gate threshold (~-52 dBFS RMS) so ambient hum never triggers false notes */
-        if (energy > 0.0020f) {
-            g_yin_busy    = 1u;
-            g_yin_valley  = 0u;
-            g_yin_tau     = 1u;
-            g_yin_end_tau = TUNER_TAU_MAX;
-            g_yin_run_sum = 0.0f;
-            g_diff[0]     = 1.0f;
+        if (g_ts.active) {
+            g_since_start = 0u;
+            /* Unroll ring into linear snapshot & compute RMS energy */
+            float energy = 0.0f;
+            uint32_t start = wr - TUNER_N;
+            for (uint32_t i = 0; i < TUNER_N; i++) {
+                float s = g_ring[(start + i) & (TUNER_N - 1u)];
+                g_snap[i] = s;
+                if (i < TUNER_W) energy += s * s;
+            }
+            /* Noise gate threshold (~-52 dBFS RMS) so ambient hum never triggers false notes */
+            if (energy > 0.0020f) {
+                g_yin_busy       = 1u;
+                g_yin_valley     = 0u;
+                g_yin_track_mode = 0u;
+                g_yin_tau        = 1u;
+                g_yin_end_tau    = TUNER_TAU_MAX;
+                g_yin_run_sum    = 0.0f;
+                g_diff[0]        = 1.0f;
+            }
+        } else {
+            /* Fast newest-anchored background tracking (Ring Modulator, Feedbacker):
+             * check newest TUNER_W_TRACK samples first so silence skips the snapshot copy
+             * and stays armed to re-check every TUNER_IDLE_RECHECK ms instead of sleeping. */
+            float energy = 0.0f;
+            uint32_t a_start = wr - TUNER_W_TRACK;
+            for (uint32_t i = 0; i < TUNER_W_TRACK; i++) {
+                float s = g_ring[(a_start + i) & (TUNER_N - 1u)];
+                energy += s * s;
+            }
+            if (energy > (0.0020f * ((float)TUNER_W_TRACK / (float)TUNER_W))) {
+                g_since_start = 0u;
+                uint32_t snap_start = wr - TUNER_SNAP_TRACK;
+                for (uint32_t i = 0; i < TUNER_SNAP_TRACK; i++) {
+                    g_snap[i] = g_ring[(snap_start + i) & (TUNER_N - 1u)];
+                }
+                g_yin_busy       = 1u;
+                g_yin_valley     = 0u;
+                g_yin_track_mode = 1u;
+                g_yin_tau        = 1u;
+                g_yin_end_tau    = TUNER_TAU_MAX;
+                g_yin_run_sum    = 0.0f;
+                g_diff[0]        = 1.0f;
+            } else {
+                uint32_t recheck = TUNER_IDLE_RECHECK * DSP_BLK_PER_MS;
+                g_since_start = (period > recheck) ? (period - recheck) : 0u;
+            }
         }
     }
 
@@ -226,17 +274,19 @@ void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
     if (g_yin_busy) {
         uint16_t tau = g_yin_tau;
         float rsum = g_yin_run_sum;
-        uint16_t lags = g_ts.active ? TUNER_LAGS_PER_BLOCK : TUNER_LAGS_TRACK;
+        uint16_t lags = g_yin_track_mode ? TUNER_LAGS_TRACK : TUNER_LAGS_PER_BLOCK;
         lags = (uint16_t)((lags + DSP_BLK_PER_MS - 1u) / DSP_BLK_PER_MS);
         uint16_t end_tau = (uint16_t)(tau + lags);
         if (end_tau > (uint16_t)(TUNER_TAU_MAX + 1u)) end_tau = (uint16_t)(TUNER_TAU_MAX + 1u);
 
+        const uint32_t win = g_yin_track_mode ? TUNER_W_TRACK : TUNER_W;
+        const float *a = g_yin_track_mode ? (g_snap + (TUNER_SNAP_TRACK - TUNER_W_TRACK)) : g_snap;
+
         for (; tau < end_tau; tau++) {
             /* 4x unrolled independent accumulators break the Cortex-M7 FPU serial add dependency */
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            const float *a = g_snap;
-            const float *b = g_snap + tau;
-            for (uint32_t j = 0; j < TUNER_W; j += 4u) {
+            const float *b = g_yin_track_mode ? (a - tau) : (g_snap + tau);
+            for (uint32_t j = 0; j < win; j += 4u) {
                 float x0 = a[j]      - b[j];
                 float x1 = a[j + 1u] - b[j + 1u];
                 float x2 = a[j + 2u] - b[j + 2u];

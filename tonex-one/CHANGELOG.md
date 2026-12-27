@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.10] - 2026-12-27
+
+Test build with firmware **v1.4.25**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Faster background YIN pitch tracking for Ring Modulator and Feedbacker (PR `#159` follow-up):** Anchored background tracking (`!active`) to the newest `320` samples (`26.7 ms`, `TUNER_SNAP_TRACK = 640`), stayed armed during silence with a `2 ms` noise-gate re-check instead of sleeping `60 ms`, and increased background lag step from `4` to `12` lags/ms (~half the visual tuner's MAC budget in zero-wait ITCM). Cuts Drop C note-change latency ~3x (from `82-194 ms` down to `~36-71 ms`) with zero intermediate bogus frequencies, while leaving visual tuner mode (`active == 1`) bit-identical for `parity/`. Mirrored in `openrig-fx` Standalone DSP.
+
 ## [v1.6.3-rc.9] - 2026-12-27
 
 Test build with firmware **v1.4.24**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
