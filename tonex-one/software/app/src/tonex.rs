@@ -763,6 +763,7 @@ struct AutoPushCaps {
     eq_per_block: bool,
     v16_fw: bool,
     v144_fw: bool,
+    ext_ctrl_fw: bool,
     dyneq_fw: bool,
     dyneq_block_fw: bool,
     nam_cal_fw: bool,
@@ -1081,11 +1082,17 @@ impl AutoPushJob {
                         }
                     }
                 }
+                let resolved_knobs = p.knob_mode().resolve(p.knobs, caps.global_knobs);
                 if let Err(e) = dev.set_knob_map_opt(
                     Some(slot),
-                    &p.knob_mode().resolve(p.knobs, caps.global_knobs).to_wire(),
+                    &resolved_knobs.to_wire(),
                 ) {
                     record_err(slot, &mut slot_ok, &mut first_error, format!("knob map: {e}"));
+                }
+                if caps.ext_ctrl_fw {
+                    if let Err(e) = dev.set_ext_ctrl(Some(slot), resolved_knobs.ext_ctrl) {
+                        record_err(slot, &mut slot_ok, &mut first_error, format!("ext ctrl: {e}"));
+                    }
                 }
                 if let Err(e) = dev.set_slot_draft(slot, false) {
                     record_err(slot, &mut slot_ok, &mut first_error, format!("slot draft: {e}"));
@@ -1904,6 +1911,9 @@ pub enum TonexIntent {
     /// Reassign a pedal knob on the active preset: `layer` 0 = Main / 1 = ALT, `knob` 0..2 =
     /// Bass / Mid / Treble; `None` puts it back on its built-in job.
     SetKnob { layer: usize, knob: usize, target: Option<TonexKnobTarget> },
+    /// Reassign the full-size TONEX Pedal EXT CONTROL expression pedal on the active preset
+    /// (`0x6B 0x0B`, #183). `None` returns it to the built-in default (Output block Master Volume).
+    SetExtCtrlKnob { target: Option<TonexKnobTarget> },
     /// Which knob map the active preset uses.
     SetKnobMode(KnobMode),
     /// Answer to the pending [`IrPrompt`].
@@ -2122,6 +2132,7 @@ struct PulledSlotData {
     slot: u8,
     stored: Option<tonex::StoredPreset>,
     v16_extras: Option<TonexV16PresetExtras>,
+    ext_ctrl: Option<Option<TonexKnobTarget>>,
     assets_meta: Option<[tonex::SlotAssetMeta; 4]>,
     downloaded: Vec<(AssetPullItem, Vec<u8>)>,
 }
@@ -2200,6 +2211,7 @@ impl PedalPullJob {
         end_slot: u8,
         pull_assets: bool,
         pull_v16: bool,
+        pull_ext_ctrl: bool,
         ctx: egui::Context,
     ) -> Self {
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -2215,7 +2227,7 @@ impl PedalPullJob {
                 completed_bg.fetch_add(1, Ordering::Relaxed);
                 ctx.request_repaint();
             };
-            let data = run_pedal_pull(&mut dev, start_slot, end_slot, pull_assets, pull_v16, &cancel_bg, &on_slot_done);
+            let data = run_pedal_pull(&mut dev, start_slot, end_slot, pull_assets, pull_v16, pull_ext_ctrl, &cancel_bg, &on_slot_done);
             let _ = done_tx.send((dev, data));
             ctx.request_repaint();
         });
@@ -2356,6 +2368,7 @@ fn run_pedal_pull(
     end_slot: u8,
     pull_assets: bool,
     pull_v16: bool,
+    pull_ext_ctrl: bool,
     cancel: &std::sync::atomic::AtomicBool,
     on_slot_done: &dyn Fn(),
 ) -> PulledBankData {
@@ -2521,10 +2534,30 @@ fn run_pedal_pull(
             }
         }
 
+        let mut ext_ctrl: Option<Option<TonexKnobTarget>> = None;
+        if stored.is_some() && pull_ext_ctrl && !cancelled() {
+            if dev.get_ext_ctrl(Some(slot)).is_err() || dev.is_stalled() {
+                out.failure = Some(PullFailure::LinkLost);
+                return out;
+            }
+            let ec_deadline = Instant::now() + Duration::from_millis(450);
+            while Instant::now() < ec_deadline && !cancelled() {
+                match dev.poll_timeout(Duration::from_millis(15)) {
+                    Some(TonexEvent::V16ExtCtrl { target: Some(s), ext_ctrl: ec }) if s == slot => {
+                        ext_ctrl = Some(ec);
+                        break;
+                    }
+                    Some(ev) => keep_passthrough(&mut out.passthrough, ev),
+                    None => {}
+                }
+            }
+        }
+
         out.slots.push(PulledSlotData {
             slot,
             stored,
             v16_extras,
+            ext_ctrl,
             assets_meta,
             downloaded,
         });
@@ -3946,7 +3979,16 @@ impl TonexManager {
         let eq_ext = eq_ext_set_from_fx_state(&sp.fx, &p.eq_ext);
         let knob_mode = p.knob_mode();
         let knobs = if knob_mode == KnobMode::Custom {
-            sp.fx.knobs.map(|raw| TonexKnobMap::from_wire(&raw)).unwrap_or(p.knobs)
+            let kept_ext = self
+                .pedal_stored
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+                .map_or(p.knobs.ext_ctrl, |s| s.knobs.ext_ctrl);
+            sp.fx.knobs.map(|raw| {
+                let mut km = TonexKnobMap::from_wire(&raw);
+                km.ext_ctrl = kept_ext;
+                km
+            }).unwrap_or(p.knobs)
         } else {
             p.knobs
         };
@@ -4188,6 +4230,10 @@ impl TonexManager {
                 }
             }
             let _ = dev.set_knob_map_opt(Some(slot), &knobs);
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                let ext = snap.knob_mode.resolve(snap.knobs, self.global_knobs).ext_ctrl;
+                let _ = dev.set_ext_ctrl(Some(slot), ext);
+            }
             let _ = dev.set_slot_draft(slot, false);
         }
         self.put_slot_type_mem(slot, &snap.type_mem);
@@ -4323,9 +4369,13 @@ impl TonexManager {
                     let _ = dev.set_v16_env_trig(None, &snap.v16_extras.env_trig);
                 }
             }
-            let knob_wire = snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire();
+            let resolved_knobs = snap.knob_mode.resolve(snap.knobs, self.global_knobs);
+            let knob_wire = resolved_knobs.to_wire();
             if hw.is_none_or(|h| h.knobs != Some(knob_wire)) {
                 let _ = dev.set_knob_map(0x7F, &knob_wire);
+            }
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                let _ = dev.set_ext_ctrl(None, resolved_knobs.ext_ctrl);
             }
         }
         // Last: a Time / Rate the chain sent frees that block on the pedal, the divisions put it back.
@@ -4482,6 +4532,10 @@ impl TonexManager {
     /// runs (gates hardware SysEx sends/jobs).
     pub fn hw_supports_v16(&self) -> bool {
         self.connected_fw_from((1, 4, 0))
+    }
+
+    pub fn has_ext_ctrl_fw(&self) -> bool {
+        self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW)
     }
 
     /// True offline or when connected to OpenRig firmware v1.4.3+.
@@ -4866,6 +4920,81 @@ impl TonexManager {
                     self.v16_extras.env_trig = cfg;
                 }
             }
+            TonexEvent::V16ExtCtrl { target, ext_ctrl } => {
+                if other {
+                    return;
+                }
+                if let Some(slot) = target {
+                    let idx = self.clamp_slot(slot) as usize;
+                    if save_suppressed_for(self, slot) {
+                        return;
+                    }
+                    let stored_is_global = self
+                        .pedal_stored
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|st| st.knob_mode == KnobMode::Global);
+                    let pc_is_global = self
+                        .setlists
+                        .get(self.active_setlist)
+                        .and_then(|sl| sl.slots.get(idx))
+                        .is_some_and(|p| p.knob_mode() == KnobMode::Global);
+                    let prev_stored_ec = self.pedal_stored.get(idx).and_then(Option::as_ref).map(|st| st.knobs.ext_ctrl);
+                    let slot_ec_differs = prev_stored_ec.is_some_and(|st_ec| {
+                        self.setlists
+                            .get(self.active_setlist)
+                            .and_then(|sl| sl.slots.get(idx))
+                            .is_some_and(|p| p.knobs.ext_ctrl != st_ec)
+                    });
+                    let write_pc = !pc_is_global
+                        && !has_draft(self, idx)
+                        && !slot_ec_differs
+                        && (slot != active_slot
+                            || (!was_dirty
+                                && self.slot_sync_state() != SlotSyncState::PedalDiffersFromPc));
+                    let write_live = slot == active_slot
+                        && self.knob_mode != KnobMode::Global
+                        && !was_dirty
+                        && !has_draft(self, idx);
+                    if !stored_is_global {
+                        if let Some(stored) = self.pedal_stored.get_mut(idx).and_then(Option::as_mut) {
+                            stored.knobs.ext_ctrl = ext_ctrl;
+                            if ext_ctrl.is_some() && stored.knob_mode == KnobMode::Factory {
+                                stored.knob_mode = KnobMode::Custom;
+                            }
+                        }
+                    }
+                    if write_pc {
+                        if let Some(p) = self.setlists.get_mut(self.active_setlist).and_then(|sl| sl.slots.get_mut(idx)) {
+                            p.knobs.ext_ctrl = ext_ctrl;
+                            if ext_ctrl.is_some() && p.knob_mode.is_none_or(|m| m == KnobMode::Factory) {
+                                p.knob_mode = Some(KnobMode::Custom);
+                            }
+                        }
+                    }
+                    if write_live {
+                        self.knobs.ext_ctrl = ext_ctrl;
+                        if ext_ctrl.is_some() && self.knob_mode == KnobMode::Factory {
+                            self.knob_mode = KnobMode::Custom;
+                        }
+                        if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot && b.knob_mode != KnobMode::Global) {
+                            b.knobs.ext_ctrl = ext_ctrl;
+                            if ext_ctrl.is_some() && b.knob_mode == KnobMode::Factory {
+                                b.knob_mode = KnobMode::Custom;
+                            }
+                        }
+                    }
+                } else if self.knob_mode != KnobMode::Global
+                    && !save_suppressed_for(self, active_slot)
+                    && !was_dirty
+                    && !has_draft(self, active_idx)
+                {
+                    self.knobs.ext_ctrl = ext_ctrl;
+                    if ext_ctrl.is_some() && self.knob_mode == KnobMode::Factory {
+                        self.knob_mode = KnobMode::Custom;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -4925,6 +5054,7 @@ impl TonexManager {
             eq_per_block: self.eq_per_block(),
             v16_fw: self.hw_supports_v16(),
             v144_fw: self.connected_fw_from((1, 4, 4)),
+            ext_ctrl_fw: self.has_ext_ctrl_fw(),
             dyneq_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW),
             dyneq_block_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_BLOCK_FW),
             nam_cal_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW),
@@ -6109,6 +6239,9 @@ impl TonexManager {
                 TonexEvent::V16EnvTrig { target, cfg } => {
                     self.apply_v16_event(TonexEvent::V16EnvTrig { target, cfg });
                 }
+                TonexEvent::V16ExtCtrl { target, ext_ctrl } => {
+                    self.apply_v16_event(TonexEvent::V16ExtCtrl { target, ext_ctrl });
+                }
                 TonexEvent::Tuner { active, note, cents, locked } => {
                     self.tuner_active = active;
                     self.tuner_note = note;
@@ -6154,6 +6287,9 @@ impl TonexManager {
                         let _ = dev.request_slot_state(s);
                         if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
                             let _ = dev.get_v16_bulk_extras(Some(s));
+                        }
+                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                            let _ = dev.get_ext_ctrl(Some(s));
                         }
                     }
                 }
@@ -6423,6 +6559,9 @@ impl TonexManager {
                 self.audio_mode_probe_retries = 2;
                 self.audio_mode_probe_next = Some(Instant::now() + Duration::from_secs(1));
                 let _ = dev.get_v16_bulk_extras(None);
+                if next_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                    let _ = dev.get_ext_ctrl(None);
+                }
             }
             if boot_changed && !dev.is_ble_transport() && tonex::PedalFw(next_ver).usb_audio_modes() {
                 let _ = dev.request_usb_audio();
@@ -6817,7 +6956,7 @@ impl TonexManager {
             return;
         };
         self.pedal_pull = Some(PedalPullState { dest, pulled_presets: 0, pulled_captures: 0, pulled_irs: 0 });
-        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.hw_supports_v16(), self.ctx.clone()));
+        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.hw_supports_v16(), self.has_ext_ctrl_fw(), self.ctx.clone()));
         self.status = Some(status);
     }
 
@@ -6985,6 +7124,30 @@ impl TonexManager {
                     }
                     if target == self.active_setlist && slot == self.active_slot {
                         self.v16_extras = extras;
+                    }
+                }
+                if let Some(ext_ctrl) = slot_data.ext_ctrl {
+                    if let Some(p) = self
+                        .setlists
+                        .get_mut(target)
+                        .and_then(|sl| sl.slots.get_mut(idx))
+                    {
+                        p.knobs.ext_ctrl = ext_ctrl;
+                        if ext_ctrl.is_some() && p.knob_mode.is_none_or(|m| m == KnobMode::Factory) {
+                            p.knob_mode = Some(KnobMode::Custom);
+                        }
+                    }
+                    if let Some(snap) = self.pedal_stored.get_mut(idx).and_then(|s| s.as_mut()) {
+                        snap.knobs.ext_ctrl = ext_ctrl;
+                        if ext_ctrl.is_some() && snap.knob_mode == KnobMode::Factory {
+                            snap.knob_mode = KnobMode::Custom;
+                        }
+                    }
+                    if target == self.active_setlist && slot == self.active_slot {
+                        self.knobs.ext_ctrl = ext_ctrl;
+                        if ext_ctrl.is_some() && self.knob_mode == KnobMode::Factory {
+                            self.knob_mode = KnobMode::Custom;
+                        }
                     }
                 }
                 if let Some(assets) = slot_data.assets_meta {
@@ -7398,7 +7561,9 @@ impl TonexManager {
         }
         if self.knob_mode == KnobMode::Custom {
             if let Some(raw) = st.knobs {
+                let prev_ext = self.knobs.ext_ctrl;
                 self.knobs = TonexKnobMap::from_wire(&raw);
+                self.knobs.ext_ctrl = prev_ext;
             }
         }
         if !entering_slot {
@@ -8157,9 +8322,15 @@ impl TonexManager {
     }
 
     fn send_live_knobs(&mut self) {
-        let wire = self.effective_knobs().to_wire();
+        let eff = self.effective_knobs();
+        let wire = eff.to_wire();
+        let send_ec = self.has_ext_ctrl_fw();
         if let Some(dev) = self.device.as_mut() {
             if dev.set_knob_map(0x7F, &wire).is_err() {
+                self.handle_disconnect();
+                return;
+            }
+            if send_ec && dev.set_ext_ctrl(None, eff.ext_ctrl).is_err() {
                 self.handle_disconnect();
             }
         }
@@ -8168,6 +8339,8 @@ impl TonexManager {
     /// Sends the Global map to every preset on the pedal that uses it (and live, if the active one does).
     fn push_global_knobs(&mut self) {
         let wire = self.global_knobs.to_wire();
+        let ec = self.global_knobs.ext_ctrl;
+        let send_ec = self.has_ext_ctrl_fw();
         let len = self.pedal_slot_count().min(self.presets().len());
         let slots: Vec<u8> = (0..len as u8)
             .filter(|&i| i != self.active_slot && self.slot_is_loaded(i as usize))
@@ -8177,9 +8350,18 @@ impl TonexManager {
         if let Some(dev) = self.device.as_mut() {
             for i in slots {
                 let _ = dev.set_knob_map_opt(Some(i), &wire);
+                if send_ec {
+                    let _ = dev.set_ext_ctrl(Some(i), ec);
+                }
             }
-            if live && dev.set_knob_map_opt(None, &wire).is_err() {
-                self.handle_disconnect();
+            if live {
+                if dev.set_knob_map_opt(None, &wire).is_err() {
+                    self.handle_disconnect();
+                    return;
+                }
+                if send_ec && dev.set_ext_ctrl(None, ec).is_err() {
+                    self.handle_disconnect();
+                }
             }
         }
     }
@@ -8281,7 +8463,11 @@ impl TonexManager {
                     }
                 }
             }
-            let _ = dev.set_knob_map_opt(Some(slot), &p.knob_mode().resolve(p.knobs, global_knobs).to_wire());
+            let resolved_knobs = p.knob_mode().resolve(p.knobs, global_knobs);
+            let _ = dev.set_knob_map_opt(Some(slot), &resolved_knobs.to_wire());
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                let _ = dev.set_ext_ctrl(Some(slot), resolved_knobs.ext_ctrl);
+            }
             let _ = dev.set_slot_draft(slot, false); // the saved preset
 
         }
@@ -8676,7 +8862,7 @@ impl TonexManager {
             TonexIntent::SetV16LooperPos(_) => record("Looper position".into(), Some("v16lp".into())),
             TonexIntent::SetV16EnvTrig(_) => record("Level Trigger".into(), Some("v16et".into())),
             TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::SetDspAudioMode(_) | TonexIntent::BeatOne => UndoKind::Keep,
-            TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
+            TonexIntent::SetKnob { .. } | TonexIntent::SetExtCtrlKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
             }
@@ -9159,6 +9345,9 @@ impl TonexManager {
                             let _ = dev.request_fx_state();
                             let _ = dev.ping();
                             let _ = dev.request_slot_state(slot);
+                            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                                let _ = dev.get_ext_ctrl(Some(slot));
+                            }
                             self.active_slot = slot;
                             self.baseline = None;
                             self.draft_replayed_slot = None;
@@ -9389,7 +9578,11 @@ impl TonexManager {
                                 let _ = dev.set_v16_env_trig(None, &snap.v16_extras.env_trig);
                             }
                         }
-                        let _ = dev.set_knob_map(0x7F, &snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire());
+                        let resolved_knobs = snap.knob_mode.resolve(snap.knobs, self.global_knobs);
+                        let _ = dev.set_knob_map(0x7F, &resolved_knobs.to_wire());
+                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
+                            let _ = dev.set_ext_ctrl(None, resolved_knobs.ext_ctrl);
+                        }
                         let _ = dev.save_slot_params(slot);
                         sent_flash_save = true;
                     }
@@ -10024,6 +10217,23 @@ impl TonexManager {
                     } else {
                         self.send_live_knobs();
                     }
+                }
+            }
+            TonexIntent::SetExtCtrlKnob { target } => {
+                if self.knob_mode == KnobMode::Factory {
+                    self.knob_mode = KnobMode::Custom;
+                    self.knobs = TonexKnobMap::default();
+                }
+                let map = if self.knob_mode == KnobMode::Global { &mut self.global_knobs } else { &mut self.knobs };
+                match target {
+                    Some(t) => map.assign_ext_ctrl(t),
+                    None => map.clear_ext_ctrl(),
+                }
+                if self.knob_mode == KnobMode::Global {
+                    self.save_bank();
+                    self.push_global_knobs();
+                } else {
+                    self.send_live_knobs();
                 }
             }
             TonexIntent::SetKnobMode(mode) => {
@@ -14878,6 +15088,110 @@ mod undo_tests {
     }
 
     #[test]
+    fn ext_ctrl_knob_assign_event_and_fx_state_preserve() {
+        let mut m = mgr();
+        let dly_mix = TonexKnobTarget { block: FX_DELAY as u8, pidx: 2 };
+        let rev_mix = TonexKnobTarget { block: FX_REVERB as u8, pidx: 2 };
+        assert_eq!(m.knob_mode, KnobMode::Factory);
+        assert_eq!(m.knobs.ext_ctrl, None);
+
+        // Assigning EXT CONTROL on a Factory preset switches to Custom without touching rotary knobs.
+        m.apply(TonexIntent::SetExtCtrlKnob { target: Some(dly_mix) });
+        assert_eq!(m.knob_mode, KnobMode::Custom);
+        assert_eq!(m.knobs.ext_ctrl, Some(dly_mix));
+        assert_eq!(m.knobs.layers, [[None; 4]; 2]);
+
+        // Clearing returns EXT CONTROL to built-in Master Volume.
+        m.apply(TonexIntent::SetExtCtrlKnob { target: None });
+        assert_eq!(m.knobs.ext_ctrl, None);
+
+        // Global mode routes EXT CONTROL edits to global_knobs.
+        m.apply(TonexIntent::SetKnobMode(KnobMode::Global));
+        m.apply(TonexIntent::SetExtCtrlKnob { target: Some(rev_mix) });
+        assert_eq!(m.global_knobs.ext_ctrl, Some(rev_mix));
+        assert_eq!(m.effective_knobs().ext_ctrl, Some(rev_mix));
+
+        // Incoming V16ExtCtrl updates stored + PC + live for a clean slot.
+        m.apply(TonexIntent::SetKnobMode(KnobMode::Custom));
+        m.apply(TonexIntent::SetExtCtrlKnob { target: Some(dly_mix) });
+        let mut snap = m.preset_snapshot(0);
+        snap.knob_mode = KnobMode::Factory;
+        snap.knobs = TonexKnobMap::default();
+        m.pedal_stored[0] = Some(snap.clone());
+        m.baseline = Some(snap);
+        m.apply_v16_event(TonexEvent::V16ExtCtrl { target: Some(2), ext_ctrl: Some(rev_mix) });
+        assert_eq!(m.setlists[m.active_setlist].slots[2].knobs.ext_ctrl, Some(rev_mix));
+        assert_eq!(m.setlists[m.active_setlist].slots[2].knob_mode, Some(KnobMode::Custom));
+
+        // Incoming V16ExtCtrl must NOT overwrite an unsaved live edit.
+        m.apply_v16_event(TonexEvent::V16ExtCtrl { target: None, ext_ctrl: Some(rev_mix) });
+        assert_eq!(m.knobs.ext_ctrl, Some(dly_mix));
+
+        // Clean slot accepts V16ExtCtrl even when readback suppression is armed & draft_replayed_slot is set.
+        let mut clean = mgr();
+        clean.active_slot = 0;
+        let mut base = clean.preset_snapshot(0);
+        base.knob_mode = KnobMode::Factory;
+        base.knobs = TonexKnobMap::default();
+        clean.baseline = Some(base.clone());
+        clean.pedal_stored[0] = Some(base);
+        clean.draft_replayed_slot = Some(0);
+        clean.arm_readback_suppression(500);
+        clean.apply_v16_event(TonexEvent::V16ExtCtrl { target: Some(0), ext_ctrl: Some(rev_mix) });
+        assert_eq!(clean.knobs.ext_ctrl, Some(rev_mix));
+        assert_eq!(clean.baseline.as_ref().unwrap().knobs.ext_ctrl, Some(rev_mix));
+        assert_eq!(clean.setlists[clean.active_setlist].slots[0].knobs.ext_ctrl, Some(rev_mix));
+
+        // Global preset must NOT be polluted by incoming V16ExtCtrl.
+        let mut glob = mgr();
+        glob.active_slot = 0;
+        glob.knob_mode = KnobMode::Global;
+        glob.knobs = TonexKnobMap::default();
+        let mut gsnap = glob.preset_snapshot(0);
+        gsnap.knob_mode = KnobMode::Global;
+        gsnap.knobs = TonexKnobMap::default();
+        glob.pedal_stored[0] = Some(gsnap.clone());
+        glob.baseline = Some(gsnap);
+        glob.setlists[glob.active_setlist].slots[0].knob_mode = Some(KnobMode::Global);
+        glob.setlists[glob.active_setlist].slots[0].knobs = TonexKnobMap::default();
+        glob.apply_v16_event(TonexEvent::V16ExtCtrl { target: Some(0), ext_ctrl: Some(rev_mix) });
+        glob.apply_v16_event(TonexEvent::V16ExtCtrl { target: None, ext_ctrl: Some(rev_mix) });
+        assert_eq!(glob.knobs.ext_ctrl, None);
+        assert_eq!(glob.pedal_stored[0].as_ref().unwrap().knobs.ext_ctrl, None);
+        assert_eq!(glob.setlists[glob.active_setlist].slots[0].knobs.ext_ctrl, None);
+
+        // Subsequent 0x73 FX state dump preserves ext_ctrl on Custom preset.
+        m.draft_replayed_slot = Some(m.active_slot);
+        let mut fx_st = tonex::TonexFxState {
+            slot: m.active_slot,
+            nam1_ready: true,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: m.chain_order,
+            lanes: m.block_lane,
+            split: m.split,
+            cab_mics: m.cab_mics,
+            eq_ext: None,
+            eq_ext_blocks: [None; FX_NUM_BLOCKS],
+            knobs: Some(TonexKnobMap::default().to_wire()),
+            eq_cuts: None,
+            fx_tone: None,
+            mtap: None,
+            tempo: None,
+            dyneq: None,
+            nam_cal: None,
+            eq_cut_ext: None,
+            blocks: m.fx,
+        };
+        m.apply_fx_state(fx_st.clone());
+        assert_eq!(m.knobs.ext_ctrl, Some(dly_mix));
+        fx_st.knobs = Some([0x7F; 16]);
+        m.apply_fx_state(fx_st);
+        assert_eq!(m.knobs.ext_ctrl, Some(dly_mix));
+    }
+
+    #[test]
     fn another_setlist_becoming_active_drops_the_history() {
         let mut m = mgr();
         assert!(m.setlists.len() >= 2);
@@ -15287,6 +15601,7 @@ mod undo_tests {
                     slot,
                     stored: filled.iter().find(|(s, _)| *s == slot).map(|(_, sp)| (*sp).clone()),
                     v16_extras: None,
+                    ext_ctrl: None,
                     assets_meta: None,
                     downloaded: Vec::new(),
                 })
@@ -15717,7 +16032,7 @@ mod undo_tests {
         let mut backend = FakePedal { answer_below, unplug_after, sink: Default::default() };
         let mut dev = TonexMidi::connect_via(&mut backend, std::sync::Arc::new(|| {}), "test").expect("fake pedal");
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        run_pedal_pull(&mut dev, 0, NUM_SLOTS as u8, false, false, &cancel, &|| {})
+        run_pedal_pull(&mut dev, 0, NUM_SLOTS as u8, false, false, false, &cancel, &|| {})
     }
 
     #[test]
@@ -15822,7 +16137,7 @@ mod undo_tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut backend = EmptyChunkPedal { chunk_requests: Arc::clone(&chunk_requests), cancel: Arc::clone(&cancel), sink: Default::default() };
         let mut dev = TonexMidi::connect_via(&mut backend, Arc::new(|| {}), "test").expect("fake pedal");
-        let data = run_pedal_pull(&mut dev, 0, 1, true, false, &cancel, &|| {});
+        let data = run_pedal_pull(&mut dev, 0, 1, true, false, false, &cancel, &|| {});
 
         assert!(!cancel.load(Ordering::Relaxed), "the pull ended by itself");
         assert_eq!(chunk_requests.load(Ordering::Relaxed), 4, "one request and three retries");

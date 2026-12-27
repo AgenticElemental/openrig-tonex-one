@@ -132,7 +132,9 @@ typedef struct {
     uint8_t       looper_pos;                             \
     uint8_t        fx_out_vol[FX_NUM_BLOCKS];              \
     uint8_t        fx_ext_p[FX_NUM_BLOCKS][4];             \
-    env_trig_cfg_t env_trig
+    env_trig_cfg_t env_trig;                                \
+    uint8_t        ext_ctrl_magic;                          \
+    uint8_t        ext_ctrl_packed
 
 typedef struct {
     PRESET_V2_FIELDS;

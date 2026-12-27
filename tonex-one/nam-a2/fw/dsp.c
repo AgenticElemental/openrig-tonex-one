@@ -2369,6 +2369,9 @@ int dsp_reload_live_nam_unit(int nam_unit) {
     return 1;
 }
 
+static uint8_t knob_pack_target(uint8_t blk, uint8_t pid);
+static knob_target_t knob_unpack_target(uint8_t packed);
+
 int dsp_select_slot(int slot) {
     if (!g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
     preset_slot_t *s = &g_ps_slots[slot].base;
@@ -2481,6 +2484,14 @@ int dsp_select_slot(int slot) {
         knob_map_default(&g_dsp.knobs); /* flash saved by older firmware: built-in jobs */
         g_ps_slots[slot].knobs = g_dsp.knobs;
     }
+    if (g_ps_slots[slot].ext_ctrl_magic == KNOB_EXT_CTRL_MAGIC) {
+        knob_target_t et = knob_unpack_target(g_ps_slots[slot].ext_ctrl_packed);
+        g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        g_dsp.ext_ctrl_packed = knob_pack_target(et.block, et.pidx);
+    } else {
+        g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        g_dsp.ext_ctrl_packed = KNOB_PACK_BUILTIN;
+    }
     if ((g_ps_slots[slot].eq_ext.flags & EQ_FLAG_VALID) != 0u) {
         g_dsp.eq_ext = g_ps_slots[slot].eq_ext;
     } else {
@@ -2545,6 +2556,8 @@ void dsp_save_params_to_slot(int slot) {
     if (cold_code_ready()) dsp_eq_ext_save(slot);
     else g_ps_slots[slot].eq_ext = g_dsp.eq_ext;
     g_ps_slots[slot].knobs = g_dsp.knobs;
+    g_ps_slots[slot].ext_ctrl_magic = g_dsp.ext_ctrl_magic;
+    g_ps_slots[slot].ext_ctrl_packed = g_dsp.ext_ctrl_packed;
     g_ps_slots[slot].eq_cut = g_dsp.eq_cut;
     g_ps_slots[slot].fx_tone = g_dsp.fx_tone;
     g_ps_slots[slot].mtap = g_dsp.mtap;
@@ -2612,6 +2625,14 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
     tempo_slot_read(slot, &out->tempo);
     if (g_ps_slots[slot].knobs.magic == KNOB_MAP_MAGIC)     out->knobs  = g_ps_slots[slot].knobs;
     else knob_map_default(&out->knobs);
+    if (g_ps_slots[slot].ext_ctrl_magic == KNOB_EXT_CTRL_MAGIC) {
+        knob_target_t et = knob_unpack_target(g_ps_slots[slot].ext_ctrl_packed);
+        out->ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        out->ext_ctrl_packed = knob_pack_target(et.block, et.pidx);
+    } else {
+        out->ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        out->ext_ctrl_packed = KNOB_PACK_BUILTIN;
+    }
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         out->chain_order[i] = s->chain_order[i];
         out->block_lane[i]  = s->block_lane[i];
@@ -2633,6 +2654,8 @@ int dsp_clear_slot(int slot) {
     s->cab2_ir_idx  = CAB_IR_NONE;
     fx_eq_ext_default(&g_ps_slots[slot].eq_ext);
     knob_map_default(&g_ps_slots[slot].knobs);
+    g_ps_slots[slot].ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+    g_ps_slots[slot].ext_ctrl_packed = KNOB_PACK_BUILTIN;
     eq_cut_default(&g_ps_slots[slot].eq_cut);
     fx_tone_default(&g_ps_slots[slot].fx_tone);
     mtap_cfg_default(&g_ps_slots[slot].mtap);
@@ -2707,6 +2730,8 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     *dst = *src;
     g_ps_slots[dst_slot].eq_ext = g_ps_slots[src_slot].eq_ext;
     g_ps_slots[dst_slot].knobs = g_ps_slots[src_slot].knobs;
+    g_ps_slots[dst_slot].ext_ctrl_magic = g_ps_slots[src_slot].ext_ctrl_magic;
+    g_ps_slots[dst_slot].ext_ctrl_packed = g_ps_slots[src_slot].ext_ctrl_packed;
     g_ps_slots[dst_slot].eq_cut = g_ps_slots[src_slot].eq_cut;
     g_ps_slots[dst_slot].fx_tone = g_ps_slots[src_slot].fx_tone;
     g_ps_slots[dst_slot].mtap = g_ps_slots[src_slot].mtap;
@@ -2952,7 +2977,14 @@ int dsp_live_differs_from_slot(int slot) {
     eq_cut_ext_t ec;
     if (g_ps_slots[slot].eq_cut_ext.magic == EQ_CUT_EXT_MAGIC) ec = g_ps_slots[slot].eq_cut_ext;
     else eq_cut_ext_default(&ec);
+    knob_target_t live_ext = dsp_ext_ctrl_target(&g_dsp);
+    knob_target_t slot_ext = { KNOB_BUILTIN, 0u };
+    if (g_ps_slots[slot].ext_ctrl_magic == KNOB_EXT_CTRL_MAGIC) {
+        slot_ext = knob_unpack_target(g_ps_slots[slot].ext_ctrl_packed);
+    }
     return bytes_differ(&g_dsp.knobs, &k, sizeof(k)) ||
+           live_ext.block != slot_ext.block ||
+           live_ext.pidx != slot_ext.pidx ||
            bytes_differ(&g_dsp.eq_ext, &eq, sizeof(eq_ext_cfg_t)) ||
            (cold_code_ready() && eqs_live_differs(slot, &eq)) ||
            bytes_differ(&g_dsp.eq_cut, &g_ps_slots[slot].eq_cut, sizeof(eq_cut_cfg_t)) ||
@@ -3621,6 +3653,42 @@ COLD_TEXT void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
     }
 }
 
+knob_target_t dsp_ext_ctrl_target(const dsp_state_t *st) {
+    knob_target_t out = { KNOB_BUILTIN, 0u };
+    if (!st || st->ext_ctrl_magic != KNOB_EXT_CTRL_MAGIC) return out;
+    return knob_unpack_target(st->ext_ctrl_packed);
+}
+
+COLD_TEXT void dsp_set_ext_ctrl_target(int slot_or_live, knob_target_t t) {
+    uint8_t packed = knob_pack_target(t.block, t.pidx);
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        g_ps_slots[slot_or_live].ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        g_ps_slots[slot_or_live].ext_ctrl_packed = packed;
+        preset_store_mark_slot_dirty(slot_or_live);
+        if ((uint8_t)slot_or_live == g_dsp.active_slot) {
+            g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+            g_dsp.ext_ctrl_packed = packed;
+        }
+    } else {
+        g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+        g_dsp.ext_ctrl_packed = packed;
+    }
+}
+
+COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]) {
+    knob_target_t t = { KNOB_BUILTIN, 0u };
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        if (g_ps_slots[slot_or_live].ext_ctrl_magic == KNOB_EXT_CTRL_MAGIC) {
+            t = knob_unpack_target(g_ps_slots[slot_or_live].ext_ctrl_packed);
+        }
+    } else {
+        t = dsp_ext_ctrl_target(&g_dsp);
+    }
+    int ok = knob_target_valid(t.block, t.pidx);
+    out[0] = ok ? t.block : KNOB_BUILTIN;
+    out[1] = ok ? t.pidx : 0u;
+}
+
 /* Pedal Bass / Mid / Treble on a multi-band EQ (v1.3.7): the 3-band parametric's knob sets its band's
  * gain (fully left -12 dB, noon 0 dB, fully right +12 dB); on the 10-band graphic / parametric each knob
  * moves its group of bands (lowest 3, middle 4, highest 3 by frequency) together from where they were
@@ -4070,6 +4138,8 @@ void dsp_init(void) {
             g_ps_slots[i].base.valid = 0;
             fx_eq_ext_default(&g_ps_slots[i].eq_ext);
             knob_map_default(&g_ps_slots[i].knobs);
+            g_ps_slots[i].ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+            g_ps_slots[i].ext_ctrl_packed = KNOB_PACK_BUILTIN;
             eq_cut_default(&g_ps_slots[i].eq_cut);
             fx_tone_default(&g_ps_slots[i].fx_tone);
             mtap_cfg_default(&g_ps_slots[i].mtap);
@@ -4125,6 +4195,8 @@ void dsp_init(void) {
     if (cold_code_ready()) pt_init(); /* no per-type memory (v1.3.55) */
     fx_eq_ext_default(&g_dsp.eq_ext);
     knob_map_default(&g_dsp.knobs);
+    g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
+    g_dsp.ext_ctrl_packed = KNOB_PACK_BUILTIN;
     if (CAP_POOL) {
         for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
     }

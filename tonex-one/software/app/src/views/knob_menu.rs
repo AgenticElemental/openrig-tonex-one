@@ -11,9 +11,10 @@ use crate::theme;
 use crate::tonex::{KnobMode, TonexIntent, TonexManager};
 use eframe::egui::{self, RichText};
 use pod_midi::tonex::{
-    fx_effective_block, knob_ext_label, TonexKnobMap, TonexKnobTarget, FX_ACOUSTIC, FX_CAB1,
-    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FXFLT_RINGMOD, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
-    FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_COUNT,
+    fx_effective_block, knob_ext_label, Board, TonexKnobMap, TonexKnobTarget, EXT_CTRL_FW,
+    FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER,
+    FXFLT_RINGMOD, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2, FX_NAM1, FX_NAM2,
+    FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_COUNT, KNOB_EXT_VOLUME,
     KNOB_LAYER_NAMES, KNOB_NAMES,
 };
 use std::collections::HashMap;
@@ -28,8 +29,28 @@ struct Published {
     models: [u8; FX_NUM_BLOCKS],
     /// Firmware v1.3.10+ drives a reassigned Main knob. Unknown (no pedal yet) stays open.
     main_knob: bool,
+    /// Full-size TONEX Pedal (or preset already carries an EXT CONTROL assignment).
+    is_pedal: bool,
+    /// Firmware v1.4.32+ supports reassignable EXT CONTROL (`0x6B 0x0B`). Unknown stays open.
+    ext_ctrl_supported: bool,
     fw_label: String,
     fw_ver: Option<(u8, u8, u8)>,
+}
+
+const EXT_CTRL_BUILTIN: &str = "Output · Master Volume";
+
+fn ext_ctrl_supported(fw: Option<(u8, u8, u8)>) -> bool {
+    match fw {
+        Some((2, _, _)) => false,
+        Some(v) => v >= EXT_CTRL_FW,
+        None => true,
+    }
+}
+
+fn ext_ctrl_hint(fw_label: &str) -> String {
+    format!(
+        "EXT CONTROL assignment needs firmware v1.4.32 or newer. This pedal is on {fw_label}, so update firmware to reassign it."
+    )
 }
 
 /// First firmware that applies Main / ALT Main assignments on the pedal.
@@ -86,6 +107,8 @@ pub fn publish(ctx: &egui::Context, tonex: &TonexManager) {
         global_users: tonex.global_knob_users(),
         models,
         main_knob: main_knob_supported(tonex.fw_ver),
+        is_pedal: tonex.board == Some(Board::ToneXPedal),
+        ext_ctrl_supported: ext_ctrl_supported(tonex.fw_ver),
         fw_label: tonex.fw_version_label().unwrap_or_else(|| "an older version".into()),
         fw_ver: tonex.fw_ver,
     });
@@ -179,22 +202,35 @@ fn knob_badge(layer: usize, knob: usize) -> String {
     }
 }
 
-/// Cyan badge after a slider when a pedal knob already controls that setting.
+/// Cyan badge after a slider when a pedal knob or EXT CONTROL controls that setting.
 pub fn badge(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str) {
     let Some(p) = current(ui.ctx()) else { return };
     let t = TonexKnobTarget { block: block as u8, pidx: pidx as u8 };
     note_name(ui.ctx(), t, label);
-    let Some((l, k)) = p.map.knob_of(t) else { return };
-    let on_pedal = if l == 0 && k == 3 {
-        "the Main knob".to_string()
-    } else {
-        format!("the {} knob", knob_label(l, k))
-    };
-    ui.label(RichText::new(knob_badge(l, k)).size(10.5).strong().color(theme::CYAN))
-        .on_hover_text(format!(
-            "On the pedal, {on_pedal} controls this setting in this preset (instead of {}).",
-            builtin_job(&p, l, k)
-        ));
+    if let Some((l, k)) = p.map.knob_of(t) {
+        let on_pedal = if l == 0 && k == 3 {
+            "the Main knob".to_string()
+        } else {
+            format!("the {} knob", knob_label(l, k))
+        };
+        ui.label(RichText::new(knob_badge(l, k)).size(10.5).strong().color(theme::CYAN))
+            .on_hover_text(format!(
+                "On the pedal, {on_pedal} controls this setting in this preset (instead of {}).",
+                builtin_job(&p, l, k)
+            ));
+    }
+    let master_vol = TonexKnobTarget { block: KNOB_BLK_EXT, pidx: KNOB_EXT_VOLUME };
+    if p.map.is_ext_ctrl(t) {
+        ui.label(RichText::new("EXT").size(10.5).strong().color(theme::CYAN))
+            .on_hover_text(format!(
+                "On the TONEX Pedal, EXT CONTROL (expression pedal) controls this setting in this preset (instead of {EXT_CTRL_BUILTIN})."
+            ));
+    } else if p.is_pedal && p.map.ext_ctrl.is_none() && t == master_vol {
+        ui.label(RichText::new("EXT").size(10.5).strong().color(theme::CYAN))
+            .on_hover_text(format!(
+                "On the TONEX Pedal, EXT CONTROL (expression pedal) controls {EXT_CTRL_BUILTIN} by default."
+            ));
+    }
 }
 
 /// Pedal knob section for an open context menu (e.g. above Keyboard / MIDI). Scrolls when the
@@ -253,6 +289,39 @@ pub fn menu_section(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str, o
             if ui.button(remove_lbl).clicked() {
                 out.push(Intent::Tonex(TonexIntent::SetKnob { layer: l, knob: k, target: None }));
                 ui.close_menu();
+            }
+        }
+        if p.is_pedal || p.map.ext_ctrl.is_some() {
+            ui.separator();
+            ui.label(RichText::new("EXT CONTROL (Expression Pedal)").size(11.0).color(theme::MUTED));
+            let here = p.map.is_ext_ctrl(t);
+            let cur_job = match p.map.ext_ctrl {
+                Some(cur) => target_name(ui.ctx(), &p, cur),
+                None => EXT_CTRL_BUILTIN.to_string(),
+            };
+            let text = if here {
+                "EXT CONTROL: controls this".to_string()
+            } else {
+                format!("EXT CONTROL: replaces {cur_job}")
+            };
+            let row = ui.add_enabled(p.ext_ctrl_supported, egui::SelectableLabel::new(here, text));
+            if !p.ext_ctrl_supported {
+                row.on_disabled_hover_text(ext_ctrl_hint(&p.fw_label));
+            } else if row.clicked() {
+                if !here {
+                    out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: Some(t) }));
+                }
+                ui.close_menu();
+            }
+            if here {
+                let clear_btn = ui.add_enabled(
+                    p.ext_ctrl_supported,
+                    egui::Button::new(format!("Remove from EXT CONTROL (back to {EXT_CTRL_BUILTIN})")),
+                );
+                if clear_btn.clicked() {
+                    out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: None }));
+                    ui.close_menu();
+                }
             }
         }
     });
@@ -528,12 +597,109 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
             }
             ui.end_row();
         }
+        if p.is_pedal || p.map.ext_ctrl.is_some() {
+            ui.label(RichText::new("EXT CONTROL (Exp)").size(11.5).color(theme::MUTED));
+            let cur_target = p.map.ext_ctrl;
+            let btn_text = match cur_target {
+                Some(t) => RichText::new(format!("{} ▾", target_name(ui.ctx(), &p, t)))
+                    .size(11.5)
+                    .strong()
+                    .color(theme::CYAN),
+                None => RichText::new(format!("{EXT_CTRL_BUILTIN} ▾"))
+                    .size(11.5)
+                    .color(theme::TEXT),
+            };
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(p.ext_ctrl_supported, |ui| {
+                    ui.menu_button(btn_text, |ui| {
+                        ui.set_min_width(220.0);
+                        if cur_target.is_some()
+                            && ui.button(format!("Reset to Default ({EXT_CTRL_BUILTIN})")).clicked()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: None }));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let max_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                            for &b in &tonex.chain_order {
+                                let blk = b as usize;
+                                if blk >= FX_NUM_BLOCKS {
+                                    continue;
+                                }
+                                let eff = fx_effective_block(blk, p.models[blk]);
+                                let sub = pod_midi::tonex::fx_sub_model(blk, p.models[blk]);
+                                let (_, full_name, _) = block_meta(eff);
+                                ui.menu_button(full_name, |ui| {
+                                    for pidx in 0..4usize {
+                                        let tgt = TonexKnobTarget { block: blk as u8, pidx: pidx as u8 };
+                                        if !param_used(eff, sub, pidx) && cur_target != Some(tgt) {
+                                            continue;
+                                        }
+                                        let lbl = param_label_for(ui.ctx(), &p, blk, pidx);
+                                        if ui.selectable_label(cur_target == Some(tgt), lbl).clicked() {
+                                            out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: Some(tgt) }));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            ui.menu_button("Extended (Output · Split · Mics · EQ)", |ui| {
+                                let ext_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                                egui::ScrollArea::vertical().max_height(ext_h).show(ui, |ui| {
+                                    for pidx in 0..KNOB_EXT_COUNT {
+                                        let tgt = TonexKnobTarget { block: KNOB_BLK_EXT, pidx };
+                                        if ui
+                                            .selectable_label(cur_target == Some(tgt), knob_ext_label(pidx))
+                                            .clicked()
+                                        {
+                                            out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: Some(tgt) }));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    })
+                    .response
+                    .on_hover_text(if p.ext_ctrl_supported {
+                        format!("Choose what the TONEX Pedal EXT CONTROL expression pedal controls (default: {EXT_CTRL_BUILTIN})")
+                    } else {
+                        ext_ctrl_hint(&p.fw_label)
+                    });
+                });
+                if cur_target.is_some()
+                    && ui
+                        .add_enabled(
+                            p.ext_ctrl_supported,
+                            egui::Button::new("×").small(),
+                        )
+                        .on_hover_text(format!("Back to {EXT_CTRL_BUILTIN}"))
+                        .on_disabled_hover_text(ext_ctrl_hint(&p.fw_label))
+                        .clicked()
+                {
+                    out.push(Intent::Tonex(TonexIntent::SetExtCtrlKnob { target: None }));
+                }
+            });
+            ui.end_row();
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ext_ctrl_default_and_fw_gate() {
+        assert_eq!(EXT_CTRL_BUILTIN, "Output · Master Volume");
+        assert!(ext_ctrl_supported(None));
+        assert!(ext_ctrl_supported(Some((1, 4, 32))));
+        assert!(ext_ctrl_supported(Some((1, 5, 0))));
+        assert!(!ext_ctrl_supported(Some((1, 4, 31))));
+        assert!(!ext_ctrl_supported(Some((2, 0, 0))));
+    }
 
     #[test]
     fn ring_mod_knob_labels_hide_unused_p1() {

@@ -29,6 +29,7 @@ typedef struct {
     void (*send_looper_state)(void); /* 0x5C while in Looper mode, 5 per second: main.c sends it to the editor only */
     void (*tap_tempo)(void);         /* v1.6 Usability #2: hold action 4 (Tap Tempo) */
     void (*reload_slot_and_notify)(int slot); /* Discard live edits & reload saved slot */
+    void (*ext_ctrl_moved)(dsp_state_t *st, float pos); /* Full-size TONEX Pedal EXT CONTROL (#183) */
 } pedal_ui_host_t;
 
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);

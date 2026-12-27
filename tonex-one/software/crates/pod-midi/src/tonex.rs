@@ -868,6 +868,8 @@ pub const KNOB_BUILTIN_JOBS: [[&str; 4]; 2] = [
 /// First firmware whose ALT Mid is the compressor amount, as printed on the pedal and as on the
 /// stock firmware; older OpenRig firmware put the delay mix there.
 pub const ALT_MID_COMP_FW: (u8, u8, u8) = (1, 3, 43);
+/// First firmware with per-preset EXT CONTROL expression pedal assignment (`0x6B 0x0B`, #183).
+pub const EXT_CTRL_FW: (u8, u8, u8) = (1, 4, 32);
 
 /// First firmware whose Pedalboard mode lights show where the focused block is in the chain
 /// (older firmware showed the previous, focused and next block on or off).
@@ -1407,13 +1409,17 @@ pub fn knob_ext_label(pidx: u8) -> &'static str {
 pub struct TonexKnobMap {
     #[serde(deserialize_with = "deserialize_knob_layers")]
     pub layers: [[Option<TonexKnobTarget>; 4]; 2],
+    /// Optional full-size TONEX Pedal EXT CONTROL expression pedal target (`0x6B 0x0B`, #183).
+    /// `None` = built-in default (Output block Master Volume). Kept outside the 16-byte `0x3C` wire map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_ctrl: Option<TonexKnobTarget>,
 }
 
 impl TonexKnobMap {
     /// Wire value of a knob left on its built-in job.
     const BUILTIN: u8 = 0x7F;
 
-    /// Assigns `target` to `layer`/`knob`; a setting sits on one knob at most, so it leaves any other.
+    /// Assigns `target` to `layer`/`knob`; a setting sits on one rotary knob at most, so it leaves any other.
     pub fn assign(&mut self, layer: usize, knob: usize, target: TonexKnobTarget) {
         for l in &mut self.layers {
             for k in l.iter_mut() {
@@ -1423,6 +1429,21 @@ impl TonexKnobMap {
             }
         }
         self.layers[layer][knob] = Some(target);
+    }
+
+    /// Assigns `target` to EXT CONTROL (does not clear rotary knobs).
+    pub fn assign_ext_ctrl(&mut self, target: TonexKnobTarget) {
+        self.ext_ctrl = knob_target_valid(target.block, target.pidx).then_some(target);
+    }
+
+    /// Returns EXT CONTROL to its built-in default (Output block Master Volume).
+    pub fn clear_ext_ctrl(&mut self) {
+        self.ext_ctrl = None;
+    }
+
+    /// True if EXT CONTROL is explicitly assigned to `target`.
+    pub fn is_ext_ctrl(&self, target: TonexKnobTarget) -> bool {
+        self.ext_ctrl == Some(target)
     }
 
     /// Puts `layer`/`knob` back on its built-in job.
@@ -2845,6 +2866,7 @@ pub const V16_SUB_BULK_EXTRAS: u8 = 0x07;
 pub const V16_SUB_ENV_TRIG: u8 = 0x08;
 pub const V16_SUB_FS_OPTS: u8 = 0x09;
 pub const V16_SUB_AUDIO_MODE: u8 = 0x0A;
+pub const V16_SUB_EXT_CTRL: u8 = 0x0B;
 
 pub const FS_TRIG_RELEASE: u8 = 0;
 pub const FS_TRIG_PRESS_CHORD: u8 = 1;
@@ -3325,6 +3347,8 @@ pub enum TonexEvent {
     V16FsOptsCfg(TonexFsOptsCfg),
     /// Global runtime DSP audio mode (`0x53 0x0A`).
     V16AudioMode(DspAudioModeReport),
+    /// Per-preset EXT CONTROL expression pedal target (`0x53 0x0B`, #183).
+    V16ExtCtrl { target: Option<u8>, ext_ctrl: Option<TonexKnobTarget> },
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -4483,6 +4507,16 @@ impl TonexMidi {
     pub fn v16_set_env_trig_msg(slot: Option<u8>, cfg: &TonexEnvTrigCfg) -> Vec<u8> {
         Self::v16_slot_msg(slot, V16_SUB_ENV_TRIG, Some(1), &cfg.to_wire())
     }
+    pub fn v16_get_ext_ctrl_msg(slot: Option<u8>) -> Vec<u8> {
+        Self::v16_slot_msg(slot, V16_SUB_EXT_CTRL, Some(0), &[])
+    }
+    pub fn v16_set_ext_ctrl_msg(slot: Option<u8>, ext_ctrl: Option<TonexKnobTarget>) -> Vec<u8> {
+        let payload = match ext_ctrl {
+            Some(t) if knob_target_valid(t.block, t.pidx) => [t.block & 0x7F, t.pidx & 0x7F],
+            _ => [TonexKnobMap::BUILTIN, 0],
+        };
+        Self::v16_slot_msg(slot, V16_SUB_EXT_CTRL, Some(1), &payload)
+    }
 
     pub fn get_v16_preset_flags(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_preset_flags_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -4540,6 +4574,12 @@ impl TonexMidi {
     }
     pub fn set_v16_env_trig(&mut self, slot: Option<u8>, cfg: &TonexEnvTrigCfg) -> Result<()> {
         self.output.send(&Self::v16_set_env_trig_msg(slot, cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_ext_ctrl(&mut self, slot: Option<u8>) -> Result<()> {
+        self.output.send(&Self::v16_get_ext_ctrl_msg(slot)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_ext_ctrl(&mut self, slot: Option<u8>, ext_ctrl: Option<TonexKnobTarget>) -> Result<()> {
+        self.output.send(&Self::v16_set_ext_ctrl_msg(slot, ext_ctrl)).map_err(|e| anyhow!("{e}"))
     }
 
     /// Sets per-slot (`Some(0..=149)`) or live (`None`) Delay/Reverb Low & High Cut, Kill Dry, Gate Sidechain,
@@ -6633,6 +6673,12 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                             }
                             .sanitized(),
                         ));
+                    }
+                    V16_SUB_EXT_CTRL if p.len() >= 4 => {
+                        let target = decode_target(p[1], p.get(4).copied());
+                        let (block, pidx) = (p[2] & 0x7F, p[3] & 0x7F);
+                        let ext_ctrl = knob_target_valid(block, pidx).then_some(TonexKnobTarget { block, pidx });
+                        return Some(TonexEvent::V16ExtCtrl { target, ext_ctrl });
                     }
                     V16_SUB_AUDIO_MODE if p.len() >= 8 => {
                         let mode = DspAudioMode::from_wire(p[1])?;
@@ -10660,6 +10706,49 @@ mod master_volume_tests {
         assert_eq!(parse_incoming(&am_zero_osr), None);
         let am_short = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 12, 4, 48, 0, 0x03, 0xF7];
         assert_eq!(parse_incoming(&am_short), None);
+
+        // EXT CONTROL (0x0B, #183) TX/RX roundtrip (live, slot 5, 127, 149, built-in, invalid)
+        let ec_fx = Some(TonexKnobTarget { block: FX_DELAY as u8, pidx: 2 });
+        let ec_ext = Some(TonexKnobTarget { block: KNOB_BLK_EXT, pidx: KNOB_EXT_VOLUME });
+        assert_eq!(
+            TonexMidi::v16_get_ext_ctrl_msg(None),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_EXT_CTRL, 0, 0x7F, 0xF7]
+        );
+        assert_eq!(
+            TonexMidi::v16_set_ext_ctrl_msg(Some(5), ec_fx),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_EXT_CTRL, 1, 5, FX_DELAY as u8, 2, 0xF7]
+        );
+        assert_eq!(
+            TonexMidi::v16_set_ext_ctrl_msg(Some(149), None),
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_EXT_CTRL, 1, 21, 0x7F, 0, 0xF7]
+        );
+        assert_eq!(
+            TonexMidi::v16_set_ext_ctrl_msg(Some(127), ec_ext),
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 127, 0, SYSEX_V16_CMD, V16_SUB_EXT_CTRL, 1, 127, KNOB_BLK_EXT, KNOB_EXT_VOLUME, 0xF7]
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_EXT_CTRL, 0x7F, FX_DELAY as u8, 2, 0xF7]),
+            Some(TonexEvent::V16ExtCtrl { target: None, ext_ctrl: ec_fx })
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_EXT_CTRL, 21, KNOB_BLK_EXT, KNOB_EXT_VOLUME, 1, 0xF7]),
+            Some(TonexEvent::V16ExtCtrl { target: Some(149), ext_ctrl: ec_ext })
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_EXT_CTRL, 3, 0x7F, 0, 0xF7]),
+            Some(TonexEvent::V16ExtCtrl { target: Some(3), ext_ctrl: None })
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_EXT_CTRL, 3, 99, 9, 0xF7]),
+            Some(TonexEvent::V16ExtCtrl { target: Some(3), ext_ctrl: None })
+        );
+        // TonexKnobMap JSON roundtrip + legacy JSON without ext_ctrl
+        let mut km = TonexKnobMap::default();
+        km.assign_ext_ctrl(TonexKnobTarget { block: FX_DELAY as u8, pidx: 2 });
+        let json = serde_json::to_string(&km).unwrap();
+        assert_eq!(serde_json::from_str::<TonexKnobMap>(&json).unwrap(), km);
+        let legacy: TonexKnobMap = serde_json::from_str(r#"{"layers":[[null,null,null,null],[null,null,null,null]]}"#).unwrap();
+        assert_eq!(legacy.ext_ctrl, None);
 
         // Bulk extras (0x07) for stored slot 149
         let mut bulk_rx = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 21, 0x03, 0x00, 1];

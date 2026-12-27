@@ -1,4 +1,5 @@
 #include "ik125_panel.h"
+#include "exp_pedal_hw.h"
 #include "autosave.h"
 #include "board.h"
 #include "cold.h"
@@ -476,10 +477,18 @@ COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t b
     out3[3] = '\0';
 }
 
+COLD_RODATA static const char k_ik125_ext_lbl[33][5] = {
+    "MVOL", "IN  ", "HP  ", "BLND", "XOVR", "LVLA", "LVLB", "PANA", "PANB",
+    "LCUT", "HCUT",
+    "C1M1", "C1D1", "C1M2", "C1D2", "C1BL", "C1RM",
+    "C2M1", "C2D1", "C2M2", "C2D2", "C2BL", "C2RM",
+    "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10"
+};
+
 COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, char lbl4[5]) {
     if (st->stomp_mode == 4u) {
         if (ui_knob == 3u && st->alt_layer) {
-            memcpy(lbl4, "VOL ", 5u);
+            memcpy(lbl4, "MVOL", 5u);
             return 0;
         }
         uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
@@ -494,14 +503,7 @@ COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, ch
     }
     knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, ui_knob);
     if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
-        COLD_RODATA static const char k_ext_lbl[33][5] = {
-            "VOL ", "IN  ", "HP  ", "BLND", "XOVR", "LVLA", "LVLB", "PANA", "PANB",
-            "LCUT", "HCUT",
-            "C1M1", "C1D1", "C1M2", "C1D2", "C1BL", "C1RM",
-            "C2M1", "C2D1", "C2M2", "C2D2", "C2BL", "C2RM",
-            "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10"
-        };
-        memcpy(lbl4, k_ext_lbl[t.pidx], 5u);
+        memcpy(lbl4, k_ik125_ext_lbl[t.pidx], 5u);
         return (t.pidx == 1u) ? 1 : 0;
     }
     if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
@@ -514,9 +516,29 @@ COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, ch
         lbl4[4] = '\0';
         return 0;
     }
-    COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "VOL " };
-    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "VOL " };
+    COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "MVOL" };
+    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "MVOL" };
     memcpy(lbl4, st->alt_layer ? k_alt_lbl[ui_knob & 3u] : k_main_lbl[ui_knob & 3u], 5u);
+    return 0;
+}
+
+COLD_TEXT static int ik125_ext_ctrl_label(const dsp_state_t *st, char lbl4[5]) {
+    knob_target_t t = dsp_ext_ctrl_target(st);
+    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+        memcpy(lbl4, k_ik125_ext_lbl[t.pidx], 5u);
+        return (t.pidx == 1u) ? 1 : 0;
+    }
+    if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
+        char pfx[4];
+        ik125_block_param_prefix3(st, t.block, pfx);
+        lbl4[0] = pfx[0];
+        lbl4[1] = pfx[1];
+        lbl4[2] = pfx[2];
+        lbl4[3] = (char)('1' + t.pidx);
+        lbl4[4] = '\0';
+        return 0;
+    }
+    memcpy(lbl4, "MVOL", 5u);
     return 0;
 }
 
@@ -897,6 +919,23 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
     /* Periodic looper telemetry to OpenRig editor while in Looper mode (5 Hz) */
     if (st->stomp_mode == 3u && (tick_count % 20u) == 0u && g_host.send_looper_state) {
         g_host.send_looper_state();
+    }
+
+    /* Full-size TONEX Pedal EXT CONTROL expression pedal (#183): polled at 100 Hz regardless of
+     * pedal_lock or front-panel readiness; overlay only shown once panel is ready. */
+    {
+        float exp_pos = 0.0f;
+        if (exp_pedal_hw_poll(&exp_pos) && g_host.ext_ctrl_moved) {
+            g_host.ext_ctrl_moved(st, exp_pos);
+            if (g_panel.ready) {
+                char lbl4[5];
+                int is_trim = ik125_ext_ctrl_label(st, lbl4);
+                uint8_t ev = (uint8_t)(exp_pos * 127.0f + 0.5f);
+                if (ev > 127u) ev = 127u;
+                if (is_trim) fmt_trim_db(ev, 150u);
+                else fmt_knob_0_10(lbl4, exp_pos, 150u);
+            }
+        }
     }
 
     /* Fallback to direct hardware FS_B pole if ik125 front panel isn't online yet */

@@ -2,6 +2,14 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.17] - 2026-12-27
+
+Test build with firmware **v1.4.32**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Added
+- **Full-size TONEX Pedal EXT CONTROL expression pedal (`#183`):** Added non-blocking RT1061 EXT CONTROL jack support (`GPIO_AD_B1_00` Tip / ADC1 IN5, `GPIO_AD_B1_01` Ring / ADC1 IN6 with 22 kOhm pull-up `0xF000`, `GPIO_B1_11` plug detect) with ratiometric `tip / ring` normalization, auto-widening toe range for 10k to 100k+ pedals, 300 ms plug debounce, and ring-loss hysteresis (based on hardware measurements and patch from `@baumgarte`). Compiled only into the `ik129` build; ToneX One and TONEX ONE+ are untouched.
+- **Assignability and clear Master Volume labeling (`#183`):** EXT CONTROL defaults to **Master Volume** on the final **Output** block and can be reassigned per preset to any block or extended parameter via right-click ("EXT CONTROL (Expression Pedal)") or the Pedal knobs drawer (`0x6B 0x0B` SysEx). Relabeled the pedal OLED readout from `VOL ` to **`MVOL`** and added an `EXT` badge and tooltip on Output **Master Vol** so there is no ambiguity that it controls the final Output block master volume.
+
 ## [v1.6.3-rc.16] - 2026-12-27
 
 Test build with firmware **v1.4.31**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

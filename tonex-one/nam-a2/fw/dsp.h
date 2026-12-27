@@ -78,7 +78,8 @@ typedef struct {
 #define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
 #define KNOB_BLK_EXT      14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
 #define KNOB_EXT_COUNT    33u   /* pidx 0..32 under KNOB_BLK_EXT */
-#define KNOB_MAP_MAGIC    0x4Bu /* 'K' */
+#define KNOB_MAP_MAGIC      0x4Bu /* 'K' */
+#define KNOB_EXT_CTRL_MAGIC 0x45u /* 'E': ext_ctrl_packed valid (v1.4.32, #183) */
 #define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
 #define KNOB_PACK_BUILTIN 0x7Fu /* packed 7-bit target = built-in job */
 #define KNOB_MAP_WIRE     (KNOB_LAYERS * KNOB_COUNT * 2u) /* 12 bytes: Bass/Mid/Treble x 2 layers */
@@ -195,6 +196,8 @@ typedef struct {
     cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];
     eq_ext_cfg_t  eq_ext;
     knob_map_t    knobs;            /* active preset's knob assignments */
+    uint8_t       ext_ctrl_magic;   /* KNOB_EXT_CTRL_MAGIC when ext_ctrl_packed is valid (#183) */
+    uint8_t       ext_ctrl_packed;  /* packed knob_target_t (KNOB_PACK_BUILTIN = Master Volume) */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
@@ -468,6 +471,9 @@ COLD_TEXT void dsp_get_fx_out_vol(int slot_or_live, uint8_t out[FX_NUM_BLOCKS]);
 COLD_TEXT void dsp_set_fx_ext_p(int slot_or_live, uint8_t blk, const uint8_t p[4]);
 COLD_TEXT void dsp_get_fx_ext_p(int slot_or_live, uint8_t blk, uint8_t out[4]);
 COLD_TEXT void dsp_set_env_trig(int slot_or_live, const env_trig_cfg_t *cfg);
+knob_target_t dsp_ext_ctrl_target(const dsp_state_t *st);
+COLD_TEXT void dsp_set_ext_ctrl_target(int slot_or_live, knob_target_t t);
+COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]);
 COLD_TEXT void dsp_get_env_trig(int slot_or_live, env_trig_cfg_t *out);
 COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);

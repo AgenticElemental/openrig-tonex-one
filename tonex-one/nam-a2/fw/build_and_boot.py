@@ -219,6 +219,11 @@ def ik129_sources():
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),
         list(ik_defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
     ))
+    out.append((
+        "exp_pedal_ik129.c",
+        os.path.join(SCRIPT_DIR, "exp_pedal_ik129.c"),
+        list(ik_defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
+    ))
     return out
 
 

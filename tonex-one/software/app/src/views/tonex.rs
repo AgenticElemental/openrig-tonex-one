@@ -45,6 +45,7 @@ use pod_midi::tonex::{
     KNOB_EXT_CAB2_MIC2_DIST, KNOB_EXT_CAB2_MIC2_POS, KNOB_EXT_CAB2_MIC_BLEND, KNOB_EXT_CAB2_ROOM,
     KNOB_EXT_HP_BOOST, KNOB_EXT_INPUT_TRIM, KNOB_EXT_SPLIT_BLEND, KNOB_EXT_SPLIT_LVL_A,
     KNOB_EXT_SPLIT_LVL_B, KNOB_EXT_SPLIT_PAN_A, KNOB_EXT_SPLIT_PAN_B, KNOB_EXT_SPLIT_XOVER,
+    KNOB_EXT_VOLUME,
     LANE_A, LANE_B, LANE_POST, LANE_PRE, NUM_SLOTS,
 };
 
@@ -8265,7 +8266,8 @@ fn cc_slider_fmt(
 ) {
     let mut v = value;
     adaptive::row(ui, |ui| {
-        let knob = unsaved::cc_setting(cc);
+        let knob = unsaved::cc_setting(cc)
+            .or_else(|| (cc == CC_VOLUME).then_some((KNOB_BLK_EXT as usize, KNOB_EXT_VOLUME as usize)));
         if let Some((block, pidx)) = knob {
             knob_menu::remember_setting_name(ui.ctx(), block, pidx, label);
         }
@@ -8274,6 +8276,9 @@ fn cc_slider_fmt(
         // Right-click on either parameter name or slider opens MIDI / Pedal knob menu — primary_slider
         // keeps the widget enabled while ignoring non-primary pointer buttons (#9).
         let mut r = ui.add(rig::primary_slider(ui, &mut v, 0..=127).show_value(false));
+        if cc == CC_VOLUME {
+            r = r.on_hover_text("Final Output block Master Volume (default target for TONEX Pedal EXT CONTROL expression pedal)");
+        }
         if let Some(sv) = saved {
             rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
         }

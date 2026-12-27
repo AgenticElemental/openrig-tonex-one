@@ -1113,6 +1113,24 @@ COLD_TEXT static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int 
     send_fx_state_reply();
 }
 
+COLD_TEXT static void ext_ctrl_moved(dsp_state_t *st, float pos) {
+    uint8_t v = f_to_cc(pos);
+    knob_target_t t = dsp_ext_ctrl_target(st);
+    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+        apply_ext_knob(st, t.pidx, v, pos);
+        return;
+    }
+    if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
+        autosave_note_edit(st->active_slot);
+        if (fx_param_is_mix(t.block, t.pidx)) dsp_set_fx_enable(t.block, (v > 2u) ? 1u : 0u);
+        dsp_set_fx_param(t.block, t.pidx, v);
+        send_fx_state_reply();
+        return;
+    }
+    /* Default Built-in: Output block Master Volume. */
+    apply_ext_knob(st, 0u, v, pos);
+}
+
 /* Preset switch asked for on the pedal (footswitch, controller, program change): edits of the outgoing
  * preset that auto-save hasn't written yet stay in its slot. */
 static int switch_preset(int slot) {
@@ -3329,6 +3347,17 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
         dsp_get_env_trig(slot_arg, &et);
         const uint8_t *etb = (const uint8_t *)&et;
         for (uint32_t k = 0u; k < ENV_TRIG_WIRE_LEN; k++) r[n++] = etb[k] & 0x7Fu;
+    } else if (sub == 0x0Bu) {
+        /* ext_ctrl (#183): <0x0B> <op> <slot_lo7> [<block> <pidx>] */
+        if (op == 1u) {
+            if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            knob_target_t t = { p[3] & 0x7Fu, p[4] & 0x7Fu };
+            dsp_set_ext_ctrl_target(slot_arg, t);
+        }
+        uint8_t ec[2];
+        dsp_get_ext_ctrl(slot_arg, ec);
+        r[n++] = ec[0] & 0x7Fu;
+        r[n++] = ec[1] & 0x7Fu;
     } else {
         proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
         return;
@@ -5899,6 +5928,7 @@ void fw_main(void) {
         .send_looper_state            = looper_report_editor,
         .tap_tempo                    = tempo_tap_now,
         .reload_slot_and_notify       = reload_slot_and_notify,
+        .ext_ctrl_moved               = ext_ctrl_moved,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;
