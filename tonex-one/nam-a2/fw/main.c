@@ -203,7 +203,7 @@ static uint8_t  g_in_sysex_dispatch = 0u;
     } \
 } while (0)
 
-#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 1u)
+#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 2u * FX_ASSIGNABLE_SLOTS + 1u)
 
 COLD_TEXT static void send_tuner_sysex(void);
 COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg);
@@ -255,7 +255,7 @@ COLD_TEXT static void proto_watch_and_tick_cold(uint32_t tick_count, int allow_s
     usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
 }
 #else
-#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 1u)
+#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 2u * FX_ASSIGNABLE_SLOTS + 1u)
 static proto_session_t g_proto;
 #define PROTO_EACH_TARGET(body) do { body } while (0)
 #endif
@@ -321,11 +321,27 @@ COLD_TEXT static uint8_t peak_to_db7(float pk) {
     return (uint8_t)s;
 }
 
+/* Fast IEEE-754 log2 -> 0..127 wide-range dB meter (0 = silent <= -95.25 dBFS, 1..127 = -94.5..0.0 dBFS, 0.75 dB/step) */
+COLD_TEXT static uint8_t peak_to_db7_wide(float pk) {
+    if (!(pk > 1.728e-5f)) return 0u;
+    if (pk >= 1.0f) return 127u;
+    union { float f; uint32_t u; } v = { pk };
+    int exp = (int)((v.u >> 23) & 0xFFu) - 127;
+    float frac = (float)(v.u & 0x7FFFFFu) * (1.0f / 8388608.0f);
+    float db = ((float)exp + frac) * 6.0206f;
+    int s = (int)((db + 95.25f) * (4.0f / 3.0f) + 0.5f);
+    if (s < 0) s = 0;
+    if (s > 127) s = 127;
+    return (uint8_t)s;
+}
+
 /* 0x42: F0 7D 4E 32 42 <in> <out> [v1.3.8+, per assignable slot in fx_slot_index order:
  *       <comp gain x 10: 64 + 2 dB> <comp in x 10> <comp out x 10>] [v1.3.36+: <loop pk x 3>]
  *       [v1.3.59+: <block out pk x 14, FX_* index order>] [v1.3.60+: <out lim GR: 0.5 dB/step>]
  *       [v1.3.61+: <dyneq band gain x 4: 64 + 2 dB>, the first enabled Dynamic EQ block]
- *       [v1.3.73+: <dyneq band gain x 4 x 10, per assignable slot in fx_slot_index order>] F7 */
+ *       [v1.3.73+: <dyneq band gain x 4 x 10, per assignable slot in fx_slot_index order>]
+ *       [v1.4.29+: <comp in wide x 10> <comp out wide x 10>, 0 = silent, 1..127 = -94.5..0 dBFS at 0.75 dB/step]
+ *       [v1.4.4+: <env_trig_cc> at len-2] F7 */
 COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg) {
     float pk_in = 0.0f, pk_out = 0.0f;
     float c_in[FX_ASSIGNABLE_SLOTS], c_out[FX_ASSIGNABLE_SLOTS];
@@ -365,6 +381,11 @@ COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg) {
     for (unsigned i = 0; i < sizeof(dqb); i++) {
         msg[7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + i] = dqb[i] & 0x7Fu;
     }
+    unsigned comp_wide_off = 7u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (unsigned)sizeof(dqb);
+    for (unsigned i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
+        msg[comp_wide_off + i]                       = peak_to_db7_wide(c_in[i]);
+        msg[comp_wide_off + FX_ASSIGNABLE_SLOTS + i] = peak_to_db7_wide(c_out[i]);
+    }
     if (tuner_state()->active && dsp_state()->tuner_mute) {
         /* Keep Guitar In live while muted tuning; quiet downstream out/block peaks and keep 64-centered dB gains neutral. */
         msg[6] = 0u;
@@ -380,6 +401,9 @@ COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg) {
         unsigned dyneq_off = tail_off + 3u + FX_NUM_BLOCKS + 1u;
         for (unsigned i = 0u; i < DYNEQ_BANDS + sizeof(dqb); i++) {
             msg[dyneq_off + i] = 64u;
+        }
+        for (unsigned i = 0u; i < 2u * FX_ASSIGNABLE_SLOTS; i++) {
+            msg[comp_wide_off + i] = 0u;
         }
     }
     msg[METERS_SYSEX_LEN - 2u] = (tuner_state()->active && dsp_state()->tuner_mute)

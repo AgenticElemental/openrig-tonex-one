@@ -3234,6 +3234,9 @@ pub enum TonexEvent {
         dyneq_block_half_db: Option<[[u8; DYNEQ_BANDS]; FX_NUM_BLOCKS]>,
         /// Firmware v1.4.4+: Envelope / Level Trigger output meter (0..127).
         env_trig_cc: u8,
+        /// Firmware v1.4.29+: wide-range compressor `[in, out]` peaks per assignable slot
+        /// (`0` = silent, `1..=127` = `-94.5..=0.0 dBFS` at `0.75 dB/step`; `None` on older FW).
+        comp_wide: Option<[[u8; 2]; 10]>,
     },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     /// The pedal changed one of its parameters (`CC_*` id): SysEx 0x5D from v1.3.46, a CC on
@@ -6261,6 +6264,14 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     }
                     per
                 });
+                let cw_base = dqb_base + 10 * DYNEQ_BANDS;
+                let comp_wide = (bytes.len() >= cw_base + 20 + 2 && bytes.last() == Some(&0xF7)).then(|| {
+                    let mut cw = [[0u8; 2]; 10];
+                    for (i, dst) in cw.iter_mut().enumerate() {
+                        *dst = [bytes[cw_base + i] & 0x7F, bytes[cw_base + 10 + i] & 0x7F];
+                    }
+                    cw
+                });
                 let env_trig_cc = if bytes.len() >= 101 && bytes.last() == Some(&0xF7) {
                     bytes[bytes.len() - 2] & 0x7F
                 } else {
@@ -6276,6 +6287,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     dyneq_gain_half_db,
                     dyneq_block_half_db,
                     env_trig_cc,
+                    comp_wide,
                 });
             }
             0x1C if bytes.len() >= 9 => {
@@ -10732,7 +10744,31 @@ mod master_volume_tests {
         meters_101[4] = 0x42;
         meters_101[99] = 73;
         meters_101[100] = 0xF7;
-        assert!(matches!(parse_incoming(&meters_101), Some(TonexEvent::Meters { env_trig_cc: 73, .. })));
+        assert!(matches!(
+            parse_incoming(&meters_101),
+            Some(TonexEvent::Meters { env_trig_cc: 73, comp_wide: None, .. })
+        ));
+
+        // Meters 0x42 FW v1.4.29+ 121-byte frame appends 20 wide-range comp bytes while keeping env_trig_cc at len-2.
+        let mut meters_121 = vec![0u8; 121];
+        meters_121[0] = 0xF0;
+        meters_121[1] = 0x7D;
+        meters_121[2] = 0x4E;
+        meters_121[3] = 0x32;
+        meters_121[4] = 0x42;
+        meters_121[99] = 12; // slot 0 in wide
+        meters_121[109] = 34; // slot 0 out wide
+        meters_121[108] = 7; // slot 9 in wide
+        meters_121[118] = 99; // slot 9 out wide
+        meters_121[119] = 55; // env_trig_cc stays at len - 2
+        meters_121[120] = 0xF7;
+        let Some(TonexEvent::Meters { env_trig_cc: 55, comp_wide: Some(cw), .. }) =
+            parse_incoming(&meters_121)
+        else {
+            panic!("expected 121-byte Meters with comp_wide");
+        };
+        assert_eq!(cw[0], [12, 34]);
+        assert_eq!(cw[9], [7, 99]);
 
         // sanitize() matches fw/env_trig.c exactly (invalid target_kind/blk wrap to 0, param & 3)
         let mut bad = TonexEnvTrigCfg {

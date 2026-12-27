@@ -98,20 +98,40 @@ static void background_tracks_full_range_and_gates_noise(void) {
         CHECK(err_cents < 2.0, "bg %s: freq %.2f Hz (err %.2f cents)", notes[k].name, t.freq_hz, err_cents);
     }
 
-    /* Low-level noise below the -52 dBFS gate stays unlocked */
+    /* Low-level noise below the -74 dBFS gate stays unlocked */
     tuner_init();
     float blk[DSP_MAX_BLOCK_SIZE];
     double ph = 0.0, inc = 2.0 * M_PI * 65.4064 / 48000.0;
     for (int b = 0; b < 250 * (int)DSP_BLK_PER_MS; b++) {
         tuner_track();
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            blk[i] = (float)(0.002 * sin(ph));
+            blk[i] = (float)(0.0001 * sin(ph));
             ph += inc;
             if (ph > 2.0 * M_PI) ph -= 2.0 * M_PI;
         }
         tuner_process_48(blk);
     }
     CHECK(!tuner_state()->locked, "bg quiet: expected unlocked, got %.2f Hz", tuner_state()->freq_hz);
+
+    /* Quiet notes (~-63 dBFS RMS) lock cleanly in both active and background modes */
+    tuner_state_t tq = play(110.0, 0.001, 600);
+    CHECK(tq.locked && tq.midi_note == 45 && abs(tq.cents) <= 2,
+          "active quiet A2: locked=%d note=%d cents=%d", tq.locked, tq.midi_note, tq.cents);
+    tuner_init();
+    ph = 0.0;
+    inc = 2.0 * M_PI * 65.4064 / 48000.0;
+    for (int b = 0; b < 300 * (int)DSP_BLK_PER_MS; b++) {
+        tuner_track();
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            blk[i] = (float)(0.001 * sin(ph));
+            ph += inc;
+            if (ph > 2.0 * M_PI) ph -= 2.0 * M_PI;
+        }
+        tuner_process_48(blk);
+    }
+    tuner_state_t tqb = *tuner_state();
+    double qerr = tqb.locked ? fabs(1200.0 * log2((double)tqb.freq_hz / 65.4064)) : 9999.0;
+    CHECK(tqb.locked && qerr < 2.0, "bg quiet C2: locked=%d freq=%.2f Hz (err %.2f cents)", tqb.locked, tqb.freq_hz, qerr);
 }
 
 static void background_note_transitions_fast_and_direct(void) {

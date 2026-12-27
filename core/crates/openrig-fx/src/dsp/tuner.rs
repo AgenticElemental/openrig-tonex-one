@@ -2,7 +2,7 @@
 //!
 //! - Two one-pole low-passes (~1.1 kHz) and 4x decimation to 12 kHz into a 1024-sample ring.
 //! - Every 35 blocks (35 ms), if the first 512 samples of the window are above the noise gate
-//!   (energy 0.002, about -52 dBFS RMS), a YIN search over lags 9..310 (1333 .. 38.7 Hz) starts,
+//!   (energy 0.000020, about -74 dBFS RMS), a YIN search over lags 9..310 (1333 .. 38.7 Hz) starts,
 //!   14 lags per block, so a result lands 22 blocks later.
 //! - The first dip of the cumulative-mean-normalised difference under 0.18 (walked down to its
 //!   valley; else the global minimum, accepted under 0.22) is refined by a parabola: frequency,
@@ -352,7 +352,7 @@ impl Tuner {
                         energy += s * s;
                     }
                 }
-                if energy > 0.0020 {
+                if energy > 0.000020 {
                     self.yin_busy = true;
                     self.yin_track_mode = false;
                     self.yin_valley = false;
@@ -371,7 +371,7 @@ impl Tuner {
                     let s = self.ring[(a_start.wrapping_add(i as u32) & MASK) as usize];
                     energy += s * s;
                 }
-                if energy > (0.0020 * (TUNER_W_TRACK as f32 / TUNER_W as f32)) {
+                if energy > (0.000020 * (TUNER_W_TRACK as f32 / TUNER_W as f32)) {
                     self.since_start = 0;
                     let snap_start = wr.wrapping_sub(TUNER_SNAP_TRACK as u32);
                     for i in 0..TUNER_SNAP_TRACK {
@@ -569,7 +569,7 @@ mod tests {
         assert!((t.state().cents - 20).abs() <= 3, "{}", t.state().cents);
         let mut q = Tuner::new();
         q.set_active(true);
-        sine_blocks(&mut q, 110.0, 0.001, 400);
+        sine_blocks(&mut q, 110.0, 0.0001, 400);
         assert!(!q.state().locked);
     }
 
@@ -690,12 +690,33 @@ mod tests {
             q.track();
             let mut b = [0.0f32; 48];
             for x in b.iter_mut() {
-                *x = (0.002 * qph.sin()) as f32;
+                *x = (0.0001 * qph.sin()) as f32;
                 qph += std::f64::consts::TAU * 65.4064 / 48_000.0;
             }
             q.process(&b);
         }
         assert!(!q.state().locked);
+
+        // Quiet notes (~-63 dBFS RMS) lock cleanly in both active and background modes.
+        let mut qa = Tuner::new();
+        qa.set_active(true);
+        sine_blocks(&mut qa, 110.0, 0.001, 600);
+        assert!(qa.state().locked && qa.state().midi_note == 45 && qa.state().cents.abs() <= 2);
+
+        let mut qb = Tuner::new();
+        let mut qbph = 0.0f64;
+        for _ in 0..300 {
+            qb.track();
+            let mut b = [0.0f32; 48];
+            for x in b.iter_mut() {
+                *x = (0.001 * qbph.sin()) as f32;
+                qbph += std::f64::consts::TAU * 65.4064 / 48_000.0;
+            }
+            qb.process(&b);
+        }
+        assert!(qb.state().locked);
+        let qerr = (1200.0 * (qb.state().freq_hz as f64 / 65.4064).log2()).abs();
+        assert!(qerr < 2.0, "bg quiet C2 err {qerr:.2} cents ({} Hz)", qb.state().freq_hz);
 
         // Pausing tracking mid-scan clears yin_busy so resuming during silence never emits a stale note.
         let mut p = Tuner::new();

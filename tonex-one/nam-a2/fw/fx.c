@@ -1449,8 +1449,8 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
  * 1. COMPRESSOR: eight models voiced after classic compressors, see comp.h
  * ---------------------------------------------------------------------------- */
 /* Meter holds per slot since the last fx_take_comp_meters: the block gain (out vs in, dB) with
- * the largest magnitude, and the In / Out peaks. Blocks quieter than -70 dBFS in don't count. */
-#define COMP_METER_MIN_E (1e-7f * (float)DSP_BLOCK_SIZE) /* -70 dBFS mean square over a block */
+ * the largest magnitude, and the In / Out peaks. Blocks quieter than -90 dBFS in don't count. */
+#define COMP_METER_MIN_E (1e-9f * (float)DSP_BLOCK_SIZE) /* -90 dBFS mean square over a block */
 
 void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
@@ -1461,7 +1461,7 @@ void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     if (c->m_in_pk > m->in_pk) m->in_pk = c->m_in_pk;
     if (c->m_out_pk > m->out_pk) m->out_pk = c->m_out_pk;
     if (c->m_in_e > COMP_METER_MIN_E) {
-        float g = 3.0103f * fast_log2((c->m_out_e + 1e-12f) / c->m_in_e);
+        float g = 3.0103f * fast_log2((c->m_out_e + 1e-14f) / c->m_in_e);
         if (!m->has_gain || f_abs(g) > f_abs(m->gain_db)) m->gain_db = g;
         m->has_gain = 1u;
     }

@@ -6000,14 +6000,19 @@ impl TonexManager {
                     dyneq_gain_half_db,
                     dyneq_block_half_db,
                     env_trig_cc,
+                    comp_wide,
                 } => {
                     self.env_trig_meter_cc = if !self.bypass && self.v16_extras.env_trig.enabled() {
                         env_trig_cc
                     } else {
                         0
                     };
-                    for (m, &[g, i, o]) in self.comp_meter.iter_mut().zip(comp.iter()) {
-                        m.follow(&pod_midi::tonex_comp::CompMeter::from_wire(g, i, o));
+                    for (idx, (m, &[g, i, o])) in self.comp_meter.iter_mut().zip(comp.iter()).enumerate() {
+                        let sample = match comp_wide {
+                            Some(cw) => pod_midi::tonex_comp::CompMeter::from_wire_wide(g, cw[idx][0], cw[idx][1]),
+                            None => pod_midi::tonex_comp::CompMeter::from_wire(g, i, o),
+                        };
+                        m.follow(&sample);
                     }
                     let db7_to_lin = |v: u8| -> f32 {
                         if v == 0 { 0.0 } else { 10.0_f32.powf((v as f32 * 0.5 - 63.5) / 20.0) }

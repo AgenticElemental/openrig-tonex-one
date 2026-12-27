@@ -230,8 +230,8 @@ void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
                 g_snap[i] = s;
                 if (i < TUNER_W) energy += s * s;
             }
-            /* Noise gate threshold (~-52 dBFS RMS) so ambient hum never triggers false notes */
-            if (energy > 0.0020f) {
+            /* Noise gate threshold (~-74 dBFS RMS) so quiet notes register while ambient floor stays unlocked */
+            if (energy > 0.000020f) {
                 g_yin_busy       = 1u;
                 g_yin_valley     = 0u;
                 g_yin_track_mode = 0u;
@@ -250,7 +250,7 @@ void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
                 float s = g_ring[(a_start + i) & (TUNER_N - 1u)];
                 energy += s * s;
             }
-            if (energy > (0.0020f * ((float)TUNER_W_TRACK / (float)TUNER_W))) {
+            if (energy > (0.000020f * ((float)TUNER_W_TRACK / (float)TUNER_W))) {
                 g_since_start = 0u;
                 uint32_t snap_start = wr - TUNER_SNAP_TRACK;
                 for (uint32_t i = 0; i < TUNER_SNAP_TRACK; i++) {

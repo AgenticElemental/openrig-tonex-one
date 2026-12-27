@@ -2,6 +2,14 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.14] - 2026-12-27
+
+Test build with firmware **v1.4.29**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Higher tuner sensitivity (#184):** Lowered the YIN pitch detector energy gate by 20 dB (from ~`-54 dBFS` to ~`-74 dBFS RMS`) in both visual active and background tracking modes (`fw/tuner.c` and `openrig-fx` `dsp/tuner.rs`) so quiet single-coil and decaying notes lock cleanly while ambient noise floor stays unlocked (reported by `@danielrigler`).
+- **Wide-range Compressor In/Out and Gain meters (#184):** Lowered the Compressor Gain meter gate from `-70 dBFS` to `-90 dBFS` (with `1e-14f` log denominator bias), appended 20 backward-compatible wide-range In/Out peak bytes (`0` = silent, `1..127` = `-94.5..0.0 dBFS` at `0.75 dB/step`) to the `0x42` Meters SysEx (`101 -> 121` bytes while keeping `env_trig_cc` at `len - 2` for older apps), added `openrig_core::meters::level_row_range` displaying `-96..0 dBFS` in the Compressor card, and lowered `CompMeter::follow()` decay floor to `-96 dBFS`. Older firmware (`< v1.4.29`) falls back cleanly to the legacy `-63.5..0 dBFS` bytes.
+
 ## [v1.6.3-rc.13] - 2026-12-27
 
 Test build with firmware **v1.4.28**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

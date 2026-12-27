@@ -186,6 +186,13 @@ impl CompMeter {
         Self { gain_db: ((gain & 0x7F) as f32 - 64.0) * 0.5, in_db: lvl(in_db7), out_db: lvl(out_db7) }
     }
 
+    /// From the 0x42 wide-range fields (FW v1.4.29+): gain as 64 + 2 x dB, levels as
+    /// 0 = silent, 1..127 = -94.5..0.0 dBFS (0.75 dB/step).
+    pub fn from_wire_wide(gain: u8, in_wide: u8, out_wide: u8) -> Self {
+        let lvl = |v: u8| (v & 0x7F != 0).then(|| (v & 0x7F) as f32 * 0.75 - 95.25);
+        Self { gain_db: ((gain & 0x7F) as f32 - 64.0) * 0.5, in_db: lvl(in_wide), out_db: lvl(out_wide) }
+    }
+
     /// Meter ballistics, once per frame: a move away from 0 dB (or a louder peak) shows at once,
     /// the way back goes at ~40 dB/s (`FALL_DB` per 40 ms frame).
     pub fn follow(&mut self, new: &CompMeter) {
@@ -198,7 +205,7 @@ impl CompMeter {
             cur + FALL_DB * (n - cur).signum()
         };
         let peak = |cur: Option<f32>, new: Option<f32>| {
-            let held = cur.map(|v| v - FALL_DB).filter(|&v| v > -63.5);
+            let held = cur.map(|v| v - FALL_DB).filter(|&v| v > -96.0);
             match (held, new) {
                 (Some(h), Some(v)) => Some(h.max(v)),
                 (h, v) => v.or(h),
@@ -240,6 +247,14 @@ mod tests {
         assert_eq!(m.in_db, Some(0.0));
         assert_eq!(m.out_db, None);
         assert_eq!(CompMeter::from_wire(64 + 28, 1, 1).gain_db, 14.0);
+
+        let w0 = CompMeter::from_wire_wide(64, 0, 1);
+        assert_eq!(w0.in_db, None);
+        assert_eq!(w0.out_db, Some(-94.5));
+        let w1 = CompMeter::from_wire_wide(64 - 6, 7, 127);
+        assert_eq!(w1.gain_db, -3.0);
+        assert_eq!(w1.in_db, Some(-90.0));
+        assert_eq!(w1.out_db, Some(0.0));
     }
 
     #[test]
@@ -252,6 +267,12 @@ mod tests {
         assert!((m.in_db.unwrap() + 11.6).abs() < 1e-4);
         m.follow(&CompMeter { gain_db: 8.0, ..Default::default() });
         assert_eq!(m.gain_db, 8.0);
+
+        // Wide-range quiet peaks decay smoothly below -63.5 dBFS and clear below -96 dBFS.
+        let mut q = CompMeter { gain_db: 0.0, in_db: Some(-80.0), out_db: Some(-95.0) };
+        q.follow(&CompMeter::default());
+        assert!((q.in_db.unwrap() + 81.6).abs() < 1e-4);
+        assert_eq!(q.out_db, None);
     }
 
     #[test]
