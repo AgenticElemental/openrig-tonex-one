@@ -1319,21 +1319,21 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     float blk_in_pk = 0.0f, blk_out_pk = 0.0f, min_gn = 1.0f;
 
     if (sub == 2u) {
-        /* Downward Expander: smooth soft-knee C1 gain curve in dB domain + 0.2 ms attack */
+        /* Downward Expander: smooth soft-knee C1 gain curve in dB domain + click-free envelope (#190) */
         float r_norm = b->k[1] * (1.0f / 126.0f);
         float ratio  = (b->p[1] >= 127u) ? 40.0f : (1.2f + r_norm * r_norm * 18.8f);
         float slope  = ratio - 1.0f;
         if (slope > 30.0f) slope = 30.0f;
         float knee_db = b->k[2] * (30.0f / 127.0f);
         float half_k  = 0.5f * knee_db;
-        /* Exponential release 1.0 ms .. 500 ms */
+        /* Exponential release 1.0 ms .. 500 ms (capped for cycle-ripple-free low-string transitions) */
         float rel_ms  = fast_exp2(b->k[3] * (8.96578f / 127.0f));
         float rel_c   = 1.0f / (rel_ms * 48.0f);
-        if (rel_c > 0.35f) rel_c = 0.35f;
-        float env_rel = (rel_ms <= 15.0f) ? 0.004f : (0.06f / rel_ms);
-        if (env_rel < 0.0004f) env_rel = 0.0004f;
-        if (env_rel > 0.004f)  env_rel = 0.004f;
-        const float atk_c = 0.10f; /* ~0.2 ms attack @ 48 kHz: opens fast with zero transient chop */
+        if (rel_c > 0.008f) rel_c = 0.008f;
+        float env_rel = (rel_ms <= 200.0f) ? 0.00018f : (0.036f / rel_ms);
+        if (env_rel < 0.00012f) env_rel = 0.00012f;
+        if (env_rel > 0.00018f) env_rel = 0.00018f;
+        const float atk_c = 0.005f; /* ~4.2 ms attack @ 48 kHz: smooth, crackle-free transitions */
         uint8_t ext0 = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? (g_fx_ext_p[slot_idx][0] & 0x7Fu) : 0u;
         float max_att = (ext0 == 0u) ? 78.0f : (60.0f - ((float)(ext0 - 1u) * (54.0f / 126.0f)));
 
@@ -1350,8 +1350,8 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
                 pk = (al > ar) ? al : ar;
             }
             if (pk > blk_in_pk) blk_in_pk = pk;
-            /* Ultra-fast peak detector so pick attacks open the expander in <0.2 ms */
-            if (pk > env) env += 0.50f * (pk - env);
+            /* Smoothed peak detector so low-string waveform cycles never modulate the knee (#190) */
+            if (pk > env) env += 0.02f * (pk - env);
             else          env += env_rel * (pk - env);
 
             float env_db = 6.0206f * fast_log2(env + 1e-6f);
@@ -1393,7 +1393,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
         float rel_coef     = 1.0f / (rel_ms * 48.0f);
         uint32_t hold_n    = (uint32_t)b->p[2] * (hard ? 24u : 56u);
         float floor_g      = hard ? 0.0f : (b->k[3] * (0.35f / 127.0f));
-        float atk_c        = hard ? 0.25f : 0.08f;
+        float atk_c        = hard ? 0.25f : 0.010f; /* Classic ~2.1 ms tau for click-free opening (#190) */
 
         float env = st->gate_env;
         float gn  = st->gate_gain;
@@ -1419,7 +1419,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
                 gn += atk_c * (1.0f - gn);
             } else if (hc > 0u) {
                 hc--;
-                gn += 0.06f * (1.0f - gn);
+                gn += (hard ? 0.06f : atk_c) * (1.0f - gn);
             } else {
                 gn += rel_coef * (floor_g - gn);
             }

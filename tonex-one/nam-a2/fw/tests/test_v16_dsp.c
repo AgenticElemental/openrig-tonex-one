@@ -78,7 +78,7 @@ static void test_fx_setup(void) {
     g_dly_sdram_ok = 0u;
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         memset(&g_slot_fx[i], 0, sizeof(g_slot_fx[i]));
-        g_slot_fx[i].gate_gain = 1.0f;
+        g_slot_fx[i].gate_gain = 0.0f;
     }
 }
 
@@ -1025,7 +1025,50 @@ static void test_126_gate_upgrades(void) {
     fx_take_comp_meters(mg, min_pk, mout_pk);
     CHECK(mg[0] == 64u && min_pk[0] == 0.0f && mout_pk[0] == 0.0f,
           "#126 fx_reset_slot_state clears gate/comp meter");
-    printf("  #126 gate: t0=%.1f t64=%.1f t127=%.1f dB, reset meter OK\n", t0, t64, t127);
+
+    /* 5. #190 Downward Expander stays ripple-free in the transition knee on low E2 (82.4 Hz)
+     *    and Classic Gate opens smoothly instead of jumping near full scale in 1 ms. */
+    test_fx_setup();
+    fx_block_t b_tr = { .enabled = 1u, .model = (FXCAT_GATE << 3) | 2u, .p = { 76u, 100u, 40u, 10u } };
+    float tr_db = fx_curve_gate_thresh_db(76u);
+    float tr_amp = db_to_lin_approx(tr_db - 2.0f);
+    double ph = 0.0, inc = 2.0 * 3.14159265358979323846 * 82.4069 / 48000.0;
+    float gmin = 1.0f, gmax = 0.0f;
+    for (int blk = 0; blk < 1200 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            l[i] = r[i] = (float)(tr_amp * sin(ph));
+            ph += inc;
+        }
+        fx_process_gate(0, l, r, still(&b_tr));
+        if (blk >= 900 * bpm) {
+            float gn = g_slot_fx[0].gate_gain;
+            if (gn < gmin) gmin = gn;
+            if (gn > gmax) gmax = gn;
+        }
+    }
+    float ripple_db = (float)(20.0 * log10(((double)gmax + 1e-9) / ((double)gmin + 1e-9)));
+    CHECK(ripple_db < 0.8f, "#190 expander 82.4 Hz knee ripple < 0.8 dB");
+
+    test_fx_setup();
+    fx_block_t b_open = { .enabled = 1u, .model = (FXCAT_GATE << 3) | 0u, .p = { 76u, 40u, 10u, 0u } };
+    float prev_g = g_slot_fx[0].gate_gain, max_dg = 0.0f;
+    ph = 0.0;
+    inc = 2.0 * 3.14159265358979323846 * 196.0 / 48000.0;
+    for (int blk = 0; blk < 20 * bpm; blk++) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            l[i] = r[i] = (float)(0.25 * sin(ph));
+            ph += inc;
+        }
+        fx_process_gate(0, l, r, still(&b_open));
+        if ((blk + 1) % bpm == 0) {
+            float dg = fabsf(g_slot_fx[0].gate_gain - prev_g);
+            if (dg > max_dg) max_dg = dg;
+            prev_g = g_slot_fx[0].gate_gain;
+        }
+    }
+    CHECK(max_dg > 0.1f && max_dg < 0.45f, "#190 classic gate max 1ms opening jump in (0.1, 0.45)");
+    printf("  #126/#190 gate: t0=%.1f t64=%.1f t127=%.1f dB, exp_ripple=%.2f dB, cl_jump=%.4f\n",
+           t0, t64, t127, ripple_db, max_dg);
 }
 
 static void test_pr145_rev_clear_req(void) {

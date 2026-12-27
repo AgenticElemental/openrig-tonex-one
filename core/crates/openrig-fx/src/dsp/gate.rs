@@ -39,7 +39,7 @@ impl Gate {
         let sc: Option<&Buf> = if tone.gate_sidechain() { Some(ctx.dry) } else { None };
 
         if sub == 2 {
-            // Downward Expander: soft-knee C1 gain curve in dB + 0.2 ms attack
+            // Downward Expander: soft-knee C1 gain curve in dB + smooth envelope (#190)
             let r_norm = b.p[1] as f32 * (1.0 / 126.0);
             let ratio = if b.p[1] >= 127 { 40.0 } else { 1.5 + r_norm * r_norm * 18.5 };
             let mut slope = ratio - 1.0;
@@ -50,10 +50,10 @@ impl Gate {
             let half_k = 0.5 * knee_db;
             let rel_ms = fast_exp2(b.p[3] as f32 * (6.906_89 / 127.0));
             let mut rel_c = 1.0 / (rel_ms * 48.0);
-            if rel_c > 0.35 {
-                rel_c = 0.35;
+            if rel_c > 0.008 {
+                rel_c = 0.008;
             }
-            let atk_c = 0.10f32;
+            let atk_c = 0.005f32;
 
             let mut env = st.env;
             let mut gn = st.gain;
@@ -71,9 +71,9 @@ impl Gate {
                     }
                 };
                 if pk > env {
-                    env += 0.50 * (pk - env);
+                    env += 0.02 * (pk - env);
                 } else {
-                    env += 0.004 * (pk - env);
+                    env += 0.00018 * (pk - env);
                 }
                 let env_db = 6.0206 * fast_log2(env + 1e-6);
                 let under = thresh_db - env_db;
@@ -110,7 +110,7 @@ impl Gate {
         let rel_coef = 1.0 / (rel_ms * 48.0);
         let hold_n = b.p[2] as u32 * if hard { 24 } else { 56 };
         let floor_g = if hard { 0.0 } else { b.p[3] as f32 * (0.35 / 127.0) };
-        let atk_c = if hard { 0.25 } else { 0.08 };
+        let atk_c = if hard { 0.25 } else { 0.010 };
         let (up_c, dn_c) = if hard { (0.45, 0.008) } else { (0.25, 0.002) };
 
         let mut env = st.env;
@@ -139,7 +139,7 @@ impl Gate {
                 gn += atk_c * (1.0 - gn);
             } else if hc > 0 {
                 hc -= 1;
-                gn += 0.06 * (1.0 - gn);
+                gn += (if hard { 0.06 } else { atk_c }) * (1.0 - gn);
             } else {
                 gn += rel_coef * (floor_g - gn);
             }

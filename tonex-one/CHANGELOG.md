@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.16] - 2026-12-27
+
+Test build with firmware **v1.4.31**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Classic Gate abrupt opening and Downward Expander transition crackle (`#190`):** Softened Classic Gate attack (`atk_c = 0.010f`, ~2.1 ms tau, also used during hold) so opening is smooth instead of jumping near full scale in 1 ms. Smoothed Downward Expander envelope and gain tracking (`env` attack `0.02f`, release `0.00018f..0.00012f`, `atk_c = 0.005f`, `rel_c <= 0.008f`) so low-string waveform cycles no longer modulate the transition knee (reported by `@danielrigler`). Mirrored in `openrig-fx` `dsp/gate.rs`.
+
 ## [v1.6.3-rc.15] - 2026-12-27
 
 Test build with firmware **v1.4.30**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
