@@ -143,8 +143,12 @@ _Static_assert(sizeof(eq_cut_ext_t) == 12u, "eq_cut_ext_t size");
 /* Live linear NAM 1/2 metadata calibration multipliers (1.0 = Raw / Off; separated from p[0]/p[1]) */
 static float g_nam_in_cal[2]  = { 1.0f, 1.0f };
 static float g_nam_out_cal[2] = { 1.0f, 1.0f };
-/* v1.6 (#93): per-block output volume gain slew (1.0 = 0 dB unity) */
+/* v1.6 (#93): per-block output volume 2-stage gain slew (1.0 = 0 dB unity) */
 static float g_blk_vol_slew[FX_NUM_BLOCKS] = {
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
+};
+static float g_blk_vol_lead[FX_NUM_BLOCKS] = {
     1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
     1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
 };
@@ -347,6 +351,8 @@ static inline int sw_old_plays(void) {
 }
 static float      g_out_gain_slew            __attribute__((section(".dtcm"))) = 1.0f;
 static float      g_out_gain_lead            __attribute__((section(".dtcm"))) = 1.0f; /* the slew's first stage */
+static float      g_in_trim_slew             __attribute__((section(".dtcm"))) = 1.0f;
+static float      g_in_trim_lead             __attribute__((section(".dtcm"))) = 1.0f; /* the input trim slew's first stage */
 /* Where the preset volume is applied: 0 = all at the output, 1 = before Delay/Reverb (see
  * volume_before_time_fx). Slewed so moving between the two never changes the level heard. */
 static float      g_vol_split_slew           __attribute__((section(".dtcm"))) = 0.0f;
@@ -2147,7 +2153,6 @@ void dsp_set_input_trim_cc(uint8_t cc_val) {
      * headroom simultaneously (~123 dB float DR). Moving the PGA to +9 dB clips ADC2 early and
      * robs ADC1 of headroom. Apply Input Trim + HDR_ADC_REF_DB (+10 dB -> ~+12 dBu 0 dBFS) in
      * lossless 32-bit float after hdr_adc_step()! */
-    (void)dsp_set_input_pad(g_dsp.input_pad);
     g_dsp.in_trim_lin = db_to_lin_fast(db + HDR_ADC_REF_DB);
 }
 
@@ -4040,7 +4045,10 @@ void dsp_init(void) {
     memset(g_dsp.fx_ext_p, 0, sizeof(g_dsp.fx_ext_p));
     memset(&g_dsp.env_trig, 0, sizeof(g_dsp.env_trig));
     if (cold_code_ready()) env_trig_reset();
-    for (int i = 0; i < FX_NUM_BLOCKS; i++) g_blk_vol_slew[i] = 1.0f;
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        g_blk_vol_slew[i] = 1.0f;
+        g_blk_vol_lead[i] = 1.0f;
+    }
     g_looper_mix     = 1.0f;
     g_looper_run_pos = 0u;
     if (cold_code_ready()) {
@@ -4093,6 +4101,8 @@ void dsp_init(void) {
     g_dsp.hp_boost_cc     = 0u; /* Default: 0.0 dB AK4619VN DAC (adjustable 0..+12 dB via CC 24) */
     g_dsp.input_trim_cc   = 64u; /* Default: 0.0 dB Global Input Trim (-15..+15 dB via CC 25) */
     g_dsp.in_trim_lin     = db_to_lin_fast(HDR_ADC_REF_DB);
+    g_in_trim_lead        = g_dsp.in_trim_lin;
+    g_in_trim_slew        = g_dsp.in_trim_lin;
     g_dsp.stomp_mode      = 0u; /* Default: A/B Dual (Stock ToneX One behavior; hold ALT to toggle Stomp Bypass) */
     g_dsp.ab_slot_a       = 0u; /* Slot 1 */
     g_dsp.ab_slot_b       = 1u; /* Slot 2 */
@@ -4183,6 +4193,15 @@ static inline nam_gain_t nam_gain_of(int nam_idx, const fx_block_t *b) {
     g.in  = input_gain_curve((float)b->p[0] * (1.0f / 127.0f)) * g_nam_in_cal[nam_idx & 1];
     g.mix = (float)b->p[2] * (1.0f / 127.0f);
     g.out = ((float)b->p[1] * (2.0f / 127.0f)) * g_nam_out_cal[nam_idx & 1];
+    return g;
+}
+
+/* The 2-stage glided gains NAM block `nam_idx` asks for while playing */
+static inline nam_gain_t nam_gain_of_k(int nam_idx, const fx_run_t *b) {
+    nam_gain_t g;
+    g.in  = input_gain_curve(b->k[0] * (1.0f / 127.0f)) * g_nam_in_cal[nam_idx & 1];
+    g.mix = b->k[2] * (1.0f / 127.0f);
+    g.out = (b->k[1] * (2.0f / 127.0f)) * g_nam_out_cal[nam_idx & 1];
     return g;
 }
 
@@ -4319,29 +4338,37 @@ static inline float blk_out_vol(uint8_t blk) {
     return (vcc != 0u && vcc != 64u) ? fx_curve_out_vol(vcc) : 1.0f;
 }
 
-/* One sample of the slew to a block's output volume (~2 ms), for a move of its knob. */
-static inline float blk_vol_step(float v, float tgt) {
-    v += 0.01f * (tgt - v);
-    return (fast_abs(tgt - v) < 1e-4f) ? tgt : v;
-}
-
-/* Applies a settled block's output volume. The blocks that fade on their own (blk_change_step) take it
- * up and let it go here, over the same 5 ms and curve as a crossfade: g_blk_on moves with it. */
+/* Applies a settled block's output volume using a 2-stage 0.008f slew (no slope-corner clicks).
+ * The blocks that fade on their own (blk_change_step) take it up and let it go here, over the same
+ * 5 ms and curve as a crossfade: g_blk_on moves with it. */
 static void blk_vol_apply(uint8_t blk, float on, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE]) {
     const float tgt = blk_out_vol(blk);
-    float v = g_blk_vol_slew[blk], t = g_blk_on[blk];
-    if ((t == 0.0f && on == 0.0f) || (v == 1.0f && tgt == 1.0f)) {
-        g_blk_vol_slew[blk] = tgt;
-        g_blk_on[blk] = on;
+    const float eps = 1e-6f + 3e-5f * tgt;
+    float v = g_blk_vol_slew[blk], v1 = g_blk_vol_lead[blk], t = g_blk_on[blk];
+    if (t == 0.0f && on == 0.0f) {
+        g_blk_vol_slew[blk] = g_blk_vol_lead[blk] = tgt;
+        g_blk_on[blk] = 0.0f;
         return;
     }
+    if (fast_abs(tgt - v) < eps && fast_abs(tgt - v1) < eps) {
+        v = v1 = tgt;
+        if (v == 1.0f && t == on) {
+            g_blk_vol_slew[blk] = g_blk_vol_lead[blk] = 1.0f;
+            return;
+        }
+    }
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        v = blk_vol_step(v, tgt);
+        v1 += 0.008f * (tgt - v1);
+        v  += 0.008f * (v1 - v);
         t = fx_onoff_step(t, on);
         const float g = 1.0f + sw_fade_shape(t) * (v - 1.0f);
         bl[i] *= g;
         br[i] *= g;
     }
+    if (fast_abs(tgt - v) < eps && fast_abs(tgt - v1) < eps) {
+        v = v1 = tgt;
+    }
+    g_blk_vol_lead[blk] = v1;
     g_blk_vol_slew[blk] = v;
     g_blk_on[blk] = t;
 }
@@ -4364,15 +4391,23 @@ static __attribute__((noinline)) void run_block_xfade(uint8_t blk, float bl[DSP_
     on.enabled = 1u;
     run_block_body(blk, fx_effective_cat(blk, on.model), g_time_inst[blk], bl, br, &on, nam1_ok, nam2_ok);
     const float vol = blk_out_vol(blk);
-    float g = g_blk_on[blk], v = (g == 0.0f) ? vol : g_blk_vol_slew[blk];
+    const float eps = 1e-6f + 3e-5f * vol;
+    float g = g_blk_on[blk];
+    float v = (g == 0.0f) ? vol : g_blk_vol_slew[blk];
+    float v1 = (g == 0.0f) ? vol : g_blk_vol_lead[blk];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         g = fx_onoff_step(g, tgt);
-        v = blk_vol_step(v, vol);
+        v1 += 0.008f * (vol - v1);
+        v  += 0.008f * (v1 - v);
         float m = sw_fade_shape(g);
         bl[i] = dl[i] + m * (bl[i] * v - dl[i]);
         br[i] = dr[i] + m * (br[i] * v - dr[i]);
     }
+    if (fast_abs(vol - v) < eps && fast_abs(vol - v1) < eps) {
+        v = v1 = vol;
+    }
     if (g == 0.0f && g_blk_on[blk] > 0.0f && nam_model(blk, on.model)) nam_block_rest(blk);
+    g_blk_vol_lead[blk] = v1;
     g_blk_vol_slew[blk] = v;
     g_blk_on[blk] = g;
 }
@@ -4562,7 +4597,7 @@ static __attribute__((noinline)) void run_nam(int u, const fx_run_t *fb, float l
         else                run_nam_block(eng, &g_blend.gain, g_blend.dly_cc, l, r); /* about to start */
         return;
     }
-    const nam_gain_t g = nam_gain_of(u, &fb->set); /* its gains have a pace of their own */
+    const nam_gain_t g = nam_gain_of_k(u, fb);
     run_nam_block(eng, &g, fb->k[3], l, r);
 }
 
@@ -5347,13 +5382,23 @@ void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r
         else memset(in_blk, 0, sizeof(in_blk));
     } else if (g_dsp.usb_reamp && usb_active) {
         /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
-        float trim = g_dsp.in_trim_lin;
+        const float trim_tgt = g_dsp.in_trim_lin;
+        const float eps = 1e-6f + 3e-5f * trim_tgt;
+        float t1 = g_in_trim_lead, t2 = g_in_trim_slew;
+        const int trim_const = (fast_abs(trim_tgt - t1) < eps && fast_abs(trim_tgt - t2) < eps);
+        if (trim_const) { t1 = t2 = trim_tgt; }
         float usb_mono[DSP_MAX_BLOCK_SIZE];
         usb_mono_block(&g_usb_mono, usb_l_blk, usb_r_blk, usb_mono, DSP_BLOCK_SIZE);
 #ifdef TONEX_PEDAL_IK129
         (void)hw_r;
 #endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float trim = trim_tgt;
+            if (!trim_const) {
+                t1 += 0.008f * (trim_tgt - t1);
+                t2 += 0.008f * (t1 - t2);
+                trim = t2;
+            }
 #ifdef TONEX_PEDAL_IK129
             in_blk[i] = hw_l[i] * trim + usb_mono[i];
 #else
@@ -5361,14 +5406,27 @@ void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r
                                              HDR_ADC_GAIN, HDR_ADC_INV_GAIN, HDR_ADC_POLARITY) * trim + usb_mono[i];
 #endif
         }
+        if (fast_abs(trim_tgt - t1) < eps && fast_abs(trim_tgt - t2) < eps) { t1 = t2 = trim_tgt; }
+        g_in_trim_lead = t1;
+        g_in_trim_slew = t2;
     } else {
         /* Dual-ADC HDR stitching (v1.3.56, hdr_adc.h): ~123 dB noise floor on quiet passages via
          * normalized ADC1L, seamless crossfade to full-headroom ADC1R on loud transients! */
-        float trim = g_dsp.in_trim_lin;
+        const float trim_tgt = g_dsp.in_trim_lin;
+        const float eps = 1e-6f + 3e-5f * trim_tgt;
+        float t1 = g_in_trim_lead, t2 = g_in_trim_slew;
+        const int trim_const = (fast_abs(trim_tgt - t1) < eps && fast_abs(trim_tgt - t2) < eps);
+        if (trim_const) { t1 = t2 = trim_tgt; }
 #ifdef TONEX_PEDAL_IK129
         (void)hw_r;
 #endif
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float trim = trim_tgt;
+            if (!trim_const) {
+                t1 += 0.008f * (trim_tgt - t1);
+                t2 += 0.008f * (t1 - t2);
+                trim = t2;
+            }
 #ifdef TONEX_PEDAL_IK129
             in_blk[i] = hw_l[i] * trim;
 #else
@@ -5376,6 +5434,9 @@ void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r
                                              HDR_ADC_GAIN, HDR_ADC_INV_GAIN, HDR_ADC_POLARITY) * trim;
 #endif
         }
+        if (fast_abs(trim_tgt - t1) < eps && fast_abs(trim_tgt - t2) < eps) { t1 = t2 = trim_tgt; }
+        g_in_trim_lead = t1;
+        g_in_trim_slew = t2;
     }
 
     process_48_frames(in_blk, in_blk, out_l, out_r, hold_unity ? NULL : hold_env);

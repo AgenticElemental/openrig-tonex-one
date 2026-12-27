@@ -93,9 +93,11 @@ typedef struct {
     float sag_env;
     float pwr_dc;
     float clean_lp1, clean_lp2; /* Parallel clean sub-low path for Darkglass B7K */
+    float prev_g_first, prev_pwr_g, prev_out_lvl;
     amp_bq_t ts_lo, ts_mid, ts_hi;
     uint8_t  cached_model;
     uint8_t  cached_voice;
+    uint8_t  gain_primed;
 } amp_state_t;
 
 static amp_state_t g_amp[AMP_NUM_UNITS] __attribute__((section(".dtcm")));
@@ -126,7 +128,7 @@ static inline float amp_pow2(float x) {
     return p * sc.fl;
 }
 
-static inline float one_pole_alpha(float fc, float fs) {
+static inline float amp_one_pole_alpha(float fc, float fs) {
     float w = AMP_TWO_PI * fc / fs;
     return w / (1.0f + w);
 }
@@ -226,6 +228,7 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
 
     /* Update cached 3-band RBJ Biquad Tone Stack only when amp model or Presence/Voice moves! */
     if (st->cached_model != b->model || st->cached_voice != b->p[2]) {
+        if (st->cached_model != b->model) st->gain_primed = 0u;
         float voice_db = ((float)b->p[2] - 64.0f) * (6.0f / 64.0f); /* -6..+6 dB presence tilt */
         bq_set_lowshelf(&st->ts_lo, v->ts_lo_hz, v->ts_lo_db - voice_db * 0.25f);
         bq_set_peak(&st->ts_mid, v->ts_mid_hz, v->ts_mid_q, v->ts_mid_db);
@@ -244,12 +247,12 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
     const float out_lvl  = v->out_trim * pwr_comp * amp_pow2((p_lvl - 0.5f) * 4.0f);
 
     const float fs_os  = 96000.0f;
-    const float a_hp   = 1.0f - one_pole_alpha(v->pre_hp_hz, fs_os);
-    const float a_m_hi = one_pole_alpha(v->mid_boost_hz * 1.6f, fs_os);
-    const float a_m_lo = one_pole_alpha(v->mid_boost_hz * 0.55f, fs_os);
-    const float a_stg  = one_pole_alpha(v->stage_lp_hz, fs_os);
-    const float a_aa   = one_pole_alpha(18500.0f, fs_os);
-    const float a_sub  = one_pole_alpha(230.0f, 48000.0f);
+    const float a_hp   = 1.0f - amp_one_pole_alpha(v->pre_hp_hz, fs_os);
+    const float a_m_hi = amp_one_pole_alpha(v->mid_boost_hz * 1.6f, fs_os);
+    const float a_m_lo = amp_one_pole_alpha(v->mid_boost_hz * 0.55f, fs_os);
+    const float a_stg  = amp_one_pole_alpha(v->stage_lp_hz, fs_os);
+    const float a_aa   = amp_one_pole_alpha(18500.0f, fs_os);
+    const float a_sub  = amp_one_pole_alpha(230.0f, 48000.0f);
 
     const int n_stg      = (int)v->stages;
     const int is_modern  = (v->flags & 1u) ? 1 : 0;
@@ -257,10 +260,29 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
     const float g_first  = (n_stg <= 1) ? pre_g : (n_stg == 2 ? (0.55f * pre_g) : (0.34f * pre_g));
     const float g_next   = (n_stg <= 2) ? 2.15f : (n_stg == 3 ? 2.45f : 2.65f);
 
+    float gf_cur, pg_cur, ol_cur;
+    if (!st->gain_primed) {
+        gf_cur = g_first;
+        pg_cur = pwr_g;
+        ol_cur = out_lvl;
+        st->gain_primed = 1u;
+    } else {
+        gf_cur = st->prev_g_first;
+        pg_cur = st->prev_pwr_g;
+        ol_cur = st->prev_out_lvl;
+    }
+    const float d_gf = (g_first - gf_cur) * DSP_BLK_INV;
+    const float d_pg = (pwr_g - pg_cur) * DSP_BLK_INV;
+    const float d_ol = (out_lvl - ol_cur) * DSP_BLK_INV;
+    const float sag_k = (v->sag_amt * 2.2f) / v->pwr_drive;
+
     float prev_in = st->prev_in;
     float sag     = st->sag_env;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        gf_cur += d_gf;
+        pg_cur += d_pg;
+        ol_cur += d_ol;
         float cur_in = 0.5f * (l[i] + r[i]);
         float os_in[2] = { 0.5f * (prev_in + cur_in), cur_in };
         prev_in = cur_in;
@@ -281,7 +303,7 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
             float s = hp + v->mid_boost_g * mid_bp;
 
             /* 3. Cascaded preamp stages with inter-stage Miller LPF & DC block */
-            s *= g_first;
+            s *= gf_cur;
             for (int stg = 0; stg < n_stg; stg++) {
                 if (stg > 0) s *= g_next;
                 float bias = (stg & 1) ? -v->asym : v->asym;
@@ -296,8 +318,10 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
             float ax = amp_abs(s);
             float sag_coeff = (ax > sag) ? 0.0018f : 0.00018f;
             sag += sag_coeff * (ax - sag);
-            float rail_drop = 1.0f / (1.0f + v->sag_amt * p_master * sag * 2.2f);
-            float pwr = triode_clip(s * pwr_g * rail_drop, 0.04f);
+            float pm_eff = pg_cur - 0.65f;
+            if (pm_eff < 0.0f) pm_eff = 0.0f;
+            float rail_drop = 1.0f / (1.0f + sag_k * pm_eff * sag);
+            float pwr = triode_clip(s * pg_cur * rail_drop, 0.04f);
             st->pwr_dc += 0.0015f * (pwr - st->pwr_dc);
             pwr -= st->pwr_dc;
 
@@ -319,11 +343,14 @@ void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOC
         toned = bq_step(&st->ts_mid, toned);
         toned = bq_step(&st->ts_hi, toned);
 
-        float out = toned * out_lvl;
+        float out = toned * ol_cur;
         l[i] = out;
         r[i] = out;
     }
 
+    st->prev_g_first = g_first;
+    st->prev_pwr_g   = pwr_g;
+    st->prev_out_lvl = out_lvl;
     st->prev_in = prev_in;
     st->sag_env = sag;
 }

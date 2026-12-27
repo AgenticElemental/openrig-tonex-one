@@ -115,12 +115,15 @@ typedef struct {
     /* Drive */
     float    drv_hp_x1, drv_hp_y1, drv_lp, drv_lp2;
     float    drv_env; /* Drive 2: Fuzz Face bias shift / DC (RC Booster: unused) */
+    float    drv_lvl; /* Drive / Drive 2: last block output level for per-sample ramp */
+    uint8_t  drv_lvl_on;
     /* EQ (classic 3-band + 10-band stereo TDF-II biquad state) */
     float    eq_lp_lo_l, eq_lp_hi_l, eq_pres_l;
     float    eq_lp_lo_r, eq_lp_hi_r, eq_pres_r;
     float    eq_z1_l[EQ_EXT_MAX_BANDS], eq_z2_l[EQ_EXT_MAX_BANDS];
     float    eq_z1_r[EQ_EXT_MAX_BANDS], eq_z2_r[EQ_EXT_MAX_BANDS];
-    float    eq_gain; /* multi-band EQ: its own level, gliding (0: not playing yet) */
+    float    eq_gain; /* multi-band EQ: its own level, 2-stage gliding (0: not playing yet) */
+    float    eq_gain_lead;
     float    eq_cut_z[8][2]; /* Low Cut sec0/sec1 L/R, High Cut sec0/sec1 L/R: TDF-II z1, z2 */
     /* Mod 1 */
     uint32_t mod_wr, mod_phase;
@@ -2409,7 +2412,12 @@ void fx_process_drive(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX
     float clean_mix = base_clean + blend * (1.0f - base_clean);
 
     float x1 = st->drv_hp_x1, y1 = st->drv_hp_y1, lp = st->drv_lp, lp2 = st->drv_lp2;
+    const uint8_t mtag = (uint8_t)((b->model & 0x7Fu) + 1u);
+    float cur_lvl = (st->drv_lvl_on == mtag) ? st->drv_lvl : lvl;
+    st->drv_lvl_on = mtag;
+    const float d_lvl = (lvl - cur_lvl) * DSP_BLK_INV;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        cur_lvl += d_lvl;
         float x = 0.5f * (l[i] + r[i]);
         float hp = hp_a * (y1 + x - x1);
         x1 = x; y1 = hp;
@@ -2438,10 +2446,11 @@ void fx_process_drive(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX
         }
         float mix = wet * (1.0f - clean_mix) + x * clean_mix;
         lp += lp_c * (mix - lp);
-        float out = lp * lvl;
+        float out = lp * cur_lvl;
         l[i] = out;
         r[i] = out;
     }
+    st->drv_lvl = lvl;
     st->drv_hp_x1 = x1; st->drv_hp_y1 = y1; st->drv_lp = lp; st->drv_lp2 = lp2;
 }
 
@@ -2464,6 +2473,11 @@ void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MA
               : (b->k[2] * (2.2f / 127.0f));
     float p3  = b->k[3] * (1.0f / 127.0f);
 
+    const uint8_t mtag = (uint8_t)((b->model & 0x7Fu) + 1u);
+    float cur_lvl = (st->drv_lvl_on == mtag) ? st->drv_lvl : lvl;
+    st->drv_lvl_on = mtag;
+    const float d_lvl = (lvl - cur_lvl) * DSP_BLK_INV;
+
     if (mode == 0u) {
         /* RC Booster. Bass: low shelf around 120 Hz, Treble: high shelf from 2.5 kHz, both one-pole
          * splits so each knob at 64 leaves the signal untouched. The gain stage only rounds off the
@@ -2476,14 +2490,16 @@ void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MA
         const float head = 1.6f, inv_head = 1.0f / 1.6f;
         float lb = st->drv_lp, lt = st->drv_lp2;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            cur_lvl += d_lvl;
             float x = 0.5f * (l[i] + r[i]);
             lb += a_bass * (x - lb);
             lt += a_treb * (x - lt);
             float y = (x + gb * lb + gt * (x - lt)) * gain;
-            float out = head * fast_tanh(y * inv_head) * lvl;
+            float out = head * fast_tanh(y * inv_head) * cur_lvl;
             l[i] = out;
             r[i] = out;
         }
+        st->drv_lvl = lvl;
         st->drv_lp = lb; st->drv_lp2 = lt;
         return;
     }
@@ -2507,12 +2523,12 @@ void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MA
     float a_in  = one_pole_alpha((si ? 6500.0f : 4800.0f) - 2200.0f * p0 + 4000.0f * (1.0f - p3));
     float a_out = si ? 0.4953949f : 0.4229787f;                 /* one_pole_alpha(7.5k / 5.6k) */
     const float a_dc = 0.0020901f;                              /* one_pole_alpha(16) */
-    float out_g = lvl * 0.8f;
     /* The DC the stage sits at with no signal: only the signal's own DC shifts the bias. */
     float y_rest = (off >= 0.0f) ? off / (1.0f + off) : -neg_c * fast_tanh(-off * inv_neg);
 
     float lin = st->drv_lp, lout = st->drv_lp2, env = st->drv_env;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        cur_lvl += d_lvl;
         float x = 0.5f * (l[i] + r[i]) * in_gain;
         lin += a_in * (x - lin);
         float v = lin * gain + off - shift * env;
@@ -2521,9 +2537,11 @@ void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MA
         env += a_dc * (d - env);
         float ac = d - env;
         lout += a_out * (ac - lout);
+        float out_g = cur_lvl * 0.8f;
         l[i] = lout * out_g;
         r[i] = lout * out_g;
     }
+    st->drv_lvl = lvl;
     st->drv_lp = lin; st->drv_lp2 = lout; st->drv_env = env;
 }
 
@@ -2851,16 +2869,25 @@ void fx_process_eq(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BL
             st->eq_z1_r[band] = z1r; st->eq_z2_r[band] = z2r;
         }
         const float og_to = ec->out_gain;
-        float og = (st->eq_gain > 0.0f) ? st->eq_gain : og_to;
-        if (f_abs(og_to - og) < 1e-5f) og = og_to;
-        if (og != 1.0f || og_to != 1.0f) {
+        const float eps = 1e-6f + 3e-5f * og_to;
+        float og  = (st->eq_gain > 0.0f) ? st->eq_gain : og_to;
+        float og1 = (st->eq_gain > 0.0f) ? st->eq_gain_lead : og_to;
+        if (f_abs(og_to - og) < eps && f_abs(og_to - og1) < eps) {
+            og = og1 = og_to;
+        }
+        if (og != 1.0f || og1 != 1.0f || og_to != 1.0f) {
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-                og += (1.0f / 240.0f) * (og_to - og); /* 5 ms */
+                og1 += 0.008f * (og_to - og1);
+                og  += 0.008f * (og1 - og);
                 l[i] *= og;
                 r[i] *= og;
             }
+            if (f_abs(og_to - og) < eps && f_abs(og_to - og1) < eps) {
+                og = og1 = og_to;
+            }
         }
         st->eq_gain = og;
+        st->eq_gain_lead = og1;
         eq_apply_cuts(slot_idx, st, l, r);
         return;
     }
@@ -3957,12 +3984,9 @@ static void rev_finish(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_M
         float al = f_abs(wl), ar = f_abs(wr);
         if (al > wet_pk) wet_pk = al;
         if (ar > wet_pk) wet_pk = ar;
-        /* Smooth 6 ms cubic S-curve dry cut: zero corner clicks on block toggle, exact 0/1 endpoints. */
-        const float dc_step = 1.0f / (6.0f * 48.0f);
-        if (dc < dry_cut_tgt) { dc += dc_step; if (dc > dry_cut_tgt) dc = dry_cut_tgt; }
-        else if (dc > dry_cut_tgt) { dc -= dc_step; if (dc < dry_cut_tgt) dc = dry_cut_tgt; }
-        if (dry_cut_tgt == 0.0f && dc < 1e-5f) dc = 0.0f;
-        else if (dry_cut_tgt == 1.0f && dc > 1.0f - 1e-5f) dc = 1.0f;
+        /* Smooth exponential dry cut matching mix_slew: no Mix > 50% staircase, exact 0/1 snap. */
+        dc += 0.008f * (dry_cut_tgt - dc);
+        if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
         float dry_g = 1.0f - sw_fade_shape(dc);
         l[i] = l[i] * dry_g + wl;
         r[i] = r[i] * dry_g + wr;
@@ -4029,13 +4053,10 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
     rev_mix_params(b->k[2], input_en, &mix_tgt, &dry_cut_tgt);
     (void)mix_tgt;
     float dc = R->dry_cut_slew;
-    const float dc_step = 1.0f / (6.0f * 48.0f);
     if (dc <= 0.0f && dry_cut_tgt <= 0.0f) return;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        if (dc < dry_cut_tgt) { dc += dc_step; if (dc > dry_cut_tgt) dc = dry_cut_tgt; }
-        else if (dc > dry_cut_tgt) { dc -= dc_step; if (dc < dry_cut_tgt) dc = dry_cut_tgt; }
-        if (dry_cut_tgt == 0.0f && dc < 1e-5f) dc = 0.0f;
-        else if (dry_cut_tgt == 1.0f && dc > 1.0f - 1e-5f) dc = 1.0f;
+        dc += 0.008f * (dry_cut_tgt - dc);
+        if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
         float dry_g = 1.0f - sw_fade_shape(dc);
         l[i] *= dry_g;
         r[i] *= dry_g;
@@ -4058,9 +4079,8 @@ void fx_process_reverb_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP
         R->in_slew = 0.0f;
         if (R->dry_cut_slew <= 0.0f) return;
         float dc = R->dry_cut_slew;
-        const float dc_step = 1.0f / (6.0f * 48.0f);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            dc -= dc_step;
+            dc += 0.008f * (0.0f - dc);
             if (dc < 1e-5f) dc = 0.0f;
             float dry_g = 1.0f - sw_fade_shape(dc);
             l[i] *= dry_g;

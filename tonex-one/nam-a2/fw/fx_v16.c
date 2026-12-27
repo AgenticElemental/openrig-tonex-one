@@ -310,6 +310,8 @@ typedef struct {
     float    damp_l[4], damp_r[4];
     float    dc_xl, dc_yl, dc_xr, dc_yr;
     float    lfo_ph;
+    float    mix_slew;
+    uint8_t  mix_primed;
     v16_over_t big;
     int16_t  ap0_l[V16_GAL_AP0], ap0_r[V16_GAL_AP0];
     int16_t  ap1_l[V16_GAL_AP1], ap1_r[V16_GAL_AP1];
@@ -329,6 +331,8 @@ typedef struct {
     float    dc_xl, dc_yl, dc_xr, dc_yr;
     float    lfo_ph;
     float    gate_env;
+    float    mix_slew;
+    uint8_t  mix_primed;
     uint32_t rng;
     int16_t  er_l[V16_CYB_ER_LEN], er_r[V16_CYB_ER_LEN];
     int16_t  d0_l[V16_CYB_D0], d0_r[V16_CYB_D0 + V16_CYB_R_OFF];
@@ -349,6 +353,8 @@ typedef struct {
     float    sr_ph;
     float    lfo_ph;
     float    p_ph;
+    float    mix_slew;
+    uint8_t  mix_primed;
     uint32_t glitch_cnt;
     uint32_t glitch_half;
     uint32_t glitch_pos;
@@ -367,6 +373,8 @@ typedef struct {
     float    lfo_ph;
     float    sr_ph;
     float    hold_l, hold_r;
+    float    mix_slew;
+    uint8_t  mix_primed;
     v16_over_t pre;
     int16_t  pd_l[V16_LFR_PD_LEN], pd_r[V16_LFR_PD_LEN];
     int16_t  ap0_l[V16_LFR_AP0],   ap0_r[V16_LFR_AP0];
@@ -1854,7 +1862,9 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE],
     /* Higher p1 = brighter (higher LPF cutoff coefficient) */
     float damp = 0.12f + (b->k[1] * (1.0f / 127.0f)) * 0.72f;
     float det_n = b->k[2] * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    const float mix_tgt = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float mix = st->mix_primed ? st->mix_slew : mix_tgt;
+    st->mix_primed = 1u;
     float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->big, g_v16->ext_p[sidx][0], w);
     const v16_gal_size_t at = v16_gal_size(st->big.at, det_n), to = v16_gal_size(st->big.to, det_n);
@@ -1866,6 +1876,7 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE],
     uint32_t vib_p = st->vib_p;
     float lfo_ph = st->lfo_ph;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        mix += 0.008f * (mix_tgt - mix);
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
         float in_l = xl * 0.5f;
@@ -1936,6 +1947,8 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE],
         l[i] = xl * (1.0f - mix) + wet_l * mix;
         r[i] = xr * (1.0f - mix) + wet_r * mix;
     }
+    if (v16_abs(mix_tgt - mix) < 1e-5f) mix = mix_tgt;
+    st->mix_slew = mix;
     st->vib_p = vib_p;
     st->lfo_ph = lfo_ph;
 }
@@ -1952,7 +1965,9 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE]
     float reg_n = b->k[0] * (1.0f / 127.0f);
     float tone_n = b->k[1] * (1.0f / 127.0f);
     float air_n = b->k[2] * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    const float mix_tgt = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float mix = st->mix_primed ? st->mix_slew : mix_tgt;
+    st->mix_primed = 1u;
     uint8_t voice = g_v16->ext_p[sidx][0] ? 1u : 0u;
 
     float fb = (voice == 0u) ? (0.48f + reg_n * 0.44f) : (0.52f + reg_n * 0.42f);
@@ -1969,6 +1984,7 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE]
     uint32_t rng = st->rng;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        mix += 0.008f * (mix_tgt - mix);
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
         float pk = v16_abs(xl) > v16_abs(xr) ? v16_abs(xl) : v16_abs(xr);
@@ -2031,6 +2047,8 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE]
         l[i] = xl * (1.0f - mix) + wet_l * mix;
         r[i] = xr * (1.0f - mix) + wet_r * mix;
     }
+    if (v16_abs(mix_tgt - mix) < 1e-5f) mix = mix_tgt;
+    st->mix_slew = mix;
     st->er_p = er_p;
     st->lfo_ph = lfo_ph;
     st->gate_env = gate_env;
@@ -2052,7 +2070,9 @@ V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE]
     float target_dly = v16_clamp(dly_ms * 48.0f, 960.0f, (float)(V16_LFD_LEN - 4u));
     float fb = (b->k[1] * (1.0f / 127.0f)) * 0.94f;
     uint8_t mode_cc = b->p[2] & 0x7Fu;
-    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    const float mix_tgt = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float mix = st->mix_primed ? st->mix_slew : mix_tgt;
+    st->mix_primed = 1u;
     uint8_t intv_cc = g_v16->ext_p[sidx][0] & 0x7Fu;
     int semi = 0;
     if (intv_cc != 0u) {
@@ -2074,6 +2094,7 @@ V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE]
     float sr_inc = 0.25f + (1.0f - flt_n) * 0.65f;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        mix += 0.008f * (mix_tgt - mix);
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
         sd += (target_dly - sd) * 0.002f;
@@ -2137,6 +2158,8 @@ V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE]
         l[i] = xl * (1.0f - mix) + v16_tanh(rd_l) * mix;
         r[i] = xr * (1.0f - mix) + v16_tanh(rd_r) * mix;
     }
+    if (v16_abs(mix_tgt - mix) < 1e-5f) mix = mix_tgt;
+    st->mix_slew = mix;
     st->wr = wr;
     st->valid = valid;
     st->smooth_dly = sd;
@@ -2162,7 +2185,9 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE],
     float fb = v16_clamp(v16_exp2(-0.55985f / t60_s), 0.25f, 0.975f);
     float warp = b->k[1] * (1.0f / 127.0f);
     float crush = b->k[2] * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    const float mix_tgt = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float mix = st->mix_primed ? st->mix_slew : mix_tgt;
+    st->mix_primed = 1u;
     float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->pre, g_v16->ext_p[sidx][0], w);
     const float pd_s = v16_lfr_pre(st->pre.at), pd_to = v16_lfr_pre(st->pre.to);
@@ -2176,6 +2201,7 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE],
     uint32_t pd_p = st->pd_p;
     float lfo_ph = st->lfo_ph;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        mix += 0.008f * (mix_tgt - mix);
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
         st->pd_l[pd_p] = v16_f2q15(xl);
@@ -2243,6 +2269,8 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE],
         l[i] = xl * (1.0f - mix) + wet_l * mix;
         r[i] = xr * (1.0f - mix) + wet_r * mix;
     }
+    if (v16_abs(mix_tgt - mix) < 1e-5f) mix = mix_tgt;
+    st->mix_slew = mix;
     st->pd_p = pd_p;
     st->lfo_ph = lfo_ph;
 }

@@ -901,7 +901,7 @@ static void test_122_reverb_mix_and_mod(void) {
     /* Trails drain (input_en=0) with drain_blocks forced to 0 must STILL smoothly restore full dry (1.0). */
     g_rev[0].drain_blocks = 0u;
     CHECK(g_rev[0].dry_cut_slew == 1.0f, "#122 dry_cut_slew at 1.0 before direct drain transition");
-    for (int blk = 0; blk < 12 * bpm; blk++) {
+    for (int blk = 0; blk < 40 * bpm; blk++) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = dry_test;
         fx_process_reverb_trails(0, l, r, still(&b_wet), 0);
     }

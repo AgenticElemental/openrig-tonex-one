@@ -16,8 +16,12 @@ for t in "$dir"/test_*.c; do
         -o "$out/$name" "$t" -lm
     "$out/$name"
 done
-# Also exercise Low Latency (12-sample) mode for the background YIN tuner tests.
+# Also exercise Low Latency (12-sample) mode for the background YIN tuner and volume smoothing tests.
 gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
     -DDSP_BLOCK_SIZE=12 -o "$out/test_tuner_12" "$dir/test_tuner.c" -lm
 "$out/test_tuner_12"
+gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
+    -DDSP_BLOCK_SIZE=12 -o "$out/test_volume_smooth_12" "$dir/test_volume_smooth.c" -lm
+"$out/test_volume_smooth_12"

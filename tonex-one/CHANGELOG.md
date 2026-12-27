@@ -2,6 +2,21 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.11] - 2026-12-27
+
+Test build with firmware **v1.4.26**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Volume, level, and mix sweep clicks (`#170`):** Smoothed all remaining volume/level/mix paths that still jumped or had sharp slope corners under expression pedal sweeps (reported by `@bassyonke42`):
+  - **Global Input Trim (`CC 25`):** Added 2-stage per-sample `0.008f` slew (matching Master Volume) and removed the redundant `dsp_set_input_pad()` call on every Input Trim CC update.
+  - **Per-block Output Level (`fx_out_vol`, including Reverb Output Level):** Upgraded from 1-stage `0.01f` to 2-stage `0.008f` slew in both settled and crossfading paths.
+  - **NAM Input Gain, Output Level, and Mix:** Switched `run_nam()` to use 2-stage glided `fb->k[0..2]` (`nam_gain_of_k()`) instead of raw jumping `fb->set.p[0..2]`.
+  - **Built-in Amp Sim Gain, Master, and Level:** Added per-sample linear ramping across each DSP block instead of block-stepped gain changes.
+  - **Reverb Mix > 50% dry cut (`dry_cut_slew`):** Replaced the fixed linear step ramp (which hit the target in ~2 samples and stair-stepped) with smooth exponential slew matching `mix_slew`.
+  - **Multi-band EQ Output Level:** Upgraded from 1-stage to 2-stage `0.008f` slew.
+  - **Drive and Drive 2 Level / Volume:** Added per-sample linear ramping for output level.
+  - **Extended Reverbs and Lo-Fi Delay (`Galactic`, `CyberCity`, `Lo-Fi Delay`, `Lo-Fi Reverb`):** Added per-sample `mix_slew` (zero ITCM/DTCM overhead).
+
 ## [v1.6.3-rc.10] - 2026-12-27
 
 Test build with firmware **v1.4.25**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
