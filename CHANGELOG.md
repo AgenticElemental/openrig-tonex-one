@@ -2,6 +2,20 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.12] - 2026-12-27
+
+Test build with firmware **v1.4.27**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Built-in cab 160 Hz bass resonance (`#181`):** Extended `cab_sin` to degree 11 and replaced `cab_cos(x)` with a direct degree-12 even cosine polynomial in both firmware (`fw/cab_ir.c`) and `openrig-fx` (`dsp/cab.rs`), fixing `cab_cos(0) = 0.999843` which skewed low-frequency HPF/shelf/peak filters by `+17 to +30 dB` near 160 Hz across all 16 built-in cabs and the Low Cut knob (reported by `@baumgarte`). `amp_sim` was intentionally left untouched so existing amp voices stay unchanged. Added `test_cab_bass.c` (48-sample and 12-sample) and Rust regression test.
+- **Low Latency preset loading CPU spikes and chirpy audio (`#182`):** Sliced custom IR partition loading (single 1024, dual mix, long 2048) via `cab_ir_switch_begin_custom_*`, raised Low Latency `bg_min_tx` from `blk + 8` to `2 * blk + 4` (`28` frames), halved `SW_REST_COLS` to `128`, tightened Low Latency `TAIL_FITS` to `80%`, gated `nam_blend` out in Low Latency when spillover tails are active or peak+NAM exceeds `7/8` budget, averaged `cpu_pct_x10` over the 4-block NUPC cycle in Low Latency, and added a `1500 ms` preset-switch CPU warning grace window in the desktop/mobile app (reported by `@danielrigler`). Added sliced custom IR bit-exact host tests in `test_runtime_audio_mode.c`.
+
+### Added
+- **Windows BLE-MIDI controller discovery for non-standard advertisers (PR `#180`):** Discovers M-VAVE / Sinco and other known BLE-MIDI foot controllers that omit the standard BLE-MIDI UUID from primary advertisements, while keeping connect-time GATT discovery strictly gated on `MIDI_SERVICE` + `MIDI_IO` (contributed by `@AgenticElemental`).
+
+### Changed
+- **Faster GitHub Actions CI workflows:** Switched Linux tests and `macos-guard.yml` to `ubuntu-24.04-arm` with `mold` and cached `.deb` packages, sharded Linux and Windows into 4 parallel test shards and macOS into 2 workspace test shards (4 concurrent Mac jobs) running alongside parallel release build legs, added pruned mtime-aware caching (`ci_cache_prep.py`), disabled test debuginfo/tracing in CI, and made `AudioRouteHandle` spawn lazily.
+
 ## [v1.6.3-rc.11] - 2026-12-27
 
 Test build with firmware **v1.4.26**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

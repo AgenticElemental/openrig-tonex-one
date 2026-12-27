@@ -2846,6 +2846,7 @@ pub struct TonexManager {
     pub delay_cap_prompt: Option<DelayCapPrompt>,
     cpu_warn_armed: bool,
     cpu_warn_streak: u8,
+    cpu_warn_suppress_until: Option<Instant>,
     pub midi_map_synced: bool,
     /// The MIDI map sent to the pedal still has to be saved to its flash (Firmware v1.2.15+).
     midi_map_save_pending: bool,
@@ -3254,6 +3255,7 @@ impl TonexManager {
             delay_cap_prompt: None,
             cpu_warn_armed: true,
             cpu_warn_streak: 0,
+            cpu_warn_suppress_until: None,
             midi_map_synced: false,
             midi_map_save_pending: false,
             map_readback: None,
@@ -3734,6 +3736,11 @@ impl TonexManager {
 
     fn arm_readback_suppression(&mut self, ms: u64) {
         self.suppress_hw_readback_until = Some(Instant::now() + Duration::from_millis(ms));
+    }
+
+    fn arm_cpu_warn_suppress(&mut self, ms: u64) {
+        self.cpu_warn_suppress_until = Some(Instant::now() + Duration::from_millis(ms));
+        self.cpu_warn_streak = 0;
     }
 
     /// The preset's values every status answer (PING reply) of the pedal repeats.
@@ -6117,6 +6124,7 @@ impl TonexManager {
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.arm_readback_suppression(500);
+                        self.arm_cpu_warn_suppress(1500);
                     } else if self.fs_opts_cfg.active_action == pod_midi::tonex::FS_ACTIVE_RELOAD {
                         // "Active Preset Switch: Reload Saved" gave the saved preset back on purpose: the
                         // edits go here too. Any other repeat of the active slot leaves them alone.
@@ -6125,6 +6133,7 @@ impl TonexManager {
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.arm_readback_suppression(500);
+                        self.arm_cpu_warn_suppress(1500);
                     }
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.ping();
@@ -6442,6 +6451,7 @@ impl TonexManager {
             self.baseline = None;
             self.draft_replayed_slot = None;
             self.arm_readback_suppression(500);
+            self.arm_cpu_warn_suppress(1500);
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_fx_state();
                 let _ = dev.request_slot_state(new_slot);
@@ -6449,7 +6459,12 @@ impl TonexManager {
         }
         self.cpu_pct = t.cpu_pct;
         self.temp_c = t.temp_c;
-        if t.cpu_pct >= 90 {
+        let cpu_suppressed = self
+            .cpu_warn_suppress_until
+            .is_some_and(|until| Instant::now() < until);
+        if cpu_suppressed {
+            self.cpu_warn_streak = 0;
+        } else if t.cpu_pct >= 90 {
             self.cpu_warn_streak = self.cpu_warn_streak.saturating_add(1);
             if self.cpu_warn_streak >= 2 && self.cpu_warn_armed {
                 self.cpu_warn_popup = true;
@@ -9137,6 +9152,7 @@ impl TonexManager {
                             self.baseline = None;
                             self.draft_replayed_slot = None;
                             self.arm_readback_suppression(500);
+                            self.arm_cpu_warn_suppress(1500);
                             self.error = None;
                         }
                     }
@@ -9154,6 +9170,7 @@ impl TonexManager {
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.arm_readback_suppression(500);
+                        self.arm_cpu_warn_suppress(1500);
                         self.error = None;
                     }
                 }
@@ -9630,6 +9647,7 @@ impl TonexManager {
                     let _ = dev.ping();
                     let _ = dev.request_fx_state();
                     let _ = dev.request_slot_state(slot);
+                    self.arm_cpu_warn_suppress(1500);
                     self.baseline = None;
                     self.status = Some(format!("Reloaded slot {} from {pedal}", slot + 1));
                 }
@@ -18176,6 +18194,20 @@ mod undo_tests {
         assert!(!mgr.cpu_warn_armed);
         mgr.apply_telemetry(mk(84));
         assert!(mgr.cpu_warn_armed);
+
+        // During preset-switch grace window, transient >= 90% pings do not trip the popup.
+        mgr.arm_cpu_warn_suppress(1500);
+        mgr.apply_telemetry(mk(98));
+        mgr.apply_telemetry(mk(99));
+        assert!(!mgr.cpu_warn_popup);
+        assert_eq!(mgr.cpu_warn_streak, 0);
+
+        // Once the grace window expires, steady >= 90% triggers it again.
+        mgr.cpu_warn_suppress_until = Some(Instant::now() - Duration::from_millis(1));
+        mgr.apply_telemetry(mk(92));
+        assert!(!mgr.cpu_warn_popup);
+        mgr.apply_telemetry(mk(95));
+        assert!(mgr.cpu_warn_popup);
     }
 
     #[test]

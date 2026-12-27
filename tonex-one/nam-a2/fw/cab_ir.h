@@ -114,9 +114,16 @@ void cab_ir_load_builtin(int unit, uint8_t model);
 
 /* Preset switch, at 0.0 with the chain not running (dsp.c commit_step): stores the unit's mic
  * setup and queues the built-in cab it needs for block model `fx_model`, built in slices by
- * cab_ir_switch_step, so cab_ir_process finds it ready. Load the preset's custom IRs first, and
- * begin unit 0 before unit 1. */
+ * cab_ir_switch_step, so cab_ir_process finds it ready. Queue the preset's custom IRs first
+ * (cab_ir_switch_begin_custom_*), and begin unit 0 before unit 1. */
 COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
+COLD_TEXT void cab_ir_switch_begin_custom_i16(int unit, const int16_t *pcm, float scale);
+COLD_TEXT void cab_ir_switch_begin_custom_dual_i16(const int16_t *pcm1, float scale1,
+                                                   const int16_t *pcm2, float scale2,
+                                                   const cab_mic_cfg_t *cfg);
+COLD_TEXT void cab_ir_switch_begin_custom_long(const int16_t *head, const int16_t *tail, float scale);
+COLD_TEXT void cab_ir_switch_cancel(int unit);
+COLD_TEXT void cab_ir_switch_leave_long(void);
 /* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
 int  cab_ir_switch_step(void);
 int  cab_ir_switch_busy(void);

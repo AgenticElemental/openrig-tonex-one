@@ -96,12 +96,29 @@ fn cab_sin(mut x: f32) -> f32 {
         x = -PI_F - x;
     }
     let x2 = x * x;
-    x * (1.0 - x2 * (0.166_666_67 - x2 * (0.008_333_333_8 - x2 * 0.000_198_412_7)))
+    x * (1.0 - x2 * (0.166_666_67 - x2 * (0.008_333_333_8 - x2 * (0.000_198_412_70 - x2 * (2.755_731_9e-6 - x2 * 2.505_210_8e-8)))))
 }
 
 #[inline(always)]
-fn cab_cos(x: f32) -> f32 {
-    cab_sin(x + 1.570_796_326_8)
+fn cab_cos(mut x: f32) -> f32 {
+    while x > PI_F {
+        x -= TWO_PI;
+    }
+    while x < -PI_F {
+        x += TWO_PI;
+    }
+    let mut sign = 1.0_f32;
+    if x > 1.570_796_326_8 {
+        x = PI_F - x;
+        sign = -1.0;
+    }
+    if x < -1.570_796_326_8 {
+        x = -PI_F - x;
+        sign = -1.0;
+    }
+    let x2 = x * x;
+    sign * (1.0 - x2 * (0.5 - x2 * (0.041_666_668 - x2 * (0.001_388_888_9
+        - x2 * (2.480_158_7e-5 - x2 * (2.755_731_9e-7 - x2 * 2.087_675_7e-9))))))
 }
 
 fn cab_exp(mut x: f32) -> f32 {
@@ -1477,5 +1494,53 @@ mod tests {
             total += t0.elapsed().as_secs_f64() * 1e6;
         }
         report("dual IR blend move, mean", total / 400.0);
+    }
+
+    #[test]
+    fn cab_trig_accuracy_and_bass_peak_fixed() {
+        assert_eq!(cab_cos(0.0), 1.0);
+        assert!((cab_cos(PI_F) + 1.0).abs() < 1e-6);
+        let mut max_sin_err = 0.0_f32;
+        let mut max_cos_err = 0.0_f32;
+        for i in -400..=400 {
+            let x = i as f32 * (TWO_PI / 400.0);
+            max_sin_err = max_sin_err.max((cab_sin(x) - x.sin()).abs());
+            max_cos_err = max_cos_err.max((cab_cos(x) - x.cos()).abs());
+        }
+        assert!(max_sin_err < 1e-6, "max_sin_err={max_sin_err}");
+        assert!(max_cos_err < 1e-6, "max_cos_err={max_cos_err}");
+
+        let mag_db = |ir: &[f32], hz: f64| -> f64 {
+            let w = 2.0 * std::f64::consts::PI * hz / 48_000.0;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (i, &s) in ir.iter().enumerate() {
+                re += s as f64 * (w * i as f64).cos();
+                im -= s as f64 * (w * i as f64).sin();
+            }
+            (re * re + im * im).sqrt().max(1e-12).log10() * 20.0
+        };
+
+        let mic = CabMic::default();
+        let mut synth = Box::new(Synth {
+            ir: [0.0; CAB_IR_SAMPLES],
+            m1: [0.0; CAB_IR_SAMPLES],
+            m2: [0.0; CAB_IR_SAMPLES],
+        });
+        for model in [1u8, 15u8] {
+            synthesize(&mut synth, model, &mic);
+            let ir = &synth.ir[..];
+            let mut mid_sum = 0.0_f64;
+            let mut mid_n = 0usize;
+            for hz in (500..=2000).step_by(25) {
+                mid_sum += mag_db(ir, hz as f64);
+                mid_n += 1;
+            }
+            let mid_avg = mid_sum / mid_n as f64;
+            let mut peak = f64::NEG_INFINITY;
+            for hz in (60..=500).step_by(4) {
+                peak = peak.max(mag_db(ir, hz as f64) - mid_avg);
+            }
+            assert!(peak < 10.0, "model {model} bass peak +{peak:.2} dB (expected < +10 dB)");
+        }
     }
 }

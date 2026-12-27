@@ -343,6 +343,103 @@ static void test_cab_ir_builtin_and_dual_mix_parity(void) {
     CHECK(max_diff < 2e-4, "dual IR mix 12 vs 48 parity max_diff=%.6g", max_diff);
 }
 
+static void test_cab_ir_sliced_custom_exact(void) {
+    printf("Cab IR sliced custom loading (single, dual, long) exact vs sync in 12 & 48 modes (#182)\n");
+    int16_t ir1[CAB_IR_SAMPLES], ir2[CAB_IR_SAMPLES], tail[CAB_IR_SAMPLES];
+    memset(ir1, 0, sizeof ir1);
+    memset(ir2, 0, sizeof ir2);
+    memset(tail, 0, sizeof tail);
+    ir1[12] = 20000; ir1[300] = -10000; ir1[900] = 8000;
+    ir2[40] = 16000; ir2[500] =  12000;
+    tail[20] = 14000; tail[600] = -9000;
+    cab_mic_cfg_t mc;
+    cab_ir_default_mic(&mc, 0);
+    mc.mic_blend = 64u;
+    mc.mic2_phase = 1u;
+    mc.reserved = CAB_FLAG_DUAL_IR_MIX;
+    const float sc = 1.0f / 32768.0f;
+
+    const uint8_t modes[2] = { AUDIO_MODE_LOW_LATENCY, AUDIO_MODE_HIGH_HEADROOM };
+    for (int mi = 0; mi < 2; mi++) {
+        float sync_out[2160], sliced_out[2160];
+        for (int kind = 0; kind < 3; kind++) {
+            dsp_audio_mode_set_vars(modes[mi]);
+            cab_ir_on_audio_mode_change();
+            if (kind == 0)      cab_ir_load_i16(0, ir1, sc);
+            else if (kind == 1) cab_ir_load_dual_i16(ir1, sc, ir2, sc, &mc);
+            else                cab_ir_load_long(ir1, tail, sc);
+            run_cab_impulse(0, CAB_MODEL_CUSTOM, sync_out, 2160);
+
+            dsp_audio_mode_set_vars(modes[mi]);
+            cab_ir_on_audio_mode_change();
+            if (kind == 0)      cab_ir_switch_begin_custom_i16(0, ir1, sc);
+            else if (kind == 1) cab_ir_switch_begin_custom_dual_i16(ir1, sc, ir2, sc, &mc);
+            else                cab_ir_switch_begin_custom_long(ir1, tail, sc);
+            cab_ir_switch_begin(0, &mc, CAB_MODEL_CUSTOM); /* must preserve queued custom build */
+            CHECK(cab_ir_switch_busy(), "custom switch busy mode=%u kind=%d", modes[mi], kind);
+            int steps = 0;
+            while (!cab_ir_switch_step()) steps++;
+            CHECK(steps > 1, "custom switch sliced across %d steps (mode=%u kind=%d)", steps, modes[mi], kind);
+            run_cab_impulse(0, CAB_MODEL_CUSTOM, sliced_out, 2160);
+
+            double max_diff = 0.0;
+            for (int i = 0; i < 2160; i++) {
+                double d = fabs((double)sync_out[i] - (double)sliced_out[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            CHECK(max_diff == 0.0, "sliced custom IR exact mismatch mode=%u kind=%d max_diff=%.6g", modes[mi], kind, max_diff);
+        }
+
+        /* Finding #2: switching from Long CAB 1 to Built-in CAB 1 + Custom CAB 2 keeps CAB 2's custom IR. */
+        dsp_audio_mode_set_vars(modes[mi]);
+        cab_ir_on_audio_mode_change();
+        cab_ir_load_long(ir1, tail, sc);
+        CHECK(cab_ir_long_active() == 1, "long active before leave_long");
+        cab_ir_switch_cancel(0);
+        cab_ir_switch_leave_long();
+        CHECK(cab_ir_long_active() == 0, "long cleared by leave_long");
+        cab_ir_switch_begin_custom_i16(1, ir2, sc);
+        cab_ir_switch_begin(0, &mc, CAB_MODEL_MESA_412_V30);
+        cab_ir_switch_begin(1, &mc, CAB_MODEL_CUSTOM);
+        CHECK(g_cab[1].build_custom == 1u, "unit 1 custom IR preserved when leaving long mode");
+        while (!cab_ir_switch_step()) {}
+        CHECK(g_cab[1].custom_active == 1u && g_cab[1].loaded_model == CAB_MODEL_CUSTOM,
+              "unit 1 loaded custom IR after leaving long mode");
+
+        /* Finding #3: cancelling stale build_custom prevents loading old IR on unusable slot. */
+        cab_ir_switch_begin_custom_i16(0, ir1, sc);
+        cab_ir_switch_cancel(0);
+        CHECK(g_cab[0].build_custom == 0u, "stale build_custom cleared by cancel");
+
+        /* Regression: cancelling an in-progress sliced build invalidates the partially-overwritten
+         * engine so switching back to the previously loaded built-in model forces a rebuild. */
+        cab_ir_switch_begin(0, &mc, 5u);
+        while (!cab_ir_switch_step()) {}
+        CHECK(g_cab[0].loaded_model == 5u && g_cab[0].ir_valid == 1u, "model 5 loaded before interrupt");
+        cab_ir_switch_begin_custom_i16(0, ir1, sc);
+        CHECK(cab_ir_switch_step() == 0, "sliced custom build stepped once");
+        cab_ir_switch_cancel(0);
+        CHECK(g_cab[0].build_custom == 0u && g_cab[0].loaded_model == 0xFFu && g_cab[0].ir_valid == 0u,
+              "cancel invalidated interrupted engine");
+        cab_ir_switch_begin(0, &mc, 5u);
+        CHECK(g_cab[0].build_model == 5u, "switching back to model 5 after cancel rebuilds it");
+        while (!cab_ir_switch_step()) {}
+        CHECK(g_cab[0].loaded_model == 5u && g_cab[0].ir_valid == 1u, "model 5 rebuilt after cancel");
+
+        /* Finding #4: set_layout(1u) clears pending unit 1 build; set_layout(0u) clears both. */
+        cab_ir_switch_begin_custom_i16(1, ir2, sc);
+        CHECK(g_cab[1].build_custom == 1u, "unit 1 pending before set_layout(1u)");
+        cab_ir_load_long(ir1, tail, sc);
+        CHECK(g_cab[1].build_custom == 0u && g_cab[1].build_model == 0u && g_cab[1].ir_valid == 0u,
+              "set_layout(1u) cleared unit 1 pending build");
+        cab_ir_switch_begin_custom_long(ir1, tail, sc);
+        CHECK(g_cab[0].build_custom == 3u && cab_ir_long_active() == 1, "unit 0 long pending before set_layout(0u)");
+        set_layout(0u);
+        CHECK(g_cab[0].build_custom == 0u && g_cab[0].build_model == 0u,
+              "set_layout(0u) cleared unit 0 pending build");
+    }
+}
+
 static uint32_t stub_clock(void) { static uint32_t c; return c += 100u; }
 
 static void test_freeze_and_spillover_runtime_switch(void) {
@@ -406,6 +503,7 @@ int main(void) {
     test_cab_ir_dual_mode_impulse_exact();
     test_cab_ir_long_2048_pool_alias();
     test_cab_ir_builtin_and_dual_mix_parity();
+    test_cab_ir_sliced_custom_exact();
     test_freeze_and_spillover_runtime_switch();
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         free(g_dly_sdram_l[k]);   g_dly_sdram_l[k] = NULL;

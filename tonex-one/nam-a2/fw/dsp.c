@@ -214,17 +214,20 @@ enum {
 #ifdef DSP_RUNTIME_AUDIO_MODE
 #define SW_SLICE_CYC          (DSP_IS_LOW_LATENCY ? 14000u : 90000u)
 #define SW_COMMIT_CLEAR_BYTES (DSP_IS_LOW_LATENCY ? 2048u : 12288u)
+#define SW_REST_COLS          (DSP_IS_LOW_LATENCY ? 128 : 256)
 #elif DSP_BLOCK_SIZE <= 12
 #define SW_SLICE_CYC 14000u
 #define SW_COMMIT_CLEAR_BYTES 2048u
+#define SW_REST_COLS 128
 #elif DSP_BLOCK_SIZE == 24
 #define SW_SLICE_CYC 45000u
 #define SW_COMMIT_CLEAR_BYTES 6144u
+#define SW_REST_COLS 256
 #else
 #define SW_SLICE_CYC 90000u
 #define SW_COMMIT_CLEAR_BYTES 12288u /* effect memory cleared per step (OCRAM ~0.2 ms) */
-#endif
 #define SW_REST_COLS 256 /* columns of a capture's memory written before the clock is read again */
+#endif
 
 static uint8_t  g_nam1_eng       __attribute__((section(".dtcm"))) = 0u;
 static uint8_t  g_nam2_eng       __attribute__((section(".dtcm"))) = 1u;
@@ -446,12 +449,14 @@ static inline void run_looper_with_crossfade(uint8_t run_pos) {
 
 static spill_t     g_tails                       __attribute__((section(".dtcm")));
 #define TAIL_LOAD_BLOCKS 4u  /* a cab spreads its work over 4 blocks */
-#define TAIL_FITS        (BLK_CYC_BUDGET - BLK_CYC_BUDGET / 10u) /* the converters and USB take ~7 % next to it */
 #ifdef DSP_RUNTIME_AUDIO_MODE
+#define TAIL_FITS        (DSP_IS_LOW_LATENCY ? ((BLK_CYC_BUDGET * 4u) / 5u) : (BLK_CYC_BUDGET - BLK_CYC_BUDGET / 10u))
 #define TAIL_ON_TIME     (DSP_IS_LOW_LATENCY ? (3u * (uint32_t)DSP_BLOCK_SIZE) : (2u * (uint32_t)DSP_BLOCK_SIZE))
 #elif DSP_BLOCK_SIZE <= 12
+#define TAIL_FITS        ((BLK_CYC_BUDGET * 4u) / 5u) /* 80% ceiling in Low Latency */
 #define TAIL_ON_TIME     (3u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c: 48 - 12) */
 #else
+#define TAIL_FITS        (BLK_CYC_BUDGET - BLK_CYC_BUDGET / 10u) /* the converters and USB take ~7 % next to it */
 #define TAIL_ON_TIME     (2u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c) */
 #endif
 static uint32_t    g_cyc_last[TAIL_LOAD_BLOCKS]  __attribute__((section(".dtcm")));
@@ -1107,6 +1112,52 @@ static void load_ir_entry(int unit, uint8_t idx) {
     }
 }
 
+static void load_cab1_ir_switch_begin(uint8_t ir1_idx, uint8_t ir2_idx) {
+    const int16_t *tail = long_tail_of(ir1_idx);
+    if (tail) {
+        cab_ir_switch_begin_custom_long(IR_POOL[ir1_idx].pcm, tail, IR_POOL[ir1_idx].scale);
+        g_dsp.cab1_ir_long = 1u;
+    } else if ((g_dsp.cab_mic[0].reserved & CAB_FLAG_DUAL_IR_MIX) != 0u && ir_entry_usable(ir2_idx)) {
+        cab_ir_switch_begin_custom_dual_i16(IR_POOL[ir1_idx].pcm, IR_POOL[ir1_idx].scale,
+                                            IR_POOL[ir2_idx].pcm, IR_POOL[ir2_idx].scale,
+                                            &g_dsp.cab_mic[0]);
+        g_dsp.cab1_ir_long = 0u;
+    } else {
+        cab_ir_switch_begin_custom_i16(0, IR_POOL[ir1_idx].pcm, IR_POOL[ir1_idx].scale);
+        g_dsp.cab1_ir_long = 0u;
+    }
+}
+
+static void load_ir_entry_switch_begin(int unit, uint8_t idx) {
+    if (unit == 0) {
+        load_cab1_ir_switch_begin(idx, g_ps_slots[g_dsp.active_slot].base.cab2_ir_idx);
+    } else {
+        cab_ir_switch_begin_custom_i16(1, IR_POOL[idx].pcm, IR_POOL[idx].scale);
+    }
+}
+
+static void apply_slot_irs_switch_begin(uint8_t ir1_idx, uint8_t ir2_idx, const fx_block_t *fx) {
+    if (!sw_carried(FX_CAB1)) {
+        g_dsp.cab1_ir_long = 0u; /* a cab that plays on has its IR */
+        if (ir_entry_usable(ir1_idx) && fx[FX_CAB1].model == CAB_MODEL_CUSTOM) {
+            load_cab1_ir_switch_begin(ir1_idx, ir2_idx);
+        } else {
+            cab_ir_switch_cancel(0);
+            cab_ir_switch_leave_long(); /* ensure unit 1 has its partitions before queueing it */
+        }
+    }
+    g_dsp.cab1_ir_ready = ir_entry_usable(ir1_idx) ? 1u : 0u;
+
+    if (!sw_carried(FX_CAB2)) {
+        if (ir_entry_usable(ir2_idx) && fx[FX_CAB2].model == CAB_MODEL_CUSTOM) {
+            load_ir_entry_switch_begin(1, ir2_idx);
+        } else {
+            cab_ir_switch_cancel(1);
+        }
+    }
+    g_dsp.cab2_ir_ready = ir_entry_usable(ir2_idx) ? 1u : 0u;
+}
+
 /* cab_change.h: the playing preset's cabs on their way to another IR or type */
 static cab_change_t g_cab_change __attribute__((section(".dtcm")));
 #define CAB_CHANGE_LIMIT_CYC (60u * 600000u) /* 60 ms: a fade-out takes 10 */
@@ -1140,7 +1191,12 @@ COLD_TEXT static int cab_change_step(void) {
         if (!cab_change_waits(&g_cab_change, u)) continue;
         const uint8_t model = g_dsp.fx[u ? FX_CAB2 : FX_CAB1].model;
         const uint8_t ir    = u ? s->cab2_ir_idx : s->cab1_ir_idx;
-        if (model == CAB_MODEL_CUSTOM && ir_entry_usable(ir)) load_ir_entry(u, ir);
+        if (model == CAB_MODEL_CUSTOM && ir_entry_usable(ir)) {
+            load_ir_entry_switch_begin(u, ir);
+        } else {
+            cab_ir_switch_cancel(u);
+            if (u == 0) cab_ir_switch_leave_long();
+        }
         cab_ir_switch_begin(u, &g_dsp.cab_mic[u], model); /* a factory cab, if it needs one */
     }
     g_cab_change.phase = CAB_BUILDING;
@@ -1640,7 +1696,12 @@ COLD_TEXT static void switch_drop(void) {
     if (!g_sw_can_carry) return;
     if (!nam_blending()) g_blend.on = 0u;
     if (g_sw_blend) {
-        if (!nam_blend_fits(g_blk_cyc_peak, g_nam_cyc, BLK_CYC_BUDGET)) return;
+        uint32_t blend_budget = BLK_CYC_BUDGET;
+        if (DSP_BLOCK_SIZE <= 12) {
+            if (spill_behind(&g_tails) != 0u) return;
+            blend_budget = (BLK_CYC_BUDGET * 7u) / 8u;
+        }
+        if (!nam_blend_fits(g_blk_cyc_peak, g_nam_cyc, blend_budget)) return;
         const uint8_t u = g_sw_blend - 1u;
         const fx_block_t *f = &g_aud_fx[u ? FX_NAM2 : FX_NAM1];
         g_blend.gain   = nam_gain_of(u, f);
@@ -1892,7 +1953,7 @@ COLD_TEXT static int commit_step(void) {
         g_sw_nam_cal = 0u;
         return 0;
     case CS_CUSTOM_IRS:
-        if (g_sw_reload_irs) apply_slot_irs_to_engines(g_sw_pending_cab1_ir, g_sw_pending_cab2_ir, g_dsp.fx);
+        if (g_sw_reload_irs) apply_slot_irs_switch_begin(g_sw_pending_cab1_ir, g_sw_pending_cab2_ir, g_dsp.fx);
         return 0;
     case CS_CAB_BEGIN:
         /* The built-in cabs (model + mics) the new preset runs, so cab_ir_process never builds one
@@ -4729,8 +4790,7 @@ static void finish_tails(void) {
 
 /* After a block that took `cyc`, begun with `buffered` frames left for the DAC: sends old tails out when
  * the preset in use leaves no time for them. */
-COLD_TEXT static void tails_fit(uint32_t cyc, uint32_t buffered) {
-    g_cyc_last[g_cyc_at++ % TAIL_LOAD_BLOCKS] = cyc;
+COLD_TEXT static void tails_fit(uint32_t buffered) {
     if (!spill_behind(&g_tails) || g_sw_state == SW_COMMIT) return;
     uint32_t busy = 0u;
     for (uint32_t k = 0u; k < TAIL_LOAD_BLOCKS; k++) busy += g_cyc_last[k];
@@ -5302,9 +5362,14 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
     g_dsp.last_block_cycles = cyc;
     g_blk_cyc_peak -= g_blk_cyc_peak >> 10; /* ~0.3 s */
     if (cyc > g_blk_cyc_peak) g_blk_cyc_peak = cyc;
-    if (cold_code_ready()) tails_fit(cyc, buffered);
-    /* 1 ms @ 600 MHz = 600,000 cycles (48 smp -> /600, 24 smp -> /300) */
-    g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
+    g_cyc_last[g_cyc_at++ & 3u] = cyc;
+    if (cold_code_ready()) tails_fit(buffered);
+    /* 1 ms @ 600 MHz = 600,000 cycles (48 smp -> /600, 24 smp -> /300, 12 smp -> /150).
+     * Average over the 4-block NUPC cycle in Low Latency so the periodic FFT block does not spike CPU warnings. */
+    uint32_t cpu_cyc = (DSP_BLOCK_SIZE <= 12)
+        ? ((g_cyc_last[0] + g_cyc_last[1] + g_cyc_last[2] + g_cyc_last[3]) >> 2)
+        : cyc;
+    g_dsp.cpu_pct_x10 = cpu_cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
 }
 
 /* USB playback ring events since the last clear (usb_uac2_stats_t out_dry / out_drop). */

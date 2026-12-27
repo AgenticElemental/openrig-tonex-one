@@ -5910,7 +5910,7 @@ void fw_main(void) {
             int bg_ran = 0;
             if (low_lat) {
                 const uint32_t bg_max_rx = 5u;
-                const uint32_t bg_min_tx = (uint32_t)DSP_BLOCK_SIZE + 8u;
+                const uint32_t bg_min_tx = (uint32_t)DSP_BLOCK_SIZE * 2u + 4u;
                 if (codec_tx_buffered() >= bg_min_tx &&
                     (codec_rx_available() <= bg_max_rx ||
                      (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 2u)) {
@@ -5926,7 +5926,7 @@ void fw_main(void) {
 #if DSP_BLOCK_SIZE <= 12
             const uint32_t bg_max_rx   = 5u;
             const uint32_t spec_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
-            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE + 8u;
+            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE * 2u + 4u;
 #elif DSP_BLOCK_SIZE <= 24
             const uint32_t bg_max_rx   = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
             const uint32_t spec_max_rx = bg_max_rx;
