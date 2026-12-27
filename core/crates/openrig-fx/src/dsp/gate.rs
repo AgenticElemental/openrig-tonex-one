@@ -14,7 +14,7 @@ pub struct GateState {
 
 impl Default for GateState {
     fn default() -> Self {
-        Self { env: 0.0, gain: 1.0, hold: 0 }
+        Self { env: 0.0, gain: 0.0, hold: 0 }
     }
 }
 

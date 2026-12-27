@@ -929,14 +929,7 @@ impl TonexOneRig {
 
     /// Copies the verified stock backup `src` to `dst` (with its `.sha256` where the OS allows).
     fn export_backup_copy(&mut self, src_bin: &std::path::Path, dst_bin: &std::path::Path, shell: &mut CoreShell) {
-        let copied = std::fs::copy(src_bin, dst_bin).map_err(|e| e.to_string()).and_then(|_| {
-            let src_sha = src_bin.with_extension("sha256");
-            if crate::file_requests::SIDE_FILES && src_sha.exists() {
-                let _ = std::fs::copy(&src_sha, dst_bin.with_extension("sha256"));
-            }
-            crate::file_requests::finish_save(dst_bin)
-        });
-        match copied {
+        match copy_backup(src_bin, dst_bin).and_then(|()| crate::file_requests::finish_save(dst_bin)) {
             Ok(()) => {
                 shell.notice = Some(format!(
                     "Copied verified stock backup to {}",
@@ -1344,6 +1337,30 @@ impl TonexOneRig {
     }
 }
 
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    std::fs::canonicalize(a).is_ok_and(|ca| std::fs::canonicalize(b).ok() == Some(ca))
+}
+
+/// Copies the stock backup `src_bin` to `dst_bin` (with its `.sha256` where the OS allows). Saved
+/// over itself (the backup's own file picked in the backups folder) nothing is copied: the copy
+/// would empty the file before reading it, and the pedal's only stock backup would be gone.
+fn copy_backup(src_bin: &std::path::Path, dst_bin: &std::path::Path) -> Result<(), String> {
+    if is_same_file(src_bin, dst_bin) {
+        return Ok(());
+    }
+    std::fs::copy(src_bin, dst_bin).map_err(|e| e.to_string())?;
+    let src_sha = src_bin.with_extension("sha256");
+    let dst_sha = dst_bin.with_extension("sha256");
+    if crate::file_requests::SIDE_FILES
+        && src_sha.exists()
+        && !is_same_file(&src_sha, &dst_sha)
+        && !is_same_file(dst_bin, &dst_sha)
+    {
+        let _ = std::fs::copy(&src_sha, &dst_sha);
+    }
+    Ok(())
+}
+
 /// Runs a controller's or key's action on the pedal. Previous / next preset step the way the
 /// footswitch does (Stage view's order), which only the views know.
 fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::router::TonexAction) {
@@ -1360,5 +1377,54 @@ fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::
             tonex.apply(crate::tonex::TonexIntent::SelectBank(bank as usize));
         }
         a => tonex.apply_midi_action(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Save a copy" with the backup's own file picked (the dialog suggests its name) must leave
+    /// the backup and its `.sha256` as they are: `std::fs::copy` onto itself empties the file.
+    #[test]
+    fn a_backup_copied_over_itself_stays_whole() {
+        let dir = std::env::temp_dir().join(format!("openrig-backup-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = dir.join("stock.bin");
+        let sha = src.with_extension("sha256");
+        let payload = b"verified-stock-backup-bytes";
+        let sha_bytes = b"deadbeef  stock.bin\n";
+        std::fs::write(&src, payload).unwrap();
+        std::fs::write(&sha, sha_bytes).unwrap();
+
+        copy_backup(&src, &src).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        let alt = sub.join("..").join("stock.bin");
+        copy_backup(&src, &alt).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        let dst = dir.join("copy.bin");
+        copy_backup(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        if crate::file_requests::SIDE_FILES {
+            assert_eq!(std::fs::read(dst.with_extension("sha256")).unwrap(), sha_bytes);
+        }
+
+        // Different extension in the same directory shares `stock.sha256`: sidecar must stay whole.
+        let bak = dir.join("stock.bak");
+        copy_backup(&src, &bak).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        // Destination ending in `.sha256` must not have the copied backup overwritten by the sidecar.
+        let as_sha = dir.join("other.sha256");
+        copy_backup(&src, &as_sha).unwrap();
+        assert_eq!(std::fs::read(&as_sha).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

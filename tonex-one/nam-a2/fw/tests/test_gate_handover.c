@@ -83,12 +83,13 @@ static void first_gate_follows_the_chain(void) {
 }
 
 static void a_switch_without_hand_over_lets_the_hiss_through(void) {
-    printf("without the hand-over a switch reopens the gate on the hiss (the #24 report)\n");
+    printf("without the hand-over a reset starts the gate closed on the hiss (#188)\n");
     fx_block_t b = gate(0u, 100u);                        /* threshold -33 dB, above the hiss */
     fx_reset_pre_time_state();
-    CHECK(hiss(0, &b, 600) < NOISE * 0.05f);              /* closed on the hiss */
-    fx_reset_pre_time_state();                            /* the switch */
-    CHECK(hiss(0, &b, 1) > NOISE * 0.5f);                 /* open again: heard closing */
+    CHECK(hiss(0, &b, 1) < NOISE * 0.05f);                /* starts closed on boot/load */
+    CHECK(hiss(0, &b, 600) < NOISE * 0.05f);              /* stays closed on the hiss */
+    fx_reset_pre_time_state();                            /* unhanded switch */
+    CHECK(hiss(0, &b, 1) < NOISE * 0.05f);                /* still closed: no hiss spike */
 }
 
 static void the_new_gate_carries_on_closed(void) {

@@ -480,14 +480,17 @@ void fx_begin_block(void) {
 
 typedef struct {
     float gain_db, in_pk, out_pk;
-    uint8_t has_gain;
+    float in_e, out_e;
+    uint16_t blk_cnt;
+    uint8_t has_gain, is_comp;
 } comp_meter_t;
 static comp_meter_t g_comp_meter[FX_ASSIGNABLE_SLOTS];
 
 void fx_reset_slot_state(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     memset(&g_slot_fx[slot_idx], 0, sizeof(fx_slot_state_t));
-    g_slot_fx[slot_idx].gate_gain = 1.0f;
+    /* Start closed (#188) so unhanded preset loads or boot never spike hiss/noise before closing. */
+    g_slot_fx[slot_idx].gate_gain = 0.0f;
     g_comp_meter[slot_idx] = (comp_meter_t){ 0 };
     comp_reset(&g_slot_fx[slot_idx].comp);
     acoustic_reset_slot(slot_idx);
@@ -1434,6 +1437,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     }
 
     comp_meter_t *m = &g_comp_meter[(slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0];
+    m->is_comp = 0u;
     if (blk_in_pk > m->in_pk) m->in_pk = blk_in_pk;
     if (blk_out_pk > m->out_pk) m->out_pk = blk_out_pk;
     float g_db = (min_gn <= 0.025f) ? -32.0f : (6.0206f * fast_log2(min_gn));
@@ -1448,8 +1452,9 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
 /* ----------------------------------------------------------------------------
  * 1. COMPRESSOR: eight models voiced after classic compressors, see comp.h
  * ---------------------------------------------------------------------------- */
-/* Meter holds per slot since the last fx_take_comp_meters: the block gain (out vs in, dB) with
- * the largest magnitude, and the In / Out peaks. Blocks quieter than -90 dBFS in don't count. */
+/* Meter holds per slot since the last fx_take_comp_meters: total energy accumulated over the
+ * full 40 ms meter frame (so filter phase shift in Squeezer/Dyna/Ross never spikes on short
+ * zero-crossing blocks, #187) and the In / Out peaks. Frames quieter than -90 dBFS don't count. */
 #define COMP_METER_MIN_E (1e-9f * (float)DSP_BLOCK_SIZE) /* -90 dBFS mean square over a block */
 
 void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
@@ -1460,11 +1465,10 @@ void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     const comp_state_t *c = &st->comp;
     if (c->m_in_pk > m->in_pk) m->in_pk = c->m_in_pk;
     if (c->m_out_pk > m->out_pk) m->out_pk = c->m_out_pk;
-    if (c->m_in_e > COMP_METER_MIN_E) {
-        float g = 3.0103f * fast_log2((c->m_out_e + 1e-14f) / c->m_in_e);
-        if (!m->has_gain || f_abs(g) > f_abs(m->gain_db)) m->gain_db = g;
-        m->has_gain = 1u;
-    }
+    m->is_comp = 1u;
+    m->in_e += c->m_in_e;
+    m->out_e += c->m_out_e;
+    if (m->blk_cnt < 0xFFFFu) m->blk_cnt++;
 }
 
 __attribute__((optimize("Os")))  /* 25 times a second: keep it small, not unrolled */
@@ -1472,6 +1476,11 @@ COLD_TEXT void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_p
                          float out_pk[FX_ASSIGNABLE_SLOTS]) {
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         comp_meter_t *m = &g_comp_meter[i];
+        if (m->is_comp && m->blk_cnt > 0u && m->in_e > COMP_METER_MIN_E * (float)m->blk_cnt) {
+            float out_e = (m->out_e > 0.0f) ? m->out_e : 0.0f;
+            m->gain_db = 3.0103f * fast_log2((out_e + 1e-14f) / m->in_e);
+            m->has_gain = 1u;
+        }
         float s = m->has_gain ? 64.0f + 2.0f * m->gain_db : 64.0f;
         s += (s >= 0.0f) ? 0.5f : -0.5f;
         gain[i] = (s >= 127.0f) ? 127u : (s <= 0.0f) ? 0u : (uint8_t)s;

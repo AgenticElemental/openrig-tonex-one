@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.15] - 2026-12-27
+
+Test build with firmware **v1.4.30**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Frame-integrated Compressor Gain meter (`#187`):** Accumulates `in_e` and `out_e` across the full 40 ms meter frame in `fx_process_comp` / `fx_take_comp_meters` instead of latching the single worst 12-sample or 48-sample block energy ratio. Eliminates filter phase-shift zero-crossing spikes on Squeezer (150 Hz HPF) and Dyna/Ross (LPF) in both Low Latency and High Headroom modes, and removes a per-block `fast_log2` from the audio path (reported by `@danielrigler`).
+- **Noise gate initializes closed on load/boot (`#188`):** Changed initial `gate_gain` from `1.0f` to `0.0f` in `fx_reset_slot_state` and `openrig-fx` `GateState::default()` so unhanded preset loads and boot never spike hiss/amp noise before closing, while preset-to-preset gate handover continues to preserve live state (reported by `@danielrigler`).
+- **Stock backup self-overwrite guard (PR `#185`):** `copy_backup` compares canonical paths before copying both the backup and its `.sha256` sidecar (including shared sidecars on alternate extensions and `.sha256` destinations) so saving a backup over itself never truncates it to 0 bytes (contributed by `@FatherYamal`).
+- **Import from pedal empty-chunk guard (PR `#186`):** `run_pedal_pull` treats an `ok` empty chunk as a failed attempt instead of resetting retries and looping forever (contributed by `@FatherYamal`).
+
 ## [v1.6.3-rc.14] - 2026-12-27
 
 Test build with firmware **v1.4.29**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
