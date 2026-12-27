@@ -4,10 +4,11 @@
 # public openrig-tonex-one repository, whose root holds `core/` and `tonex-one/software/`. Copy it
 # there when publishing.
 #
-# Runs 4 parallel test shards alongside 2 parallel release build legs (arm64 + x86_64), then
-# combines both thin binaries in `package` (needs: [test, build]) into one universal .app/.dmg/.zip
-# (macOS 11+), attests, and attaches to the tag's GitHub release. Uses pruned mtime-aware Cargo
-# caching and turns off test debuginfo/tracing.
+# Runs 2 workspace test shards alongside 2 parallel release build legs (4 concurrent macOS jobs,
+# staying under GitHub's 5-runner macOS concurrency cap), then combines both thin binaries in
+# `package` (needs: [test, build]) into one universal .app/.dmg/.zip (macOS 11+), attests, and
+# attaches to the tag's GitHub release. Uses pruned mtime-aware Cargo caching and turns off test
+# debuginfo/tracing.
 #
 # Optional repository secrets:
 #   TONE3000_PUBLISHABLE_KEY      bakes in the TONE3000 key (as tone3000.key does on Windows)
@@ -44,22 +45,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: core-dsp
+          - shard: core
             workspace: core
             # No --locked: the public core/ is a library workspace without strict lock enforcement here.
-            cargo_args: -p openrig-audio -p openrig-fx -p openrig-midi -p pod-tone3000
+            cargo_args: -p openrig-audio -p openrig-fx -p openrig-midi -p pod-tone3000 -p openrig-core
             opt_level: "1"
-          - shard: core-ui
-            workspace: core
-            cargo_args: -p openrig-core
-            opt_level: "0"
-          - shard: software-crates
+          - shard: software
             workspace: tonex-one/software
-            cargo_args: --locked -p pod-midi -p pod-store -p tonex-sdp
-            opt_level: "0"
-          - shard: software-app
-            workspace: tonex-one/software
-            cargo_args: --locked -p tonex-one-software
+            cargo_args: --locked -p pod-midi -p pod-store -p tonex-sdp -p tonex-one-software
             opt_level: "1"
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
