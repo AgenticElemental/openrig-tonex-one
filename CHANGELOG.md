@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.18] - 2026-12-27
+
+Test build with firmware **v1.4.33**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **TONEX Pedal EXT CONTROL shorted-floor guard and auto-polarity (`#183`):** Updated `exp_pedal.h` and `exp_pedal_ik129.c` with `@AgenticElemental`'s second-board (`0x2C`) measurements confirming `AD_B1_01` is physical Tip and `AD_B1_00` is physical Ring, and that PCB series resistors (~3.3-3.5 kOhm) lift a 0-Ohm short to ~551-577 under the 22 kOhm pull-up (`0xF000`). Raised `EXP_RING_MIN` (`350 -> 800`) and `EXP_RING_LOST_MIN` (`250 -> 700`) so TS mono plugs and momentary footswitches never false-trigger expression takeover or mute Master Volume. Added symmetric non-blocking dual-polarity probing so both Roland/Boss/IK (Ring = supply, Tip = wiper) and Yamaha/M-Audio (Tip = supply, Ring = wiper) expression pedals work out of the box, with automatic toe-tie recovery. Compiled only into `ik129`; ToneX One and TONEX ONE+ are untouched.
+
 ## [v1.6.3-rc.17] - 2026-12-27
 
 Test build with firmware **v1.4.32**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
