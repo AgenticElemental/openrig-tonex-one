@@ -2,6 +2,13 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.8] - 2026-12-27
+
+Test build with firmware **v1.4.23**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Tape Cassette pulsing/phasing at low Mix with Wow & Flutter (`#177`):** Blended the dry signal with the zero-delay tape electronics (head bump, drive, slew limiting, HF rolloff) before the modulated wow/flutter transport delay instead of summing un-delayed dry against a moving delay tap. Upgraded the Tape Cassette ring buffers to `float32` (+20 KB SDRAM, 0 B DTCM/ITCM/OCRAM) so dry pass-through stays clean even above 0 dBFS, and scaled wow, flutter, L/R azimuth skew, and hiss by `mix` so partial Mix has zero comb-filter pulsing and `Mix = 0%` is clean dry unity. Reported by `@danielrigler`.
+
 ## [v1.6.3-rc.7] - 2026-12-26
 
 Test build with firmware **v1.4.22**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

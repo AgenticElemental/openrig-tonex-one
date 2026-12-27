@@ -250,13 +250,13 @@ typedef struct {
     float    slew_l, slew_r;
     float    hf_l, hf_r;
     float    wow_ph, flt_ph;
-    float    wow_d_sm, flt_d_sm;
+    float    wow_d_sm, flt_d_sm, az_sm;
     float    gate_env;
     v16_over_t voice;
     uint32_t wr;
     uint32_t rng;
-    int16_t  buf_l[V16_TAPE_LEN];
-    int16_t  buf_r[V16_TAPE_LEN];
+    float    buf_l[V16_TAPE_LEN];
+    float    buf_r[V16_TAPE_LEN];
 } v16_tape_st_t;
 
 typedef struct {
@@ -645,6 +645,20 @@ V16_INLINE float v16_read_ring_pow2_lin(const int16_t *buf, uint32_t mask, uint3
     uint32_t i1 = (i0 - 1u) & mask;
     float s0 = v16_q152f(buf[i0]);
     float s1 = v16_q152f(buf[i1]);
+    return s0 + (s1 - s0) * frac;
+}
+
+/* Power-of-2 bitmask linear ring read for float32 delay lines (zero Q15 clipping/quantization). */
+V16_INLINE float v16_read_ring_pow2_f32(const float *buf, uint32_t mask, uint32_t wr, float delay) {
+    if (delay < 0.0f) delay = 0.0f;
+    float max_d = (float)(mask - 1u);
+    if (delay > max_d) delay = max_d;
+    uint32_t id = (uint32_t)delay;
+    float frac = delay - (float)id;
+    uint32_t i0 = (wr - 1u - id) & mask;
+    uint32_t i1 = (i0 - 1u) & mask;
+    float s0 = buf[i0];
+    float s1 = buf[i1];
     return s0 + (s1 - s0) * frac;
 }
 
@@ -1338,9 +1352,14 @@ V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], floa
         v.flutter = v16_between(v.flutter, to.flutter, share);
     }
     const float drive = v.drive, head_bump_amt = v.bump, max_slew = v.slew, hf_c = v.hf_c;
-    const float wow_depth = v.wow, flt_depth = v.flutter;
+    /* Scale transport modulation and L/R azimuth skew by mix so dry/wet blend happens
+     * before the modulated delay (no comb-filter pulsing at low Mix; clean dry at Mix=0). */
+    const float wow_depth = v.wow * mix;
+    const float flt_depth = v.flutter * mix;
+    const float az_tgt    = 2.0f * mix;
     float wow_d_sm  = (st->wow_d_sm >= 0.0f && st->wow_d_sm <= 64.0f) ? st->wow_d_sm : 0.0f;
     float flt_d_sm  = (st->flt_d_sm >= 0.0f && st->flt_d_sm <= 32.0f) ? st->flt_d_sm : 0.0f;
+    float az_sm     = (st->az_sm >= 0.0f && st->az_sm <= 4.0f) ? st->az_sm : 0.0f;
     float wow_inc = 0.6f * V16_INV_SR;
     float flt_inc = 5.5f * V16_INV_SR;
     float comp = (1.0f / (0.65f + 0.35f * drive)) * 1.35f;
@@ -1378,8 +1397,14 @@ V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], floa
         slew_l = v16_san(slew_l + dl_s);
         slew_r = v16_san(slew_r + dr_s);
 
-        st->buf_l[wr] = v16_f2q15(slew_l);
-        st->buf_r[wr] = v16_f2q15(slew_r);
+        hf_l += (slew_l - hf_l) * hf_c;
+        hf_r += (slew_r - hf_r) * hf_c;
+
+        /* Blend dry and zero-delay tape electronics BEFORE the modulated transport delay. */
+        float pre_l = v16_san(xl * (1.0f - mix) + v16_clamp(hf_l, -1.5f, 1.5f) * mix);
+        float pre_r = v16_san(xr * (1.0f - mix) + v16_clamp(hf_r, -1.5f, 1.5f) * mix);
+        st->buf_l[wr] = pre_l;
+        st->buf_r[wr] = pre_r;
         wr = (wr + 1u) & V16_TAPE_MASK;
 
         wow_ph += wow_inc;
@@ -1388,34 +1413,30 @@ V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], floa
         if (flt_ph >= 1.0f) flt_ph -= 1.0f;
         wow_d_sm += (wow_depth - wow_d_sm) * 0.005f;
         flt_d_sm += (flt_depth - flt_d_sm) * 0.005f;
+        az_sm    += (az_tgt    - az_sm)    * 0.005f;
         float base_d = wow_d_sm + flt_d_sm + 2.0f;
         float mod_d = base_d + wow_d_sm * v16_sin01(wow_ph)
                              + flt_d_sm * v16_sin01(flt_ph);
         mod_d = v16_clamp(mod_d, 2.0f, (float)(V16_TAPE_MASK - 3u));
-        float wl = v16_read_ring_pow2_lin(st->buf_l, V16_TAPE_MASK, wr, mod_d);
-        float wr_s = v16_read_ring_pow2_lin(st->buf_r, V16_TAPE_MASK, wr, mod_d + 2.0f);
+        float out_l = v16_read_ring_pow2_f32(st->buf_l, V16_TAPE_MASK, wr, mod_d);
+        float out_r = v16_read_ring_pow2_f32(st->buf_r, V16_TAPE_MASK, wr, mod_d + az_sm);
 
-        hf_l += (wl - hf_l) * hf_c;
-        hf_r += (wr_s - hf_r) * hf_c;
-        float out_l = hf_l;
-        float out_r = hf_r;
-
-        if (hiss_n > 0.005f && gate_env > 1e-4f) {
+        if (mix > 0.001f && hiss_n > 0.005f && gate_env > 1e-4f) {
             float g = v16_clamp((gate_env - 1e-4f) * 50.0f, 0.0f, 1.0f);
-            float h_amp = hiss_n * hiss_n * 0.012f * g;
+            float h_amp = hiss_n * hiss_n * 0.012f * g * mix;
             out_l += v16_noise(&rng) * h_amp;
             out_r += v16_noise(&rng) * h_amp;
         }
 
-        l[i] = xl * (1.0f - mix) + v16_clamp(out_l, -1.5f, 1.5f) * mix;
-        r[i] = xr * (1.0f - mix) + v16_clamp(out_r, -1.5f, 1.5f) * mix;
+        l[i] = out_l;
+        r[i] = out_r;
     }
     st->hb_z1_l = hb_z1_l; st->hb_z2_l = hb_z2_l;
     st->hb_z1_r = hb_z1_r; st->hb_z2_r = hb_z2_r;
     st->slew_l = slew_l; st->slew_r = slew_r;
     st->hf_l = hf_l; st->hf_r = hf_r;
     st->wow_ph = wow_ph; st->flt_ph = flt_ph;
-    st->wow_d_sm = wow_d_sm; st->flt_d_sm = flt_d_sm;
+    st->wow_d_sm = wow_d_sm; st->flt_d_sm = flt_d_sm; st->az_sm = az_sm;
     st->wr = wr;
     st->rng = rng;
     st->gate_env = gate_env;

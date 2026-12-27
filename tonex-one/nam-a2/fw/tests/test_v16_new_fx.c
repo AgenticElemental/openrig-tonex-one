@@ -775,6 +775,85 @@ static void check_resonator_retunes_quietly(void) {
     if (tuned_d2 > 0.0005f) { fprintf(stderr, "FAIL the resonator clicks when it is retuned\n"); exit(1); }
 }
 
+static void check_tape_no_low_mix_phasing(void) {
+    /* #177: low Mix with Wow & Flutter > 0 must not comb-filter/pulse against dry. */
+    const uint8_t mixes[2] = { 32u, 64u };
+    for (int m = 0; m < 2; m++) {
+        fx_v16_reset_all();
+        uint8_t ep[4] = { 0u, 1u, 0u, 0u }; /* Cassette, hiss off */
+        fx_v16_set_ext_p(0, ep);
+        fx_block_t b = { 1, 0, { 0u, 100u, 127u, mixes[m] } };
+
+        double win_acc = 0.0;
+        double min_rms = 1e9, max_rms = 0.0;
+        double diff_sum = 0.0;
+        for (int blk = 0; blk < 2000; blk++) {
+            float l[48], r[48], dry_d[48];
+            for (int i = 0; i < 48; i++) {
+                int n = blk * 48 + i;
+                float x = 0.35f * sinf(2.0f * 3.14159265f * 1000.0f * (float)n / 48000.0f);
+                float xd = 0.35f * sinf(2.0f * 3.14159265f * 1000.0f * (float)(n - 2) / 48000.0f);
+                l[i] = r[i] = x;
+                dry_d[i] = xd;
+            }
+            fx_v16_begin_block();
+            fx_v16_process_tape(0, l, r, still(&b));
+            if (blk >= 200) {
+                for (int i = 0; i < 48; i++) {
+                    win_acc += (double)l[i] * (double)l[i];
+                    diff_sum += fabsf(l[i] - dry_d[i]);
+                }
+                if ((blk - 200 + 1) % 10 == 0) {
+                    double rms = sqrt(win_acc / 480.0);
+                    win_acc = 0.0;
+                    if (rms < min_rms) min_rms = rms;
+                    if (rms > max_rms) max_rms = rms;
+                }
+            }
+        }
+        double ratio = max_rms / (min_rms + 1e-12);
+        printf("  tape mix=%u low-mix phasing check: rms min=%.5f max=%.5f ratio=%.4f diff=%.1f\n",
+               mixes[m], min_rms, max_rms, ratio, diff_sum);
+        if (!(ratio < 1.04)) {
+            fprintf(stderr, "FAIL tape low-mix phasing mix=%u: ratio=%g\n", mixes[m], ratio);
+            exit(1);
+        }
+        if (!(diff_sum > 1.0)) {
+            fprintf(stderr, "FAIL tape wow/flutter disappeared mix=%u: diff=%g\n", mixes[m], diff_sum);
+            exit(1);
+        }
+    }
+
+    /* Mix=0 with max Drive/Wow/Hiss and dark Tone passes clean dry delayed by 2 samples. */
+    fx_v16_reset_all();
+    uint8_t ep_max[4] = { 127u, 2u, 0u, 0u };
+    fx_v16_set_ext_p(0, ep_max);
+    fx_block_t b0 = { 1, 0, { 127u, 127u, 0u, 0u } };
+    float max_err = 0.0f;
+    for (int blk = 0; blk < 30; blk++) {
+        float l[48], r[48], dry_d[48];
+        for (int i = 0; i < 48; i++) {
+            int n = blk * 48 + i;
+            float x = 0.6f * sinf(2.0f * 3.14159265f * 440.0f * (float)n / 48000.0f);
+            float xd = (n >= 2) ? 0.6f * sinf(2.0f * 3.14159265f * 440.0f * (float)(n - 2) / 48000.0f) : 0.0f;
+            l[i] = r[i] = x;
+            dry_d[i] = xd;
+        }
+        fx_v16_begin_block();
+        fx_v16_process_tape(0, l, r, still(&b0));
+        if (blk >= 10) {
+            for (int i = 0; i < 48; i++) {
+                float el = fabsf(l[i] - dry_d[i]);
+                float er = fabsf(r[i] - dry_d[i]);
+                if (el > max_err) max_err = el;
+                if (er > max_err) max_err = er;
+            }
+        }
+    }
+    printf("  tape mix=0 clean dry check: max_err=%.8f\n", max_err);
+    assert(max_err < 1e-5f);
+}
+
 int main(void) {
     assert(fx_v16_init() == 1);
     size_t sz = fx_v16_sdram_bytes();
@@ -799,6 +878,7 @@ int main(void) {
     check_log_mix_taper(9); /* lofi_reverb */
     check_tape_positive_phase();
     check_tape_latency_and_vhs_bounds();
+    check_tape_no_low_mix_phasing();
     check_grabber_forward_progression();
     check_slicer_rate_and_quant();
     check_stepped_dirty_reset();
