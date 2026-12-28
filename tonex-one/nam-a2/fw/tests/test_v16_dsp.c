@@ -1135,8 +1135,141 @@ static void test_126_gate_upgrades(void) {
         fx_process_gate(0, l, r, still(&b_soft_fl));
     }
     CHECK(g_slot_fx[0].gate_gain >= 0.12f, "#190 soft gate floor=32 clamps >= 0.12 (~-18 dB)");
-    printf("  #126/#190 gate: t0=%.1f t64=%.1f t127=%.1f dB, exp_ripple=%.2f dB, cl_jump=%.4f, sg_ripple=%.2f dB, sg_jump=%.4f\n",
-           t0, t64, t127, ripple_db, max_dg, sg_ripple_db, sg_max_dg);
+
+    /* Fast Decay close (p[1]=0 -> 5 ms): -40 dB within 55 ms across Softness 0/64/127,
+     * ripple-free 82.4 Hz low E2, hum close at Softness=127, and Classic->Soft hold clamp. */
+    const uint8_t soft_vals[3] = { 0u, 64u, 127u };
+    float open_g_3ms[3] = { 0.0f, 0.0f, 0.0f };
+    for (int si = 0; si < 3; si++) {
+        fx_block_t b_fast = { .enabled = 1u, .model = (FXCAT_GATE << 3) | FXGATE_SOFT, .p = { 76u, 0u, soft_vals[si], 0u } };
+        test_fx_setup();
+        ph = 0.0;
+        inc = 2.0 * 3.14159265358979323846 * 196.0 / 48000.0;
+        for (int blk = 0; blk < 200 * bpm; blk++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = (float)(0.25 * sin(ph));
+                ph += inc;
+            }
+            fx_process_gate(0, l, r, still(&b_fast));
+            if (blk == 3 * bpm - 1) open_g_3ms[si] = g_slot_fx[0].gate_gain;
+        }
+        /* Handover hold clamp check on si == 2 (clamps 4000 -> 1200 samples / 25 ms). */
+        if (si == 2) g_slot_fx[0].gate_hold_cnt = 4000u;
+        for (int blk = 0; blk < 55 * bpm; blk++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.0f;
+            fx_process_gate(0, l, r, still(&b_fast));
+        }
+        CHECK(g_slot_fx[0].gate_gain <= 0.01f, "#190 soft gate decay=0 closes <= -40 dB within 55 ms");
+
+        /* Handover from Soft Gate to Hard Metal Gate with Hold=0 must clamp hold_cnt to 0. */
+        if (si == 2) {
+            test_fx_setup();
+            ph = 0.0;
+            inc = 2.0 * 3.14159265358979323846 * 196.0 / 48000.0;
+            for (int blk = 0; blk < 200 * bpm; blk++) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    l[i] = r[i] = (float)(0.25 * sin(ph));
+                    ph += inc;
+                }
+                fx_process_gate(0, l, r, still(&b_fast));
+            }
+            CHECK(g_slot_fx[0].gate_hold_cnt > 0u, "#190 soft gate hold ramp active after signal");
+            fx_block_t b_hard0 = { .enabled = 1u, .model = (FXCAT_GATE << 3) | 1u, .p = { 76u, 0u, 0u, 0u } };
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = 0.0f;
+            fx_process_gate(0, l, r, still(&b_hard0));
+            CHECK(g_slot_fx[0].gate_hold_cnt == 0u, "#190 soft->hard handover with Hold=0 clamps hold_cnt to 0");
+        }
+
+        /* Decaying clean notes / volume rollbacks in the fast-release regime
+         * (82.4 Hz @ -25 dB/s and 196 Hz @ -35 dB/s, Softness 0 & 64) stay smooth (no staircase). */
+        if (si == 0 || si == 1) {
+            const double freqs[2] = { 82.4069, 196.0 };
+            const double rates[2] = { 25.0, 35.0 };
+            for (int ci = 0; ci < 2; ci++) {
+                test_fx_setup();
+                float a0 = db_to_lin_approx(tr_db + 6.0f);
+                ph = 0.0;
+                inc = 2.0 * 3.14159265358979323846 * freqs[ci] / 48000.0;
+                for (int blk = 0; blk < 200 * bpm; blk++) {
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        l[i] = r[i] = (float)(a0 * sin(ph));
+                        ph += inc;
+                    }
+                    fx_process_gate(0, l, r, still(&b_fast));
+                }
+                float prev_db = (float)(20.0 * log10((double)g_slot_fx[0].gate_gain + 1e-9));
+                float max_up_db = 0.0f, max_dn_2ms_db = 0.0f;
+                int sidx = 0;
+                int total_blks = (int)((24.0 / rates[ci]) * 1000.0) * bpm;
+                for (int blk = 0; blk < total_blks; blk++) {
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        float amp = a0 * (float)pow(10.0, -(rates[ci] * ((double)sidx / 48000.0)) / 20.0);
+                        l[i] = r[i] = (float)(amp * sin(ph));
+                        ph += inc;
+                        sidx++;
+                    }
+                    fx_process_gate(0, l, r, still(&b_fast));
+                    if ((blk + 1) % (2 * bpm) == 0) {
+                        float cur_db = (float)(20.0 * log10((double)g_slot_fx[0].gate_gain + 1e-9));
+                        float diff = cur_db - prev_db;
+                        if (diff > max_up_db) max_up_db = diff;
+                        if (-diff > max_dn_2ms_db) max_dn_2ms_db = -diff;
+                        prev_db = cur_db;
+                    }
+                }
+                CHECK(max_dn_2ms_db < 0.25f, "#190 soft gate decaying note max 2ms drop < 0.25 dB");
+                CHECK(max_up_db < 0.05f, "#190 soft gate decaying note max 2ms bounce < 0.05 dB");
+            }
+        }
+
+        /* -30 dB pickup hum below threshold still closes within 60 ms even at Softness=127. */
+        if (si == 2) {
+            test_fx_setup();
+            ph = 0.0;
+            for (int blk = 0; blk < 200 * bpm; blk++) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    l[i] = r[i] = (float)(0.25 * sin(ph));
+                    ph += inc;
+                }
+                fx_process_gate(0, l, r, still(&b_fast));
+            }
+            float hum_amp = db_to_lin_approx(tr_db - 30.0f);
+            double hinc = 2.0 * 3.14159265358979323846 * 60.0 / 48000.0;
+            ph = 0.0;
+            for (int blk = 0; blk < 60 * bpm; blk++) {
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                    l[i] = r[i] = (float)(hum_amp * sin(ph));
+                    ph += hinc;
+                }
+                fx_process_gate(0, l, r, still(&b_fast));
+            }
+            CHECK(g_slot_fx[0].gate_gain <= 0.015f, "#190 soft gate soft=127 decay=0 closes cleanly over -30 dB hum");
+        }
+
+        /* Sustained 82.4 Hz low E2 at -6 dB with decay=0 stays ripple-free. */
+        test_fx_setup();
+        ph = 0.0;
+        inc = 2.0 * 3.14159265358979323846 * 82.4069 / 48000.0;
+        float fmin = 1.0f, fmax = 0.0f;
+        for (int blk = 0; blk < 1500 * bpm; blk++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                l[i] = r[i] = (float)(sg_under * sin(ph));
+                ph += inc;
+            }
+            fx_process_gate(0, l, r, still(&b_fast));
+            if (blk >= 1200 * bpm) {
+                float gn = g_slot_fx[0].gate_gain;
+                if (gn < fmin) fmin = gn;
+                if (gn > fmax) fmax = gn;
+            }
+        }
+        float frip = (float)(20.0 * log10(((double)fmax + 1e-9) / ((double)fmin + 1e-9)));
+        CHECK(frip < 0.5f, "#190 soft gate decay=0 82.4 Hz ripple < 0.5 dB");
+    }
+    CHECK(open_g_3ms[2] < open_g_3ms[1] && open_g_3ms[1] < open_g_3ms[0],
+          "#190 soft gate opening is monotonic: softness=127 < 64 < 0");
+    printf("  #126/#190 gate: t0=%.1f t64=%.1f t127=%.1f dB, exp_ripple=%.2f dB, cl_jump=%.4f, sg_ripple=%.2f dB, sg_jump=%.4f, open3ms=%.3f/%.3f/%.3f\n",
+           t0, t64, t127, ripple_db, max_dg, sg_ripple_db, sg_max_dg, open_g_3ms[0], open_g_3ms[1], open_g_3ms[2]);
 }
 
 static void test_pr145_rev_clear_req(void) {

@@ -68,10 +68,10 @@ const MODELS: [ModelSpec; 4] = [
         "gate.soft",
         "Soft Gate",
         "Soft Gate",
-        "Wide soft-knee gate with no hard threshold cliff for clean/low-gain tones and rolling back the guitar volume knob.",
+        "Wide soft-knee gate: Softness shapes the opening while Decay closes fast for clean tones and volume rollbacks.",
         [
             THRESHOLD,
-            p("Decay", "Decay", num(lin(40.0, 760.0), Unit::Ms)),
+            p("Decay", "Decay", num(Curve::Exp2 { base: 5.0, oct: 7.321_928, div: 127.0, pow2: Pow2::Fast }, Unit::Ms)),
             p("Softness", "Softness", num(lin(0.0, 100.0), Unit::Percent)),
             p("Floor", "Floor", db_of(lin(0.0, 0.50), Unit::Db)).special(MUTE),
         ],

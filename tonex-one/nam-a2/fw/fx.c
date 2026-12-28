@@ -1311,7 +1311,7 @@ void fx_init(void) {
  *      p0=Threshold -80..-20 dB, p1=Ratio 1.5:1..inf:1, p2=Soft Knee 0..20 dB,
  *      p3=Release 1.0..120 ms (with fixed ultra-fast 0.2 ms Attack)
  *    Soft Gate (sub 4; sub 3 is FX_MODEL_TWIN_ECHO):
- *      p0=Threshold, p1=Decay 40..800 ms, p2=Softness 0..100%, p3=Floor Mute..-6 dB
+ *      p0=Threshold, p1=Decay 5..800 ms (exp), p2=Softness 0..100% (opening), p3=Floor Mute..-6 dB
  * ---------------------------------------------------------------------------- */
 __attribute__((optimize("Os")))
 void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
@@ -1323,17 +1323,24 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     if (sub == 2u || sub == FXGATE_SOFT) {
         /* Soft-knee C1 gain curve in dB domain shared by Downward Expander (2) and Soft Gate (4) (#190) */
         float slope, knee_db, rel_c, env_atk, env_rel, atk_c, floor_g, max_att;
+        uint32_t hold_smp = 0u;
         uint8_t ext0 = 0u;
         if (sub == FXGATE_SOFT) {
             float soft   = b->k[2] * (1.0f / 127.0f);
             knee_db      = 12.0f + soft * 24.0f;
-            slope        = 2.0f - soft * 1.4f;
-            float dec_ms = 40.0f + b->k[1] * (760.0f / 127.0f);
+            /* Keep closing slope firm (3.0:1..2.4:1) so Softness shapes opening without stalling close (#190) */
+            slope        = 2.0f - soft * 0.6f;
+            float dec_ms = 5.0f * fast_exp2(b->k[1] * (7.321928f / 127.0f));
             rel_c        = 1.0f / (dec_ms * 48.0f);
-            if (rel_c > 0.004f) rel_c = 0.004f;
-            env_atk      = 0.015f;
-            env_rel      = 0.00015f;
-            atk_c        = 0.006f;
+            if (rel_c > 0.02f) rel_c = 0.02f;
+            env_rel      = 2.0f * rel_c;
+            if (env_rel < 0.00015f) env_rel = 0.00015f;
+            if (env_rel > 0.02f) env_rel = 0.02f;
+            env_atk      = 0.02f;
+            /* Softness shapes opening attack (~1.3..6.9 ms tau) while close speed depends only on Decay */
+            atk_c        = 0.016f - soft * 0.013f;
+            /* 25 ms cubic release ramp (0.00015 -> env_rel) keeps low-E2 ripple and chord fades smooth at 5 ms Decay */
+            hold_smp     = 1200u;
             floor_g      = b->k[3] * (0.50f / 127.0f);
             max_att      = 78.0f;
         } else {
@@ -1359,6 +1366,8 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
 
         float env = st->gate_env;
         float gn  = st->gate_gain;
+        uint32_t hc = (hold_smp > 0u) ? st->gate_hold_cnt : 0u;
+        if (hc > hold_smp) hc = hold_smp;
         const float *sc = ((g_fx_tone.flags & FX_TONE_FLAG_GATE_SC) != 0u) ? g_gate_sc : NULL;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float pk;
@@ -1371,8 +1380,18 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
             }
             if (pk > blk_in_pk) blk_in_pk = pk;
             /* Smoothed peak detector so low-string waveform cycles never modulate the knee (#190) */
-            if (pk > env) env += env_atk * (pk - env);
-            else          env += env_rel * (pk - env);
+            if (pk > env) {
+                env += env_atk * (pk - env);
+                hc = hold_smp;
+            } else {
+                float er = env_rel;
+                if (hold_smp > 0u && hc > 0u) {
+                    hc--;
+                    float t = 1.0f - (float)hc * (1.0f / 1200.0f);
+                    er = 0.00015f + (env_rel - 0.00015f) * (t * t * t);
+                }
+                env += er * (pk - env);
+            }
 
             float env_db = 6.0206f * fast_log2(env + 1e-6f);
             float under  = thresh_db - env_db;
@@ -1405,7 +1424,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
         }
         st->gate_env  = env;
         st->gate_gain = gn;
-        st->gate_hold_cnt = 0u;
+        st->gate_hold_cnt = (hold_smp > 0u) ? hc : 0u;
     } else {
         int hard = (sub == 1u) ? 1 : 0;
         float thresh       = db_to_lin_approx(thresh_db);
@@ -1419,6 +1438,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
         float env = st->gate_env;
         float gn  = st->gate_gain;
         uint32_t hc = st->gate_hold_cnt;
+        if (hc > hold_n) hc = hold_n;
         const float *sc = ((g_fx_tone.flags & FX_TONE_FLAG_GATE_SC) != 0u) ? g_gate_sc : NULL;
 
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {

@@ -253,7 +253,7 @@ fn firmware_formula_spot_checks() {
     assert_eq!(knob("gate.classic", 3).format(127), "-9.1 dB", "floor is 0.35 gain");
     assert_eq!(knob("gate.expander", 1).format(127), "31.0:1", "slope capped at 30");
     assert_eq!(knob("gate.expander", 3).format(127), "120 ms");
-    assert_eq!(knob("gate.soft", 1).format(0), "40.0 ms");
+    assert_eq!(knob("gate.soft", 1).format(0), "5.00 ms");
     assert_eq!(knob("gate.soft", 1).format(127), "800 ms");
     assert_eq!(knob("gate.soft", 2).format(127), "100%");
     assert_eq!(knob("gate.soft", 3).format(0), "Mute");
