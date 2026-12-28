@@ -4,11 +4,12 @@
 # public openrig-tonex-one repository, whose root holds `core/` and `tonex-one/software/`. Copy it
 # there when publishing.
 #
-# Runs 2 workspace test shards alongside 2 parallel release build legs (4 concurrent macOS jobs,
-# staying under GitHub's 5-runner macOS concurrency cap), then combines both thin binaries in
-# `package` (needs: [test, build]) into one universal .app/.dmg/.zip (macOS 11+), attests, and
-# attaches to the tag's GitHub release. Uses pruned mtime-aware Cargo caching and turns off test
-# debuginfo/tracing.
+# Runs 2 parallel macOS jobs in one wave (`test` + `build`) to keep fast parallel wall-clock speed
+# while cutting Mac runner acquisitions from 5 down to 2 (zero Mac queue wait for packaging).
+# `build` compiles both thin binaries before importing signing secrets, then packages the universal
+# .app/.dmg/.zip (macOS 11+) on the same runner. A fast `ubuntu-24.04-arm` `publish` job
+# (needs: [test, build]) generates build provenance attestation and attaches assets to the tag's
+# GitHub release. Uses pruned mtime-aware Cargo caching and turns off test debuginfo/tracing.
 #
 # Optional repository secrets:
 #   TONE3000_PUBLISHABLE_KEY      bakes in the TONE3000 key (as tone3000.key does on Windows)
@@ -36,29 +37,16 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.shard }})
+    name: test
     # macos-latest (Apple Silicon): GitHub retired the macos-14 image (Dec 2026 runs failed with
     # "The configuration 'macos-14-arm64-us-default' is not supported").
     runs-on: macos-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: core
-            workspace: core
-            # No --locked: the public core/ is a library workspace without strict lock enforcement here.
-            cargo_args: -p openrig-audio -p openrig-fx -p openrig-midi -p pod-tone3000 -p openrig-core
-            opt_level: "1"
-          - shard: software
-            workspace: tonex-one/software
-            cargo_args: --locked -p pod-midi -p pod-store -p tonex-sdp -p tonex-one-software
-            opt_level: "1"
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.opt_level }}
-      CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.opt_level }}
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
       RUST_LOG: "off"
       RUST_BACKTRACE: "0"
       OPENRIG_TEST_TRACE: "0"
@@ -88,31 +76,38 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-            ${{ matrix.workspace }}/target
-          key: v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
+            core/target
+            tonex-one/software/target
+          key: v4-macos-arm64-test-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
-            v3-macos-arm64-${{ matrix.shard }}-${{ env.RUSTC_KEY }}-
+            v4-macos-arm64-test-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
+            v4-macos-arm64-test-${{ env.RUSTC_KEY }}-
 
-      - name: Restore git mtimes for incremental cache reuse
-        run: python3 core/packaging/ci_cache_prep.py restore-mtime "${{ matrix.workspace }}/target"
+      - name: Restore git mtimes for core cache reuse
+        run: python3 core/packaging/ci_cache_prep.py restore-mtime "core/target"
 
-      - name: Test ${{ matrix.shard }} on macOS
-        working-directory: ${{ matrix.workspace }}
-        run: cargo test ${{ matrix.cargo_args }}
+      - name: Test core on macOS
+        working-directory: core
+        # No --locked: the public core/ is a library workspace without strict lock enforcement here.
+        run: cargo test -p openrig-audio -p openrig-fx -p openrig-midi -p pod-tone3000 -p openrig-core
 
-      - name: Prune cache before save
+      - name: Restore git mtimes for software cache reuse
+        run: python3 core/packaging/ci_cache_prep.py restore-mtime "tonex-one/software/target"
+
+      - name: Test software on macOS
+        working-directory: tonex-one/software
+        run: cargo test --locked -p pod-midi -p pod-store -p tonex-sdp -p tonex-one-software
+
+      - name: Prune caches before save
         if: success()
-        run: python3 core/packaging/ci_cache_prep.py prune "${{ matrix.workspace }}/target" "$HOME/.cargo"
+        run: |
+          python3 core/packaging/ci_cache_prep.py prune "core/target" "$HOME/.cargo"
+          python3 core/packaging/ci_cache_prep.py prune "tonex-one/software/target"
 
   build:
-    name: build (${{ matrix.target }})
+    name: build (universal)
     runs-on: macos-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -130,7 +125,7 @@ jobs:
               rustup default stable
             fi
           fi
-          rustup target add "${{ matrix.target }}"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           rustc --version
           echo "RUSTC_KEY=$(rustc -vV | shasum -a 256 | cut -c1-12)" >> "$GITHUB_ENV"
 
@@ -141,52 +136,21 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git/db
             tonex-one/software/target
-          key: v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
+          key: v4-macos-release-universal-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
-            v3-macos-release-${{ matrix.target }}-${{ env.RUSTC_KEY }}-
+            v4-macos-release-universal-${{ env.RUSTC_KEY }}-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}-
+            v4-macos-release-universal-${{ env.RUSTC_KEY }}-
 
       - name: Restore git mtimes for incremental cache reuse
         run: python3 core/packaging/ci_cache_prep.py restore-mtime "tonex-one/software/target"
 
-      - name: Build ${{ matrix.target }}
+      - name: Build aarch64 and x86_64 binaries
         working-directory: tonex-one/software
         env:
           TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}
-        run: sh scripts/package-macos.sh --build-only "${{ matrix.target }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-bin-${{ matrix.target }}
-          path: tonex-one/software/target/${{ matrix.target }}/release/openrig-tonex-one
-          if-no-files-found: error
-
-      - name: Prune cache before save
-        if: success()
-        run: python3 core/packaging/ci_cache_prep.py prune "tonex-one/software/target" "$HOME/.cargo"
-
-  package:
-    name: package (universal)
-    needs: [test, build]
-    runs-on: macos-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: tonex-one/software
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-bin-aarch64-apple-darwin
-          path: tonex-one/software/target/ci-bins/arm64
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-bin-x86_64-apple-darwin
-          path: tonex-one/software/target/ci-bins/x86_64
+        run: |
+          sh scripts/package-macos.sh --build-only aarch64-apple-darwin
+          sh scripts/package-macos.sh --build-only x86_64-apple-darwin
 
       - name: Import signing certificate
         env:
@@ -206,6 +170,7 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
 
       - name: Package universal .app, .dmg, and .zip
+        working-directory: tonex-one/software
         env:
           TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
@@ -213,17 +178,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          chmod +x target/ci-bins/arm64/openrig-tonex-one target/ci-bins/x86_64/openrig-tonex-one
           sh scripts/package-macos.sh --package-from \
-            target/ci-bins/arm64/openrig-tonex-one \
-            target/ci-bins/x86_64/openrig-tonex-one
-
-      - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            tonex-one/software/dist/*-macOS.dmg
-            tonex-one/software/dist/*-macOS.zip
+            target/aarch64-apple-darwin/release/openrig-tonex-one \
+            target/x86_64-apple-darwin/release/openrig-tonex-one
 
       - uses: actions/upload-artifact@v4
         with:
@@ -231,13 +188,36 @@ jobs:
           path: tonex-one/software/dist/*-macOS.*
           if-no-files-found: error
 
+      - name: Prune cache before save
+        if: success()
+        run: python3 core/packaging/ci_cache_prep.py prune "tonex-one/software/target" "$HOME/.cargo"
+
+  publish:
+    name: publish
+    needs: [test, build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: OpenRig-for-ToneX-One-macOS
+          path: dist
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*-macOS.dmg
+            dist/*-macOS.zip
+
       - name: Attach to the tag's release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if err=$(gh release view "$GITHUB_REF_NAME" 2>&1); then
-            gh release upload "$GITHUB_REF_NAME" dist/*-macOS.* --clobber
+          if err=$(gh release view "$GITHUB_REF_NAME" -R "$GH_REPO" 2>&1); then
+            gh release upload "$GITHUB_REF_NAME" -R "$GH_REPO" dist/*-macOS.* --clobber
           else
             case "$err" in
               *"release not found"*|*"HTTP 404"*)

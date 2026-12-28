@@ -332,6 +332,8 @@ pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 /// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
 /// and [`fx_type_byte`] know: to everything else it's Delay sub-model [`DELAY_TWIN`].
 pub const FX_MODEL_TWIN_ECHO: u8 = (FXCAT_GATE << 3) | 3;
+/// Gate sub-model 4: Soft Gate (sub 3 is reserved for [`FX_MODEL_TWIN_ECHO`]).
+pub const FXGATE_SOFT: u8 = 4;
 /// UI-only category ids. Not chain slots. Firmware v1.3.19+/v1.3.26+/v1.3.61+ runs them in any assignable slot.
 pub const FX_ACOUSTIC: usize = 14;
 pub const FX_FREEZE: usize = 15;
@@ -621,7 +623,7 @@ pub const fn fx_cat_to_block(cat: u8) -> Option<usize> {
 pub const fn fx_type_byte(category: u8, sub_model: u8) -> u8 {
     if category == FXCAT_DELAY && sub_model == DELAY_TWIN {
         FX_MODEL_TWIN_ECHO
-    } else if category == FXCAT_GATE && sub_model as usize >= crate::tonex_models::GATE_MODELS.len() {
+    } else if category == FXCAT_GATE && sub_model > 2 && sub_model != FXGATE_SOFT {
         FXCAT_GATE << 3
     } else {
         ((category & 0x0F) << 3) | (sub_model & 0x07)
@@ -2620,6 +2622,9 @@ pub const TWIN_ECHO_FW: (u8, u8, u8) = (1, 4, 16);
 
 /// Filter sub-model 5 Ring Modulator ([`FXFLT_RINGMOD`]). Older firmware plays it as Auto-Wah.
 pub const RING_MOD_FW: (u8, u8, u8) = (1, 4, 22);
+
+/// Gate sub-model 4 Soft Gate ([`FXGATE_SOFT`]). Older firmware plays it as Classic Gate.
+pub const SOFT_GATE_FW: (u8, u8, u8) = (1, 4, 34);
 
 /// Is the pedal's knob lock ([`CC_PEDAL_LOCK`]) on?
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

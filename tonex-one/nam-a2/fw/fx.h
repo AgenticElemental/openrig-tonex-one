@@ -84,6 +84,8 @@ enum {
  * and fx_type_of know: to everything else it's Delay sub-model FXDLY_TWIN. */
 #define FXDLY_TWIN 8u /* Twin Echo (fx_twin.h) */
 #define FX_MODEL_TWIN_ECHO ((uint8_t)((FXCAT_GATE << 3) | 3u))
+/* Gate sub-model 4 is Soft Gate (sub 3 is reserved for FX_MODEL_TWIN_ECHO). */
+#define FXGATE_SOFT 4u
 
 /* Filter sub-model 5 is the ring modulator (fx_ringmod.h), dispatched apart from fx_process_filter. */
 #define FXFLT_RINGMOD 5u
@@ -290,7 +292,8 @@ static inline uint8_t fx_type_of(uint8_t blk, uint8_t raw_model) {
     raw_model &= 0x7Fu;
     const uint8_t type = (raw_model >> 3) ? raw_model : (uint8_t)((fx_default_cat(blk) << 3) | raw_model);
     const int gate = (type >> 3) == FXCAT_GATE && raw_model != FX_MODEL_TWIN_ECHO;
-    return (gate && (type & 7u) > 2u) ? (uint8_t)(FXCAT_GATE << 3) : type;
+    const uint8_t sub = type & 7u;
+    return (gate && sub > 2u && sub != FXGATE_SOFT) ? (uint8_t)(FXCAT_GATE << 3) : type;
 }
 
 /* Phase-locked SOLA dual-tap pitch shifter voice state (shared with Acoustic 12-String) */

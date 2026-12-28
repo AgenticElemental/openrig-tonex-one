@@ -7,7 +7,7 @@ const THRESHOLD: ParamSpec = p("Threshold", "Thresh", num(lin(-80.0, 60.0), Unit
 const UI: &[UiExtra] = &[UiExtra::GateSidechain];
 const EXTRAS: Extras = Extras { ui: UI, ..Extras::NONE };
 
-const MODELS: [ModelSpec; 3] = [
+const MODELS: [ModelSpec; 4] = [
     ModelSpec::new(
         Family::Gate,
         0,
@@ -61,6 +61,24 @@ const MODELS: [ModelSpec; 3] = [
     .defaults([58, 92, 24, 18])
     .extras(EXTRAS)
     .presets(&[preset("Sentry/Zuul Tight Expander", [58, 92, 24, 18]), preset("Smooth Natural Expander", [46, 48, 64, 52])]),
+    // Sub 3 is reserved for FX_MODEL_TWIN_ECHO (11).
+    ModelSpec::new(
+        Family::Gate,
+        4,
+        "gate.soft",
+        "Soft Gate",
+        "Soft Gate",
+        "Wide soft-knee gate with no hard threshold cliff for clean/low-gain tones and rolling back the guitar volume knob.",
+        [
+            THRESHOLD,
+            p("Decay", "Decay", num(lin(40.0, 760.0), Unit::Ms)),
+            p("Softness", "Softness", num(lin(0.0, 100.0), Unit::Percent)),
+            p("Floor", "Floor", db_of(lin(0.0, 0.50), Unit::Db)).special(MUTE),
+        ],
+    )
+    .defaults([34, 48, 64, 0])
+    .extras(EXTRAS)
+    .presets(&[preset("Gentle Clean Gate", [34, 48, 64, 0]), preset("Volume Rollback (-18 dB)", [30, 56, 80, 32])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

@@ -378,6 +378,7 @@ pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str
         FXMOD_MODERN_STEREO, FXMOD_STEREO_EXPANDER,
     };
     match (eff_blk, sub) {
+        (FX_GATE, pod_midi::tonex::FXGATE_SOFT) => ["Threshold", "Decay", "Softness", "Floor"],
         (FX_FILTER, FXFLT_RINGMOD) => ["Frequency", "Unused", "Level", "Mix"],
         (FX_DELAY, 4 | 6 | DELAY_TWIN) => ["Time", "Feedback", "Mix", "Mod Depth"],
         (FX_MOD, FXMOD_MODERN_STEREO) => ["Width", "Depth", "Low Cut", "High Cut"],

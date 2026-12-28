@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.19] - 2026-12-28
+
+Test build with firmware **v1.4.34**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Added
+- **Soft Gate noise gate mode (`#190`):** Added a fourth Noise Gate model (`gate.soft`, `FXGATE_SOFT = 4`, skipping sub `3` which is reserved for Twin Echo) tailored for clean/low-gain tones and rolling back the guitar volume knob. Uses a wide C1 soft knee (`12..36 dB`, slope `3.0:1..1.6:1`) with smooth envelope/gain tracking (`atk_c = 0.006f`, `rel_c <= 0.004f`) and Decay (`40..800 ms`), Softness (`0..100%`), and Floor (`Mute..-6.0 dB`). Classic Gate, Hard Metal Gate, and Downward Expander remain unchanged. Mirrored in `openrig-fx`.
+
+### CI
+- **2-Mac-runner + Linux-`publish` macOS workflow:** Collapsed `macos.yml` from 5 Mac runner acquisitions down to 2 parallel `macos-latest` jobs (`test` + `build`) plus an `ubuntu-24.04-arm` `publish` job, and hardened `macos-guard.yml` and `macos-watchdog.sh` with `--failed || full` fallback and `startup_failure` fresh dispatch.
+
 ## [v1.6.3-rc.18] - 2026-12-27
 
 Test build with firmware **v1.4.33**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

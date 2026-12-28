@@ -8079,6 +8079,11 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::TWIN_ECHO_FW)
     }
 
+    /// Soft Gate (gate sub-model 4, #190; FW v1.4.34+).
+    pub fn soft_gate_supported(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v.0 != 2 && v >= pod_midi::tonex::SOFT_GATE_FW)
+    }
+
     /// 4-Tap per-tap settings (FW v1.3.46+).
     pub fn mtap_supported(&self) -> bool {
         self.fw_ver.is_none_or(|v| v >= (1, 3, 46))
@@ -10591,6 +10596,10 @@ impl TonexManager {
                     self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
                     return;
                 }
+                if eff_blk == FX_GATE && sub == pod_midi::tonex::FXGATE_SOFT && !self.soft_gate_supported() {
+                    self.status = Some("Needs pedal firmware v1.4.34 or newer (Firmware window).".into());
+                    return;
+                }
                 let label = format!("{} type", block_category_title(fx_effective_block(block, self.fx[block].model)));
                 self.switch_type_on_pedal(block, model, false, label);
             }
@@ -10607,6 +10616,10 @@ impl TonexManager {
                     }
                     if eff_blk == FX_FILTER && sub == pod_midi::tonex::FXFLT_RINGMOD && !self.supports_ring_mod() {
                         self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
+                        return;
+                    }
+                    if eff_blk == FX_GATE && sub == pod_midi::tonex::FXGATE_SOFT && !self.soft_gate_supported() {
+                        self.status = Some("Needs pedal firmware v1.4.34 or newer (Firmware window).".into());
                         return;
                     }
                     if fx_is_assignable(block) {
@@ -10770,6 +10783,10 @@ impl TonexManager {
                     }
                     if eff_blk == FX_FILTER && model == pod_midi::tonex::FXFLT_RINGMOD && !self.supports_ring_mod() {
                         self.status = Some("Needs pedal firmware v1.4.22 or newer (Firmware window).".into());
+                        return;
+                    }
+                    if eff_blk == FX_GATE && model == pod_midi::tonex::FXGATE_SOFT && !self.soft_gate_supported() {
+                        self.status = Some("Needs pedal firmware v1.4.34 or newer (Firmware window).".into());
                         return;
                     }
                     if fx_is_assignable(block) {
@@ -12363,6 +12380,15 @@ impl TonexManager {
             return Err((
                 "Ring Modulator requires newer firmware".into(),
                 "Ring Modulator requires OpenRig firmware v1.4.22+ on the pedal.\n\nUpdate firmware from the Firmware window to paste this block.".into(),
+            ));
+        }
+        if target_cat_block == FX_GATE
+            && sub_model == pod_midi::tonex::FXGATE_SOFT
+            && !self.soft_gate_supported()
+        {
+            return Err((
+                "Soft Gate requires newer firmware".into(),
+                "Soft Gate requires OpenRig firmware v1.4.34+ on the pedal.\n\nUpdate firmware from the Firmware window to paste this block.".into(),
             ));
         }
         let needs_stereo_fw = (target_cat_block == FX_MOD
@@ -18625,6 +18651,43 @@ mod undo_tests {
         assert!(!mgr.cpu_warn_popup);
         mgr.apply_telemetry(mk(95));
         assert!(mgr.cpu_warn_popup);
+    }
+
+    #[test]
+    fn soft_gate_gated_on_fw_1_4_34() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        assert!(mgr.soft_gate_supported());
+        let start = fx_encode_model(FX_GATE, FX_GATE, 0);
+        let soft = fx_encode_model(FX_GATE, FX_GATE, pod_midi::tonex::FXGATE_SOFT);
+        mgr.fx[FX_GATE].model = start;
+
+        for old_fw in [(1, 4, 33), (2, 0, 0)] {
+            mgr.fw_ver = Some(old_fw);
+            assert!(!mgr.soft_gate_supported(), "Soft Gate must be gated on {old_fw:?}");
+            mgr.apply(TonexIntent::SetFxModel { block: FX_GATE, model: soft });
+            assert_eq!(mgr.fx[FX_GATE].model, start, "SetFxModel must reject Soft Gate on {old_fw:?}");
+            mgr.apply(TonexIntent::ApplyFxPreset {
+                block: FX_GATE,
+                model: pod_midi::tonex::FXGATE_SOFT,
+                p: [34, 48, 64, 0],
+                extras: None,
+            });
+            assert_eq!(mgr.fx[FX_GATE].model, start, "ApplyFxPreset must reject Soft Gate on {old_fw:?}");
+        }
+
+        mgr.fw_ver = Some(pod_midi::tonex::SOFT_GATE_FW);
+        assert!(mgr.soft_gate_supported());
+        mgr.apply(TonexIntent::SetFxModel { block: FX_GATE, model: soft });
+        assert_eq!(mgr.fx[FX_GATE].model, soft);
+
+        mgr.apply(TonexIntent::CopyFxBlock(FX_GATE));
+        mgr.fw_ver = Some((1, 4, 33));
+        let dst = FX_DRIVE;
+        let orig_dst = mgr.fx[dst].model;
+        mgr.limit_prompt = None;
+        mgr.apply(TonexIntent::PasteFxBlock(dst));
+        assert_eq!(mgr.fx[dst].model, orig_dst, "PasteFxBlock must reject Soft Gate on v1.4.33");
+        assert!(mgr.limit_prompt.is_some());
     }
 
     #[test]

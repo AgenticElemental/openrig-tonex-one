@@ -521,6 +521,8 @@ fn the_twin_echo_is_offered_from_a_firmware_that_exists() {
     assert!(tonex::TWIN_ECHO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::TWIN_ECHO_FW);
     assert_eq!(c_u8(&env, "FXFLT_RINGMOD"), tonex::FXFLT_RINGMOD, "this firmware has Ring Modulator");
     assert!(tonex::RING_MOD_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::RING_MOD_FW);
+    assert_eq!(c_u8(&env, "FXGATE_SOFT"), tonex::FXGATE_SOFT, "this firmware has Soft Gate");
+    assert!(tonex::SOFT_GATE_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::SOFT_GATE_FW);
 }
 
 #[test]
@@ -758,6 +760,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FX_MODEL_DYNEQ", tonex::FX_MODEL_DYNEQ),
         ("FXDLY_TWIN", tonex::DELAY_TWIN),
         ("FX_MODEL_TWIN_ECHO", tonex::FX_MODEL_TWIN_ECHO),
+        ("FXGATE_SOFT", tonex::FXGATE_SOFT),
         ("TWIN_RATE_DEFAULT", tonex::TWIN_RATE_DEFAULT),
         ("TWIN_SAT_DEFAULT", tonex::TWIN_SAT_DEFAULT),
         ("TWIN_SPACINGS", openrig_fx::dsp::twin::SPACINGS.len() as u8),

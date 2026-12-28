@@ -115,4 +115,12 @@ jobs:
             act "The macOS build for $tag succeeded (run $id) but its files aren't on the release: building again to attach them."               gh workflow run "$WORKFLOW" --ref "$tag"
             exit 0
           fi
-          act "The macOS build for $tag ended '$conclusion' without a failed step (run $id, attempt $attempt): no runner, or cancelled. Re-running it ($attempts of $MAX_ATTEMPTS)."             gh run rerun "$id"
+          rerun_or_fallback() {
+            local run_id="$1"
+            gh run rerun "$run_id" --failed || gh run rerun "$run_id"
+          }
+          if [ "$conclusion" = startup_failure ]; then
+            act "The macOS build for $tag ended 'startup_failure' (run $id, attempt $attempt): dispatching a fresh run ($attempts of $MAX_ATTEMPTS)."               gh workflow run "$WORKFLOW" --ref "$tag"
+            exit 0
+          fi
+          act "The macOS build for $tag ended '$conclusion' without a failed step (run $id, attempt $attempt): no runner, or cancelled. Re-running failed jobs ($attempts of $MAX_ATTEMPTS)."             rerun_or_fallback "$id"

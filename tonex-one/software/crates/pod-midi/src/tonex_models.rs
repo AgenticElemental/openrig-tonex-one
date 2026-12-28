@@ -19,8 +19,14 @@ pub const CAT_AMP: u8 = 32;
 /// Category byte of the Cab blocks (custom IR or built-in cab) in block records.
 pub const CAT_CAB: u8 = 33;
 
-/// Model pickers: index = model byte.
-pub const GATE_MODELS: [&str; 3] = ["Classic Gate", "Hard Metal Gate", "Downward Expander"];
+/// Model pickers: index = model byte (except `GATE_MODELS`, which carries explicit bytes because
+/// Gate sub 3 is reserved for [`crate::tonex::FX_MODEL_TWIN_ECHO`]).
+pub const GATE_MODELS: [(u8, &str); 4] = [
+    (0, "Classic Gate"),
+    (1, "Hard Metal Gate"),
+    (2, "Downward Expander"),
+    (crate::tonex::FXGATE_SOFT, "Soft Gate"),
+];
 pub const DRIVE_MODELS: [&str; 7] =
     ["Green 808 Overdrive", "Mythic Centaur OD", "Rodent Distortion", "Big Pi Fuzz", "Brit Blues OD", "Treble Booster", "Yellow Super OD"];
 pub const FILTER_MODELS: [&str; 6] =
@@ -206,7 +212,6 @@ pub fn offered_models() -> Vec<OfferedModel> {
     let mut list = |category: u8, names: &[&str]| {
         out.extend(names.iter().enumerate().map(|(i, n)| OfferedModel { category, model: i as u8, name: (*n).to_string() }));
     };
-    list(FXCAT_GATE, &GATE_MODELS);
     list(FXCAT_COMP, &COMP_MODELS.map(|m| m.name));
     list(FXCAT_DRIVE, &DRIVE_MODELS);
     list(FXCAT_FILTER, &FILTER_MODELS);
@@ -226,6 +231,7 @@ pub fn offered_models() -> Vec<OfferedModel> {
         .collect();
     list(FXCAT_FEEDBACK, &feedback.iter().map(String::as_str).collect::<Vec<_>>());
     list(FXCAT_EXT, &EXT_MODELS);
+    out.extend(GATE_MODELS.iter().map(|&(model, name)| OfferedModel { category: FXCAT_GATE, model, name: name.to_string() }));
     for (_, models) in EQ_VOICING_GROUPS {
         out.extend(models.iter().map(|&(model, name)| OfferedModel { category: FXCAT_EQ, model, name: name.to_string() }));
     }
@@ -243,6 +249,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_GATE, 0, "gate.classic"),
     (FXCAT_GATE, 1, "gate.hard"),
     (FXCAT_GATE, 2, "gate.expander"),
+    (FXCAT_GATE, crate::tonex::FXGATE_SOFT, "gate.soft"),
     (FXCAT_COMP, 0, "comp.opto"),
     (FXCAT_COMP, 1, "comp.vca"),
     (FXCAT_COMP, 2, "comp.dyna"),

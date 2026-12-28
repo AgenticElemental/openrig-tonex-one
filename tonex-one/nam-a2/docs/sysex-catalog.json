@@ -176,6 +176,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 4,
+          "id": "gate.soft",
+          "name": "Soft Gate",
+          "short": "Soft Gate",
+          "params": [
+            {
+              "label": "Threshold",
+              "short": "Thresh",
+              "default": 34,
+              "used": true
+            },
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 48,
+              "used": true
+            },
+            {
+              "label": "Softness",
+              "short": "Softness",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Floor",
+              "short": "Floor",
+              "default": 0,
+              "used": true
+            }
+          ]
         }
       ]
     },

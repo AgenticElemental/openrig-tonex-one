@@ -1305,11 +1305,13 @@ void fx_init(void) {
 }
 
 /* ----------------------------------------------------------------------------
- * 0. NOISE GATE (model: 0=Classic Gate, 1=Hard Metal Gate, 2=Downward Expander)
+ * 0. NOISE GATE (model: 0=Classic Gate, 1=Hard Metal Gate, 2=Downward Expander, 4=Soft Gate)
  *    Classic / Hard: p0=Threshold -80..-20 dB, p1=Release, p2=Hold, p3=Floor
  *    Downward Expander (Sentry / Zuul feel):
  *      p0=Threshold -80..-20 dB, p1=Ratio 1.5:1..inf:1, p2=Soft Knee 0..20 dB,
  *      p3=Release 1.0..120 ms (with fixed ultra-fast 0.2 ms Attack)
+ *    Soft Gate (sub 4; sub 3 is FX_MODEL_TWIN_ECHO):
+ *      p0=Threshold, p1=Decay 40..800 ms, p2=Softness 0..100%, p3=Floor Mute..-6 dB
  * ---------------------------------------------------------------------------- */
 __attribute__((optimize("Os")))
 void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
@@ -1318,24 +1320,42 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     float thresh_db = fx_curve_gate_thresh_db(b->k[0]);
     float blk_in_pk = 0.0f, blk_out_pk = 0.0f, min_gn = 1.0f;
 
-    if (sub == 2u) {
-        /* Downward Expander: smooth soft-knee C1 gain curve in dB domain + click-free envelope (#190) */
-        float r_norm = b->k[1] * (1.0f / 126.0f);
-        float ratio  = (b->p[1] >= 127u) ? 40.0f : (1.2f + r_norm * r_norm * 18.8f);
-        float slope  = ratio - 1.0f;
-        if (slope > 30.0f) slope = 30.0f;
-        float knee_db = b->k[2] * (30.0f / 127.0f);
-        float half_k  = 0.5f * knee_db;
-        /* Exponential release 1.0 ms .. 500 ms (capped for cycle-ripple-free low-string transitions) */
-        float rel_ms  = fast_exp2(b->k[3] * (8.96578f / 127.0f));
-        float rel_c   = 1.0f / (rel_ms * 48.0f);
-        if (rel_c > 0.008f) rel_c = 0.008f;
-        float env_rel = (rel_ms <= 200.0f) ? 0.00018f : (0.036f / rel_ms);
-        if (env_rel < 0.00012f) env_rel = 0.00012f;
-        if (env_rel > 0.00018f) env_rel = 0.00018f;
-        const float atk_c = 0.005f; /* ~4.2 ms attack @ 48 kHz: smooth, crackle-free transitions */
-        uint8_t ext0 = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? (g_fx_ext_p[slot_idx][0] & 0x7Fu) : 0u;
-        float max_att = (ext0 == 0u) ? 78.0f : (60.0f - ((float)(ext0 - 1u) * (54.0f / 126.0f)));
+    if (sub == 2u || sub == FXGATE_SOFT) {
+        /* Soft-knee C1 gain curve in dB domain shared by Downward Expander (2) and Soft Gate (4) (#190) */
+        float slope, knee_db, rel_c, env_atk, env_rel, atk_c, floor_g, max_att;
+        uint8_t ext0 = 0u;
+        if (sub == FXGATE_SOFT) {
+            float soft   = b->k[2] * (1.0f / 127.0f);
+            knee_db      = 12.0f + soft * 24.0f;
+            slope        = 2.0f - soft * 1.4f;
+            float dec_ms = 40.0f + b->k[1] * (760.0f / 127.0f);
+            rel_c        = 1.0f / (dec_ms * 48.0f);
+            if (rel_c > 0.004f) rel_c = 0.004f;
+            env_atk      = 0.015f;
+            env_rel      = 0.00015f;
+            atk_c        = 0.006f;
+            floor_g      = b->k[3] * (0.50f / 127.0f);
+            max_att      = 78.0f;
+        } else {
+            float r_norm = b->k[1] * (1.0f / 126.0f);
+            float ratio  = (b->p[1] >= 127u) ? 40.0f : (1.2f + r_norm * r_norm * 18.8f);
+            slope        = ratio - 1.0f;
+            if (slope > 30.0f) slope = 30.0f;
+            knee_db      = b->k[2] * (30.0f / 127.0f);
+            /* Exponential release 1.0 ms .. 500 ms (capped for cycle-ripple-free low-string transitions) */
+            float rel_ms = fast_exp2(b->k[3] * (8.96578f / 127.0f));
+            rel_c        = 1.0f / (rel_ms * 48.0f);
+            if (rel_c > 0.008f) rel_c = 0.008f;
+            env_rel      = (rel_ms <= 200.0f) ? 0.00018f : (0.036f / rel_ms);
+            if (env_rel < 0.00012f) env_rel = 0.00012f;
+            if (env_rel > 0.00018f) env_rel = 0.00018f;
+            env_atk      = 0.02f;
+            atk_c        = 0.005f; /* ~4.2 ms attack @ 48 kHz: smooth, crackle-free transitions */
+            ext0         = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? (g_fx_ext_p[slot_idx][0] & 0x7Fu) : 0u;
+            max_att      = (ext0 == 0u) ? 78.0f : (60.0f - ((float)(ext0 - 1u) * (54.0f / 126.0f)));
+            floor_g      = 0.0f;
+        }
+        float half_k = 0.5f * knee_db;
 
         float env = st->gate_env;
         float gn  = st->gate_gain;
@@ -1351,7 +1371,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
             }
             if (pk > blk_in_pk) blk_in_pk = pk;
             /* Smoothed peak detector so low-string waveform cycles never modulate the knee (#190) */
-            if (pk > env) env += 0.02f * (pk - env);
+            if (pk > env) env += env_atk * (pk - env);
             else          env += env_rel * (pk - env);
 
             float env_db = 6.0206f * fast_log2(env + 1e-6f);
@@ -1371,6 +1391,7 @@ void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
             if (att_db <= 0.01f)      tgt_g = 1.0f;
             else if (att_db >= 78.0f) tgt_g = 0.0f;
             else                      tgt_g = fast_exp2(-att_db * (1.0f / 6.0206f));
+            if (tgt_g < floor_g) tgt_g = floor_g;
 
             float c = (tgt_g > gn) ? atk_c : rel_c;
             gn += c * (tgt_g - gn);

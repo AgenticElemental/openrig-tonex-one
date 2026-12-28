@@ -145,6 +145,21 @@ pub(super) fn model_picker(
     });
 }
 
+fn model_picker_pairs(
+    ui: &mut egui::Ui,
+    blk: usize,
+    eff_blk: usize,
+    label: &str,
+    current_sub: u8,
+    models: &[(u8, &str)],
+    out: &mut Vec<Intent>,
+) {
+    let label_w = openrig_core::widgets::form_label_width(ui, &[label]) + 8.0;
+    openrig_core::widgets::form_row(ui, label_w, label, |ui| {
+        model_chips(ui, blk, eff_blk, current_sub, models.iter().copied(), out);
+    });
+}
+
 fn chip_value<V: PartialEq>(
     ui: &mut egui::Ui,
     current: &mut V,
@@ -5202,6 +5217,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
         FX_GATE => match sub_m {
             1 => "Hard Metal Gate".into(),
             2 => "Downward Expander".into(),
+            pod_midi::tonex::FXGATE_SOFT => "Soft Gate".into(),
             _ => "Noise Gate".into(),
         },
         FX_COMP => pod_midi::tonex_comp::comp_model(sub_m).short.into(),
@@ -5612,15 +5628,20 @@ fn block_inspector_card(
             // Block-specific models & 4 full parameters
             match eff_blk {
                 FX_GATE => {
-                    model_picker(
+                    let has_soft = tonex.soft_gate_supported();
+                    let gate_models = if has_soft { &tm::GATE_MODELS[..] } else { &tm::GATE_MODELS[..3] };
+                    model_picker_pairs(
                         ui,
                         blk,
                         eff_blk,
                         "Mode:",
                         sub_m,
-                        &tm::GATE_MODELS,
+                        gate_models,
                         out,
                     );
+                    if sub_m == pod_midi::tonex::FXGATE_SOFT && !has_soft {
+                        rig::note(ui, "The pedal's firmware plays this as Classic Gate: update it to v1.4.34 or newer for Soft Gate.");
+                    }
                     adaptive::row(ui, |ui| {
                         let mut tone = tonex.fx_tone;
                         match unsaved::saved_fx_tone(ui.ctx()).filter(|t| t.gate_sidechain() != tone.gate_sidechain()) {
@@ -5686,6 +5707,17 @@ fn block_inspector_card(
                             },
                             out,
                         );
+                    } else if sub_m == pod_midi::tonex::FXGATE_SOFT {
+                        fx_slider(ui, blk, 0, "Threshold", fb.p[0], gate_thr_fmt, out);
+                        fx_slider(ui, blk, 1, "Decay",     fb.p[1], |v| format!("{:.0} ms", 40.0 + v as f32 * (760.0 / 127.0)), out);
+                        fx_slider(ui, blk, 2, "Softness",  fb.p[2], pct_fmt, out);
+                        fx_slider(ui, blk, 3, "Floor",     fb.p[3], |v| {
+                            if v == 0 {
+                                "Mute".into()
+                            } else {
+                                format!("{:.1} dB", 20.0 * (v as f32 * (0.50 / 127.0)).log10())
+                            }
+                        }, out);
                     } else {
                         fx_slider(ui, blk, 0, "Threshold", fb.p[0], gate_thr_fmt, out);
                         fx_slider(ui, blk, 1, "Release",   fb.p[1], |v| format!("{:.0} ms", 20.0 + v as f32 * (480.0 / 127.0)), out);
@@ -8063,16 +8095,25 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
                         format!("{r:.1}:1")
                     }
                 }
+                1 if sub_m == pod_midi::tonex::FXGATE_SOFT => format!("{:.0} ms", 40.0 + v as f32 * (760.0 / 127.0)),
                 1 => format!("{:.0} ms", 20.0 + v as f32 * (480.0 / 127.0)),
                 2 if sub_m == 2 => {
                     let max_db = if v143 { 30.0 } else { 20.0 };
                     format!("{:.1} dB", v as f32 * (max_db / 127.0))
                 }
+                2 if sub_m == pod_midi::tonex::FXGATE_SOFT => pct_fmt(v),
                 2 => format!("{:.0} ms", v as f32 * (148.0 / 127.0)),
                 3 if sub_m == 2 => {
                     let exp = if v143 { 8.96578 } else { 6.90689 };
                     let ms = 2.0_f32.powf(v as f32 * (exp / 127.0));
                     if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
+                }
+                3 if sub_m == pod_midi::tonex::FXGATE_SOFT => {
+                    if v == 0 {
+                        "Mute".into()
+                    } else {
+                        format!("{:.1} dB", 20.0 * (v as f32 * (0.50 / 127.0)).log10())
+                    }
                 }
                 3 => if v == 0 { "Mute".into() } else { format!("{}%", pct(v)) },
                 _ => pct_fmt(v),
