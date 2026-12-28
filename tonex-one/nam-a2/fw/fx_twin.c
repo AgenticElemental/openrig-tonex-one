@@ -13,8 +13,10 @@
 /* Mod Rate bends the pitch on its way, so it takes two steps of ~40 ms */
 #define TWIN_SLOW ((float)TWIN_N / ((float)TWIN_N + 1920.0f))
 
-/* The echoes' own low-pass, -3 dB at 8.75 kHz: Wet High Cut goes lower */
-#define TWIN_LP 0.6454f
+/* The echoes' own low-pass, -3 dB at 3.1 kHz: Wet High Cut goes lower */
+#define TWIN_LP 0.3300f
+/* Input low-pass at Saturation 0%, -3 dB at 6.0 kHz */
+#define TWIN_IN_LP0 0.5266f
 /* Keeps an offset out of the lines, where two feedbacks in a row would build it up: 12 Hz */
 #define TWIN_DC 0.00157f
 
@@ -147,8 +149,8 @@ EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, cons
     const float inv = 1.0f / lvl, dfb = (fb1 - fb0) * (1.0f / (float)TWIN_N);
     const float hard = 0.25f * twin_exp2(T->sat * 4.585f);
     const float drive = hard * inv, back = TWIN_REF / fast_tanh(TWIN_REF * hard) * lvl;
-    /* The input low-pass closes as the saturation rises, -3 dB at 8.75 .. 2.725 kHz */
-    const float lp_c = TWIN_LP - T->sat * (0.3888f - 0.0408f * T->sat);
+    /* The input low-pass closes as the saturation rises, -3 dB at 6.0 .. 2.0 kHz */
+    const float lp_c = TWIN_IN_LP0 - T->sat * (0.3701f - 0.0727f * T->sat);
     for (int c = 0; c < 2; c++) {
         const float *in = c ? in_r : in_l;
         const float *e1 = wet[0][c], *e2 = wet[1][c];
@@ -158,7 +160,7 @@ EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, cons
         for (int i = 0; i < TWIN_N; i++) {
             fb += dfb;
             lp += lp_c * (back * fast_tanh(in[i] * drive) - lp);
-            const float x1 = twin_soft(lp + fb * e1[i], lvl, inv), x2 = twin_soft(fb * e2[i] - (lp + e1[i]), lvl, inv);
+            const float x1 = twin_soft(lp + fb * e1[i], lvl, inv), x2 = twin_soft(fb * e2[i] - (lp + TWIN_XFEED * e1[i]), lvl, inv);
             dc1 += TWIN_DC * (x1 - dc1);
             dc2 += TWIN_DC * (x2 - dc2);
             b1[w1] = fxs_st(x1 - dc1);

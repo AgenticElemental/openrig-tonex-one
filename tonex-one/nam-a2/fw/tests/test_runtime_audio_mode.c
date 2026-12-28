@@ -155,7 +155,7 @@ static void test_twin_echo_runtime_12_and_48(void) {
                 int at = 0;
                 double g = find_corr(wl, x, 0, (int)want[e], 480, &at) / TWIN_OUT;
                 CHECK(fabs(at - want[e]) < 48.0, "mode=%u sp=%u echo %d at %d vs %.0f", modes[m_idx], sp, e, at, want[e]);
-                CHECK(e == 0 ? (g > 0.7 && g < 1.1) : (g < -0.6 && g > -1.1),
+                CHECK(e == 0 ? (g > 0.7 && g < 1.1) : e == 1 ? (g < -0.6 && g > -1.1) : (g < -0.35 && g > -0.60),
                       "mode=%u sp=%u echo %d gain %.2f", modes[m_idx], sp, e, g);
             }
             /* Stereo isolation: nothing fed to R */

@@ -22,7 +22,7 @@ use crate::math::{f_abs, fast_exp2, fast_tanh, fxs_ld, fxs_st, lfo_sin_approx, o
 
 /// Ring samples beyond the delay time: modulation swing + interpolation (`DLY_MARGIN`).
 pub const DLY_MARGIN: u32 = 128;
-/// Each instance's ring: 2000 ms at 48 kHz + the widest modulation (Twin Echo: 7.5 ms)
+/// Each instance's ring: 2000 ms at 48 kHz + the widest modulation (Twin Echo: 3.75 ms)
 /// (`DELAY_SDRAM_SAMPLES`).
 pub const DELAY_SDRAM_SAMPLES: u32 = 96_512;
 const RING: usize = DELAY_SDRAM_SAMPLES as usize;

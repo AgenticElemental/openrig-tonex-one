@@ -2,6 +2,19 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.20] - 2026-12-28
+
+Test build with firmware **v1.4.35**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Twin Echo stereo calibration (Keeley Halo comparison):** Tuned `fw/fx_twin.{h,c}` and `openrig-fx` `dsp/twin.rs` using stereo A/B measurements from `Guitarcal` on the gear forum:
+  - Halved line 1 -> line 2 cross-feed (`TWIN_XFEED = 0.5`).
+  - Darkened loop low-pass to ~3.1 kHz (`TWIN_LP = 0.3300`, ~4.5 dB roll-off per feedback pass at 4-5.5 kHz vs mids).
+  - Lowered input low-pass range to 6.0..2.0 kHz across Saturation (`TWIN_IN_LP0 = 0.5266`; combined first-repeat `-3 dB` ~2.29 kHz and ~`-8.5 dB` at 4.75 kHz at default Sat 30%).
+  - Halved modulation swings (`4.5 / 7.5 ms` end-to-end, `216 / 360` samples).
+  - Re-normalized `TWIN_OUT` to `0.53` to match the other delays' loudness after halving cross-feed.
+  - Per-line feedback, stereo panning, and line 2 polarity inversion remain unchanged.
+
 ## [v1.6.3-rc.19] - 2026-12-28
 
 Test build with firmware **v1.4.34**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

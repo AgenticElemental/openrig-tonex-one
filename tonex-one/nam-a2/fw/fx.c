@@ -189,7 +189,7 @@ static harm_job_t g_harm_job __attribute__((section(".dtcm")));
 /* Delay: when external SDRAM is online, each of the 2 instances owns its own 2000 ms (96,128 smp)
  * stereo ring (zero shared-memory collisions!). Without SDRAM, both fall back to sharing OCRAM2's
  * 21,000-sample (437.5 ms) line from opposite ends. */
-#define DELAY_SDRAM_SAMPLES 96512u /* 2000 ms @ 48 kHz + the widest modulation (Twin Echo: 7.5 ms) */
+#define DELAY_SDRAM_SAMPLES 96512u /* 2000 ms @ 48 kHz + the widest modulation (Twin Echo: 3.75 ms) */
 static fxs_t *g_dly_sdram_l[FX_TIME_INSTANCES];
 static fxs_t *g_dly_sdram_r[FX_TIME_INSTANCES];
 static fxs_t *g_twin_sdram[FX_TIME_INSTANCES][2]; /* the Twin Echo's first echo, left / right (TWIN_LINE each) */
