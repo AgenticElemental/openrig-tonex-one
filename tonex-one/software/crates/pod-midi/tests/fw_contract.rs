@@ -624,6 +624,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_CHAIN", tonex_proto::FEATURE_CHAIN),
         ("PROTO_FEAT_SLOTS_150", tonex_proto::FEATURE_SLOTS_150),
         ("PROTO_FEAT_BEAT", tonex_proto::FEATURE_BEAT),
+        ("PROTO_FEAT_OUT_PHASE_INV", tonex_proto::FEATURE_OUT_PHASE_INV),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -676,6 +677,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PARAM_PEDAL_LOCK", tonex::CC_PEDAL_LOCK),
         ("PARAM_KNOB_PICKUP", tonex::CC_KNOB_PICKUP),
         ("PARAM_INPUT_PAD", tonex::CC_INPUT_PAD),
+        ("PARAM_OUT_PHASE_INV", tonex_out::PARAM_OUT_PHASE_INV),
     ];
     let c_params: BTreeSet<&str> = env
         .keys()
@@ -844,6 +846,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_TOGGLE_KNOB_LOCK", Some(tonex::PEDAL_ACT_KNOB_LOCK)),
         ("MM_ACT_BEAT_ONE", tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0)),
         ("MM_ACT_SET_FX_EXTRA", tonex::pedal_map_entry(&Target::TonexFxExtra { block: 0, idx: 0 }).map(|e| e.0)),
+        ("MM_ACT_TOGGLE_PHASE_INV", tonex::pedal_map_entry(&Target::TonexPhaseInvert).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()
@@ -951,6 +954,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_LOG_MIX"), tonex::PRESET_V2_FLAG_LOG_MIX);
         assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_UNITY_DRIVE"), tonex::PRESET_V2_FLAG_UNITY_DRIVE);
         assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_MTAP_LOUD"), tonex::PRESET_V2_FLAG_MTAP_LOUD);
+        assert_eq!(c_u16(&v16_env, "PRESET_V2_FLAG_PHASE_INV"), tonex::PRESET_V2_FLAG_PHASE_INV);
     }
     if let Some(&val) = env.get("MTAP_FLAG_LOUD") {
         assert_eq!(val as u8, tonex::MTAP_FLAG_LOUD, "MTAP_FLAG_LOUD mismatch");

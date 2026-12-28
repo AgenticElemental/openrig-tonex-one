@@ -107,6 +107,12 @@ pub fn saved_env_trig(
     (saved != *live).then_some(saved)
 }
 
+/// Saved per-preset Output Phase Invert state, when it differs from `live`.
+pub fn saved_phase_invert(ctx: &egui::Context, live: bool) -> Option<bool> {
+    let saved = current(ctx)?.v16_extras?.phase_invert();
+    (saved != live).then_some(saved)
+}
+
 /// Saved effective Delay Kill Dry state for block `blk`, when it differs from `live`.
 pub fn saved_delay_kill_dry(
     ctx: &egui::Context,
@@ -247,6 +253,9 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             }
             if c.route_mode.is_some() {
                 out.push("Routing".to_string());
+            }
+            if c.v16_extras.is_some_and(|v| v.phase_invert() != tonex.v16_extras.phase_invert()) {
+                out.push("Phase Invert".to_string());
             }
         }
         NodeId::Split => {

@@ -51,6 +51,7 @@
 #define PRESET_V2_FLAG_LOG_MIX     0x01u
 #define PRESET_V2_FLAG_UNITY_DRIVE 0x02u
 #define PRESET_V2_FLAG_MTAP_LOUD   0x04u
+#define PRESET_V2_FLAG_PHASE_INV   0x08u
 
 /* Load result codes returned by preset_store_load_or_migrate(). */
 #define PRESET_LOAD_NONE        0

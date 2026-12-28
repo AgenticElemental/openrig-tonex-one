@@ -1676,6 +1676,11 @@ impl TonexSession {
                     self.fw_installed = Some(inst);
                     state_dirty = true;
                 }
+                TonexEvent::HelloReply(hello) => {
+                    if let Some(midi) = &mut self.midi {
+                        midi.set_proto_features(hello.features);
+                    }
+                }
                 TonexEvent::FxState(fx) => {
                     let slot = (fx.slot as usize).min(NUM_SLOTS - 1);
                     let snap_baseline = slot != self.active_slot || self.awaiting_fx_baseline;

@@ -376,7 +376,9 @@ impl RigModule for TonexOneRig {
                     }
                 }
                 let wanted = m.syncs_to_pedal()
-                    || (self.tonex.pedal_map_empty() && m.has_pedal_mappings(self.tonex.pedal_fw()));
+                    || self.tonex.midi_map_resync_needed
+                    || (self.tonex.pedal_map_empty()
+                        && m.has_pedal_mappings_features(self.tonex.pedal_fw(), self.tonex.pedal_features()));
                 // The wired controller's map: Bluetooth controllers' maps run in the app only.
                 let cur_map = m.pedal_router().map();
                 if ready
@@ -478,6 +480,7 @@ impl RigModule for TonexOneRig {
             self.ui.demo_midi.is_some() || self.midi.as_ref().is_some_and(MidiSurface::is_connected),
         );
         views::midi_menu::set_pedal_fw(ctx, self.tonex.pedal_fw());
+        views::midi_menu::set_pedal_features(ctx, self.tonex.pedal_features());
         let learning = router.and_then(|r| r.learning());
         if learning.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             out.push(Intent::MidiCancelLearn);
@@ -907,7 +910,11 @@ impl TonexOneRig {
                         let app_only = map
                             .mappings
                             .iter()
-                            .zip(pod_midi::tonex::pedal_stored(map, self.tonex.pedal_fw()))
+                            .zip(pod_midi::tonex::pedal_stored_features(
+                                map,
+                                self.tonex.pedal_fw(),
+                                self.tonex.pedal_features(),
+                            ))
                             .filter(|(mp, stored)| !stored && pod_midi::tonex::pedal_map_entry(&mp.target).is_some())
                             .count();
                         shell.notice = Some(if app_only == 0 {
@@ -1087,7 +1094,14 @@ impl TonexOneRig {
             Intent::MidiLearn(t) => {
                 // Only the pedal's map (the wired controller's) has to fit the pedal's table.
                 let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
-                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
+                if self.tonex.is_connected()
+                    && views::midi_menu::pedal_full_for_features(
+                        router,
+                        &t,
+                        self.tonex.pedal_fw(),
+                        self.tonex.pedal_features(),
+                    )
+                {
                     self.ui.midi_full_prompt = Some(t);
                 } else {
                     self.edit_midi(|r| r.learn(t));
@@ -1096,7 +1110,14 @@ impl TonexOneRig {
             Intent::MidiLearnHold(t) => {
                 // Only the pedal's map (the wired controller's) has to fit the pedal's table.
                 let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
-                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
+                if self.tonex.is_connected()
+                    && views::midi_menu::pedal_full_for_features(
+                        router,
+                        &t,
+                        self.tonex.pedal_fw(),
+                        self.tonex.pedal_features(),
+                    )
+                {
                     self.ui.midi_full_prompt = Some(t);
                 } else {
                     self.edit_midi(|r| r.learn_hold(t));

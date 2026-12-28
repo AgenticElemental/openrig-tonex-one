@@ -185,6 +185,14 @@ static void error_and_hello_reply_bytes(void) {
     int n = proto_hello_reply_msg(m, &h);
     CHECK(n == (int)PROTO_HELLO_REPLY_LEN && m[7] == 1u && m[12] == 15u && m[14] == 0x0Eu && m[16] == 0u,
           "HELLO_REPLY: editor, no looper (SDRAM missing), RAM boot");
+    h.features = PROTO_FEAT_OUT_PHASE_INV;
+    n = proto_hello_reply_msg(m, &h);
+    CHECK(n == (int)PROTO_HELLO_REPLY_LEN && m[14] == 0x00u && m[15] == 0x02u,
+          "HELLO_REPLY: PROTO_FEAT_OUT_PHASE_INV (0x100) encodes in features_hi7 bit 1 (0x02)");
+    h.features = 0x1FFu;
+    n = proto_hello_reply_msg(m, &h);
+    CHECK(n == (int)PROTO_HELLO_REPLY_LEN && m[14] == 0x7Fu && m[15] == 0x03u,
+          "HELLO_REPLY: full 9-bit feature mask 0x1FF encodes lo7=0x7F hi7=0x03");
 }
 
 static void params_bytes(void) {
@@ -192,12 +200,12 @@ static void params_bytes(void) {
     for (int k = 0; k < (int)PROTO_PARAM_COUNT; k++) v[k] = (uint8_t)(k * 5);
     v[0] = 0xFF; /* masked to 7 bits */
     int n = proto_params_msg(m, v);
-    CHECK(n == 41 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 41 bytes (v1.4.6: 14..46)");
-    const uint8_t head[] = { 0xF0, 0x7D, 0x4E, 0x32, 0x77, 0x0E, 0x21 };
-    CHECK(memcmp(m, head, sizeof head) == 0 && m[7] == 0x7F && m[8] == 5 && m[39] == (160 & 0x7F) && m[40] == 0xF7,
-          "PARAMS <first=14> <count=33> <values, id 14 first>");
+    CHECK(n == 42 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 42 bytes (14..47)");
+    const uint8_t head[] = { 0xF0, 0x7D, 0x4E, 0x32, 0x77, 0x0E, 0x22 };
+    CHECK(memcmp(m, head, sizeof head) == 0 && m[7] == 0x7F && m[8] == 5 && m[40] == (165 & 0x7F) && m[41] == 0xF7,
+          "PARAMS <first=14> <count=34> <values, id 14 first>");
     CHECK(PROTO_PARAM_FIRST == PARAM_FIRST && PROTO_PARAM_FIRST + PROTO_PARAM_COUNT - 1u == PARAM_LAST,
-          "PARAMS covers the SET_PARAM ids 14..46");
+          "PARAMS covers the SET_PARAM ids 14..47");
 }
 
 static void parameter_values_read_back_as_the_same_setting(void) {

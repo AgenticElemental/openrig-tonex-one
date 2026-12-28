@@ -2643,7 +2643,8 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.fw_patch    = FW_VERSION_PATCH;
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
-                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT | PROTO_FEAT_OUT_PHASE_INV |
+                               (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -2736,6 +2737,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_PEDAL_LOCK)       = param_pedal_lock_value(st->pedal_lock);
     PV(PARAM_KNOB_PICKUP)      = ONOFF(st->knob_pickup);
     PV(PARAM_INPUT_PAD)        = ONOFF(st->input_pad);
+    PV(PARAM_OUT_PHASE_INV)    = ONOFF((st->preset_flags & PRESET_V2_FLAG_PHASE_INV) != 0u);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN + 1u];
@@ -5170,6 +5172,7 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
     dsp_state_t *st = dsp_state();
     if ((param >= PARAM_GAIN && param <= PARAM_TREBLE) || param == PARAM_ROUTE || param == PARAM_COLOR
         || (param >= PARAM_OUT_USB && param <= PARAM_OUT_HP_OWN)
+        || param == PARAM_OUT_PHASE_INV
         || (param == PARAM_VOLUME && !st->vol_follow_knob)) controller_edit();
     switch (param) {
     case 14: st->gain       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_ALT,  10u); break;
@@ -5245,6 +5248,13 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
         }
         break;
     }
+    case PARAM_OUT_PHASE_INV: {
+        uint16_t cur = dsp_get_preset_flags(-1);
+        uint16_t next = (val >= 64u) ? (uint16_t)(cur | PRESET_V2_FLAG_PHASE_INV)
+                                     : (uint16_t)(cur & (uint16_t)~PRESET_V2_FLAG_PHASE_INV);
+        if (next != cur) dsp_set_preset_flags(-1, next);
+        break;
+    }
     default: break;
     }
 }
@@ -5258,6 +5268,7 @@ static int mm_by_value(const midi_map_entry_t *e) {
     case MM_ACT_TOGGLE_BYPASS: case MM_ACT_TOGGLE_TUNER: case MM_ACT_TOGGLE_TRAILS: case MM_ACT_TOGGLE_FX:
     case MM_ACT_TOGGLE_SPLIT: case MM_ACT_TOGGLE_KILL_DRY: case MM_ACT_TOGGLE_AUTOSAVE:
     case MM_ACT_LOOPER_REVERSE: case MM_ACT_LOOPER_HALF: case MM_ACT_TOGGLE_KNOB_LOCK:
+    case MM_ACT_TOGGLE_PHASE_INV:
         return (e->arg1 & MM_ARG1_BY_VALUE) != 0u;
     default:
         return 0;
@@ -5435,6 +5446,15 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         send_fx_state_reply();
         pedal_ui_flash_led(LED_MID, 8u);
         return;
+    case MM_ACT_TOGGLE_PHASE_INV: {
+        uint16_t cur = dsp_get_preset_flags(-1);
+        uint16_t next = (uint16_t)((cur ^ PRESET_V2_FLAG_PHASE_INV) & 0x3FFFu);
+        dsp_set_preset_flags(-1, next);
+        controller_edit();
+        send_param_report(PARAM_OUT_PHASE_INV, (next & PRESET_V2_FLAG_PHASE_INV) ? 127u : 0u);
+        pedal_ui_flash_led(LED_ALT, 10u);
+        return;
+    }
     case MM_ACT_LOOPER_TAP:
     case MM_ACT_LOOPER_STOP:
     case MM_ACT_LOOPER_CLEAR: {
@@ -5661,6 +5681,7 @@ COLD_TEXT static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_LOOPER_HALF:    return looper_mode_on((int)e->arg0, 1) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 1));
     case MM_ACT_TOGGLE_AUTOSAVE: return autosave_enabled() != 0;
     case MM_ACT_TOGGLE_KNOB_LOCK: return st->pedal_lock != 0u;
+    case MM_ACT_TOGGLE_PHASE_INV: return (st->preset_flags & PRESET_V2_FLAG_PHASE_INV) != 0u;
     case MM_ACT_SET_BLOCK_TYPE: return cold_code_ready() ? pt_plays_type(MM_ARG1_BLOCK(e->arg1), e->arg0) : -1;
     default:                   return -1;
     }

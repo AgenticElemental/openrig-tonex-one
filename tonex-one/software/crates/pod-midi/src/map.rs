@@ -136,6 +136,8 @@ pub enum Target {
     TonexSplitBlend,
     TonexFreezeTrigger,
     TonexDelayKillDry,
+    /// Per-preset 180 deg output polarity invert on/off (pedal MIDI map action 29).
+    TonexPhaseInvert,
     TonexDiRec,
     TonexDiPlay,
     TonexParam { cc: u8 },
@@ -208,6 +210,7 @@ impl Target {
                 | Target::TonexToggleBlock { .. }
                 | Target::TonexSplitToggle
                 | Target::TonexDelayKillDry
+                | Target::TonexPhaseInvert
                 | Target::TonexAutosave
                 | Target::TonexKnobLock
                 | Target::TonexLoopReverse { .. }
@@ -234,6 +237,7 @@ impl Target {
                 | Target::TonexSplitBlend
                 | Target::TonexFreezeTrigger
                 | Target::TonexDelayKillDry
+                | Target::TonexPhaseInvert
                 | Target::TonexDiRec
                 | Target::TonexDiPlay
                 | Target::TonexParam { .. }
@@ -327,6 +331,7 @@ impl Target {
             Target::TonexSplitBlend => "ToneX Split A/B blend".into(),
             Target::TonexFreezeTrigger => "ToneX Audio Freeze hold/latch".into(),
             Target::TonexDelayKillDry => "ToneX Delay Kill Dry on/off".into(),
+            Target::TonexPhaseInvert => "ToneX Output Phase Invert on/off".into(),
             Target::TonexDiRec => "ToneX DI loop record/stop".into(),
             Target::TonexDiPlay => "ToneX DI loop play/stop".into(),
             Target::TonexLoopTap { index: 3.. } => "ToneX looper: all loops play/stop".into(),

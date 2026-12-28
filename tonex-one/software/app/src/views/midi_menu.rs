@@ -11,7 +11,10 @@ use openrig_core::mapping::{
 };
 use pod_midi::map::{press_for, Control, Light, MidiMap, Press, Target, ANY_CHANNEL};
 use pod_midi::quick_setup::QuickSetup;
-use pod_midi::tonex::{pedal_map_entry, PedalFw, pedal_map_full_for, pedal_reserved, pedal_stored, target_has_state, PEDAL_MIDI_MAP_MAX};
+use pod_midi::tonex::{
+    pedal_map_entry, pedal_map_full_for_features, pedal_reserved, pedal_stored_features, target_has_state, PedalFw,
+    PEDAL_MIDI_MAP_MAX,
+};
 use pod_midi::router::Router;
 use std::sync::Arc;
 
@@ -55,6 +58,10 @@ fn pedal_fw_id() -> egui::Id {
     egui::Id::new("tonex_pedal_fw")
 }
 
+fn pedal_features_id() -> egui::Id {
+    egui::Id::new("tonex_pedal_features")
+}
+
 /// Says for this frame which firmware the pedal runs, for what its MIDI map can hold: before
 /// v1.3.46 it keeps channel 1's CC 14–36 and Program Change 0–15 for OpenRig
 /// (`pod_midi::tonex::pedal_reserved`), before v1.3.47 it can't run MMC commands.
@@ -62,9 +69,20 @@ pub fn set_pedal_fw(ctx: &egui::Context, fw: PedalFw) {
     ctx.data_mut(|d| d.insert_temp(pedal_fw_id(), fw));
 }
 
+/// Says for this frame which protocol capability bits (`pod_midi::tonex_proto::FEATURE_*`) the
+/// connected pedal advertised.
+pub fn set_pedal_features(ctx: &egui::Context, features: u16) {
+    ctx.data_mut(|d| d.insert_temp(pedal_features_id(), features));
+}
+
 /// The pedal's firmware this frame ([`PedalFw::CURRENT`] when unknown).
 pub fn pedal_fw(ctx: &egui::Context) -> PedalFw {
     ctx.data(|d| d.get_temp::<PedalFw>(pedal_fw_id())).unwrap_or_default()
+}
+
+/// Protocol capability bits advertised by the connected pedal this frame.
+pub fn pedal_features(ctx: &egui::Context) -> u16 {
+    ctx.data(|d| d.get_temp::<u16>(pedal_features_id())).unwrap_or(0)
 }
 
 /// What a MIDI message does to `target`.
@@ -151,7 +169,19 @@ pub fn manual_dialog_for(target: Target, map: &MidiMap, fw: PedalFw) -> ManualAs
 /// runs (on its exact channel or any channel, both ways), and whether the pedal can hold it.
 /// `fw`: the pedal's firmware. `press`: when the new mapping runs; the other half of a tap / hold
 /// pair never runs with it, so it isn't named.
+#[cfg(test)]
 pub fn manual_notes(map: &MidiMap, target: &Target, control: Control, press: Press, fw: PedalFw) -> ManualMidiNotes {
+    manual_notes_features(map, target, control, press, fw, 0)
+}
+
+pub fn manual_notes_features(
+    map: &MidiMap,
+    target: &Target,
+    control: Control,
+    press: Press,
+    fw: PedalFw,
+    features: u16,
+) -> ManualMidiNotes {
     let press = press_for(control, target, false, press);
     let also_runs = map
         .others_on(control, target)
@@ -161,6 +191,11 @@ pub fn manual_notes(map: &MidiMap, target: &Target, control: Control, press: Pre
         .collect();
     let warning = if pedal_map_entry(target).is_none() {
         Some("The pedal can't run this function by itself: it works while OpenRig runs, with the controller on the computer.".to_string())
+    } else if matches!(target, Target::TonexPhaseInvert)
+        && !fw.out_phase_inv()
+        && (features & pod_midi::tonex_proto::FEATURE_OUT_PHASE_INV) == 0
+    {
+        Some("The pedal's firmware doesn't support Output Phase Invert yet: update the firmware to run this mapping on the pedal.".to_string())
     } else if matches!(control, Control::Mmc { .. }) && !fw.runs_mmc() {
         Some("The pedal's firmware is older than v1.3.47, which can't run MMC commands by itself: this one works only while \
              OpenRig runs. Update the firmware to have the pedal run it on its own."
@@ -174,7 +209,7 @@ pub fn manual_notes(map: &MidiMap, target: &Target, control: Control, press: Pre
                  the pedal (it works only while OpenRig runs). Update the firmware, or use another number or channel 2–16."
                 .to_string(),
         })
-    } else if pedal_map_full_for(map, target, fw) {
+    } else if pedal_map_full_for_features(map, target, fw, features) {
         Some(format!("The pedal's MIDI memory is full ({PEDAL_MIDI_MAP_MAX} mappings): this one works only while OpenRig runs."))
     } else {
         None
@@ -188,7 +223,14 @@ pub fn manual_dialog(ctx: &egui::Context, state: &mut Option<ManualAssign>, midi
         *state = None;
         return;
     };
-    let notes = manual_notes(r.map(), &a.target, control_of_manual(&a.dialog.value), map_press(a.dialog.value.press), pedal_fw(ctx));
+    let notes = manual_notes_features(
+        r.map(),
+        &a.target,
+        control_of_manual(&a.dialog.value),
+        map_press(a.dialog.value.press),
+        pedal_fw(ctx),
+        pedal_features(ctx),
+    );
     match manual_midi_dialog(ctx, &mut a.dialog, &notes) {
         Some(ManualMidiOutcome::Assign(v)) => {
             out.push(Intent::MidiAssign {
@@ -372,13 +414,17 @@ fn light_hint(device: &str) -> String {
 }
 
 /// The pedal's own MIDI mapping table: which of `map`'s mappings it holds and runs by itself.
-pub fn pedal_memory(map: &MidiMap, fw: PedalFw) -> DeviceMidiMemory {
-    DeviceMidiMemory { device: "pedal".into(), capacity: PEDAL_MIDI_MAP_MAX, stored: pedal_stored(map, fw) }
+pub fn pedal_memory_features(map: &MidiMap, fw: PedalFw, features: u16) -> DeviceMidiMemory {
+    DeviceMidiMemory {
+        device: "pedal".into(),
+        capacity: PEDAL_MIDI_MAP_MAX,
+        stored: pedal_stored_features(map, fw, features),
+    }
 }
 
 /// Would learning `target` now find the pedal's MIDI memory full?
-pub fn pedal_full_for(midi: Midi, target: &Target, fw: PedalFw) -> bool {
-    midi.is_some_and(|r| pedal_map_full_for(r.map(), target, fw))
+pub fn pedal_full_for_features(midi: Midi, target: &Target, fw: PedalFw, features: u16) -> bool {
+    midi.is_some_and(|r| pedal_map_full_for_features(r.map(), target, fw, features))
 }
 
 /// "The pedal's MIDI memory is full" for a learn waiting in `pending`.
@@ -387,7 +433,7 @@ pub fn memory_full_prompt(ctx: &egui::Context, pending: &mut Option<Target>, mid
         *pending = None;
         return;
     };
-    match device_memory_full_prompt(ctx, &pedal_memory(r.map(), pedal_fw(ctx))) {
+    match device_memory_full_prompt(ctx, &pedal_memory_features(r.map(), pedal_fw(ctx), pedal_features(ctx))) {
         Some(true) => {
             out.push(Intent::MidiLearnAnyway(target.clone()));
             *pending = None;
@@ -499,7 +545,7 @@ pub fn panel(
         midi_displays: midi.is_some(),
     };
     let memory = midi.filter(|_| pedal).map(|r| {
-        let all = pedal_memory(r.map(), pedal_fw(ctx));
+        let all = pedal_memory_features(r.map(), pedal_fw(ctx), pedal_features(ctx));
         let stored = r.map().mappings.iter().zip(all.stored).filter(|(m, _)| m.target.is_tonex()).map(|(_, s)| s).collect();
         DeviceMidiMemory { stored, ..all }
     });

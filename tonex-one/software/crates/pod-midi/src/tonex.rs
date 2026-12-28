@@ -1123,6 +1123,11 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_LIMITER_FW)
     }
 
+    /// Has per-preset 180 deg Output Phase Invert ([`crate::tonex_out::OUT_PHASE_INV_FW`]).
+    pub fn out_phase_inv(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_PHASE_INV_FW)
+    }
+
     /// Keeps the tempo and counts taps itself; a tap mapping runs on the pedal
     /// ([`crate::tonex_tempo::TEMPO_FW`]).
     pub fn tempo(self) -> bool {
@@ -2688,6 +2693,7 @@ pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
         CC_PEDAL_LOCK => ("Knob lock", "0-42 off, 43-127 the 4 knobs do nothing"),
         CC_KNOB_PICKUP => ("Knob pickup", "0-63 jump, 64-127 soft takeover"),
         CC_INPUT_PAD => ("Input pad", "0-63 off, 64-127 analog pad on"),
+        crate::tonex_out::PARAM_OUT_PHASE_INV => ("Output phase invert", "0-63 normal (0 deg), 64-127 inverted (180 deg)"),
         _ => return None,
     })
 }
@@ -3018,6 +3024,8 @@ pub const PRESET_V2_FLAG_LOG_MIX: u16 = 0x0001;
 pub const PRESET_V2_FLAG_UNITY_DRIVE: u16 = 0x0002;
 /// 4-Tap delay loud output range (#90).
 pub const PRESET_V2_FLAG_MTAP_LOUD: u16 = 0x0004;
+/// Per-preset 180 deg output polarity invert.
+pub const PRESET_V2_FLAG_PHASE_INV: u16 = 0x0008;
 /// Default preset v2 flags for newly created presets.
 pub const PRESET_V2_FLAGS_NEW_DEFAULT: u16 = PRESET_V2_FLAG_LOG_MIX | PRESET_V2_FLAG_UNITY_DRIVE;
 
@@ -3126,6 +3134,12 @@ impl TonexV16PresetExtras {
     }
     pub fn set_mtap_loud(&mut self, on: bool) {
         if on { self.flags |= PRESET_V2_FLAG_MTAP_LOUD; } else { self.flags &= !PRESET_V2_FLAG_MTAP_LOUD; }
+    }
+    pub fn phase_invert(&self) -> bool {
+        self.flags & PRESET_V2_FLAG_PHASE_INV != 0
+    }
+    pub fn set_phase_invert(&mut self, on: bool) {
+        if on { self.flags |= PRESET_V2_FLAG_PHASE_INV; } else { self.flags &= !PRESET_V2_FLAG_PHASE_INV; }
     }
 }
 
@@ -3895,6 +3909,8 @@ pub struct TonexMidi {
     /// The pedal's firmware: before `SYSEX_PARAMS_FW` parameters and presets go as CC and Program
     /// Change. Unknown until the first ping reply says (`set_firmware`).
     fw: PedalFw,
+    /// Protocol capability bitmask learned from `HELLO_REPLY` (`crate::tonex_proto::FEATURE_*`).
+    proto_features: u16,
     /// The input side's way into the TX queue (see [`Redeclare`]); emptied on drop.
     redeclare_tx: SharedTx,
     /// True when talking to the pedal over a Bluetooth LE MIDI transport (beta).
@@ -4090,7 +4106,7 @@ impl TonexMidi {
         opening: [Vec<u8>; 2],
         is_ble: bool,
     ) -> Self {
-        let mut dev = TonexMidi { port_name, input, output, events, fw: PedalFw::CURRENT, redeclare_tx, is_ble };
+        let mut dev = TonexMidi { port_name, input, output, events, fw: PedalFw::CURRENT, proto_features: 0, redeclare_tx, is_ble };
         for m in &opening {
             let _ = dev.output.send(m);
         }
@@ -4166,6 +4182,11 @@ impl TonexMidi {
     /// it understands (SysEx from `SYSEX_PARAMS_FW`, CC / Program Change before).
     pub fn set_firmware(&mut self, ver: Option<(u8, u8, u8)>) {
         self.fw = PedalFw(ver);
+    }
+
+    /// Updates protocol capability bits learned from `HELLO_REPLY` / `PARAMS`.
+    pub fn set_proto_features(&mut self, features: u16) {
+        self.proto_features = features;
     }
 
     pub fn select_slot(&mut self, slot: u8) -> Result<()> {
@@ -5067,7 +5088,7 @@ impl TonexMidi {
             .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x00, 0xF7])
             .map_err(|e| anyhow!("{e}"))?;
         let mut count = 0usize;
-        for (m, stored) in map.mappings.iter().zip(pedal_stored(map, self.fw)) {
+        for (m, stored) in map.mappings.iter().zip(pedal_stored_features(map, self.fw, self.proto_features)) {
             let Some((action, arg0, arg1)) = stored.then(|| pedal_map_entry(&m.target)).flatten() else { continue };
             let arg1 = pedal_map_arg1(m, arg1);
             let (msg_type, ch, num) = pedal_control(m.control);
@@ -7013,6 +7034,8 @@ pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
 /// Follow a value on a setting besides the four knobs (fw `MM_ACT_SET_FX_EXTRA`, [`FX_EXTRA_MAP_FW`]):
 /// `arg0` the block, `arg1` the setting ([`crate::tonex_extras`]).
 pub const PEDAL_ACT_SET_FX_EXTRA: u8 = 28;
+/// Toggle per-preset 180 deg output polarity invert (fw `MM_ACT_TOGGLE_PHASE_INV`).
+pub const PEDAL_ACT_TOGGLE_PHASE_INV: u8 = 29;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
@@ -7055,6 +7078,7 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexSplitToggle => Some((13, 0, 0)),
         Target::TonexFreezeTrigger => Some((14, 0, 0)),
         Target::TonexDelayKillDry => Some((15, 0, 0)),
+        Target::TonexPhaseInvert => Some((PEDAL_ACT_TOGGLE_PHASE_INV, 0, 0)),
         Target::TonexLoopTap { index } => Some((16, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopStop { index } => Some((17, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopClear { index } => Some((18, (*index).min(ALL_LOOPS), 0)),
@@ -7115,6 +7139,7 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         13 => Target::TonexSplitToggle,
         14 => Target::TonexFreezeTrigger,
         15 => Target::TonexDelayKillDry,
+        PEDAL_ACT_TOGGLE_PHASE_INV => Target::TonexPhaseInvert,
         16 => Target::TonexLoopTap { index: e.arg0.min(ALL_LOOPS) },
         17 => Target::TonexLoopStop { index: e.arg0.min(ALL_LOOPS) },
         18 => Target::TonexLoopClear { index: e.arg0.min(ALL_LOOPS) },
@@ -7154,6 +7179,7 @@ pub struct TonexLedState {
     pub split: bool,
     pub freeze: bool,
     pub delay_kill_dry: bool,
+    pub phase_invert: bool,
     /// Per looper loop: recording or playing.
     pub loops_on: [bool; 3],
     /// Per looper loop: holds audio (anything but empty).
@@ -7198,6 +7224,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexSplitToggle => s.split,
         Target::TonexFreezeTrigger => s.freeze,
         Target::TonexDelayKillDry => s.delay_kill_dry,
+        Target::TonexPhaseInvert => s.phase_invert,
         Target::TonexLoopTap { index } if *index == ALL_LOOPS => s.loops_on.iter().any(|&on| on),
         Target::TonexLoopTap { index } => *s.loops_on.get(*index as usize)?,
         Target::TonexLoopReverse { index } => loop_mode_on(s, *index, LOOP_MODE_REVERSE)?,
@@ -7247,11 +7274,20 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 /// [`crate::tonex_tempo::TEMPO_FW`] and a block's Output Level or other extra setting
 /// [`FX_EXTRA_MAP_FW`] (older firmware stores them and does nothing).
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
+    pedal_can_store_features(m, fw, 0)
+}
+
+/// Like [`pedal_can_store`], additionally honoring `HELLO_REPLY` capability bits (`features`)
+/// so firmware builds advertising `FEATURE_OUT_PHASE_INV` before a patch version bump store
+/// `Target::TonexPhaseInvert` on the pedal.
+pub fn pedal_can_store_features(m: &crate::map::Mapping, fw: PedalFw, features: u16) -> bool {
+    let has_phase_inv = fw.out_phase_inv() || (features & crate::tonex_proto::FEATURE_OUT_PHASE_INV) != 0;
     pedal_map_entry(&m.target).is_some()
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
         && (fw.beat_clock() || m.target != crate::map::Target::TonexBeatOne)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
         && (fw.knob_lock() || m.target != crate::map::Target::TonexKnobLock)
+        && (has_phase_inv || m.target != crate::map::Target::TonexPhaseInvert)
         && (fw.fx_extra_map() || !matches!(m.target, crate::map::Target::TonexFxExtra { .. }))
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())
@@ -7260,11 +7296,16 @@ pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
 
 /// [`PEDAL_MIDI_MAP_MAX`] mappings the pedal can run are; the rest work only while the app runs.
 pub fn pedal_stored(map: &crate::map::MidiMap, fw: PedalFw) -> Vec<bool> {
+    pedal_stored_features(map, fw, 0)
+}
+
+/// Like [`pedal_stored`], additionally honoring `HELLO_REPLY` capability bits (`features`).
+pub fn pedal_stored_features(map: &crate::map::MidiMap, fw: PedalFw, features: u16) -> Vec<bool> {
     let mut n = 0usize;
     map.mappings
         .iter()
         .map(|m| {
-            let fits = pedal_can_store(m, fw) && n < PEDAL_MIDI_MAP_MAX;
+            let fits = pedal_can_store_features(m, fw, features) && n < PEDAL_MIDI_MAP_MAX;
             n += fits as usize;
             fits
         })
@@ -7274,8 +7315,23 @@ pub fn pedal_stored(map: &crate::map::MidiMap, fw: PedalFw) -> Vec<bool> {
 /// Would learning a mapping for `target` find the pedal's table full? (Re-learning a target that
 /// already has a mapping replaces it, so that never counts.)
 pub fn pedal_map_full_for(map: &crate::map::MidiMap, target: &crate::map::Target, fw: PedalFw) -> bool {
+    pedal_map_full_for_features(map, target, fw, 0)
+}
+
+/// Like [`pedal_map_full_for`], additionally honoring `HELLO_REPLY` capability bits (`features`).
+pub fn pedal_map_full_for_features(
+    map: &crate::map::MidiMap,
+    target: &crate::map::Target,
+    fw: PedalFw,
+    features: u16,
+) -> bool {
     pedal_map_entry(target).is_some()
-        && map.mappings.iter().filter(|m| &m.target != target && pedal_can_store(m, fw)).count() >= PEDAL_MIDI_MAP_MAX
+        && map
+            .mappings
+            .iter()
+            .filter(|m| &m.target != target && pedal_can_store_features(m, fw, features))
+            .count()
+            >= PEDAL_MIDI_MAP_MAX
 }
 
 /// Long cab IR length (Firmware v1.2.11+: CAB 1 only, using CAB 2's memory).
@@ -8915,6 +8971,7 @@ mod tests {
             Target::TonexSplitToggle,
             Target::TonexFreezeTrigger,
             Target::TonexDelayKillDry,
+            Target::TonexPhaseInvert,
             Target::TonexLoopTap { index: 2 },
             Target::TonexLoopStop { index: 1 },
             Target::TonexLoopClear { index: 0 },
@@ -8956,6 +9013,15 @@ mod tests {
         assert!(!pedal_reserved(Control::Pc { channel: 0, program: 0 }, PedalFw::CURRENT));
         assert!(!pedal_reserved(Control::Cc { channel: 0, cc: 19 }, PedalFw::CURRENT));
         assert_eq!(pedal_stored(&map, PedalFw::CURRENT), vec![true, true]);
+        let mut phase_map = crate::map::MidiMap::default();
+        phase_map.assign(Control::Cc { channel: 0, cc: 88 }, Target::TonexPhaseInvert);
+        assert_eq!(pedal_stored(&phase_map, PedalFw(Some((1, 4, 36)))), vec![false]);
+        assert_eq!(
+            pedal_stored_features(&phase_map, PedalFw(Some((1, 4, 36))), crate::tonex_proto::FEATURE_OUT_PHASE_INV),
+            vec![true]
+        );
+        assert_eq!(pedal_stored(&phase_map, PedalFw(Some(crate::tonex_out::OUT_PHASE_INV_FW))), vec![true]);
+        assert_eq!(pedal_stored(&phase_map, PedalFw::CURRENT), vec![true]);
         // Tap / hold travel in arg1 bits 1..2 of button entries (fw midi_map.h MM_ARG1_PRESS_*), both ways.
         {
             use crate::map::{Mapping, Press};

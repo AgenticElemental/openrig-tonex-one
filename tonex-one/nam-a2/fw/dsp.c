@@ -34,6 +34,7 @@
 #include "hdr_adc.h"
 #include "usb_mono.h"
 #include "out_hold.h"
+#include "out_phase.h"
 #include "usb_dev.h"
 #include "usb_uac2.h"
 #include "cold.h"
@@ -354,6 +355,7 @@ static inline int sw_old_plays(void) {
 }
 static float      g_out_gain_slew            __attribute__((section(".dtcm"))) = 1.0f;
 static float      g_out_gain_lead            __attribute__((section(".dtcm"))) = 1.0f; /* the slew's first stage */
+static float      g_out_phase_pos            __attribute__((section(".dtcm"))) = 0.0f; /* 0.0 normal (+1), 1.0 inverted (-1), 5 ms C2 ramp */
 static float      g_in_trim_slew             __attribute__((section(".dtcm"))) = 1.0f;
 static float      g_in_trim_lead             __attribute__((section(".dtcm"))) = 1.0f; /* the input trim slew's first stage */
 /* Where the preset volume is applied: 0 = all at the output, 1 = before Delay/Reverb (see
@@ -1571,7 +1573,7 @@ static inline uint32_t block_sound(uint8_t b, uint8_t cat, uint8_t nam_tag, cons
         const int long1 = g_dsp.fx[FX_CAB1].model == CAB_MODEL_CUSTOM && long_tail_of(ir[0]);
         return u ? snd_mix(h, (uint32_t)long1) : h;
     }
-    h = snd_mix(h, g_dsp.preset_flags);
+    h = snd_mix(h, (uint16_t)(g_dsp.preset_flags & (uint16_t)~PRESET_V2_FLAG_PHASE_INV));
     h = snd_bytes(h, g_dsp.fx_ext_p[b], 4u);
     switch (cat) {
     case FXCAT_GATE:
@@ -2604,6 +2606,7 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
     out->color_idx   = s->color_idx;
     out->bypass      = s->bypass;
     out->route_mode  = s->route_mode;
+    out->preset_flags = g_ps_slots[slot].flags;
     out->split       = s->split;
     out->cab_mic[0]  = s->cab_mic[0];
     out->cab_mic[1]  = s->cab_mic[1];
@@ -2995,6 +2998,7 @@ int dsp_live_differs_from_slot(int slot) {
            bytes_differ(&g_dsp.nam_cal, &nc, sizeof(nam_cal_cfg_t)) ||
            bytes_differ(&g_dsp.eq_cut_ext, &ec, sizeof(eq_cut_ext_t)) ||
            bytes_differ(&g_dsp.env_trig, &g_ps_slots[slot].env_trig, sizeof(env_trig_cfg_t)) ||
+           g_dsp.preset_flags != g_ps_slots[slot].flags ||
            rev_ext_valid(g_dsp.rev_ext) != rev_ext_valid(g_ps_slots[slot].rev_ext);
 }
 
@@ -4164,6 +4168,7 @@ void dsp_init(void) {
     fx_set_rev_ext(g_dsp.rev_ext);
     g_dsp.preset_flags = 0u;
     g_aud_preset_flags = 0u;
+    g_out_phase_pos    = 0.0f;
     fx_set_preset_flags(0u);
     g_dsp.looper_pos = 0u;
     g_dsp.fs_mode_mask = 0x1Fu;
@@ -5294,6 +5299,10 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
     uint16_t      lim_hold = g_out_lim_hold;
     float         lim_min  = 1.0f;
 
+    const uint16_t cur_pflags = use_old ? g_aud_preset_flags : g_dsp.preset_flags;
+    out_phase_apply_block(&g_out_phase_pos, g_buf_l, g_buf_r, DSP_BLOCK_SIZE,
+                          (cur_pflags & PRESET_V2_FLAG_PHASE_INV) != 0u);
+
     if (vol_const && !byp) {
         if (post_c != 1.0f) {
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -5411,6 +5420,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         fx_reset_state();
         g_time_fx_sig_ok = 0u;
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
+        g_out_phase_pos = 0.0f;
     }
     g_out_lim_g     = lim_g;
     g_out_lim_hold  = lim_hold;

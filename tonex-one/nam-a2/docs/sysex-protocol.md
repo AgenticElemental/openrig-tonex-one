@@ -130,7 +130,7 @@ Editor only (listed because it feeds what controllers show):
 | `0x65` | HELLO_REPLY | see below | after `HELLO` | v1.3.46 |
 | `0x5D` | PARAM | `<param> <value>` | a parameter changed on the pedal | v1.3.46 |
 | `0x5E` | PRESET | `<slot>` | a preset was selected on the pedal | v1.3.46 |
-| `0x77` | PARAMS | `<first=14> <count=31> <values...>` (23 before v1.3.51, 28 to v1.3.59, 30 to v1.3.69) | after `PARAMS_GET`, and after a preset change | v1.3.46 |
+| `0x77` | PARAMS | `<first=14> <count=34> <values...>` (23 before v1.3.51, 28 to v1.3.59, 30 to v1.3.69, 31 to v1.4.5, 33 to v1.4.36) | after `PARAMS_GET`, and after a preset change | v1.3.46 |
 | `0x66` | PRESETS | see below | after `PRESETS_GET`, and after a preset is renamed or cleared | v1.3.46 |
 | `0x70` | BLOCKS | see below | after `BLOCKS_GET`, and after a preset change | v1.3.46 |
 | `0x71` | BLOCK | one block record (8 bytes, below) | a block changed on the pedal | v1.3.46 |
@@ -170,8 +170,9 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
-  bits are reserved and read as 0.
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`), bit 6 150 preset slots (`PRESETS_PAGE_GET`),
+  bit 7 exact beat clock (`TEMPO` sub-op `0x04`), bit 8 per-preset Output Phase Invert (`0x100`).
+  Check a bit before using its messages; other bits are reserved and read as 0.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
@@ -184,7 +185,7 @@ keep-alive.
 
 ### 4.3 Parameters: SET_PARAM (`0x26`), PARAM (`0x5D`), PARAMS_GET / PARAMS (`0x2D` / `0x77`)
 
-The pedal parameters below (31 from firmware v1.3.70). Ids are the CC numbers older firmware used,
+The pedal parameters below (34 with per-preset Output Phase Invert; read `count`). Ids are the CC numbers older firmware used,
 so mappings and old charts read the same. Values are `0`–`127`.
 
 | Id | Parameter | Value |
@@ -220,6 +221,9 @@ so mappings and old charts read the same. Values are `0`–`127`.
 | 42 | Output Limiter (v1.3.60) | 64–127 on: a stereo-linked peak limiter after the master volume, for all presets |
 | 43 | Output Limiter ceiling (v1.3.60) | 0–127 = −12.7 to 0.0 dBFS in 0.1 dB steps (117 = −1.0 dB, the default) |
 | 44 | Knob lock (Pedal Lock, v1.3.70; knobs only from v1.3.74) | 0–42 off, 43–127 the 4 knobs do nothing. Reported as 0 / 64. Kept in flash. Toggling it on the pedal (hold ALT 3 s) reports the new value. v1.3.70–v1.3.73 also locked ALT at 43–85 and the footswitch at 86–127: send 64 for on |
+| 45 | Knob pickup / soft takeover (v1.4.6) | 0-63 off, 64-127 on. Kept in flash. |
+| 46 | Input pad (v1.4.6) | 0-63 off, 64-127 on (-6 dB). Kept in flash. |
+| 47 | Output Phase Invert (per preset, feature bit 8) | 0-63 normal (0 deg), 64-127 inverted (180 deg). Flips wet output polarity with a click-free 5 ms S-curve ramp (dry DI and bypassed signal stay un-inverted). Saved in `preset_v2_flags` bit 3 (`0x0008`). |
 
 **Output modes (v1.3.51).** Each preset, per output, follows one shared **Global** value or keeps
 its **own** mode. Setting 37 / 38 while the preset follows Global changes the Global value (every
@@ -490,6 +494,9 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
   `MM_ACT_SET_FX_EXTRA`: `arg0` = block, `arg1` = 0-3 the type's own extra settings, 4 Output Level,
   5 Wet Low Cut, 6 Wet High Cut, 7 Ducking, 8 Freeze Motion, 9 Shimmer Interval; ignored when the type
   has no such setting). Nothing new for controllers to send.
+- per-preset Output Phase Invert (still 1.0): parameter 47 (`PARAM_OUT_PHASE_INV`), `HELLO_REPLY`
+  feature bit 8 (`PROTO_FEAT_OUT_PHASE_INV = 0x100`), `preset_v2_flags` bit 3 (`PRESET_V2_FLAG_PHASE_INV = 0x0008`),
+  and MIDI map action 29 (`MM_ACT_TOGGLE_PHASE_INV`); `PARAMS` carries 34 values.
 
 ## 5. v1.6 Multiplexed Channel (`0x6B` -> `0x53`)
 
@@ -512,6 +519,7 @@ Flag bits (`preset_v2_flags`):
 - `0x01`: `PRESET_V2_FLAG_LOG_MIX` (audio log wet mix taper on Delay/Reverb/Plate)
 - `0x02`: `PRESET_V2_FLAG_UNITY_DRIVE` (calibrated per-model unity output taper on Drive/Drive2)
 - `0x04`: `PRESET_V2_FLAG_MTAP_LOUD` (4-Tap loud ceiling with feedback normalization)
+- `0x08`: `PRESET_V2_FLAG_PHASE_INV` (per-preset 180 deg wet output phase invert)
 
 - `fx_ext_p[blk][0]` on `FXCAT_DELAY` (`v1.4.8`, `#90`): per-block Kill Dry (`0`=inherit preset
   `FX_TONE_FLAG_KILL_DRY`, `1`=explicit OFF, `2`=explicit ON).
@@ -545,3 +553,10 @@ momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..1
     flash) so controllers can update tempo per song without flash wear; when BPM changes, synced
     blocks update and the pedal sends `0x73` FX state.
 - MIDI map action `MM_ACT_BEAT_ONE` (`27`) triggers Beat One directly from a mapped controller.
+
+## 7. Per-Preset Output Phase Invert (180 deg)
+
+- `HELLO_REPLY` advertises `PROTO_FEAT_OUT_PHASE_INV` (`0x100`, bit 8) when the firmware supports per-preset 180 deg output polarity inversion.
+- Stored per preset in `preset_v2_t.flags` bit 3 (`PRESET_V2_FLAG_PHASE_INV = 0x0008`, also readable/writable via `0x6B` sub `0x01`).
+- `SET_PARAM` / `PARAMS` / `REPORT_PARAM` id `47` (`PARAM_OUT_PHASE_INV`): `0..63` normal (`0 deg`), `64..127` inverted (`180 deg`), applied to the wet output buffer with a click-free 5 ms C2 S-curve ramp so dry DI and bypassed guitar stay un-inverted.
+- MIDI map action `MM_ACT_TOGGLE_PHASE_INV` (`29`) toggles Output Phase Invert on the live preset (supports `MM_ARG1_BY_VALUE` latching and controller LED feedback).

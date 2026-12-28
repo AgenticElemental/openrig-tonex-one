@@ -93,6 +93,14 @@ impl TonexManager {
         self.firmware_unknown() || self.pedal_fw().beat_clock()
     }
 
+    /// Per-preset 180 deg Output Phase Invert (`PRESET_V2_FLAG_PHASE_INV` / `PARAM_OUT_PHASE_INV`).
+    pub fn has_out_phase_inv(&self) -> bool {
+        !self.is_connected()
+            || self.firmware_unknown()
+            || self.out_phase_inv_supported
+            || self.pedal_fw().out_phase_inv()
+    }
+
     /// Why nothing about the pedal's firmware can start yet, if so. Not said any more to a pedal that
     /// never answers: what it needs then is Step 1, by the footswitch.
     pub fn firmware_not_heard(&self) -> Option<&'static str> {
@@ -132,6 +140,11 @@ impl TonexManager {
         // Set while it wasn't known, on a pedal that turns out not to have them.
         self.knob_pickup &= self.pedal_fw().knob_pickup();
         self.input_pad &= self.pedal_fw().input_pad();
+        if self.pedal_fw().out_phase_inv() || self.out_phase_inv_supported {
+            self.probing_phase_inv = None;
+        } else if self.fw_ver.is_some_and(|v| v < (1, 4, 36)) || self.hello_received {
+            self.rollback_probing_phase_inv();
+        }
         let Some(WaitingPull { intent, setlist }) = self.waits_for_fw.take() else { return };
         let into_shown = !matches!(intent, TonexIntent::PullAllFromPedal);
         if into_shown && setlist != self.setlist_mark() {
@@ -225,6 +238,73 @@ mod tests {
         assert!(!m.knob_pickup && !m.input_pad);
         m.apply(TonexIntent::BeatOne);
         assert_eq!(m.status.as_deref(), Some("Beat 1 needs firmware v1.4.7 or newer on the pedal"));
+    }
+
+    #[test]
+    fn phase_invert_probing_rolls_back_only_probing_edits_on_old_fw() {
+        // Case 1: preset already saved with phase_invert = true stays intact on old FW (no false dirty).
+        let (mut m, _sent) = just_connected();
+        m.v16_extras.set_phase_invert(true);
+        answers(&mut m, (1, 4, 35));
+        assert!(!m.has_out_phase_inv());
+        assert!(m.v16_extras.phase_invert(), "pre-existing saved phase_invert is not clobbered");
+
+        // Case 2: user toggled phase_invert during probing window -> rolled back on old FW + undo popped.
+        let (mut m2, _sent2) = just_connected();
+        m2.draft_replayed_slot = Some(0);
+        let flags = m2.v16_extras.flags | pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV;
+        m2.apply(TonexIntent::SetV16PresetFlags(flags));
+        assert!(m2.v16_extras.phase_invert());
+        assert_eq!(m2.undo_label(), Some("Phase Invert"));
+        answers(&mut m2, (1, 4, 35));
+        assert!(!m2.has_out_phase_inv());
+        assert!(!m2.v16_extras.phase_invert(), "probing-window toggle rolls back on unsupported FW");
+        assert_eq!(m2.undo_label(), None, "rolled-back probing toggle leaves no stale undo step");
+
+        // Case 3: on 1.4.36 + FEATURE_OUT_PHASE_INV, Telemetry(1,4,36) arrives BEFORE HelloReply ->
+        // probing toggle is preserved until HelloReply confirms capability!
+        let (mut m3, _sent3) = just_connected();
+        let flags3 = m3.v16_extras.flags | pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV;
+        m3.apply(TonexIntent::SetV16PresetFlags(flags3));
+        assert!(m3.v16_extras.phase_invert());
+        answers(&mut m3, (1, 4, 36));
+        assert!(m3.v16_extras.phase_invert(), "1.4.36 waits for HelloReply before rolling back");
+        m3.handle_arrived(vec![TonexEvent::HelloReply(pod_midi::tonex_proto::HelloReply {
+            proto_major: 1,
+            proto_minor: 0,
+            role: 1,
+            fw: (1, 4, 36),
+            slots: 150,
+            active_slot: 0,
+            blocks: 14,
+            features: pod_midi::tonex_proto::FEATURE_OUT_PHASE_INV,
+            installed: false,
+        })]);
+        assert!(m3.has_out_phase_inv());
+        assert!(m3.v16_extras.phase_invert(), "HelloReply with FEATURE_OUT_PHASE_INV keeps toggle");
+
+        // Case 4: unmodified 1.4.36 RC.21 (HelloReply without FEATURE_OUT_PHASE_INV) rolls back cleanly,
+        // and never clobbers a different slot's offline-saved phase_invert = true.
+        let (mut m4, _sent4) = just_connected();
+        m4.setlists[m4.active_setlist].slots[1].v16_extras.set_phase_invert(true);
+        let flags4 = m4.v16_extras.flags | pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV;
+        m4.apply(TonexIntent::SetV16PresetFlags(flags4));
+        m4.active_slot = 1;
+        m4.v16_extras.set_phase_invert(true);
+        answers(&mut m4, (1, 4, 36));
+        m4.handle_arrived(vec![TonexEvent::HelloReply(pod_midi::tonex_proto::HelloReply {
+            proto_major: 1,
+            proto_minor: 0,
+            role: 1,
+            fw: (1, 4, 36),
+            slots: 150,
+            active_slot: 1,
+            blocks: 14,
+            features: 0x00FF,
+            installed: true,
+        })]);
+        assert!(!m4.has_out_phase_inv());
+        assert!(m4.v16_extras.phase_invert(), "slot 1 offline-saved phase_invert is NOT clobbered by slot 0 probing rollback");
     }
 
     #[test]

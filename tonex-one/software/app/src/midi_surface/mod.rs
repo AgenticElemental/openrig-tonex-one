@@ -384,8 +384,14 @@ impl MidiSurface {
     }
 
     /// The pedal's map has mappings the pedal can store (and run without the computer).
+    #[cfg(test)]
     pub fn has_pedal_mappings(&self, fw: pod_midi::tonex::PedalFw) -> bool {
-        pod_midi::tonex::pedal_stored(self.pedal.router.map(), fw).contains(&true)
+        self.has_pedal_mappings_features(fw, 0)
+    }
+
+    /// Like [`Self::has_pedal_mappings`], additionally honoring `HELLO_REPLY` capability bits.
+    pub fn has_pedal_mappings_features(&self, fw: pod_midi::tonex::PedalFw, features: u16) -> bool {
+        pod_midi::tonex::pedal_stored_features(self.pedal.router.map(), fw, features).contains(&true)
     }
 
     /// Takes in mappings made on the pedal (ALT + controller button). That is the pedal's own map,

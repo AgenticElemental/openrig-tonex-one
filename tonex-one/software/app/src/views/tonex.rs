@@ -4954,6 +4954,51 @@ fn output_inspector_card(
                                     .color(theme::WARN),
                             );
                         }
+
+                        ui.add_space(6.0);
+                        let phase_supported = tonex.has_out_phase_inv();
+                        let mut inv = tonex.v16_extras.phase_invert();
+                        let saved_inv = unsaved::saved_phase_invert(ui.ctx(), inv);
+                        adaptive::row(ui, |ui| {
+                            let lbl = match saved_inv {
+                                Some(_) => RichText::new("Phase Invert").size(12.0).color(rig::unsaved::UNSAVED),
+                                None => RichText::new("Phase Invert").size(12.0),
+                            };
+                            let lbl_r = left_label(ui, 128.0, lbl);
+                            if let Some(was) = saved_inv {
+                                lbl_r.on_hover_text(format!("Saved: {}", if was { "on" } else { "off" }));
+                            }
+                            let cb_text = match saved_inv {
+                                Some(_) => RichText::new("Invert 180° (per preset)").color(rig::unsaved::UNSAVED),
+                                None => RichText::new("Invert 180° (per preset)"),
+                            };
+                            let hover = "Flip wet output polarity 180 deg for this preset to kill acoustic feedback on stage without using an FX slot · right-click: Map Key / MIDI";
+                            let full_hover = match saved_inv {
+                                Some(was) => format!("{hover}\n\nSaved: {}", if was { "on" } else { "off" }),
+                                None => hover.to_string(),
+                            };
+                            let resp = ui
+                                .add_enabled(phase_supported, egui::Checkbox::new(&mut inv, cb_text))
+                                .on_hover_text(full_hover)
+                                .on_disabled_hover_text("Update pedal firmware to enable per-preset Output Phase Invert");
+                            midi_menu::badge_published(ui, &Target::TonexPhaseInvert);
+                            midi_menu::attach(&resp, Target::TonexPhaseInvert, midi, out);
+                            if resp.changed() {
+                                let flags = if inv {
+                                    tonex.v16_extras.flags | pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV
+                                } else {
+                                    tonex.v16_extras.flags & !pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV
+                                };
+                                out.push(Intent::Tonex(TonexIntent::SetV16PresetFlags(flags)));
+                            }
+                        });
+                        if !phase_supported {
+                            ui.label(
+                                RichText::new("Update pedal firmware to enable per-preset Output Phase Invert.")
+                                    .size(11.0)
+                                    .color(theme::WARN),
+                            );
+                        }
                     });
             };
             let show_alt_col = |ui: &mut egui::Ui, out: &mut Vec<Intent>| {

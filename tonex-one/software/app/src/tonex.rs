@@ -2701,6 +2701,22 @@ pub struct TonexManager {
     pub hp_mix_usb: bool,
     /// Global Output Limiter (firmware v1.3.60+, #46): protects all 16 presets globally.
     pub out_lim_en: bool,
+    /// Connected pedal advertised per-preset Output Phase Invert (`FEATURE_OUT_PHASE_INV` or `PARAM_OUT_PHASE_INV`).
+    pub out_phase_inv_supported: bool,
+    /// True once `HELLO_REPLY` has been received for the current firmware boot.
+    hello_received: bool,
+    /// Set when capability bits learned after an initial MIDI map sync (e.g. `FEATURE_OUT_PHASE_INV`
+    /// arriving after `check_pedal_map()`) require one more onboard table sync.
+    pub midi_map_resync_needed: bool,
+    /// `(setlist, slot, before_val)` captured if the user toggled `phase_invert` while
+    /// `firmware_unknown()` (rolled back only for that exact slot if the pedal confirms it lacks
+    /// Phase Invert, without clobbering offline-saved presets).
+    probing_phase_inv: Option<(usize, u8, bool)>,
+    /// Slots whose stored `v16_extras` were requested for a pedal auto-save take-in: persisted to
+    /// the PC preset before `autosave_taken_page()` acknowledges flash on the pedal.
+    v16_take_into_preset: std::collections::HashSet<u8>,
+    /// Safety deadline for pre-v1.4.0 firmware that ignores `0x6B 0x07` during an autosave take-in.
+    v16_autosave_deadline: Option<Instant>,
     /// 0..=127 -> -12.7..=0.0 dBFS in 0.1 dB steps (default 117 = -1.0 dBFS).
     pub out_lim_ceil_cc: u8,
     /// Live smoothed Output Limiter gain reduction in dB (>= 0.0).
@@ -3171,6 +3187,12 @@ impl TonexManager {
             out_hp_g: OutMode::StereoAmp,
             hp_mix_usb: true,
             out_lim_en: false,
+            out_phase_inv_supported: false,
+            hello_received: false,
+            midi_map_resync_needed: false,
+            probing_phase_inv: None,
+            v16_take_into_preset: std::collections::HashSet::new(),
+            v16_autosave_deadline: None,
             out_lim_ceil_cc: tonex_out::DEFAULT_OUT_LIM_CEIL_CC,
             out_lim_gr_db: 0.0,
             env_trig_meter_cc: 0,
@@ -3437,6 +3459,7 @@ impl TonexManager {
                 | tonex_out::PARAM_OUT_HP
                 | tonex_out::PARAM_OUT_USB_OWN
                 | tonex_out::PARAM_OUT_HP_OWN
+                | tonex_out::PARAM_OUT_PHASE_INV
         )
     }
 
@@ -3766,6 +3789,9 @@ impl TonexManager {
         self.suppress_hw_readback_until.take_if(|until| now >= *until);
         self.status_values_edited_until.take_if(|until| now >= *until);
         self.v16_save_suppress_until.take_if(|(_, until)| now >= *until);
+        if self.v16_autosave_deadline.is_some_and(|until| now >= until) {
+            self.flush_pending_v16_autosave();
+        }
     }
 
     fn arm_readback_suppression(&mut self, ms: u64) {
@@ -4025,7 +4051,11 @@ impl TonexManager {
                 .get(slot as usize)
                 .and_then(Option::as_ref)
                 .map_or_else(|| p.type_mem.clone(), |s| s.type_mem.clone()),
-            v16_extras: p.v16_extras,
+            v16_extras: self
+                .pedal_stored
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+                .map_or(p.v16_extras, |s| s.v16_extras),
         }
     }
 
@@ -4682,7 +4712,6 @@ impl TonexManager {
             slot == active_slot
                 && !save_suppressed_for(s, slot)
                 && !was_dirty
-                && s.draft_replayed_slot != Some(slot)
                 && !has_draft(s, idx)
         };
         let can_write_pc = |s: &Self, slot: u8, idx: usize, prev_stored: Option<TonexV16PresetExtras>| {
@@ -4696,7 +4725,6 @@ impl TonexManager {
                 !has_draft(s, idx)
                     && !was_dirty
                     && !save_suppressed_for(s, slot)
-                    && s.draft_replayed_slot != Some(slot)
                     && !slot_differs_from_pc
                     && s.slot_sync_state() != SlotSyncState::PedalDiffersFromPc
             } else {
@@ -4866,12 +4894,17 @@ impl TonexManager {
                 }
                 if let Some(slot) = target {
                     let idx = self.clamp_slot(slot) as usize;
-                    if save_suppressed_for(self, slot) {
+                    let take_autosave = self.v16_take_into_preset.remove(&slot);
+                    if !take_autosave && save_suppressed_for(self, slot) {
                         return;
                     }
                     let prev_stored = prev_stored_extras(self, idx);
-                    let write_pc = can_write_pc(self, slot, idx, prev_stored);
-                    let write_live = allow_bulk_live(self, slot, idx);
+                    let write_pc = take_autosave || can_write_pc(self, slot, idx, prev_stored);
+                    let write_live = if take_autosave {
+                        slot == active_slot && !has_draft(self, idx)
+                    } else {
+                        allow_bulk_live(self, slot, idx)
+                    };
                     if let Some(stored) = self.pedal_stored.get_mut(idx).and_then(Option::as_mut) {
                         stored.v16_extras = extras;
                     }
@@ -4885,6 +4918,12 @@ impl TonexManager {
                         if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
                             b.v16_extras = extras;
                         }
+                    }
+                    if take_autosave {
+                        if self.v16_take_into_preset.is_empty() {
+                            self.v16_autosave_deadline = None;
+                        }
+                        self.finish_autosave_page_if_ready(idx / LEGACY_NUM_SLOTS);
                     }
                 } else if allow_live(self, active_slot, active_idx) {
                     self.v16_extras = extras;
@@ -5513,6 +5552,50 @@ impl TonexManager {
     /// Program Change preset select; before v1.3.47 it can't run MMC commands.
     pub fn pedal_fw(&self) -> tonex::PedalFw {
         tonex::PedalFw(self.fw_ver)
+    }
+
+    /// Protocol capability bitmask (`pod_midi::tonex_proto::FEATURE_*`) learned from the connected
+    /// pedal's `HELLO_REPLY` / `PARAMS`, used alongside [`Self::pedal_fw`] for MIDI table storage.
+    pub fn pedal_features(&self) -> u16 {
+        if self.out_phase_inv_supported {
+            pod_midi::tonex_proto::FEATURE_OUT_PHASE_INV
+        } else {
+            0
+        }
+    }
+
+    fn mark_out_phase_inv_supported(&mut self) {
+        let was = self.out_phase_inv_supported;
+        self.out_phase_inv_supported = true;
+        self.probing_phase_inv = None;
+        let feats = self.pedal_features();
+        if let Some(dev) = self.device.as_mut() {
+            dev.set_proto_features(feats);
+        }
+        if !was && self.midi_map_synced {
+            self.midi_map_synced = false;
+            self.midi_map_resync_needed = true;
+        }
+    }
+
+    pub(super) fn rollback_probing_phase_inv(&mut self) {
+        let Some((sl, slot, before)) = self.probing_phase_inv.take() else { return };
+        if sl != self.active_setlist {
+            return;
+        }
+        if self.active_slot == slot {
+            self.v16_extras.set_phase_invert(before);
+        }
+        let idx = self.clamp_slot(slot) as usize;
+        if let Some(Some(draft)) = self.unsaved_drafts.get_mut(idx) {
+            draft.v16_extras.set_phase_invert(before);
+        }
+        if let Some(u) = self.undo.get_mut(idx) {
+            if u.past.last().is_some_and(|s| s.label == "Phase Invert") {
+                u.past.pop();
+                u.mergeable = false;
+            }
+        }
     }
 
     pub fn fw_version_label(&self) -> Option<String> {
@@ -6249,6 +6332,9 @@ impl TonexManager {
                     self.tuner_locked = locked;
                 }
                 TonexEvent::Param { id: cc, value } => {
+                    if cc == tonex_out::PARAM_OUT_PHASE_INV {
+                        self.mark_out_phase_inv_supported();
+                    }
                     if Self::is_preset_cc(cc) && (self.suppress_hw_readback() || self.is_browsing_other_setlist()) {
                         continue;
                     }
@@ -6354,6 +6440,12 @@ impl TonexManager {
                     }
                 }
                 TonexEvent::HelloReply(hello) => {
+                    self.hello_received = true;
+                    if hello.has(pod_midi::tonex_proto::FEATURE_OUT_PHASE_INV) {
+                        self.mark_out_phase_inv_supported();
+                    } else if !self.has_out_phase_inv() {
+                        self.rollback_probing_phase_inv();
+                    }
                     if hello.has(pod_midi::tonex_proto::FEATURE_SLOTS_150)
                         || (hello.slots as usize) >= MAX_NUM_SLOTS
                     {
@@ -6445,6 +6537,9 @@ impl TonexManager {
                             self.fs_opts_probe_retries = 0;
                             self.audio_mode_probe_next = None;
                             self.audio_mode_probe_retries = 0;
+                            if !self.v16_take_into_preset.is_empty() {
+                                self.flush_pending_v16_autosave();
+                            }
                         } else if code == pod_midi::tonex::PedalErrorCode::TooShort
                             && self.fs_opts_supported
                             && self.audio_mode.is_none()
@@ -6510,6 +6605,12 @@ impl TonexManager {
         self.env_trig_meter_cc = 0;
         self.knob_pickup = false;
         self.input_pad = false;
+        self.out_phase_inv_supported = false;
+        self.hello_received = false;
+        self.midi_map_resync_needed = false;
+        self.probing_phase_inv = None;
+        self.v16_take_into_preset.clear();
+        self.v16_autosave_deadline = None;
         self.waits_for_fw = None;
         self.presets_page_discovery.reset();
     }
@@ -6542,6 +6643,14 @@ impl TonexManager {
             self.audio_mode_probe_next = None;
             self.audio_mode_probe_retries = 0;
             self.audio_mode_switch_pending = None;
+            if !first_heard {
+                self.out_phase_inv_supported = false;
+                self.hello_received = false;
+                self.midi_map_resync_needed = false;
+                if let Some(dev) = self.device.as_mut() {
+                    dev.set_proto_features(0);
+                }
+            }
         }
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
@@ -6607,6 +6716,9 @@ impl TonexManager {
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_fx_state();
                 let _ = dev.request_slot_state(new_slot);
+                if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                    let _ = dev.get_v16_bulk_extras(Some(new_slot));
+                }
             }
         }
         self.cpu_pct = t.cpu_pct;
@@ -6666,6 +6778,9 @@ impl TonexManager {
             self.push_setlist_prompt = None;
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_slot_state(new_slot);
+                if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                    let _ = dev.get_v16_bulk_extras(Some(new_slot));
+                }
             }
             // A replaced setlist isn't looked for: its new presets could match the old ones the
             // pedal plays, and taking them for the same would let edits go live without a Push.
@@ -6687,6 +6802,9 @@ impl TonexManager {
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.request_fx_state();
                         let _ = dev.request_slot_state(new_slot);
+                        if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                            let _ = dev.get_v16_bulk_extras(Some(new_slot));
+                        }
                     }
                     let name = &self.setlists[self.active_setlist].name;
                     self.status = Some(format!("Connected - loaded live pedal state (\"{name}\")"));
@@ -6779,6 +6897,15 @@ impl TonexManager {
         if stored.is_some() && in_setlist {
             // Its per-type memory: the app's copy takes it too when this read takes the preset in.
             self.request_slot_type_mem(slot, is_autosave_read);
+            if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                if is_autosave_read {
+                    self.v16_take_into_preset.insert(slot);
+                    self.v16_autosave_deadline = Some(Instant::now() + Duration::from_secs(2));
+                }
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.get_v16_bulk_extras(Some(slot));
+                }
+            }
         }
         if in_setlist && slot == self.active_slot && !self.pedal_plays_another_setlist() {
             if let Some(s) = snap {
@@ -6810,51 +6937,75 @@ impl TonexManager {
                 self.autosave_taken.push(slot);
             }
         }
-        if self.autosave_reading[page] == 0 {
-            if !self.autosave_taken.is_empty() {
-                match self.save_bank_now() {
-                    Ok(()) => {
-                        let mut ack_masks = [0u16; 10];
-                        for &s in &self.autosave_taken {
-                            let p = (s as usize) / LEGACY_NUM_SLOTS;
-                            let b = 1u16 << ((s as usize) % LEGACY_NUM_SLOTS);
-                            if p < ack_masks.len() {
-                                ack_masks[p] |= b;
+        self.finish_autosave_page_if_ready(page);
+    }
+
+    fn finish_autosave_page_if_ready(&mut self, page: usize) {
+        if page >= 10 || self.autosave_reading[page] != 0 {
+            return;
+        }
+        if self.v16_take_into_preset.iter().any(|&s| (s as usize) / LEGACY_NUM_SLOTS == page) {
+            return;
+        }
+        if !self.autosave_taken.is_empty() {
+            match self.save_bank_now() {
+                Ok(()) => {
+                    let mut ack_masks = [0u16; 10];
+                    for &s in &self.autosave_taken {
+                        let p = (s as usize) / LEGACY_NUM_SLOTS;
+                        let b = 1u16 << ((s as usize) % LEGACY_NUM_SLOTS);
+                        if p < ack_masks.len() {
+                            ack_masks[p] |= b;
+                        }
+                    }
+                    if let Some(dev) = self.device.as_mut() {
+                        for (p, &mask) in ack_masks.iter().enumerate() {
+                            if mask != 0 {
+                                let _ = dev.autosave_taken_page(mask, p as u8);
                             }
                         }
-                        if let Some(dev) = self.device.as_mut() {
-                            for (p, &mask) in ack_masks.iter().enumerate() {
-                                if mask != 0 {
-                                    let _ = dev.autosave_taken_page(mask, p as u8);
-                                }
-                            }
-                        }
-                        let names: Vec<String> = self
-                            .autosave_taken
-                            .iter()
-                            .map(|&s| {
-                                let name = self.presets().get(s as usize).map(|p| p.name.trim()).unwrap_or("");
-                                if name.is_empty() { format!("slot {}", s + 1) } else { format!("{} {}", s + 1, name) }
-                            })
-                            .collect();
-                        let n = names.len();
-                        self.status = Some(format!(
-                            "Took in {} saved on the pedal: {}",
-                            if n == 1 { "1 preset".to_string() } else { format!("{n} presets") },
-                            names.join(", ")
-                        ));
                     }
-                    Err(e) => {
-                        self.bank_writer.record_error(e.clone());
-                        self.error = Some(format!("Could not save imported pedal preset(s): {e}"));
-                    }
+                    let names: Vec<String> = self
+                        .autosave_taken
+                        .iter()
+                        .map(|&s| {
+                            let name = self.presets().get(s as usize).map(|p| p.name.trim()).unwrap_or("");
+                            if name.is_empty() { format!("slot {}", s + 1) } else { format!("{} {}", s + 1, name) }
+                        })
+                        .collect();
+                    let n = names.len();
+                    self.status = Some(format!(
+                        "Took in {} saved on the pedal: {}",
+                        if n == 1 { "1 preset".to_string() } else { format!("{n} presets") },
+                        names.join(", ")
+                    ));
                 }
-                self.autosave_taken.clear();
+                Err(e) => {
+                    self.bank_writer.record_error(e.clone());
+                    self.error = Some(format!("Could not save imported pedal preset(s): {e}"));
+                }
             }
-            // Advance even when a readback returned empty/NAK (that slot's bit stays
-            // unacknowledged for retry while later pages are not starved).
-            let num_pages = self.slot_count().div_ceil(LEGACY_NUM_SLOTS).min(10);
-            self.advance_autosave_page(page, num_pages);
+            self.autosave_taken.clear();
+        }
+        // Advance even when a readback returned empty/NAK (that slot's bit stays
+        // unacknowledged for retry while later pages are not starved).
+        let num_pages = self.slot_count().div_ceil(LEGACY_NUM_SLOTS).min(10);
+        self.advance_autosave_page(page, num_pages);
+    }
+
+    fn flush_pending_v16_autosave(&mut self) {
+        self.v16_autosave_deadline = None;
+        let mut pages = [false; 10];
+        for s in self.v16_take_into_preset.drain() {
+            let p = (s as usize) / LEGACY_NUM_SLOTS;
+            if p < pages.len() {
+                pages[p] = true;
+            }
+        }
+        for (p, pending) in pages.into_iter().enumerate() {
+            if pending {
+                self.finish_autosave_page_if_ready(p);
+            }
         }
     }
 
@@ -7650,6 +7801,9 @@ impl TonexManager {
         if let Some(p) = get(tonex::CC_INPUT_PAD) {
             self.input_pad = p >= 64;
         }
+        if get(tonex_out::PARAM_OUT_PHASE_INV).is_some() {
+            self.mark_out_phase_inv_supported();
+        }
     }
 
     /// What an output plays for the live preset.
@@ -7753,6 +7907,7 @@ impl TonexManager {
             tonex::CC_PEDAL_LOCK => self.pedal_lock = tonex::PedalLock::from_value(value),
             tonex::CC_KNOB_PICKUP => self.knob_pickup = value >= 64,
             tonex::CC_INPUT_PAD => self.input_pad = value >= 64,
+            tonex_out::PARAM_OUT_PHASE_INV => self.v16_extras.set_phase_invert(value >= 64),
             _ => {}
         }
     }
@@ -7769,6 +7924,7 @@ impl TonexManager {
             split: self.split.enabled,
             freeze: self.freeze_active,
             delay_kill_dry: self.fx_tone.dly_kill_dry(),
+            phase_invert: self.v16_extras.phase_invert(),
             loops_on: self.looper_loops.map(|(state, ..)| state == 1 || state == 2),
             loops_audio: self.looper_loops.map(|(state, ..)| state != 0),
             loop_modes: self.looper_modes.unwrap_or_default(),
@@ -7845,6 +8001,7 @@ impl TonexManager {
         if let Some(dev) = self.device.as_mut() {
             if let Ok(n) = dev.sync_midi_map(map, lights, lit) {
                 self.midi_map_synced = true;
+                self.midi_map_resync_needed = false;
                 self.midi_map_save_pending = true;
                 if n > 0 {
                     self.status = Some(format!("Synced {n} MIDI mapping(s) to {pedal} onboard memory"));
@@ -7885,6 +8042,7 @@ impl TonexManager {
             Switch::Block(b) => (self.fx.get(b)?.enabled, TonexAction::ToggleBlock(b)),
             Switch::Split => (self.split.enabled, TonexAction::ToggleSplit),
             Switch::DelayKillDry => (self.effective_delay_kill_dry(), TonexAction::ToggleDelayKillDry),
+            Switch::PhaseInvert => (self.v16_extras.phase_invert(), TonexAction::TogglePhaseInvert),
             Switch::Autosave => (self.autosave?.enabled, TonexAction::ToggleAutosave),
             Switch::KnobLock => (self.pedal_lock.is_on(), TonexAction::ToggleKnobLock),
             Switch::LoopReverse(i) => (
@@ -7977,6 +8135,16 @@ impl TonexManager {
                             self.apply(TonexIntent::SetV16FxExtP { block: b, params });
                         }
                     }
+                }
+            }
+            TonexAction::TogglePhaseInvert => {
+                if self.has_out_phase_inv() {
+                    let flags = if self.v16_extras.phase_invert() {
+                        self.v16_extras.flags & !tonex::PRESET_V2_FLAG_PHASE_INV
+                    } else {
+                        self.v16_extras.flags | tonex::PRESET_V2_FLAG_PHASE_INV
+                    };
+                    self.apply(TonexIntent::SetV16PresetFlags(flags));
                 }
             }
             TonexAction::ToggleDiRec => self.apply(TonexIntent::DiLoopToggleRecord),
@@ -8796,6 +8964,7 @@ impl TonexManager {
                     CC_INPUT_TRIM => "Input Trim",
                     CC_HP_BOOST => "HP Boost",
                     CC_VOL_FOLLOW => "Volume follows knob",
+                    tonex_out::PARAM_OUT_PHASE_INV => return record("Phase Invert".into(), Some("phase_inv".into())),
                     _ => "Setting",
                 };
                 record(name.into(), Some(format!("cc{cc}")))
@@ -8861,6 +9030,11 @@ impl TonexManager {
             TonexIntent::SetDynEq { .. } => record("Dynamic EQ".into(), Some("dyneq".into())),
             TonexIntent::SetNamCalUnit { unit, .. } => record(format!("NAM {} calibration", unit + 1), None),
             TonexIntent::SetEqBlockCut { blk, .. } => record("EQ cuts".into(), Some(format!("eqcut:{blk}"))),
+            TonexIntent::SetV16PresetFlags(flags)
+                if (self.v16_extras.flags ^ *flags) == pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV =>
+            {
+                record("Phase Invert".into(), Some("phase_inv".into()))
+            }
             TonexIntent::SetV16PresetFlags(_) => record("DSP v1.6 flags".into(), Some("v16flags".into())),
             TonexIntent::SetV16FxOutVol { block, .. } => record("Block output level".into(), Some(format!("v16vol:{block}"))),
             TonexIntent::SetV16FxExtP { block, .. } => record("Block extra param".into(), Some(format!("v16ext:{block}"))),
@@ -9350,6 +9524,9 @@ impl TonexManager {
                             let _ = dev.request_fx_state();
                             let _ = dev.ping();
                             let _ = dev.request_slot_state(slot);
+                            if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                                let _ = dev.get_v16_bulk_extras(Some(slot));
+                            }
                             if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
                                 let _ = dev.get_ext_ctrl(Some(slot));
                             }
@@ -9370,6 +9547,9 @@ impl TonexManager {
                             let _ = dev.request_fx_state();
                             let _ = dev.ping();
                             let _ = dev.request_slot_state(slot);
+                            if self.fw_ver.is_none_or(|v| v >= (1, 4, 0)) {
+                                let _ = dev.get_v16_bulk_extras(Some(slot));
+                            }
                         }
                         self.active_slot = slot;
                         self.baseline = None;
@@ -9472,8 +9652,16 @@ impl TonexManager {
             TonexIntent::SetCc { cc, value } => {
                 if (cc == tonex::CC_KNOB_PICKUP && !self.has_knob_pickup())
                     || (cc == tonex::CC_INPUT_PAD && !self.has_input_pad())
+                    || (cc == tonex_out::PARAM_OUT_PHASE_INV && !self.has_out_phase_inv())
                 {
                     return;
+                }
+                if cc == tonex_out::PARAM_OUT_PHASE_INV
+                    && self.firmware_unknown()
+                    && self.probing_phase_inv.is_none()
+                    && (value >= 64) != self.v16_extras.phase_invert()
+                {
+                    self.probing_phase_inv = Some((self.active_setlist, self.active_slot, self.v16_extras.phase_invert()));
                 }
                 self.apply_cc_local(cc, value);
                 if matches!(cc, CC_VOL_FOLLOW | CC_HP_BOOST | CC_INPUT_TRIM | CC_STOMP_MODE | CC_AB_SLOT_A | CC_AB_SLOT_B | CC_TRAILS | CC_TUNER_HOLD | CC_STOMP_HOLD_ACT | CC_TUNER_MUTE) {
@@ -10289,6 +10477,21 @@ impl TonexManager {
                 }
             }
             TonexIntent::SetV16PresetFlags(flags) => {
+                let mut flags = flags;
+                if !self.has_out_phase_inv() {
+                    let keep = self.v16_extras.flags & pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV;
+                    flags = (flags & !pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV) | keep;
+                    if flags == self.v16_extras.flags {
+                        return;
+                    }
+                }
+                let next_inv = (flags & pod_midi::tonex::PRESET_V2_FLAG_PHASE_INV) != 0;
+                if self.firmware_unknown()
+                    && self.probing_phase_inv.is_none()
+                    && next_inv != self.v16_extras.phase_invert()
+                {
+                    self.probing_phase_inv = Some((self.active_setlist, self.active_slot, self.v16_extras.phase_invert()));
+                }
                 self.v16_extras.flags = flags;
                 if self.hw_supports_v16() {
                     self.arm_readback_suppression(350);
@@ -17333,6 +17536,117 @@ mod undo_tests {
         mgr.apply_intent(TonexIntent::SetCc { cc: tonex::CC_INPUT_PAD, value: 127 });
         assert!(mgr.knob_pickup);
         assert!(mgr.input_pad);
+    }
+
+    #[test]
+    fn output_phase_invert_gating_params_and_midi_toggle() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.keep_bank_files = true;
+        assert!(mgr.has_out_phase_inv(), "editable offline");
+        assert!(!mgr.v16_extras.phase_invert());
+
+        // Toggling via MIDI action flips the per-preset flag and reports on Output node + LED state.
+        mgr.apply_midi_action(TonexAction::TogglePhaseInvert);
+        assert!(mgr.v16_extras.phase_invert());
+        assert!(mgr.led_state().phase_invert);
+        mgr.apply_midi_action(TonexAction::TogglePhaseInvert);
+        assert!(!mgr.v16_extras.phase_invert());
+
+        // 34-param PARAMS report marks feature supported WITHOUT mutating live per-preset v16_extras
+        // (prevents clobbering drafts, browse mode, or connect-time V16BulkExtras sync).
+        let mut vals34 = vec![0u8; 34];
+        vals34[(tonex_out::PARAM_OUT_PHASE_INV - 14) as usize] = 127;
+        mgr.apply_params_report(14, &vals34, 0);
+        assert!(mgr.out_phase_inv_supported);
+        assert_eq!(mgr.pedal_features(), pod_midi::tonex_proto::FEATURE_OUT_PHASE_INV);
+        assert!(!mgr.v16_extras.phase_invert(), "PARAMS report must not mutate per-preset phase_invert");
+
+        // Local CC / SET_PARAM 47 updates v16_extras flag cleanly (hardware toggle path).
+        mgr.apply_cc_local(tonex_out::PARAM_OUT_PHASE_INV, 64);
+        assert!(mgr.v16_extras.phase_invert());
+        mgr.apply_cc_local(tonex_out::PARAM_OUT_PHASE_INV, 0);
+        assert!(!mgr.v16_extras.phase_invert());
+
+        // Clean slot entry: apply_fx_state sets draft_replayed_slot = Some(slot) BEFORE V16BulkExtras
+        // arrives; targeted V16BulkExtras must STILL populate live, baseline, pedal_stored, and PC preset!
+        mgr.fw_ver = Some((1, 4, 36));
+        mgr.active_slot = 1;
+        mgr.baseline = None;
+        mgr.draft_replayed_slot = None;
+        mgr.pedal_stored[1] = None;
+        mgr.v16_extras = tonex::TonexV16PresetExtras::default();
+        let mut st1 = mgr.known_state_for_test();
+        st1.slot = 1;
+        mgr.apply_fx_state(st1);
+        assert_eq!(mgr.draft_replayed_slot, Some(1), "apply_fx_state marks clean slot settled");
+        let mut s1_inv = tonex::TonexV16PresetExtras::default();
+        s1_inv.set_phase_invert(true);
+        mgr.apply_v16_event(TonexEvent::V16BulkExtras { target: Some(1), extras: s1_inv });
+        assert!(mgr.v16_extras.phase_invert(), "clean slot accepts targeted V16BulkExtras after apply_fx_state");
+        assert!(mgr.presets()[1].v16_extras.phase_invert(), "clean slot updates PC preset from V16BulkExtras");
+        mgr.active_slot = 0;
+        mgr.v16_extras = tonex::TonexV16PresetExtras::default();
+
+        // Pedal auto-save readback defers autosave_taken/save_bank_now until V16BulkExtras arrives,
+        // and accepts it even if v16_save_suppress_until is active!
+        let tmp_bank = std::env::temp_dir().join(format!(
+            "openrig_phase_inv_autosave_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_bank);
+        mgr.bank_path = tmp_bank.clone();
+        mgr.keep_bank_files = false;
+        mgr.autosave_reading[0] |= 1u16 << 0;
+        let stored = tonex::StoredPreset {
+            gain: 64,
+            bass: 64,
+            mid: 64,
+            treble: 64,
+            volume: 64,
+            color_idx: 0,
+            route_mode: 0,
+            fx: mgr.known_state_for_test(),
+        };
+        mgr.status = None;
+        mgr.on_stored_preset(0, Some(&stored));
+        assert!(mgr.v16_take_into_preset.contains(&0), "autosave read queues v16_extras take-in");
+        assert_eq!(mgr.autosave_taken, vec![0], "autosave slot awaits V16BulkExtras before flush");
+        assert!(mgr.status.is_none(), "autosave completion waits for V16BulkExtras before acking flash");
+        mgr.v16_save_suppress_until = Some((0, Instant::now() + Duration::from_secs(1)));
+        let mut inv_extras = tonex::TonexV16PresetExtras::default();
+        inv_extras.set_phase_invert(true);
+        mgr.apply_v16_event(TonexEvent::V16BulkExtras { target: Some(0), extras: inv_extras });
+        assert!(mgr.autosave_taken.is_empty(), "autosave flushed once V16BulkExtras arrived");
+        assert!(
+            mgr.status.as_deref().is_some_and(|s| s.starts_with("Took in 1 preset")),
+            "autosave completes once V16BulkExtras arrives: status={:?} err={:?}",
+            mgr.status,
+            mgr.error
+        );
+        let saved_json = std::fs::read_to_string(&tmp_bank).expect("autosave wrote bank file");
+        assert!(saved_json.contains("\"flags\":8") || saved_json.contains("\"flags\": 8"), "persisted bank carries phase_invert flag");
+        let _ = std::fs::remove_file(&tmp_bank);
+        let _ = std::fs::remove_file(tmp_bank.with_extension("json.bak"));
+        mgr.keep_bank_files = true;
+        assert!(mgr.presets()[0].v16_extras.phase_invert(), "autosaved phase_invert persisted to PC preset");
+        assert!(mgr.v16_extras.phase_invert(), "autosaved phase_invert applied to live state");
+        assert!(
+            mgr.baseline.as_ref().is_some_and(|b| b.v16_extras.phase_invert()),
+            "autosaved phase_invert applied to baseline"
+        );
+        assert!(!mgr.is_dirty(), "autosave take-in leaves active slot clean");
+
+        // Subsequent 0x63 stored-preset readback preserves pedal_stored[slot].v16_extras.
+        mgr.setlists[mgr.active_setlist].slots[0].v16_extras.set_phase_invert(false);
+        let snap = mgr.snapshot_from_stored_with(0, &mgr.presets()[0], &stored);
+        assert!(snap.v16_extras.phase_invert(), "snapshot_from_stored_with preserves pedal_stored v16_extras");
+
+        // Learning FEATURE_OUT_PHASE_INV after an earlier MIDI map sync flags midi_map_resync_needed.
+        mgr.out_phase_inv_supported = false;
+        mgr.midi_map_synced = true;
+        mgr.midi_map_resync_needed = false;
+        mgr.mark_out_phase_inv_supported();
+        assert!(!mgr.midi_map_synced && mgr.midi_map_resync_needed);
     }
 
     #[test]

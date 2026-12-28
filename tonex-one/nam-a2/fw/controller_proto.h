@@ -78,7 +78,8 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_BLOCKS    0x10u
 #define PROTO_FEAT_CHAIN     0x20u
 #define PROTO_FEAT_SLOTS_150 0x40u
-#define PROTO_FEAT_BEAT      0x80u /* v1.4.7 (#141): exact beat clock & Beat One (0x4F 04) */
+#define PROTO_FEAT_BEAT          0x80u /* v1.4.7 (#141): exact beat clock & Beat One (0x4F 04) */
+#define PROTO_FEAT_OUT_PHASE_INV 0x100u /* per-preset 180 deg output polarity invert (PRESET_V2_FLAG_PHASE_INV / PARAM 47) */
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */
@@ -97,7 +98,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_PAGE_MAX        16u           /* max presets per PRESETS_PAGE (0x0F) response */
 #define PROTO_BLOCKS          FX_NUM_BLOCKS /* block id = the firmware's FX_* index */
 #define PROTO_PARAM_FIRST     14u           /* PARAM_GAIN (param_sysex.h) */
-#define PROTO_PARAM_COUNT     33u           /* 14..46 (v1.4.6: +Knob Pickup, +Input Pad; v1.3.70: +Pedal Lock) */
+#define PROTO_PARAM_COUNT     34u           /* 14..47 (+Output Phase Invert; v1.4.6: +Knob Pickup, +Input Pad) */
 #define PROTO_NAME_MAX        19u           /* preset_slot_t.name[20] */
 #define PROTO_STREAM_TIMEOUT  500u          /* 100 Hz ticks: subscriptions end after 5 s of silence */
 
