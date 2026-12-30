@@ -72,7 +72,7 @@ COMMON_FLAGS = _toolchain_flags() + [
     "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
     "-ffreestanding", "-fno-builtin", "-fno-tree-loop-distribute-patterns",
     "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
-    "-Wall", "-Wextra",
+    "-Wall", "-Wextra", "-Wvla",
     "-ffunction-sections",  # one section per function, so the linker drops unused ones (not -fdata-sections: it changes codegen)
 ]
 
@@ -94,23 +94,26 @@ SOURCES = [
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
-    ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-O2", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext)
+    ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext; -Os cuts SDRAM I-cache misses & frees Cold staging)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
+    ("fx_ringmod.c", os.path.join(SCRIPT_DIR, "fx_ringmod.c"), ["-Os", "-mlong-calls", "-fno-tree-switch-conversion", "-ffast-math"]),  # ring modulator (PR #159), all SDRAM .text.cold
     ("fx_twin.c", os.path.join(SCRIPT_DIR, "fx_twin.c"), ["-Os", "-ffast-math", "-mfp16-format=ieee"]),  # Twin Echo (ITCM via the cold blob)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
-    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O2", "-ffast-math"]),
+    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),
     ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
     ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
-    ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
+    ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),
     ("env_trig.c", os.path.join(SCRIPT_DIR, "env_trig.c"), ["-Os", "-mlong-calls", "-ffast-math"]),
     ("dyneq.c",   os.path.join(SCRIPT_DIR, "dyneq.c"),   ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
+    ("cab_ir_ac200.c", os.path.join(SCRIPT_DIR, "cab_ir_ac200.c"), ["-Os", "-mlong-calls", "-ffast-math"]),  # 200 ms Acoustic IR tail (SDRAM .coldtext)
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
-    ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
+    ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-Os", "-ffast-math"]),
     ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
+    ("scenes.c",  os.path.join(SCRIPT_DIR, "scenes.c"),  ["-Os", "-mlong-calls"]),  # per-preset gapless scenes (v1.4.40), all SDRAM
     ("preset_store.c", os.path.join(SCRIPT_DIR, "preset_store.c"), ["-Os", "-mlong-calls"]),  # 150-slot v2 SDRAM/QSPI store (v1.4.0), all SDRAM
     ("dyneq_store.c", os.path.join(SCRIPT_DIR, "dyneq_store.c"), ["-Os", "-mlong-calls"]),  # Dynamic EQ setting per block (v1.3.73), all SDRAM
     ("eq_store.c",    os.path.join(SCRIPT_DIR, "eq_store.c"),    ["-Os", "-mlong-calls"]),  # Multiband EQ setting per block (v1.3.77), all SDRAM
@@ -133,16 +136,26 @@ IK129_SKIP_SOURCES = {"usb_host.c"}
 
 
 def _tonex_one_defs():
-    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
-    osr = os.environ.get("CODEC_OSR") or "4"
+    env_blk = os.environ.get("DSP_BLOCK_SIZE", "").strip()
+    env_osr = os.environ.get("CODEC_OSR", "").strip()
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
-    defs = [
-        f"-DDSP_BLOCK_SIZE={blk}",
-        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
-        f"-DCODEC_OSR={osr}u",
-        f"-DCODEC_HIIR_ORDER={hiir}u",
-    ]
+    if env_blk:
+        osr = env_osr or ("1" if int(env_blk) >= 48 else ("2" if int(env_blk) >= 24 else "4"))
+        defs = [
+            f"-DDSP_BLOCK_SIZE={env_blk}",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            f"-DNAM_A2LITE_MAX_BUFFER_SIZE={env_blk}",
+            f"-DCODEC_OSR={osr}u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
+    else:
+        defs = [
+            "-DDSP_RUNTIME_AUDIO_MODE=1",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
+            "-DCODEC_OSR=4u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
     for env_k, def_k in (
         ("CODEC_USE_EDMA", "CODEC_USE_EDMA"),
         ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
@@ -153,18 +166,41 @@ def _tonex_one_defs():
     return defs
 
 
+def tonex_one_plus_sources():
+    defs = _tonex_one_defs() + ["-DTONEX_ONE_PLUS"]
+    out = []
+    for n, p, f in SOURCES:
+        extra = list(defs) + list(f)
+        if n == "usb_dev.c":
+            extra.append("-mlong-calls")
+        out.append((n, p, extra))
+    out.append(("bt_cybt.c", os.path.join(SCRIPT_DIR, "bt_cybt.c"), list(defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]))
+    return out
+
+
 def ik129_sources():
-    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
-    osr = os.environ.get("CODEC_OSR") or "4"
+    env_blk = os.environ.get("DSP_BLOCK_SIZE", "").strip()
+    env_osr = os.environ.get("CODEC_OSR", "").strip()
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
-    ik_defs = [
-        "-DTONEX_PEDAL_IK129",
-        f"-DDSP_BLOCK_SIZE={blk}",
-        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
-        f"-DCODEC_OSR={osr}u",
-        f"-DCODEC_HIIR_ORDER={hiir}u",
-    ]
+    if env_blk:
+        osr = env_osr or ("1" if int(env_blk) >= 48 else ("2" if int(env_blk) >= 24 else "4"))
+        ik_defs = [
+            "-DTONEX_PEDAL_IK129",
+            f"-DDSP_BLOCK_SIZE={env_blk}",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            f"-DNAM_A2LITE_MAX_BUFFER_SIZE={env_blk}",
+            f"-DCODEC_OSR={osr}u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
+    else:
+        ik_defs = [
+            "-DTONEX_PEDAL_IK129",
+            "-DDSP_RUNTIME_AUDIO_MODE=1",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
+            "-DCODEC_OSR=4u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
     for env_k, def_k in (
         ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
         ("HW_RX_WM", "HW_RX_WM"),
@@ -183,6 +219,11 @@ def ik129_sources():
     out.append((
         "ik125_panel_ik129.c",
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),
+        list(ik_defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
+    ))
+    out.append((
+        "exp_pedal_ik129.c",
+        os.path.join(SCRIPT_DIR, "exp_pedal_ik129.c"),
         list(ik_defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
     ))
     return out
@@ -250,19 +291,22 @@ def gen_nam_loader_table(out_dir):
 
 
 def check_dtcm_stack_headroom(elf_path: str, min_bytes: int = 12288) -> None:
-    """Fail the build if DTCM .bss leaves less than `min_bytes` below SP (0x2005FF00)."""
+    """Fail the build if DTCM static data (.bss + .data) leaves less than `min_bytes` below SP (0x2005FF00)."""
     out = subprocess.check_output([NM, elf_path], text=True)
     bss_end = None
+    data_end = None
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[2] == "__bss_end":
             bss_end = int(parts[0], 16)
-            break
-    if bss_end is None:
-        raise SystemExit(f"ERROR: __bss_end not found in {elf_path}")
+        elif len(parts) >= 3 and parts[2] == "__data_end":
+            data_end = int(parts[0], 16)
+    if bss_end is None or data_end is None:
+        raise SystemExit(f"ERROR: __bss_end or __data_end not found in {elf_path}")
+    dtcm_end = max(bss_end, data_end)
     sp_top = 0x2005FF00
-    headroom = sp_top - bss_end
-    print(f"DTCM stack headroom: {headroom} bytes (__bss_end=0x{bss_end:08X}, SP=0x{sp_top:08X}, min={min_bytes})")
+    headroom = sp_top - dtcm_end
+    print(f"DTCM stack headroom: {headroom} bytes (dtcm_end=0x{dtcm_end:08X}, SP=0x{sp_top:08X}, min={min_bytes})")
     if headroom < min_bytes:
         raise SystemExit(
             f"ERROR: DTCM stack headroom {headroom} B < {min_bytes} B! "
@@ -310,6 +354,9 @@ PURE_COLD_OBJS = (
     "ptype.o",
     "preset_store.o",
     "fx_v16.o",
+    "fx_ringmod.o",
+    "cab_ir_ac200.o",
+    "bt_cybt.o",
 )
 BASELINE_LEAK_OBJS = ("main.o",)
 
@@ -434,7 +481,7 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
-    if name in ("tonex_nam_a2", "ik129"):
+    if name in ("tonex_nam_a2", "ik129", "tonex_one_plus"):
         verify_build_layout(elf, bin_path, cold_path, map_path, name, objs)
     else:
         print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {cold_len} bytes "
@@ -540,11 +587,102 @@ def boot(bin_path: str):
     return 0
 
 
+def boot_tonex_one_plus(bin_path: str) -> int:
+    """Strictly RAM-only SDP boot for TONEX ONE+ (zero flash writes; never touches other pedals)."""
+    from pathlib import Path
+    import ik129_boot
+    bp = Path(bin_path)
+    namb = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware" / "a2lite.namb"
+    if not namb.exists():
+        namb = Path(NAMB_PATH)
+    code = bp.read_bytes()
+    cold_path = bp.with_suffix(".cold.bin")
+    if not cold_path.exists():
+        raise SystemExit(f"refusing RAM boot: {cold_path} is missing")
+    cold = cold_path.read_bytes()
+    namb_bytes = namb.read_bytes()
+    img = ik129_boot.build_ivt(code)
+    print(f"tonex-one-plus image: {len(img)} B, cold: {len(cold)} B, a2lite.namb: {len(namb_bytes)} B")
+    if len(img) > OCRAM_IMAGE_MAX:
+        raise SystemExit(f"REFUSED: image {len(img)} > OCRAM_IMAGE_MAX {OCRAM_IMAGE_MAX}")
+    if len(cold) > COLD_STAGING_MAX:
+        raise SystemExit(f"REFUSED: cold {len(cold)} > COLD_STAGING_MAX {COLD_STAGING_MAX}")
+    if cold and cold in code:
+        raise SystemExit("refusing RAM boot: cold bytes are still inside the OCRAM image")
+    if not ik129_boot.sdp_present():
+        try:
+            import ctypes
+            if SCRIPT_DIR not in sys.path:
+                sys.path.insert(0, SCRIPT_DIR)
+            import test_usb_audio_midi as t
+            mo = mi = None
+            for i in range(t.winmm.midiOutGetNumDevs()):
+                c = t.MIDIOUTCAPSW(); t.winmm.midiOutGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+                if "ToneX One+" in c.szPname: mo = i
+            for i in range(t.winmm.midiInGetNumDevs()):
+                c = t.MIDIINCAPSW(); t.winmm.midiInGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+                if "ToneX One+" in c.szPname: mi = i
+            if mo is not None and mi is not None:
+                m = t.MidiSession(mo, mi)
+                time.sleep(0.15)
+                pong = None
+                for _ in range(3):
+                    m.send_sysex(b"\xF0\x7D\x4E\x32\x01\xF7")
+                    pong = m.wait_sysex(0x41, 0.8)
+                    if pong is not None:
+                        break
+                bid = pong[23] if pong is not None and len(pong) >= 26 and pong[23] != 0xF7 else None
+                if bid == 3:
+                    print("OpenRig running on TONEX ONE+ -> sending REBOOT_TO_SDP...")
+                    m.send_sysex(b"\xF0\x7D\x4E\x32\x7F\x53\x44\x50\xF7")
+                    time.sleep(0.1)
+                m.close()
+                if bid == 3:
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and not ik129_boot.sdp_present():
+                        time.sleep(0.2)
+        except Exception as exc:
+            print(f"WARN: auto-reboot from ToneX One+ MIDI failed: {exc}")
+    if not ik129_boot.sdp_present():
+        try:
+            import serial, serial.tools.list_ports
+            com = next((p.device for p in serial.tools.list_ports.comports() if p.vid == 0x1963 and p.pid == 0x00EB), None)
+            if com:
+                print(f"Switching stock TONEX ONE+ on {com} into NXP ROM SDP...")
+                with serial.Serial(com, 115200, timeout=1) as s:
+                    s.dtr = True
+                    s.rts = True
+                    s.reset_input_buffer()
+                    s.write(ik129_boot.ENTER_SDP_IK129)
+                    time.sleep(0.3)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not ik129_boot.sdp_present():
+                    time.sleep(0.2)
+        except Exception as exc:
+            print(f"WARN: auto-reboot from stock TONEX ONE+ COM failed: {exc}")
+    if not ik129_boot.sdp_present():
+        print("ERROR: TONEX ONE+ not in SDP mode (1FC9:0135).")
+        return 1
+    with ik129_boot.Ik129Sdp() as sdp:
+        hab, err = sdp.error_status()
+        print(f"Connected to NXP SDP: HAB=0x{hab:08x} ERR=0x{err:08x}")
+        if cold:
+            sdp.write_file_ocram(COLD_STAGING_ADDR, cold)
+        sdp.write_file_ocram(NAMB_ADDR, namb_bytes)
+        sdp.write_file_ocram(BASE_ADDR, img)
+        if cold:
+            sdp.write_file_ocram(COLD_PRELOAD_FLAG_ADDR, struct.pack("<I", COLD_MAGIC))
+        sdp.jump_ocram(BASE_ADDR)
+    print("Booted OpenRig on TONEX ONE+ (RAM-only)! Waiting 2.5 s for USB + BLE bring-up...")
+    time.sleep(2.5)
+    return 0
+
+
 if __name__ == "__main__":
     import argparse
     args = argparse.ArgumentParser(description="Builds the firmware, then starts it on the pedal from RAM (nothing is written to flash).")
     args.add_argument("--build-only", action="store_true", help="build, leave the pedal alone")
-    args.add_argument("--board", choices=("tonex-one", "ik129"), default="tonex-one", help="ik129 = the full-size TONEX Pedal")
+    args.add_argument("--board", choices=("tonex-one", "ik129", "tonex-one-plus"), default="tonex-one", help="ik129 = the full-size TONEX Pedal; tonex-one-plus = TONEX ONE+")
     args = args.parse_args()
     if args.board == "ik129":
         bin_path = build(sources=ik129_sources(), name="ik129")
@@ -555,6 +693,10 @@ if __name__ == "__main__":
             if not namb.exists():
                 namb = Path(NAMB_PATH)
             ik129_boot.boot_ik129(Path(bin_path), namb)
+    elif args.board == "tonex-one-plus":
+        bin_path = build(sources=tonex_one_plus_sources(), name="tonex_one_plus")
+        if not args.build_only:
+            sys.exit(boot_tonex_one_plus(bin_path))
     else:
         t1_defs = _tonex_one_defs()
         t1_sources = [(n, p, list(t1_defs) + list(f)) for n, p, f in SOURCES]

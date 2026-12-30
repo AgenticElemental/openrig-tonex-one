@@ -31,6 +31,12 @@ pub struct TonexOneRig {
     /// The starter pack being downloaded (or the last one, for its results).
     starter_pack: Option<crate::starter_pack::Install>,
     tonex: crate::tonex::TonexManager,
+    /// Bluetooth pedal `Link::id`s the user manually switched away from (back to USB-C) so a later
+    /// radio reconnect does not hijack the pedal transport back to Bluetooth. Cleared when the user
+    /// selects the BLE pedal again or disconnects/forgets it in the Bluetooth panel.
+    ble_auto_attach_suppressed: std::collections::HashSet<String>,
+    /// Remembered BLE pedal waiting for an in-progress USB-C launch probe to finish before attaching.
+    pending_ble_auto_attach: Option<(String, String)>,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
 }
@@ -135,6 +141,8 @@ impl RigModule for TonexOneRig {
             tone3000_loads: Default::default(),
             starter_pack: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
+            ble_auto_attach_suppressed: std::collections::HashSet::new(),
+            pending_ble_auto_attach: None,
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
         };
@@ -263,10 +271,45 @@ impl RigModule for TonexOneRig {
             self.tonex.set_ble_pedal_resolved_key(live_key.clone());
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
             let (actions, hold_due) = m.pump(led_state.as_ref());
+            self.ble_auto_attach_suppressed
+                .retain(|id| !m.is_bluetooth_link_disabled_or_gone(id));
+            if let Some((sel_id, _)) = self.tonex.ble_pedal_port().cloned() {
+                if m.is_bluetooth_link_disabled_or_gone(&sel_id) && !self.tonex.ble_switch_blocked() {
+                    m.set_claimed_pedal_port(None);
+                    self.tonex.set_ble_pedal_port_with_key(None, None);
+                }
+            }
+            if let Some((link_id, name)) = m.take_connected_ble_pedal() {
+                if !self.ble_auto_attach_suppressed.contains(&link_id) {
+                    self.pending_ble_auto_attach = Some((link_id, name));
+                }
+            }
+            if self.tonex.is_connected() || self.tonex.ble_pedal_port().is_some() {
+                self.pending_ble_auto_attach = None;
+            } else if !self.tonex.ble_switch_blocked() && !self.tonex.usb_auto_connect_pending() {
+                let candidate = self
+                    .pending_ble_auto_attach
+                    .take()
+                    .or_else(|| m.connected_ble_pedal(&self.ble_auto_attach_suppressed));
+                if let Some((link_id, name)) = candidate {
+                    if !self.ble_auto_attach_suppressed.contains(&link_id)
+                        && !m.is_bluetooth_link_disabled_or_gone(&link_id)
+                    {
+                        let key = m.resolve_bluetooth_port_key(&link_id);
+                        m.set_claimed_pedal_port(key.clone());
+                        self.tonex.set_ble_pedal_port_with_key(Some((link_id, name)), key);
+                    }
+                }
+            }
             if self.tonex.ble_pedal_port().is_some() {
-                let ready = live_key
+                let refreshed_key = self
+                    .tonex
+                    .ble_pedal_port()
+                    .and_then(|(link_id, _)| m.resolve_bluetooth_port_key(link_id));
+                let ready = refreshed_key
                     .as_deref()
                     .is_some_and(|k| m.is_bluetooth_port_connected(k));
+                self.tonex.set_ble_pedal_resolved_key(refreshed_key);
                 self.tonex.set_ble_pedal_link_ready(ready);
             }
             for act in actions {
@@ -686,6 +729,16 @@ impl RigModule for TonexOneRig {
                 Some(c) => views::controllers_menu::section(ui, c, ble_pedal_port, &mut from_section),
                 None => false,
             };
+            let activity = self
+                .midi
+                .as_ref()
+                .filter(|_| self.ui.demo_midi.is_none())
+                .and_then(|m| {
+                    if let Some(due) = m.activity_flash_due() {
+                        ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+                    }
+                    views::midi_menu::live_activity(ctx, m)
+                });
             views::midi_menu::panel(
                 ctx,
                 &mut self.ui.chrome.controllers_open,
@@ -693,6 +746,7 @@ impl RigModule for TonexOneRig {
                 midi_for_bar.map(|(name, _, _)| name),
                 midi_for_bar.and_then(|(_, r, _)| r),
                 midi_for_bar.and_then(|(_, _, p)| p),
+                activity,
                 pedal,
                 menu.is_some().then_some(&mut draw_section as &mut dyn FnMut(&mut egui::Ui) -> bool),
                 &mut out,
@@ -886,14 +940,7 @@ impl TonexOneRig {
 
     /// Copies the verified stock backup `src` to `dst` (with its `.sha256` where the OS allows).
     fn export_backup_copy(&mut self, src_bin: &std::path::Path, dst_bin: &std::path::Path, shell: &mut CoreShell) {
-        let copied = std::fs::copy(src_bin, dst_bin).map_err(|e| e.to_string()).and_then(|_| {
-            let src_sha = src_bin.with_extension("sha256");
-            if crate::file_requests::SIDE_FILES && src_sha.exists() {
-                let _ = std::fs::copy(&src_sha, dst_bin.with_extension("sha256"));
-            }
-            crate::file_requests::finish_save(dst_bin)
-        });
-        match copied {
+        match copy_backup(src_bin, dst_bin).and_then(|()| crate::file_requests::finish_save(dst_bin)) {
             Ok(()) => {
                 shell.notice = Some(format!(
                     "Copied verified stock backup to {}",
@@ -1152,6 +1199,19 @@ impl TonexOneRig {
                 self.tone3000.rescan();
             }
             Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(port)) => {
+                self.pending_ble_auto_attach = None;
+                if !self.tonex.ble_switch_blocked() {
+                    match &port {
+                        None => {
+                            if let Some((prev_id, _)) = self.tonex.ble_pedal_port() {
+                                self.ble_auto_attach_suppressed.insert(prev_id.clone());
+                            }
+                        }
+                        Some((link_id, _)) => {
+                            self.ble_auto_attach_suppressed.remove(link_id);
+                        }
+                    }
+                }
                 let live_key = match (&self.midi, &port) {
                     (Some(m), Some((link_id, _))) => m.resolve_bluetooth_port_key(link_id),
                     _ => None,
@@ -1191,7 +1251,7 @@ impl TonexOneRig {
             Intent::FirmwareSettleBackup(path, keep) => {
                 use crate::flash_backup::BackupStatus;
                 let res = if keep {
-                    pod_midi::tonex_flash::keep_backup(&path)
+                    pod_midi::tonex_flash::keep_backup_for(&path, self.fw_board())
                 } else {
                     pod_midi::tonex_flash::discard_backup(&path)
                 };
@@ -1246,10 +1306,14 @@ impl TonexOneRig {
                         }
                         Err(reason) => self.fw_boot.backup_notice = Some(reason),
                     },
-                    // A TONEX Pedal installs over IK's firmware only with its own backup.
-                    None if board == pod_midi::tonex::Board::ToneXPedal && !self.tonex.openrig_installed() => {
-                        self.fw_boot.backup_notice =
-                            Some("Run Step 2 first: the ToneX Pedal installs only with its own verified backup.".into());
+                    // TONEX Pedal and TONEX One+ install over IK's firmware only with their own backup.
+                    None if matches!(board, pod_midi::tonex::Board::ToneXPedal | pod_midi::tonex::Board::ToneXOnePlus)
+                        && !self.tonex.openrig_installed() =>
+                    {
+                        self.fw_boot.backup_notice = Some(format!(
+                            "Run Step 2 first: the {} installs only with its own verified backup.",
+                            board.usb_name()
+                        ));
                     }
                     // Shift rescue install (Step 3 without a backup).
                     None => {
@@ -1284,6 +1348,30 @@ impl TonexOneRig {
     }
 }
 
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    std::fs::canonicalize(a).is_ok_and(|ca| std::fs::canonicalize(b).ok() == Some(ca))
+}
+
+/// Copies the stock backup `src_bin` to `dst_bin` (with its `.sha256` where the OS allows). Saved
+/// over itself (the backup's own file picked in the backups folder) nothing is copied: the copy
+/// would empty the file before reading it, and the pedal's only stock backup would be gone.
+fn copy_backup(src_bin: &std::path::Path, dst_bin: &std::path::Path) -> Result<(), String> {
+    if is_same_file(src_bin, dst_bin) {
+        return Ok(());
+    }
+    std::fs::copy(src_bin, dst_bin).map_err(|e| e.to_string())?;
+    let src_sha = src_bin.with_extension("sha256");
+    let dst_sha = dst_bin.with_extension("sha256");
+    if crate::file_requests::SIDE_FILES
+        && src_sha.exists()
+        && !is_same_file(&src_sha, &dst_sha)
+        && !is_same_file(dst_bin, &dst_sha)
+    {
+        let _ = std::fs::copy(&src_sha, &dst_sha);
+    }
+    Ok(())
+}
+
 /// Runs a controller's or key's action on the pedal. Previous / next preset step the way the
 /// footswitch does (Stage view's order), which only the views know.
 fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::router::TonexAction) {
@@ -1300,5 +1388,54 @@ fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::
             tonex.apply(crate::tonex::TonexIntent::SelectBank(bank as usize));
         }
         a => tonex.apply_midi_action(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Save a copy" with the backup's own file picked (the dialog suggests its name) must leave
+    /// the backup and its `.sha256` as they are: `std::fs::copy` onto itself empties the file.
+    #[test]
+    fn a_backup_copied_over_itself_stays_whole() {
+        let dir = std::env::temp_dir().join(format!("openrig-backup-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = dir.join("stock.bin");
+        let sha = src.with_extension("sha256");
+        let payload = b"verified-stock-backup-bytes";
+        let sha_bytes = b"deadbeef  stock.bin\n";
+        std::fs::write(&src, payload).unwrap();
+        std::fs::write(&sha, sha_bytes).unwrap();
+
+        copy_backup(&src, &src).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        let alt = sub.join("..").join("stock.bin");
+        copy_backup(&src, &alt).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        let dst = dir.join("copy.bin");
+        copy_backup(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        if crate::file_requests::SIDE_FILES {
+            assert_eq!(std::fs::read(dst.with_extension("sha256")).unwrap(), sha_bytes);
+        }
+
+        // Different extension in the same directory shares `stock.sha256`: sidecar must stay whole.
+        let bak = dir.join("stock.bak");
+        copy_backup(&src, &bak).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), payload);
+        assert_eq!(std::fs::read(&sha).unwrap(), sha_bytes);
+
+        // Destination ending in `.sha256` must not have the copied backup overwritten by the sidecar.
+        let as_sha = dir.join("other.sha256");
+        copy_backup(&src, &as_sha).unwrap();
+        assert_eq!(std::fs::read(&as_sha).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

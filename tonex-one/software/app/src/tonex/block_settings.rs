@@ -91,7 +91,7 @@ impl TonexManager {
             FX_CAB1 | FX_CAB2 => x.cab_mic = Some(self.cab_mics[usize::from(block == FX_CAB2)]),
             _ => {}
         }
-        if matches!(category, FX_DELAY | FX_MOD | FX_MOD2) {
+        if pod_midi::tonex_tempo::tempo_kind(block, self.fx[block].model).is_some() {
             x.tempo = Some(self.tempo.get(block));
         }
         if block < FX_NUM_BLOCKS {
@@ -200,10 +200,9 @@ impl TonexManager {
                 }
             }
         }
-        if let Some(vol) = x.fx_out_vol {
-            if norm_fx_out_vol(vol) != norm_fx_out_vol(self.v16_extras.fx_out_vol[block]) {
-                self.apply(TonexIntent::SetV16FxOutVol { block, vol });
-            }
+        let target_vol = x.fx_out_vol.unwrap_or(0);
+        if norm_fx_out_vol(target_vol) != norm_fx_out_vol(self.v16_extras.fx_out_vol[block]) {
+            self.apply(TonexIntent::SetV16FxOutVol { block, vol: target_vol });
         }
     }
 }
@@ -372,5 +371,17 @@ mod tests {
         assert!(m.fx_tone.comp_hiss_guard());
         m.apply(TonexIntent::PasteFxBlock(FX_COMP));
         assert!(!m.fx_tone.comp_hiss_guard());
+    }
+
+    #[test]
+    fn legacy_block_extras_without_fx_out_vol_resets_hidden_trim() {
+        let mut m = mgr();
+        m.apply(TonexIntent::SetV16FxOutVol { block: FX_COMP, vol: 90 });
+        assert_eq!(m.v16_extras.fx_out_vol[FX_COMP], 90);
+        let mut legacy = m.block_extras(FX_COMP);
+        legacy.fx_out_vol = None;
+        let (model, p) = (fx_sub_model(FX_COMP, m.fx[FX_COMP].model), m.fx[FX_COMP].p);
+        m.apply(TonexIntent::ApplyFxPreset { block: FX_COMP, model, p, extras: Some(legacy) });
+        assert_eq!(m.v16_extras.fx_out_vol[FX_COMP], 0);
     }
 }

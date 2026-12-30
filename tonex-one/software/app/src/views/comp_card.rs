@@ -81,9 +81,21 @@ pub fn show(
     let m = if enabled { meter } else { CompMeter::default() };
     meters::gain_meter(ui, "Gain", enabled.then_some(m.gain_db), GAIN_SCALE_DB);
     let lvl = |d: Option<f32>| if enabled { d } else { None };
-    meters::level_row(ui, "In", lvl(m.in_db), "Level going into the compressor (peak).");
-    meters::level_row(ui, "Out", lvl(m.out_db), "Level coming out of the compressor (peak): even picking shows as a steady Out.");
-    if enabled && (m.gain_db != 0.0 || m.in_db.is_some()) {
+    meters::level_row_range(
+        ui,
+        "In",
+        lvl(m.in_db),
+        -96.0,
+        "Level going into the compressor (peak, -96..0 dBFS on FW v1.4.29+).",
+    );
+    meters::level_row_range(
+        ui,
+        "Out",
+        lvl(m.out_db),
+        -96.0,
+        "Level coming out of the compressor (peak, -96..0 dBFS on FW v1.4.29+): even picking shows as a steady Out.",
+    );
+    if enabled && (m.gain_db != 0.0 || m.in_db.is_some() || m.out_db.is_some()) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
 }

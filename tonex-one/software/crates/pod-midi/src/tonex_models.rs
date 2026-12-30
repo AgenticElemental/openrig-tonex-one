@@ -19,13 +19,49 @@ pub const CAT_AMP: u8 = 32;
 /// Category byte of the Cab blocks (custom IR or built-in cab) in block records.
 pub const CAT_CAB: u8 = 33;
 
-/// Model pickers: index = model byte.
-pub const GATE_MODELS: [&str; 3] = ["Classic Gate", "Hard Metal Gate", "Downward Expander"];
+/// Model pickers: index = model byte (except `GATE_MODELS`, which carries explicit bytes because
+/// Gate sub 3 is reserved for [`crate::tonex::FX_MODEL_TWIN_ECHO`]).
+pub const GATE_MODELS: [(u8, &str); 4] = [
+    (0, "Classic Gate"),
+    (1, "Hard Metal Gate"),
+    (2, "Downward Expander"),
+    (crate::tonex::FXGATE_SOFT, "Soft Gate"),
+];
 pub const DRIVE_MODELS: [&str; 7] =
     ["Green 808 Overdrive", "Mythic Centaur OD", "Rodent Distortion", "Big Pi Fuzz", "Brit Blues OD", "Treble Booster", "Yellow Super OD"];
-pub const FILTER_MODELS: [&str; 5] =
-    ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter"];
-pub const MOD_MODELS: [&str; 5] = ["Stereo Chorus", "Tri-Chorus", "Classic Flanger", "Jet Thru-Zero Flanger", "Pitch Vibrato"];
+pub const FILTER_MODELS: [&str; 6] =
+    ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter", "Ring Modulator"];
+pub const MOD_MODELS: [&str; 8] = [
+    "Stereo Chorus",
+    "Tri-Chorus",
+    "Classic Flanger",
+    "Jet Thru-Zero Flanger",
+    "Pitch Vibrato",
+    "Modern Stereo Widener",
+    "Classic Haas Widener",
+    "Stereo Expander",
+];
+/// Mod 1 models grouped for the inspector picker: (heading, [(model byte, name)]).
+pub const MOD_GROUPS: [(&str, &[(u8, &str)]); 2] = [
+    (
+        "Modulation",
+        &[
+            (0, "Stereo Chorus"),
+            (1, "Tri-Chorus"),
+            (2, "Classic Flanger"),
+            (3, "Jet Thru-Zero Flanger"),
+            (4, "Pitch Vibrato"),
+        ],
+    ),
+    (
+        "Stereo",
+        &[
+            (5, "Modern Stereo Widener"),
+            (6, "Classic Haas Widener"),
+            (7, "Stereo Expander"),
+        ],
+    ),
+];
 pub const MOD2_MODELS: [&str; 7] =
     ["4-Stage Phaser", "8-Stage Phaser", "Optical Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker", "Pattern Slicer"];
 pub const PITCH_MODELS: [&str; 8] = [
@@ -53,7 +89,7 @@ pub const DELAY_MODELS: [&str; 9] = [
 pub const REVERB_MODELS: [&str; 8] =
     ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
-pub const EXT_MODELS: [&str; 7] = [
+pub const EXT_MODELS: [&str; 8] = [
     "Dynamic EQ",
     "Airwindows Galactic",
     "Airwindows kCyberCity",
@@ -61,6 +97,7 @@ pub const EXT_MODELS: [&str; 7] = [
     "Lo-Fi Reverb",
     "String Resonator",
     "FX Feedback Looper",
+    "Attack Doubler",
 ];
 pub const FREEZE_MODELS: [&str; 4] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)", "Auto Swell", "Sample Grabber"];
 pub const DRIVE2_MODELS: [&str; 6] = [
@@ -175,7 +212,6 @@ pub fn offered_models() -> Vec<OfferedModel> {
     let mut list = |category: u8, names: &[&str]| {
         out.extend(names.iter().enumerate().map(|(i, n)| OfferedModel { category, model: i as u8, name: (*n).to_string() }));
     };
-    list(FXCAT_GATE, &GATE_MODELS);
     list(FXCAT_COMP, &COMP_MODELS.map(|m| m.name));
     list(FXCAT_DRIVE, &DRIVE_MODELS);
     list(FXCAT_FILTER, &FILTER_MODELS);
@@ -195,6 +231,7 @@ pub fn offered_models() -> Vec<OfferedModel> {
         .collect();
     list(FXCAT_FEEDBACK, &feedback.iter().map(String::as_str).collect::<Vec<_>>());
     list(FXCAT_EXT, &EXT_MODELS);
+    out.extend(GATE_MODELS.iter().map(|&(model, name)| OfferedModel { category: FXCAT_GATE, model, name: name.to_string() }));
     for (_, models) in EQ_VOICING_GROUPS {
         out.extend(models.iter().map(|&(model, name)| OfferedModel { category: FXCAT_EQ, model, name: name.to_string() }));
     }
@@ -212,6 +249,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_GATE, 0, "gate.classic"),
     (FXCAT_GATE, 1, "gate.hard"),
     (FXCAT_GATE, 2, "gate.expander"),
+    (FXCAT_GATE, crate::tonex::FXGATE_SOFT, "gate.soft"),
     (FXCAT_COMP, 0, "comp.opto"),
     (FXCAT_COMP, 1, "comp.vca"),
     (FXCAT_COMP, 2, "comp.dyna"),
@@ -240,11 +278,15 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_FILTER, 2, "filter.crybaby"),
     (FXCAT_FILTER, 3, "filter.qtron"),
     (FXCAT_FILTER, 4, "filter.lfo"),
+    (FXCAT_FILTER, 5, "filter.ringmod"),
     (FXCAT_MOD, 0, "mod.chorus"),
     (FXCAT_MOD, 1, "mod.tri_chorus"),
     (FXCAT_MOD, 2, "mod.flanger"),
     (FXCAT_MOD, 3, "mod.jet_flanger"),
     (FXCAT_MOD, 4, "mod.vibrato"),
+    (FXCAT_MOD, 5, "mod.modern_stereo"),
+    (FXCAT_MOD, 6, "mod.classic_stereo"),
+    (FXCAT_MOD, 7, "mod.stereo_expander"),
     (FXCAT_MOD2, 0, "mod2.phaser4"),
     (FXCAT_MOD2, 1, "mod2.phaser8"),
     (FXCAT_MOD2, 2, "mod2.univibe"),
@@ -308,6 +350,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_EXT, 4, "ext.lofi_reverb"),
     (FXCAT_EXT, 5, "ext.resonator"),
     (FXCAT_EXT, 6, "ext.fb_looper"),
+    (FXCAT_EXT, 7, "ext.doubler"),
     (CAT_AMP, 0, "nam.capture"),
     (CAT_AMP, 1, "amp.twin"),
     (CAT_AMP, 2, "amp.bassman"),

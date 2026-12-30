@@ -8,7 +8,7 @@ use pod_midi::tonex::{
     TonexDynEqBand, TonexDynEqCfg, TonexEqBlockCut, TonexEqCutExt, TonexFxBlock, TonexKnobMap,
     TonexKnobTarget, TonexMtapCfg, TonexMtapTap, TonexMtapUnit, TonexNamCalCfg, TonexNamCalUnit,
     TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DELAY_TWIN, DYNEQ_BANDS,
-    FEEDBACK_HOLD, FXCAT_FEEDBACK, FXCAT_GATE, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_MODEL_TWIN_ECHO,
+    FEEDBACK_HOLD, FXCAT_FEEDBACK, FXCAT_GATE, FXGATE_SOFT, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_MODEL_TWIN_ECHO,
     FX_NUM_BLOCKS,
     MOD2_ROTARY_MODEL, MTAP_LEVEL_MAX, MTAP_ORIGINAL, MTAP_TAPS,
 };
@@ -72,18 +72,19 @@ fn the_twin_echo_takes_one_free_number_and_moves_no_other() {
                 assert_eq!((eff, sub), (fx_cat_to_block(m >> 3).unwrap_or(blk), m & 7), "block {blk} model {m}");
                 let own = fx_block_to_cat(eff).unwrap();
                 let hold = if own == FXCAT_FEEDBACK { FEEDBACK_HOLD } else { 0 };
-                let key = if own == FXCAT_GATE && sub > 2 { FXCAT_GATE << 3 } else { ((own << 3) | sub) & !hold };
+                let key = if own == FXCAT_GATE && sub > 2 && sub != FXGATE_SOFT { FXCAT_GATE << 3 } else { ((own << 3) | sub) & !hold };
                 assert_eq!(type_key(blk, m), key, "block {blk} model {m}");
             }
         }
     }
     for m in 0..=127u8 {
         let (cat, sub) = fx_type_parts(m);
-        let type_less_gate = cat == FXCAT_GATE && sub > 2;
+        let type_less_gate = cat == FXCAT_GATE && sub > 2 && sub != FXGATE_SOFT;
         assert_eq!(fx_type_byte(cat, sub), if type_less_gate { FXCAT_GATE << 3 } else { m }, "{m}");
     }
-    // a Gate's own slot can hold a 3: it plays the Classic Gate, not the Twin Echo that has 11 for its number
-    assert_eq!((type_key(FX_GATE, 3), type_key(FX_GATE, 11), type_key(FX_DRIVE, 12)), (8, 11, 8));
+    // a Gate's own slot can hold a 3: it plays the Classic Gate, not the Twin Echo that has 11 for its number;
+    // sub 4 (12) is Soft Gate, sub 5 (13) falls back to Classic Gate (8).
+    assert_eq!((type_key(FX_GATE, 3), type_key(FX_GATE, 11), type_key(FX_DRIVE, 12), type_key(FX_DRIVE, 13)), (8, 11, 12, 8));
 }
 
 #[test]
@@ -96,8 +97,9 @@ fn assignable_fx_encoding_bijection_exhaustive() {
             if !fx_slot_can_run(eff) {
                 continue;
             }
-            // the Gate has three types, and what would be its fourth is the Twin Echo's number
-            for sub in 0u8..(if eff == FX_GATE { 3 } else { 8 }) {
+            // Gate supports 0, 1, 2, 4 (3 is reserved for FX_MODEL_TWIN_ECHO).
+            let subs: &[u8] = if eff == FX_GATE { &[0, 1, 2, FXGATE_SOFT] } else { &[0, 1, 2, 3, 4, 5, 6, 7] };
+            for &sub in subs {
                 let enc = fx_encode_model(blk, eff, sub);
                 assert!(enc < 0x80, "encoded model byte must be 7-bit clean: {enc:#x}");
                 assert_eq!(

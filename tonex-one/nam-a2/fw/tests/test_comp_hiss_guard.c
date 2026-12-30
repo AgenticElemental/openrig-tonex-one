@@ -136,10 +136,46 @@ static void test_fx_tone_flag_wiring(void) {
     CHECK(dyna_no_hiss > dyna_default + 16.0, "NO_HISS flag disables Dyna hiss guard");
 }
 
+static void test_clean_blend_100pct_is_unity(void) {
+    printf("Clean Blend = 127 (100%% dry) is bit-exact unity for Opto, Blend, Squeezer (#171)\n");
+    const struct { uint8_t model; uint8_t blend_idx; const char *name; } cases[3] = {
+        { COMP_OPTO, 2u, "Opto" },
+        { COMP_BLEND, 1u, "Blend" },
+        { COMP_SQUEEZER, 2u, "Squeezer" },
+    };
+    for (int c = 0; c < 3; c++) {
+        for (uint8_t hg = 0u; hg <= 1u; hg++) {
+            for (int stereo = 0; stereo <= 1; stereo++) {
+                float k[4] = { 127.0f, 127.0f, 127.0f, 127.0f };
+                comp_state_t st;
+                comp_reset(&st);
+                int bad = 0;
+                long sample_t = 0;
+                for (int blk = 0; blk < 200; blk++) {
+                    float l[COMP_BLOCK], r[COMP_BLOCK], dry_l[COMP_BLOCK], dry_r[COMP_BLOCK];
+                    for (int i = 0; i < (int)COMP_BLOCK; i++) {
+                        float xl = 0.25f * (float)sin(PI2 * 220.0 * (double)(sample_t + i) / SR);
+                        float xr = stereo ? 0.18f * (float)cos(PI2 * 330.0 * (double)(sample_t + i) / SR) : xl;
+                        dry_l[i] = l[i] = xl;
+                        dry_r[i] = r[i] = xr;
+                    }
+                    comp_process(&st, cases[c].model, k, hg, l, r);
+                    if (memcmp(l, dry_l, sizeof(l)) != 0 || memcmp(r, dry_r, sizeof(r)) != 0) {
+                        bad = 1;
+                    }
+                    sample_t += (long)COMP_BLOCK;
+                }
+                CHECK(!bad, "%s (hiss_guard=%u stereo=%d) Clean Blend=127 was not bit-exact", cases[c].name, hg, stereo);
+            }
+        }
+    }
+}
+
 int main(void) {
     test_feedforward_models();
     test_ota_feedback_models();
     test_fx_tone_flag_wiring();
+    test_clean_blend_100pct_is_unity();
     printf(g_failed ? "test_comp_hiss_guard: FAILED\n" : "test_comp_hiss_guard: all passed\n");
     return g_failed;
 }

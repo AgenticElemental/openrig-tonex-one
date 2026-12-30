@@ -956,7 +956,12 @@ pub fn translate_snapshot_to_tonex(snapshot: &RigSnapshot) -> Translation {
                 None
             }
         } else if let Some(eff_blk) = pod_midi::tonex::fx_cat_to_block(cat) {
-            if let Some(lim) = fx_category_limit(eff_blk) {
+            let lim = if eff_blk == FX_MOD {
+                pod_midi::tonex::mod1_uses_pool(sub).then_some(pod_midi::tonex::MOD1_POOL_LIMIT)
+            } else {
+                fx_category_limit(eff_blk)
+            };
+            if let Some(lim) = lim {
                 let c = cat_counts.entry(eff_blk).or_insert(0);
                 if *c >= lim {
                     losses.push(TranslationLoss {
@@ -1096,6 +1101,7 @@ pub fn default_fx_state(slot: u8) -> TonexFxState {
         nam2_ready: false,
         cab1_ir_ready: false,
         cab2_ir_ready: false,
+        cab1_ir_mode: 0,
         order: pod_midi::tonex::DEFAULT_CHAIN_ORDER,
         lanes: pod_midi::tonex::default_block_lanes(),
         split: TonexSplitCfg::default(),

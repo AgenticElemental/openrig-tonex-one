@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "fx.h"
 #include "cold.h"
+#include "cab_ir_ac200.h"
 
 /* 1024-sample (21.33 ms @ 48 kHz) Zero-Latency Partitioned-FFT Cabinet IR + Dual-Mic Studio Engine!
  * Partition size B = 48 samples (matches DSP_BLOCK_SIZE), FFT size N = 128, 22 partitions = 1056 >= 1024.
@@ -103,6 +104,7 @@ void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
  * memory: CAB 2 passes audio through until a 1024-sample IR or built-in cab loads into CAB 1. */
 #define CAB_LONG_SAMPLES 2048u
 void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB_IR_SAMPLES], float scale);
+void cab_ir_load_ac200(const int16_t pcm[CAB_AC200_SAMPLES], float scale);
 int  cab_ir_long_active(void);
 
 /* Set Dual-Mic + Position config on active unit (re-synthesizes built-in cab IR in 58 us!) */
@@ -114,11 +116,20 @@ void cab_ir_load_builtin(int unit, uint8_t model);
 
 /* Preset switch, at 0.0 with the chain not running (dsp.c commit_step): stores the unit's mic
  * setup and queues the built-in cab it needs for block model `fx_model`, built in slices by
- * cab_ir_switch_step, so cab_ir_process finds it ready. Load the preset's custom IRs first, and
- * begin unit 0 before unit 1. */
+ * cab_ir_switch_step, so cab_ir_process finds it ready. Queue the preset's custom IRs first
+ * (cab_ir_switch_begin_custom_*), and begin unit 0 before unit 1. */
 COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
+COLD_TEXT void cab_ir_switch_begin_custom_i16(int unit, const int16_t *pcm, float scale);
+COLD_TEXT void cab_ir_switch_begin_custom_dual_i16(const int16_t *pcm1, float scale1,
+                                                   const int16_t *pcm2, float scale2,
+                                                   const cab_mic_cfg_t *cfg);
+COLD_TEXT void cab_ir_switch_begin_custom_long(const int16_t *head, const int16_t *tail, float scale);
+COLD_TEXT void cab_ir_switch_begin_custom_ac200(const int16_t *pcm, float scale);
+COLD_TEXT void cab_ir_switch_cancel(int unit);
+COLD_TEXT void cab_ir_switch_leave_long(void);
 /* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
 int  cab_ir_switch_step(void);
+int  cab_ir_switch_busy(void);
 
 /* Process 48-sample stereo block through Cab unit (0=CAB1, 1=CAB2):
  *   b->model: 0=Custom .wav IR, 1..16=Built-in Cab + Dual-Mic Studio Positioning
@@ -126,6 +137,7 @@ int  cab_ir_switch_step(void);
  *   b->p[1]:  High Cut LPF (2.0..18.0 kHz)
  *   b->p[2]:  Level (-12..+12 dB, 64=0 dB)
  *   b->p[3]:  Align Delay (0.0..5.0 ms for dual-cab phase alignment / stereo width) */
-void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void cab_ir_on_audio_mode_change(void);
 
 #endif /* TONEX_CAB_IR_H */

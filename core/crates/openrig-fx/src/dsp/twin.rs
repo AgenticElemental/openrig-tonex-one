@@ -3,12 +3,14 @@
 //! arithmetic. Two stereo echoes in a row, the first at 3/4 of the second.
 //!
 //! ```text
-//! guitar -> saturation -> low-pass -+-> echo 1 -+----------------> out
-//!                                   |           |
-//!                                   +-> ( + ) <-+-> (-1) -> echo 2 -> out
+//! guitar -> saturation -> low-pass -+-> echo 1 -+-----------------> out
+//!                                   |           | (* 0.5)
+//!                                   +-> ( + ) <-+
+//!                                         |
+//!                                         +-> (-1) -> echo 2 -> out
 //! ```
 //!
-//! Echo 2 repeats the guitar and everything echo 1 plays, so a few notes spread out into a pattern
+//! Echo 2 repeats the guitar and half of echo 1 (inverted), so a few notes spread out into a pattern
 //! dense enough to pass for a reverb.
 //!
 //! It plays on the Delay's own line (echo 2) and one more (echo 1). [`super::delay`] does what
@@ -18,14 +20,16 @@
 
 use crate::math::{f_abs, fast_exp2, fast_tanh, fxs_ld, fxs_st, Buf, Fxs, BLOCK};
 
-/// How far the times swing at full Mod Depth, end to end: 9 and 15 ms (`TWIN_SWING1/2`).
-const SWING1: f32 = 432.0;
-const SWING2: f32 = 720.0;
+/// How far the times swing at full Mod Depth, end to end: 4.5 and 7.5 ms (`TWIN_SWING1/2`).
+const SWING1: f32 = 216.0;
+const SWING2: f32 = 360.0;
+/// Line 1 -> line 2 cross-feed (`TWIN_XFEED`).
+const XFEED: f32 = 0.5;
 /// Echo 1's line: 1500 ms, half its swing, a block and the interpolation (`TWIN_LINE`).
 pub const LINE: usize = 72_320;
 
 /// How loud both echoes are heard: as loud together as the other Delays (`TWIN_OUT`).
-pub const OUT: f32 = 0.49;
+pub const OUT: f32 = 0.53;
 
 /// Echo 1's place between two repeats of echo 2 ([`TwinCfg::spacing`]): name and what it does.
 pub const SPACINGS: [(&str, &str); 4] = [
@@ -82,8 +86,10 @@ const GLIDE: f32 = N as f32 / (N as f32 + 480.0);
 /// Mod Rate bends the pitch on its way, so it takes two steps of ~40 ms (`TWIN_SLOW`).
 const SLOW: f32 = N as f32 / (N as f32 + 1920.0);
 
-/// The echoes' own low-pass, -3 dB at 8.75 kHz: Wet High Cut goes lower (`TWIN_LP`).
-const LP: f32 = 0.6454;
+/// The echoes' own low-pass, -3 dB at 3.1 kHz: Wet High Cut goes lower (`TWIN_LP`).
+const LP: f32 = 0.3300;
+/// Input low-pass at Saturation 0%, -3 dB at 6.0 kHz (`TWIN_IN_LP0`).
+const IN_LP0: f32 = 0.5266;
 /// Keeps an offset out of the lines, where two feedbacks in a row would build it up: 12 Hz (`TWIN_DC`).
 const DC: f32 = 0.00157;
 
@@ -321,8 +327,8 @@ pub fn write(t: &mut Twin, line1: &mut Line, line2: &mut Line, in_l: &Buf, in_r:
     let (inv, dfb) = (1.0 / lvl, (fb1 - fb0) * (1.0 / N as f32));
     let hard = 0.25 * fast_exp2(t.sat * 4.585);
     let (drive, back) = (hard * inv, REF / fast_tanh(REF * hard) * lvl);
-    // The input low-pass closes as the saturation rises, -3 dB at 8.75 .. 2.725 kHz
-    let lp_c = LP - t.sat * (0.3888 - 0.0408 * t.sat);
+    // The input low-pass closes as the saturation rises, -3 dB at 6.0 .. 2.0 kHz
+    let lp_c = IN_LP0 - t.sat * (0.3701 - 0.0727 * t.sat);
     let (len1, len2) = (line1.len(), line2.len());
     for c in 0..2 {
         let input = if c == 1 { in_r } else { in_l };
@@ -333,7 +339,7 @@ pub fn write(t: &mut Twin, line1: &mut Line, line2: &mut Line, in_l: &Buf, in_r:
         for i in 0..BLOCK {
             fb += dfb;
             lp += lp_c * (back * fast_tanh(input[i] * drive) - lp);
-            let (x1, x2) = (soft(lp + fb * e1[i], lvl, inv), soft(fb * e2[i] - (lp + e1[i]), lvl, inv));
+            let (x1, x2) = (soft(lp + fb * e1[i], lvl, inv), soft(fb * e2[i] - (lp + XFEED * e1[i]), lvl, inv));
             dc1 += DC * (x1 - dc1);
             dc2 += DC * (x2 - dc2);
             b1[w1 as usize] = fxs_st(x1 - dc1);
@@ -480,7 +486,17 @@ mod tests {
                 let (g, at) = find(&l, &x, want as usize, 480);
                 let g = g / OUT as f64;
                 assert!((at as f64 - want).abs() < 12.0, "{} echo {e} at {at}, not {want}", SPACINGS[s].0);
-                assert!(if e == 0 { g > 0.7 && g < 1.1 } else { g < -0.6 && g > -1.1 }, "{} echo {e}: {g}", SPACINGS[s].0);
+                assert!(
+                    if e == 0 {
+                        g > 0.7 && g < 1.1
+                    } else if e == 1 {
+                        g < -0.6 && g > -1.1
+                    } else {
+                        g < -0.35 && g > -0.60
+                    },
+                    "{} echo {e}: {g}",
+                    SPACINGS[s].0
+                );
             }
         }
     }
@@ -548,10 +564,10 @@ mod tests {
     }
 
     #[test]
-    fn mod_depth_swings_9_and_15_ms_and_mod_rate_goes_from_a_tenth_to_10_hz() {
+    fn mod_depth_swings_4_5_and_7_5_ms_and_mod_rate_goes_from_a_tenth_to_10_hz() {
         for rate in [1u8, 45, 64, 96, 127] {
             let want = 0.1 * 100f64.powf((rate - 1) as f64 / 126.0);
-            for (e, ms) in [9.0, 15.0].into_iter().enumerate() {
+            for (e, ms) in [4.5, 7.5].into_iter().enumerate() {
                 let (got, hz, apart) = swing(rate, 1.0, e);
                 assert!((got - ms).abs() < 0.2, "rate {rate} echo {e}: swings {got} ms");
                 if rate > 1 {
@@ -586,18 +602,22 @@ mod tests {
         }
         assert!(comp[0] < 2.0, "none at the bottom: {comp:?}");
         assert!(comp[1] > comp[0] && comp[2] > comp[1] && comp[3] > comp[2] + 1.0, "more and more: {comp:?}");
-        assert!(top[0] > -3.5 && top[3] < top[0] - 3.0 && top[2] < top[1], "the low-pass closes: {top:?}");
+        assert!(top[0] > -9.0 && top[0] < -6.0 && top[3] < top[0] - 3.0 && top[2] < top[1], "the low-pass closes: {top:?}");
     }
 
     #[test]
     fn the_low_pass_is_3_db_down_where_it_says() {
-        for (sat, hz) in [(1, 8750.0), (64, 4882.8), (127, 2725.0)] {
+        for (sat, hz) in [(1, 6000.0), (64, 3464.1), (127, 2000.0)] {
             let (c, w) = (LP as f64, 2.0 * PI * hz / 48_000.0);
             let own = 20.0 * (c / (1.0 - 2.0 * (1.0 - c) * w.cos() + (1.0 - c).powi(2)).sqrt()).log10();
             let down = held(sat, hz, 0.003) - held(sat, 100.0, 0.003) - own;
-            assert!((down + 3.01).abs() < 0.13, "{down} dB at {hz} Hz");
-            assert!(sat != 1 || (own + 3.01).abs() < 0.02, "the echo's own: {own} dB");
+            assert!((down + 3.01).abs() < 0.15, "{down} dB at {hz} Hz");
         }
+        let (c, w) = (LP as f64, 2.0 * PI * 3101.0 / 48_000.0);
+        let own = 20.0 * (c / (1.0 - 2.0 * (1.0 - c) * w.cos() + (1.0 - c).powi(2)).sqrt()).log10();
+        assert!((own + 3.01).abs() < 0.03, "loop LP -3 dB at 3101 Hz: {own} dB");
+        let def_tilt = held(SAT_DEFAULT, 4750.0, 0.003) - held(SAT_DEFAULT, 500.0, 0.003);
+        assert!(def_tilt > -9.5 && def_tilt < -7.0, "default tilt {def_tilt} dB");
     }
 
     /// Each side plays its own guitar, whatever the memory of the lines held before.

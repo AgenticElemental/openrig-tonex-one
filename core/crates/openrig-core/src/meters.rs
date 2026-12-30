@@ -93,13 +93,28 @@ pub fn gain_meter(
 /// Level row: peak level `db` in dBFS on a -60..0 dB bar (`None` = silent or off), green / orange
 /// above -12 / red above -3.
 pub fn level_row(ui: &mut egui::Ui, label: &str, db: Option<f32>, hint: &str) -> egui::Response {
+    level_row_range(ui, label, db, -60.0, hint)
+}
+
+/// Level row with a custom floor in dBFS (`floor_db..0 dB`, e.g. `-96.0`), green / orange above
+/// -12 / red above -3 (`None` or non-finite = silent or off).
+pub fn level_row_range(
+    ui: &mut egui::Ui,
+    label: &str,
+    db: Option<f32>,
+    floor_db: f32,
+    hint: &str,
+) -> egui::Response {
+    let db = db.filter(|d| d.is_finite());
+    let floor_db = if floor_db.is_finite() { floor_db.min(-1.0) } else { -60.0 };
+    let span = -floor_db;
     ui.horizontal(|ui| {
         row_label(ui, label);
         let (rect, resp) = bar_rect(ui, 6.0);
         let p = ui.painter();
         track(p, rect);
         if let Some(d) = db {
-            let frac = ((d + 60.0) / 60.0).clamp(0.0, 1.0);
+            let frac = ((d - floor_db) / span).clamp(0.0, 1.0);
             if frac > 0.004 {
                 let mut fill = rect;
                 fill.max.x = rect.min.x + rect.width() * frac;

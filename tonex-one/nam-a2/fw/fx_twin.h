@@ -3,14 +3,16 @@
 
 /* Twin Echo (Delay sub-model FXDLY_TWIN): two stereo echoes in a row, the first at 3/4 of the second.
  *
- *   guitar -> saturation -> low-pass -+-> echo 1 -+----------------> out
- *                                     |           |
- *                                     +-> ( + ) <-+-> (-1) -> echo 2 -> out
+ *   guitar -> saturation -> low-pass -+-> echo 1 -+-----------------> out
+ *                                     |           | (* 0.5)
+ *                                     +-> ( + ) <-+
+ *                                           |
+ *                                           +-> (-1) -> echo 2 -> out
  *
- * Echo 2 repeats the guitar and everything echo 1 plays, so a few notes spread out into a pattern dense enough
- * to pass for a reverb. Written from Robert Keeley's public description of the "halo" sound he built with Andy
- * Timmons (Fractal forum): the order of the parts, the 3/4, the turned phase, the filters' range and how far each
- * echo's time swings are his; the curves in between are ours. No code or measurement of a pedal went into it.
+ * Echo 2 repeats the guitar and half of echo 1 (inverted), so a few notes spread out into a pattern dense enough
+ * to pass for a reverb. The original topology followed Robert Keeley's public description of the "halo" sound
+ * (Fractal forum); cross-feed, filter corners, modulation swing, and output level were subsequently calibrated
+ * against community stereo A/B measurements (no pedal code or firmware was used).
  *
  * It plays on the Delay's own line (echo 2) and one more in SDRAM (echo 1). fx.c does what every Delay does:
  * trails, ducking, kill dry, mix and the wet cuts, which act on both echoes. Both echoes are far longer than an
@@ -23,14 +25,16 @@
 #include "dsp_math.h"
 #include "fx_store.h"
 
-/* How far the times swing at full Mod Depth, end to end: 9 and 15 ms */
-#define TWIN_SWING1 432.0f
-#define TWIN_SWING2 720.0f
+/* How far the times swing at full Mod Depth, end to end: 4.5 and 7.5 ms */
+#define TWIN_SWING1 216.0f
+#define TWIN_SWING2 360.0f
+/* Line 1 -> line 2 cross-feed (matches stereo hardware measurement) */
+#define TWIN_XFEED  0.5f
 /* Echo 1's line: 1500 ms, half its swing, a block and the interpolation */
 #define TWIN_LINE   72320u
 
 /* How loud both echoes are heard: as loud together as the other Delays */
-#define TWIN_OUT 0.49f
+#define TWIN_OUT 0.53f
 
 /* Echo 1's place between two repeats of echo 2 (setting Spacing) */
 enum { TWIN_3_4 = 0, TWIN_2_3, TWIN_1_2, TWIN_GOLDEN, TWIN_SPACINGS };
@@ -65,7 +69,7 @@ typedef struct {
 } twin_line_t;
 
 /* What one block of the lines plays: [echo][left / right] */
-typedef float twin_wet_t[2][2][DSP_BLOCK_SIZE];
+typedef float twin_wet_t[2][2][DSP_MAX_BLOCK_SIZE];
 
 /* The block's worth of both echoes. time: echo 2's, in samples; depth: Mod Depth, 0..1.
  * line1 is the Twin Echo's own (its wr and heard are filled in here), line2 the Delay's. */
@@ -73,8 +77,8 @@ EXT_ITCM void twin_read(twin_t *T, twin_line_t *line1, const twin_line_t *line2,
 
 /* Puts the guitar and what came out of the echoes (after the wet cuts) back in. fb: feedback before and after
  * the block; lvl: the level the signal has here (fx_set_time_fx_level). Moves line1 and line2 on. */
-EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_BLOCK_SIZE],
-                         const float in_r[DSP_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl);
+EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_MAX_BLOCK_SIZE],
+                         const float in_r[DSP_MAX_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl);
 
 /* The longest it may be silent between two echoes, in samples */
 static inline DSP_ALWAYS_INLINE uint32_t twin_longest(const twin_t *T) {

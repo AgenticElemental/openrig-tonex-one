@@ -2,6 +2,214 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3] - 2026-12-30
+
+Full release with bundled firmware **v1.4.41** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta BLE + USB).
+
+### Added
+- **Per-Preset Gapless Scenes (up to 4 per preset):** Clickless (< 0.1 ms) switching sharing loaded NAM 1/2 captures and Cab 1/2 IRs with Delay/Reverb trails preserved, attached Scene Tab Bar (`Scene 1..4` + `+`), inline double-click rename, Startup Scene pre-selection (`Set as Startup Scene` and sidebar `Scenes` submenu without switching away), direct `Slot + Scene` MIDI/Key jump (`SELECT_SLOT_SCENE` and onboard pedal MIDI), and TONEX Pedal 8-character OLED scene names (`S2 LEAD` flash + idle scroll).
+- **TONEX Pedal Stompbox Mode (`FS A / B / C`) & EXT CONTROL Single/Dual External Footswitches:** Hold `MODEL` 0.8 s to cycle `Preset -> Stomp -> Looper`; assign `FS A / B / C` per preset to any block, Scene 1..4, Next/Prev Scene, Tap Tempo, momentary Freeze, Bypass, Tuner, Trails, Split, Delay Kill Dry, Output Phase Invert, or Preset step. Rear `EXT CONTROL` jack supports both continuous Expression Pedals (default Output Master Volume `MVOL`, reassignable per preset, shorted-plug guard + Roland/Boss/IK & Yamaha/M-Audio auto-polarity) and Single (TS) / Dual (TRS) External Footswitches (Momentary NO/NC or Latching) active in all modes.
+- **OUTPUT Phase Invert (180 deg) & 6 x 200 ms Acoustic IR Slots:** Clickless per-preset output polarity flip (mappable to MIDI/keyboard/footswitch with trails preserved) and 6 persistent 200 ms Cab 1 acoustic IR slots (`0x6B 0x0C`).
+- **New DSP Effects:** Soft Gate (`gate.soft`, C1 soft knee with fast 5..800 ms exponential Decay and opening-focused Softness), Ring Modulator (`filter.ringmod`, newest-anchored fast YIN pitch tracking or manual 20 Hz..5 kHz carrier), and four Stereo Wideners & Attack Doubler (`Modern Stereo`, `Classic Haas`, `Stereo Expander`, `Attack Doubler`).
+- **Global Runtime Audio Mode Switch:** Switch live between **Low Latency** (12-sample) and **High Headroom** (48-sample) in the Output block without reflashing.
+- **Editor Workflow & MIDI Reliability:** Right-click `Copy` / `Paste (Overwrite)` / `Paste After` / `Duplicate Block` on the signal chain, one-click outside-menu pass-through on desktop, live MIDI input monitor in Controllers -> MIDI (including unmapped controls), stale WinMM/OS MIDI handle recovery across sleep/resume, Windows BLE-MIDI discovery for M-VAVE / Sinco controllers, TONEX ONE+ raw GATT BLE transport (Windows), and smoother Left/Right keyboard focus in the TONE3000 browser.
+
+### Changed & Fixed
+- **Hardware-capability UI gating:** ToneX One, TONEX ONE+, and fresh offline sessions hide TONEX Pedal-only `FS A/B/C` and `EXT CONTROL` options; TONEX Pedal automatically switches between Expression Pedal and External Footswitch UI based on the `EXT CONTROL jack` mode.
+- **Twin Echo stereo calibration:** Matched Keeley Halo stereo cross-feed, loop darkening, input low-pass, modulation swing, and output level.
+- **Click-free volume/level smoothing & gate/meter polish:** 2-stage per-sample smoothing on Input Trim, per-block Output Level, NAM gain, Built-in Amp, Drive, Reverb, EQ, and v1.6 FX mixes; closed-on-boot Noise Gate + smooth Classic Gate / Downward Expander envelopes; -96..0 dBFS frame-integrated Compressor meters; 20 dB more sensitive YIN tuner; exact Cab trig fixing 160 Hz bass resonance; AK4619VN `SDOPH=1` at 192 kHz TDM128; HDR ADC pre-pad handover; hardened Low Latency preset/IR switching; 4-Tap Delay prefetch fix; Compressor 100% Clean Blend pass-through guard; stock backup self-overwrite and empty-chunk pull guards.
+
+## [v1.6.3-rc.20] - 2026-12-28
+
+Test build with firmware **v1.4.35**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Twin Echo stereo calibration (Keeley Halo comparison):** Tuned `fw/fx_twin.{h,c}` and `openrig-fx` `dsp/twin.rs` using stereo A/B measurements from `Guitarcal` on the gear forum:
+  - Halved line 1 -> line 2 cross-feed (`TWIN_XFEED = 0.5`).
+  - Darkened loop low-pass to ~3.1 kHz (`TWIN_LP = 0.3300`, ~4.5 dB roll-off per feedback pass at 4-5.5 kHz vs mids).
+  - Lowered input low-pass range to 6.0..2.0 kHz across Saturation (`TWIN_IN_LP0 = 0.5266`; combined first-repeat `-3 dB` ~2.29 kHz and ~`-8.5 dB` at 4.75 kHz at default Sat 30%).
+  - Halved modulation swings (`4.5 / 7.5 ms` end-to-end, `216 / 360` samples).
+  - Re-normalized `TWIN_OUT` to `0.53` to match the other delays' loudness after halving cross-feed.
+  - Per-line feedback, stereo panning, and line 2 polarity inversion remain unchanged.
+
+## [v1.6.3-rc.19] - 2026-12-28
+
+Test build with firmware **v1.4.34**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Added
+- **Soft Gate noise gate mode (`#190`):** Added a fourth Noise Gate model (`gate.soft`, `FXGATE_SOFT = 4`, skipping sub `3` which is reserved for Twin Echo) tailored for clean/low-gain tones and rolling back the guitar volume knob. Uses a wide C1 soft knee (`12..36 dB`, slope `3.0:1..1.6:1`) with smooth envelope/gain tracking (`atk_c = 0.006f`, `rel_c <= 0.004f`) and Decay (`40..800 ms`), Softness (`0..100%`), and Floor (`Mute..-6.0 dB`). Classic Gate, Hard Metal Gate, and Downward Expander remain unchanged. Mirrored in `openrig-fx`.
+
+### CI
+- **2-Mac-runner + Linux-`publish` macOS workflow:** Collapsed `macos.yml` from 5 Mac runner acquisitions down to 2 parallel `macos-latest` jobs (`test` + `build`) plus an `ubuntu-24.04-arm` `publish` job, and hardened `macos-guard.yml` and `macos-watchdog.sh` with `--failed || full` fallback and `startup_failure` fresh dispatch.
+
+## [v1.6.3-rc.18] - 2026-12-27
+
+Test build with firmware **v1.4.33**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **TONEX Pedal EXT CONTROL shorted-floor guard and auto-polarity (`#183`):** Updated `exp_pedal.h` and `exp_pedal_ik129.c` with `@AgenticElemental`'s second-board (`0x2C`) measurements confirming `AD_B1_01` is physical Tip and `AD_B1_00` is physical Ring, and that PCB series resistors (~3.3-3.5 kOhm) lift a 0-Ohm short to ~551-577 under the 22 kOhm pull-up (`0xF000`). Raised `EXP_RING_MIN` (`350 -> 800`) and `EXP_RING_LOST_MIN` (`250 -> 700`) so TS mono plugs and momentary footswitches never false-trigger expression takeover or mute Master Volume. Added symmetric non-blocking dual-polarity probing so both Roland/Boss/IK (Ring = supply, Tip = wiper) and Yamaha/M-Audio (Tip = supply, Ring = wiper) expression pedals work out of the box, with automatic toe-tie recovery. Compiled only into `ik129`; ToneX One and TONEX ONE+ are untouched.
+
+## [v1.6.3-rc.17] - 2026-12-27
+
+Test build with firmware **v1.4.32**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Added
+- **Full-size TONEX Pedal EXT CONTROL expression pedal (`#183`):** Added non-blocking RT1061 EXT CONTROL jack support (`GPIO_AD_B1_00` Tip / ADC1 IN5, `GPIO_AD_B1_01` Ring / ADC1 IN6 with 22 kOhm pull-up `0xF000`, `GPIO_B1_11` plug detect) with ratiometric `tip / ring` normalization, auto-widening toe range for 10k to 100k+ pedals, 300 ms plug debounce, and ring-loss hysteresis (based on hardware measurements and patch from `@baumgarte`). Compiled only into the `ik129` build; ToneX One and TONEX ONE+ are untouched.
+- **Assignability and clear Master Volume labeling (`#183`):** EXT CONTROL defaults to **Master Volume** on the final **Output** block and can be reassigned per preset to any block or extended parameter via right-click ("EXT CONTROL (Expression Pedal)") or the Pedal knobs drawer (`0x6B 0x0B` SysEx). Relabeled the pedal OLED readout from `VOL ` to **`MVOL`** and added an `EXT` badge and tooltip on Output **Master Vol** so there is no ambiguity that it controls the final Output block master volume.
+
+## [v1.6.3-rc.16] - 2026-12-27
+
+Test build with firmware **v1.4.31**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Classic Gate abrupt opening and Downward Expander transition crackle (`#190`):** Softened Classic Gate attack (`atk_c = 0.010f`, ~2.1 ms tau, also used during hold) so opening is smooth instead of jumping near full scale in 1 ms. Smoothed Downward Expander envelope and gain tracking (`env` attack `0.02f`, release `0.00018f..0.00012f`, `atk_c = 0.005f`, `rel_c <= 0.008f`) so low-string waveform cycles no longer modulate the transition knee (reported by `@danielrigler`). Mirrored in `openrig-fx` `dsp/gate.rs`.
+
+## [v1.6.3-rc.15] - 2026-12-27
+
+Test build with firmware **v1.4.30**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Frame-integrated Compressor Gain meter (`#187`):** Accumulates `in_e` and `out_e` across the full 40 ms meter frame in `fx_process_comp` / `fx_take_comp_meters` instead of latching the single worst 12-sample or 48-sample block energy ratio. Eliminates filter phase-shift zero-crossing spikes on Squeezer (150 Hz HPF) and Dyna/Ross (LPF) in both Low Latency and High Headroom modes, and removes a per-block `fast_log2` from the audio path (reported by `@danielrigler`).
+- **Noise gate initializes closed on load/boot (`#188`):** Changed initial `gate_gain` from `1.0f` to `0.0f` in `fx_reset_slot_state` and `openrig-fx` `GateState::default()` so unhanded preset loads and boot never spike hiss/amp noise before closing, while preset-to-preset gate handover continues to preserve live state (reported by `@danielrigler`).
+- **Stock backup self-overwrite guard (PR `#185`):** `copy_backup` compares canonical paths before copying so saving a backup over itself in the backups folder never truncates it to 0 bytes (contributed by `@FatherYamal`).
+- **Import from pedal empty-chunk guard (PR `#186`):** `run_pedal_pull` treats an `ok` empty chunk as a failed attempt instead of resetting retries and looping forever (contributed by `@FatherYamal`).
+
+## [v1.6.3-rc.14] - 2026-12-27
+
+Test build with firmware **v1.4.29**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Higher tuner sensitivity (`#184`):** Lowered the YIN pitch detector energy gate by 20 dB (from ~`-54 dBFS` to ~`-74 dBFS RMS`) in both visual active and background tracking modes (`fw/tuner.c` and `openrig-fx` `dsp/tuner.rs`) so quiet single-coil and decaying notes lock cleanly while ambient noise floor stays unlocked (reported by `@danielrigler`).
+- **Wide-range Compressor In/Out and Gain meters (`#184`):** Lowered the Compressor Gain meter gate from `-70 dBFS` to `-90 dBFS` (with `1e-14f` log denominator bias), appended 20 backward-compatible wide-range In/Out peak bytes (`0` = silent, `1..127` = `-94.5..0.0 dBFS` at `0.75 dB/step`) to the `0x42` Meters SysEx (`101 -> 121` bytes while keeping `env_trig_cc` at `len - 2` for older apps), added `openrig_core::meters::level_row_range` displaying `-96..0 dBFS` in the Compressor card, and lowered `CompMeter::follow()` decay floor to `-96 dBFS`. Older firmware (`< v1.4.29`) falls back cleanly to the legacy `-63.5..0 dBFS` bytes.
+
+## [v1.6.3-rc.13] - 2026-12-27
+
+Test build with firmware **v1.4.28**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **4-Tap Delay 127% CPU spike and chirp on preset switch (`#182`):** Fixed an unbounded silence-zeroing loop in the 4-Tap Delay prefetch path (`fw/fx.c`) that iterated `mt_off[k] - heard` times per tap per audio block whenever a newly switched 4-Tap preset had `heard < mt_off[k]` (spinning 60,000-120,000+ iterations per block and starving the DAC with both Trails ON and Trails OFF). The prefetch path now skips SDRAM fetches and uses `memset` when the entire window predates `heard`, and only loops over `[0..zero_end]` otherwise. Added `test_prefetch_zero_heard_exact()` in `fw/tests/test_multitap.c` (reported by `@danielrigler`).
+- **Inline High DSP CPU banner grace window (`#182`):** Gated the inline High DSP CPU banner (`views/tonex.rs`) with `cpu_warn_suppressed()` so it shares the same 1500 ms preset-switch grace window as the popup modal.
+
+## [v1.6.3-rc.12] - 2026-12-27
+
+Test build with firmware **v1.4.27**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Built-in cab 160 Hz bass resonance (`#181`):** Extended `cab_sin` to degree 11 and replaced `cab_cos(x)` with a direct degree-12 even cosine polynomial in both firmware (`fw/cab_ir.c`) and `openrig-fx` (`dsp/cab.rs`), fixing `cab_cos(0) = 0.999843` which skewed low-frequency HPF/shelf/peak filters by `+17 to +30 dB` near 160 Hz across all 16 built-in cabs and the Low Cut knob (reported by `@baumgarte`). `amp_sim` was intentionally left untouched so existing amp voices stay unchanged. Added `test_cab_bass.c` (48-sample and 12-sample) and Rust regression test.
+- **Low Latency preset loading CPU spikes and chirpy audio (`#182`):** Sliced custom IR partition loading (single 1024, dual mix, long 2048) via `cab_ir_switch_begin_custom_*`, raised Low Latency `bg_min_tx` from `blk + 8` to `2 * blk + 4` (`28` frames), halved `SW_REST_COLS` to `128`, tightened Low Latency `TAIL_FITS` to `80%`, gated `nam_blend` out in Low Latency when spillover tails are active or peak+NAM exceeds `7/8` budget, averaged `cpu_pct_x10` over the 4-block NUPC cycle in Low Latency, and added a `1500 ms` preset-switch CPU warning grace window in the desktop/mobile app (reported by `@danielrigler`). Added sliced custom IR bit-exact host tests in `test_runtime_audio_mode.c`.
+
+### Added
+- **Windows BLE-MIDI controller discovery for non-standard advertisers (PR `#180`):** Discovers M-VAVE / Sinco and other known BLE-MIDI foot controllers that omit the standard BLE-MIDI UUID from primary advertisements, while keeping connect-time GATT discovery strictly gated on `MIDI_SERVICE` + `MIDI_IO` (contributed by `@AgenticElemental`).
+
+### Changed
+- **Faster GitHub Actions CI workflows:** Switched Linux tests and `macos-guard.yml` to `ubuntu-24.04-arm` with `mold` and cached `.deb` packages, sharded Linux and Windows into 4 parallel test shards and macOS into 2 workspace test shards (4 concurrent Mac jobs) running alongside parallel release build legs, added pruned mtime-aware caching (`ci_cache_prep.py`), disabled test debuginfo/tracing in CI, and made `AudioRouteHandle` spawn lazily.
+
+## [v1.6.3-rc.11] - 2026-12-27
+
+Test build with firmware **v1.4.26**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Volume, level, and mix sweep clicks (`#170`):** Smoothed all remaining volume/level/mix paths that still jumped or had sharp slope corners under expression pedal sweeps (reported by `@bassyonke42`):
+  - **Global Input Trim (`CC 25`):** Added 2-stage per-sample `0.008f` slew (matching Master Volume) and removed the redundant `dsp_set_input_pad()` call on every Input Trim CC update.
+  - **Per-block Output Level (`fx_out_vol`, including Reverb Output Level):** Upgraded from 1-stage `0.01f` to 2-stage `0.008f` slew in both settled and crossfading paths.
+  - **NAM Input Gain, Output Level, and Mix:** Switched `run_nam()` to use 2-stage glided `fb->k[0..2]` (`nam_gain_of_k()`) instead of raw jumping `fb->set.p[0..2]`.
+  - **Built-in Amp Sim Gain, Master, and Level:** Added per-sample linear ramping across each DSP block instead of block-stepped gain changes.
+  - **Reverb Mix > 50% dry cut (`dry_cut_slew`):** Replaced the fixed linear step ramp (which hit the target in ~2 samples and stair-stepped) with smooth exponential slew matching `mix_slew`.
+  - **Multi-band EQ Output Level:** Upgraded from 1-stage to 2-stage `0.008f` slew.
+  - **Drive and Drive 2 Level / Volume:** Added per-sample linear ramping for output level.
+  - **Extended Reverbs and Lo-Fi Delay (`Galactic`, `CyberCity`, `Lo-Fi Delay`, `Lo-Fi Reverb`):** Added per-sample `mix_slew` (zero ITCM/DTCM overhead).
+
+## [v1.6.3-rc.10] - 2026-12-27
+
+Test build with firmware **v1.4.25**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Faster background YIN pitch tracking for Ring Modulator and Feedbacker (PR `#159` follow-up):** Anchored background tracking (`!active`) to the newest `320` samples (`26.7 ms`, `TUNER_SNAP_TRACK = 640`), stayed armed during silence with a `2 ms` noise-gate re-check instead of sleeping `60 ms`, and increased background lag step from `4` to `12` lags/ms (~half the visual tuner's MAC budget in zero-wait ITCM). Cuts Drop C note-change latency ~3x (from `82-194 ms` down to `~36-71 ms`) with zero intermediate bogus frequencies, while leaving visual tuner mode (`active == 1`) bit-identical for `parity/`. Mirrored in `openrig-fx` Standalone DSP.
+
+## [v1.6.3-rc.9] - 2026-12-27
+
+Test build with firmware **v1.4.24**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Changed
+- **Ring Modulator direct pitch tracking (PR `#159` feedback from `@sleeping-curse`):** Removed the extra 10 ms carrier glide on accepted YIN pitch updates so tracked notes switch directly with continuous phase, while keeping 10 ms smoothing on live Ratio sweeps, Manual Frequency knob changes, Mix, and Level. Mirrored in `openrig-fx` Standalone DSP.
+
+## [v1.6.3-rc.8] - 2026-12-27
+
+Test build with firmware **v1.4.23**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Tape Cassette pulsing/phasing at low Mix with Wow & Flutter (`#177`):** Blended the dry signal with the zero-delay tape electronics (head bump, drive, slew limiting, HF rolloff) before the modulated wow/flutter transport delay instead of summing un-delayed dry against a moving delay tap. Upgraded the Tape Cassette ring buffers to `float32` (+20 KB SDRAM, 0 B DTCM/ITCM/OCRAM) so dry pass-through stays clean even above 0 dBFS, and scaled wow, flutter, L/R azimuth skew, and hiss by `mix` so partial Mix has zero comb-filter pulsing and `Mix = 0%` is clean dry unity. Reported by `@danielrigler`.
+
+## [v1.6.3-rc.7] - 2026-12-26
+
+Test build with firmware **v1.4.22**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Ring Modulator (`FILTER/5`, PR #159 by `@sleeping-curse`):** Sine ring modulator with smooth 10 ms pitch tracking (continuous `x0.05` to `x4.00` carrier ratio slider or manual `20 Hz` to `5 kHz` frequency), Level (`-12` to `+12 dB`), Mix, and input DC blocker. Runs from SDRAM `COLD_TEXT` (0 B ITCM/OCRAM cost), resets cleanly on silent handover (click-free Filter <-> Ring Mod switches), handles `12`/`48`-sample runtime Audio mode and NaN/overload clamping cleanly, is gated on firmware `v1.4.22+` in the app (including copy/paste and Stage/Pedal Knob labels), and includes `openrig-fx` Standalone DSP (default `x0.5` pitch tracking; Ratio/Manual `Settings` wiring pending next Standalone build).
+
+## [v1.6.3-rc.6] - 2026-12-26
+
+Test build with firmware **v1.4.21**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Global runtime DSP Audio mode switch (PR #176, #157):** Switch between **Low Latency** (12-sample blocks, 192 kHz codec oversampling) and **High Headroom** (48-sample blocks, 48 kHz codec, ~15% extra CPU headroom for heavy dual-NAM + reverb rigs at ~2-3 ms extra latency) right from the **Output** card without reflashing, persisted across power cycles via SysEx `0x6B 0x0A`. Contributed by `@AgenticElemental`, with `@highway11`'s `TWIN_WINDOW` stack-buffer fix for 24/48-sample blocks.
+
+### Fixed
+- **Post-Reverb/Delay nonlinear block bypass noise-floor shift (#171):** Made `volume_before_time_fx()` (`fw/vol_split.h`) depend strictly on chain layout rather than block enable state, so bypassing a post-Reverb nonlinear block (such as Tape Cassette) no longer flips the pre/post preset volume split and momentarily boosts the Reverb tank noise floor/tails over ~0.5 s. Full-pedal bypass continues to honor block enable state for trails.
+- **Audio mode probe & codec safety polish (PR #176):** Added proper AK4619VN `RSTN=0` ordering and bounded eDMA drain polls (`codec.c`, `codec_ik129.c`), nested `usb_uac2` hold depth counter, `DSP_BLK_INV` reciprocal optimization, zero block/OSR wire validation, and premature firmware-warning guards while probing.
+
+## [v1.6.3-rc.5] - 2026-12-26
+
+Test build with firmware **v1.4.20**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **AK4619VN `SDOPH=1` timing margin at 192 kHz TDM128 (`#175`):** Set AK4619VN register `0x01` to `0xAD` (`SDOPH=1`) when `CODEC_OSR == 4u` (`24.576 MHz` BICK > `12.288 MHz`), keeping `0xAC` at 96/48 kHz, restoring full SDOUT setup margin with zero bit shift on ToneX One and TONEX ONE+ (`ik129` uses PCM186x/PCM1789 and is unaffected). Reported by `@Dezmond2`; datasheet and live hardware verified by `@AgenticElemental`.
+- **Bundled firmware version constant (`tonex-sdp`):** Updated `BUNDLED_FW_VER` / `BUNDLED_FW_VERSION` to `(1, 4, 20)` / `"v1.4.20"` (was left at `v1.4.18` in `v1.6.3-rc.4`, which blocked Step 3 Install to Flash / Restore Stock and update prompts after RAM-booting the newer firmware).
+
+## [v1.6.3-rc.4] - 2026-12-26
+
+Test build with firmware **v1.4.19**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Compressor 100% Clean Blend level difference (#171):** Reusing a slot whose previous effect had a non-unity per-block Output Level (`fx_out_vol`) silently carried that trim onto Compressor (and other blocks without a full Output Level slider), causing a volume jump between OFF and ON even at 100% Clean Blend. Switching a block's category now clears `fx_out_vol` in both firmware (`dsp_set_fx_model`) and the app (`clear_v16_extras_on_category_change`, `apply_fx_state`, `on_type_switched`, and legacy block pastes without `fx_out_vol`). Presets that already have a hidden non-unity `fx_out_vol` on Comp or other cards without `v16_out_vol_row` now show a warning line with a one-click `Reset to 0.0 dB` button.
+- **Bit-exact dry pass-through in Compressor DSP:** `comp_process` (`fw/comp.c`) and `comp_process_ex` (`openrig-fx`) now guard output buffer writes with `wet_g > 0` while keeping detector, envelope, and colour filter states warm so `Clean Blend = 127` leaves samples untouched bit-for-bit and sweeping down stays click-free.
+
+## [v1.6.3-rc.3] - 2026-12-26
+
+Test build with firmware **v1.4.18**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Desktop right-click context menus switch and click through in one click:** Clicking outside an open context menu with a mouse now closes the old menu and passes the click straight through to the underlying control (right-clicking another item opens its menu immediately; left-clicking activates it immediately). Touch screens (Android) keep the `#41` swallow behavior so an outside tap only closes the menu.
+- **Right-click Copy / Paste (Overwrite) / Paste After / Duplicate Block:** Renamed block menu items to `Copy <block>`, `Paste <block> (Overwrite)`, and `Duplicate Block`, and added `Paste <block> After` so you can either overwrite an existing block or insert a copy into a free slot without losing the clipboard on Duplicate.
+- **150-slot sidebar bank `<` button clipping:** Switched the bank selector row to left-to-right layout (`<`, bank dropdown, `>`, `...`) with tighter combo clipping and 2 px child clip padding so the `<` button is never pushed off or clipped at the left edge.
+- **Resetting an inactive dirty preset slot:** `Reset` on a slot other than the active one now restores that slot's saved RAM state, per-type memory, captures/IRs, and clears the pedal's draft flag (`0x3E`) so switching back no longer shows it as unsaved.
+- Includes everything from `v1.6.3-rc.2` (bundled FW `v1.4.18`, PRs `#153`/`#164`/`#173`/`#174`, `#172` backup hardening, `#171` Clean Blend unity test, CPU popup debounce).
+
+## [v1.6.3-rc.2] - 2026-12-25
+
+Test build with firmware **v1.4.18**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Stereo Expanders and Attack Doubler (PR #153):** added Classic Haas Widener, Modern Stereo Widener, M/S Stereo Width, and Attack Doubler, gated on firmware v1.4.18 or newer.
+- **TONEX ONE+ BLE & hardware support (PR #174):** added hardware-agnostic `WireMode::RawMidi` / `RawGattProfile` BLE support on Windows (WinRT) and the `tonex-one-plus` firmware target, with safety guards for original ToneX One boards and an OCRAM-only recovery ping reply.
+
+### Fixed
+- **Looper recording ceiling (PR #173):** reset `max_end` cleanly on normal `finish_rec()` so later recordings are not stuck at an earlier limit.
+- **DSP CPU headroom & Split-mode efficiency (PR #164, #157):** kept `-ffast-math` enabled on `O2` DSP/FX hot functions (`dsp.c`, `fx.c`), skipped resting blocks across Split-mode lanes (`block_rests()`), outlined cold UI/control paths, and debounced the app's high-CPU popup to require two consecutive pings >= 90%.
+- **Windows TONEX Pedal Step 2 check-pass hardening (#172):** validated `0x2E 0x10` reply framing and CRC lengths, narrowed check-table windowing to 2 parts with 6 retry attempts, and added simulator tests for shortened/oversized part retries.
+- **BLE stall timeout & FX limit guards:** raised `AsyncMidiOut::is_stalled` threshold to 3500 ms for slow low-MTU BLE writes, enforced category limits in `ApplyFxBlock` on model change, reset tempo sync to `Free` when switching to a non-synced model, and gated stereo expander models on old firmware in both UI and `SetFxModel`.
+- **Compressor Clean Blend verification (#171):** added host test confirming `Clean Blend = 127` (100% dry) is bit-exact unity (`max_diff == 0.0f`) across Opto, Blend, and Squeezer even at max Drive/Level.
+
+## [v1.6.3-rc.1] - 2026-12-25
+
+Test build with firmware **v1.4.17**, for the ToneX One and the full-size TONEX Pedal.
+
+### Fixed
+- **The Input Pad no longer distorts medium playing** with a hot guitar. With the pad on, the pedal judged how hard you play by the quieter level behind the pad, and kept using its sensitive input while that was already overloaded. (prog n roll on The Gear Forum)
+
+### New on the full-size TONEX Pedal
+- **Everything v1.6.2 brought to the ToneX One:** preset changes, blocks and knobs without clicks, Twin Echo, every slider on MIDI, and the footswitch options.
+
 ## [v1.6.2] - 2026-12-24 (Bundled Firmware v1.4.16 for the ToneX One, v1.4.14 for the TONEX Pedal)
 
 Everything since v1.6.0 (bundled firmware v1.4.14). v1.6.1 was a local test build and was not published.

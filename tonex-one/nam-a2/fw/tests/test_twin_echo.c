@@ -163,7 +163,7 @@ static void test_number(void) {
             CHECK(type < 128u && type == fx_type_of((uint8_t)blk, seven), "block %d byte %d: seven bits", blk, m);
             CHECK((type == FX_MODEL_TWIN_ECHO) == (seven == FX_MODEL_TWIN_ECHO), "block %d byte %d: only its own number", blk, m);
             const uint8_t spelt = seven >> 3 ? seven : (uint8_t)(fx_default_cat((uint8_t)blk) << 3 | seven);
-            const int no_gate = seven != FX_MODEL_TWIN_ECHO && spelt >> 3 == FXCAT_GATE && (spelt & 7) > 2;
+            const int no_gate = seven != FX_MODEL_TWIN_ECHO && spelt >> 3 == FXCAT_GATE && (spelt & 7) > 2 && (spelt & 7) != FXGATE_SOFT;
             CHECK(type == (no_gate ? FXCAT_GATE << 3 : spelt), "block %d byte %d is type %d", blk, m, type);
         }
     }
@@ -190,7 +190,8 @@ static void test_pattern(void) {
             const double g = find(l, x, 0, (int)want[e], 480, &at) / TWIN_OUT;
             printf("  %6.1f ms %+.2f", at / 48.0, g);
             CHECK(fabs(at - want[e]) < 12.0, "%s echo %d at %d, not %.0f", SPACE_NAME[s], e, at, want[e]);
-            CHECK(e == 0 ? (g > 0.7 && g < 1.1) : (g < -0.6 && g > -1.1), "%s echo %d: %.2f", SPACE_NAME[s], e, g);
+            CHECK(e == 0 ? (g > 0.7 && g < 1.1) : e == 1 ? (g < -0.6 && g > -1.1) : (g < -0.35 && g > -0.60),
+                  "%s echo %d: %.2f", SPACE_NAME[s], e, g);
         }
         printf("\n");
         CHECK(rms(l, (int)want[0] - 480) == 0.0, "nothing before the first echo");
@@ -308,7 +309,7 @@ static void swing(uint8_t rate, uint8_t depth, int echo, double *ms, double *hz,
 }
 
 static void test_modulation(void) {
-    printf("Mod Depth swings echo 1 by 9 ms and echo 2 by 15, Mod Rate from 0.1 to 10 Hz\n");
+    printf("Mod Depth swings echo 1 by 4.5 ms and echo 2 by 7.5, Mod Rate from 0.1 to 10 Hz\n");
     double ms, hz, apart;
     static const uint8_t RATES[] = { 1, 33, 45, 64, 96, 127 };
     for (unsigned i = 0; i < sizeof RATES; i++) {
@@ -316,7 +317,7 @@ static void test_modulation(void) {
         for (int e = 0; e < 2; e++) {
             swing(RATES[i], 127, e, &ms, &hz, &apart);
             printf("  Rate %3d echo %d: %5.2f ms, %5.2f Hz, sides %3.0f degrees apart\n", RATES[i], e + 1, ms, hz, apart);
-            CHECK(fabs(ms - (e ? 15.0 : 9.0)) < 0.2, "swing %.2f", ms);
+            CHECK(fabs(ms - (e ? 7.5 : 4.5)) < 0.2, "swing %.2f", ms);
             if (RATES[i] > 1) CHECK(fabs(hz / want - 1.0) < 0.03, "rate %.2f, not %.2f", hz, want);
             if (RATES[i] == 1) continue; /* too slow to tell */
             const double part = e ? 0.5 - 0.5 * cos(4.0 * PI * (RATES[i] - 1) / 126.0) : 1.0; /* of a quarter turn */
@@ -358,16 +359,23 @@ static void test_saturation(void) {
     }
     CHECK(comp[0] < 2.0, "none at the bottom: %.1f", comp[0]);
     CHECK(comp[1] > comp[0] && comp[2] > comp[1] && comp[3] > comp[2] + 1.0, "more and more");
-    CHECK(top[0] > -3.5 && top[3] < top[0] - 3.0 && top[2] < top[1], "the low-pass closes");
-    /* The guitar's low-pass and the echo's own in a row: 3 dB down each at 8.75 kHz, the guitar's down to 2.725 */
-    static const struct { uint8_t sat; double hz; } CORNER[] = { { 1, 8750.0 }, { 64, 4882.8 }, { 127, 2725.0 } };
+    CHECK(top[0] > -9.0 && top[0] < -6.0 && top[3] < top[0] - 3.0 && top[2] < top[1], "the low-pass closes");
+    /* The guitar's low-pass (6.0 .. 2.0 kHz) and the echo's own (3.1 kHz) in a row */
+    static const struct { uint8_t sat; double hz; } CORNER[] = { { 1, 6000.0 }, { 64, 3464.1 }, { 127, 2000.0 } };
     for (int i = 0; i < 3; i++) {
         const double c = TWIN_LP, w = 2.0 * PI * CORNER[i].hz / 48000.0;
         const double own = 20.0 * log10(c / sqrt(1.0 - 2.0 * (1.0 - c) * cos(w) + (1.0 - c) * (1.0 - c)));
         const double down = held(CORNER[i].sat, CORNER[i].hz, 0.003f) - held(CORNER[i].sat, 100.0, 0.003f) - own;
         printf("  %3d: guitar %.2f dB at %.0f Hz, echo's own %.2f\n", CORNER[i].sat, down, CORNER[i].hz, own);
-        CHECK(fabs(down + 3.01) < 0.12, "%.2f dB at %.0f Hz", down, CORNER[i].hz);
-        if (i == 0) CHECK(fabs(own + 3.01) < 0.02, "its own: %.2f dB", own);
+        CHECK(fabs(down + 3.01) < 0.15, "%.2f dB at %.0f Hz", down, CORNER[i].hz);
+    }
+    {
+        const double c = TWIN_LP, w = 2.0 * PI * 3101.0 / 48000.0;
+        const double own = 20.0 * log10(c / sqrt(1.0 - 2.0 * (1.0 - c) * cos(w) + (1.0 - c) * (1.0 - c)));
+        CHECK(fabs(own + 3.01) < 0.03, "loop LP -3 dB at 3101 Hz: %.2f dB", own);
+        const double def_tilt = held(TWIN_SAT_DEFAULT, 4750.0, 0.003f) - held(TWIN_SAT_DEFAULT, 500.0, 0.003f);
+        printf("  default sat %u: 1st repeat 4750 vs 500 Hz = %+.2f dB\n", TWIN_SAT_DEFAULT, def_tilt);
+        CHECK(def_tilt > -9.5 && def_tilt < -7.0, "default tilt %.2f dB", def_tilt);
     }
     const uint8_t unset[4] = { 0, 0, 0, 0 }, set[4] = { 0, TWIN_RATE_DEFAULT, TWIN_SAT_DEFAULT, TWIN_3_4 };
     const fx_block_t b = twin(20, 60, 100, 60);

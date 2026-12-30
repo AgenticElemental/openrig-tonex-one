@@ -17,7 +17,7 @@ enum {
     FX_NAM1   = 3,  /* NAM A2-Lite Capture #1 (Primary Amp/Rig — fixed Amp/NAM slot) */
     FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
     FX_EQ     = 5,  /* Default: EQ (0=3-Band, 1=Mid-Scoop, 2=Warm British, 3=Studio Tilt, 4=3-Band Param, 5=10-Band GEQ, 6=10-Band Param) */
-    FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato) */
+    FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato, 5=Modern Stereo Widener, 6=Classic Haas Widener, 7=Stereo Expander) */
     FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback, 6=4-Tap, 7=Reverse) */
     FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct, 5=Studio Plate, 6=Cloud, 7=Shimmer Plate) */
     FX_PITCH  = 9,  /* Default: Pitch (0=Octave Down, 1=Octave Up, 2=Organ -1/+1, 3=Detune Doubler, 4=Whammy -12..+12) */
@@ -50,6 +50,11 @@ enum {
 
 /* Extended M3 FX sub-models (v1.6.0 / FW v1.4.0) */
 enum {
+    FXMOD_MODERN_STEREO   = 5,
+    FXMOD_CLASSIC_STEREO  = 6,
+    FXMOD_STEREO_EXPANDER = 7
+};
+enum {
     FXMOD2_SLICER = 6
 };
 enum {
@@ -69,7 +74,8 @@ enum {
     FXEXT_LOFI_DELAY   = 3, /* Lo-Fi / Glitch / Pitch Delay */
     FXEXT_LOFI_REVERB  = 4, /* Lo-Fi Reverb */
     FXEXT_RESONATOR    = 5, /* Sympathetic String Resonator */
-    FXEXT_FB_LOOPER    = 6  /* Internal FX Feedback Looper */
+    FXEXT_FB_LOOPER    = 6, /* Internal FX Feedback Looper */
+    FXEXT_DOUBLER      = 7  /* Attack-retargeted stereo doubler */
 };
 #define FX_MODEL_DYNEQ ((uint8_t)((FXCAT_EXT << 3) | FXEXT_DYNEQ))
 
@@ -78,6 +84,11 @@ enum {
  * and fx_type_of know: to everything else it's Delay sub-model FXDLY_TWIN. */
 #define FXDLY_TWIN 8u /* Twin Echo (fx_twin.h) */
 #define FX_MODEL_TWIN_ECHO ((uint8_t)((FXCAT_GATE << 3) | 3u))
+/* Gate sub-model 4 is Soft Gate (sub 3 is reserved for FX_MODEL_TWIN_ECHO). */
+#define FXGATE_SOFT 4u
+
+/* Filter sub-model 5 is the ring modulator (fx_ringmod.h), dispatched apart from fx_process_filter. */
+#define FXFLT_RINGMOD 5u
 
 #define FX_ASSIGNABLE_SLOTS 10
 /* Delay, Reverb and Pitch keep their own memory: a preset can hold this many of each (v1.3.3).
@@ -95,14 +106,13 @@ enum {
 #define FX_MTAP_PREFETCH 1
 #endif
 /* Pitch's SOLA splice search reads a copy of the searched span (fx.c), not the OCRAM ring: the same
- * splice points, without one-block spikes of up to about 36 % on a TONEX Pedal. The TONEX Pedal only
- * until it is tried on a ToneX One (nothing in it is board-specific). */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_PITCH_SOLA_COPY)
+ * splice points, without one-block spikes of up to about 36 %. Enabled for all boards (#157). */
+#ifndef FX_PITCH_SOLA_COPY
 #define FX_PITCH_SOLA_COPY 1
 #endif
 /* The Harmonizer's pitch tracker works out four lags per pass (fx.c): the same result in half the time.
- * The TONEX Pedal only until it is tried on a ToneX One. */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_HARM_TAU4)
+ * Enabled for all boards (#157). */
+#ifndef FX_HARM_TAU4
 #define FX_HARM_TAU4 1
 #endif
 
@@ -282,7 +292,8 @@ static inline uint8_t fx_type_of(uint8_t blk, uint8_t raw_model) {
     raw_model &= 0x7Fu;
     const uint8_t type = (raw_model >> 3) ? raw_model : (uint8_t)((fx_default_cat(blk) << 3) | raw_model);
     const int gate = (type >> 3) == FXCAT_GATE && raw_model != FX_MODEL_TWIN_ECHO;
-    return (gate && (type & 7u) > 2u) ? (uint8_t)(FXCAT_GATE << 3) : type;
+    const uint8_t sub = type & 7u;
+    return (gate && sub > 2u && sub != FXGATE_SOFT) ? (uint8_t)(FXCAT_GATE << 3) : type;
 }
 
 /* Phase-locked SOLA dual-tap pitch shifter voice state (shared with Acoustic 12-String) */
@@ -375,8 +386,8 @@ void fx_set_eq_ext_block(int sidx, const eq_ext_cfg_t *cfg);
 void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
-void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_comp(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
 /* Each assignable slot's compressor meters since the last call, in fx_slot_index order, then
  * clears them. gain: what the compressor does to the level (out vs in) as 64 + 2 x dB (0.5 dB
  * steps, -32..+31.5 dB; the one furthest from 0 dB; 64 when silent or not a compressor).
@@ -386,15 +397,15 @@ COLD_TEXT void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_p
 /* Pitch model 7 (Pitch Glide) glides to its interval while the block is on and back to unison
  * after it is switched off: call it for an Off Pitch Glide block too (at rest it only keeps its
  * ring fresh, so switching on starts at once). */
-void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_filter(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_drive(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_drive2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b); /* FXCAT_DRIVE2 */
-void fx_process_eq(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_pitch(int slot_idx, int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_filter(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_drive(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b); /* FXCAT_DRIVE2 */
+void fx_process_eq(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
 void fx_mod_line_clear(void);
-void fx_process_mod(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-void fx_process_delay(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_mod(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_mod2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+void fx_process_delay(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
 /* Delay line memory a delay with these settings needs (its time + margin), in samples. */
 uint32_t fx_delay_need(const fx_block_t *b, int inst);
 /* What each delay instance needs now (0 = not playing). Each has its own SDRAM line; without SDRAM
@@ -410,14 +421,16 @@ void fx_set_delay_needs(uint32_t n0, uint32_t n1);
 /* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
 void fx_delay_set_ext_p(int inst, const uint8_t p[4]);
 COLD_TEXT uint8_t fx_delay_spacing(int inst); /* the Spacing it plays with */
-void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en);
+void fx_process_delay_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en);
 void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc);
-void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en);
+void fx_process_reverb_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);
 /* Request a tank / ring wipe on the next audio block (enable rising edge / model change). */
 void fx_reverb_request_clear(int inst);
 void fx_delay_request_clear(int inst);
 void fx_delay_let_go(int inst); /* its tail ends here: the line is free */
+
+COLD_TEXT void fx_on_audio_mode_change(void);
 
 #endif /* TONEX_FX_H */

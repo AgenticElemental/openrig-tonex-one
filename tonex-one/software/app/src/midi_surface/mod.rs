@@ -34,6 +34,18 @@ use std::time::{Duration, Instant};
 /// often, as OpenRig always has.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the live MIDI activity LED stays lit green after each incoming message.
+pub const ACTIVITY_FLASH: Duration = Duration::from_millis(450);
+
+/// The most recent MIDI message received from any connected controller (mapped or unmapped).
+#[derive(Debug, Clone)]
+pub struct MidiActivity {
+    pub source_key: String,
+    pub source_name: String,
+    pub message: pod_midi::Message,
+    pub at: Instant,
+}
+
 /// Which map the MIDI menu shows and edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shown {
@@ -98,6 +110,8 @@ pub struct MidiSurface {
     /// Port key (e.g. `ble:<id>`) currently claimed as the pedal link so it is never
     /// double-opened as an external controller.
     claimed_pedal_port: Option<String>,
+    /// Newly connected ToneX One+ onboard BLE link `(link_id, name)` ready for 1-click auto-attach.
+    connected_ble_pedal: Option<(String, String)>,
     /// The wired controller picked (port name), open or opening.
     wired_pick: Option<String>,
     /// The pick made from the very first port list: its connection is no news.
@@ -118,6 +132,10 @@ pub struct MidiSurface {
     leds: HashMap<String, HashMap<Control, u8>>,
     /// The control last pressed or moved on a controller, and when.
     last_pressed: Option<(Control, Instant)>,
+    /// The last incoming MIDI message from any connected controller (for the live monitor).
+    last_activity: Option<MidiActivity>,
+    /// Notes currently held down `(port_key, control)` across connected controllers.
+    held_notes: Vec<(String, Control)>,
     /// The pedal's map was changed while no wired controller was connected and the pedal hasn't
     /// had it since (only then is it sent to the pedal without one: a pedal map set up elsewhere is
     /// never replaced unasked). Kept on disk ([`pedal_pending_path`]) until the pedal has it.
@@ -167,6 +185,7 @@ impl MidiSurface {
             ignored_ports: selection.ignored_ports,
             preferred_wired: selection.preferred_wired_port,
             claimed_pedal_port: None,
+            connected_ble_pedal: None,
             wired_pick: None,
             quiet_pick: None,
             quiet_unplug: false,
@@ -178,6 +197,8 @@ impl MidiSurface {
             shown: Shown::Wired,
             leds: HashMap::new(),
             last_pressed: None,
+            last_activity: None,
+            held_notes: Vec::new(),
             edited_offline: pedal_pending_path(data_dir).exists(),
             notice: None,
         }
@@ -188,6 +209,8 @@ impl MidiSurface {
     pub fn rescan(&mut self) {
         self.wired_pick = None;
         self.retry_at = None;
+        self.last_activity = None;
+        self.held_notes.clear();
         if let Some(svc) = self.service.as_mut() {
             svc.reconnect();
             self.quiet_unplug = self.wired.is_some();
@@ -399,6 +422,52 @@ impl MidiSurface {
         self.last_pressed.filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(c, _)| c)
     }
 
+    /// True when at least one wired or Bluetooth MIDI controller is currently connected.
+    pub fn any_connected(&self) -> bool {
+        self.wired.is_some() || !self.wireless.is_empty()
+    }
+
+    /// True when more than one controller is connected (so the live monitor labels the source).
+    pub fn has_multiple_controllers(&self) -> bool {
+        usize::from(self.wired.is_some()) + self.wireless.len() > 1
+    }
+
+    /// The last MIDI message received from any connected controller (mapped or unmapped).
+    pub fn last_activity(&self) -> Option<&MidiActivity> {
+        self.last_activity.as_ref()
+    }
+
+    /// Notes currently held down on any connected controller.
+    pub fn held_controls(&self) -> Vec<Control> {
+        let mut out = Vec::new();
+        for &(_, c) in &self.held_notes {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The router that handles messages from `source_key`, or `None` if that controller is no
+    /// longer connected (prevents misattributing stale activity to a different controller's map).
+    pub fn router_for_key(&self, source_key: &str) -> Option<&Router> {
+        if self.wired.as_ref().is_some_and(|w| w.key() == source_key) {
+            Some(&self.pedal.router)
+        } else {
+            self.wireless
+                .iter()
+                .find(|w| w.device.key() == source_key)
+                .map(|w| &w.map.router)
+        }
+    }
+
+    /// When the current live-activity green flash expires, so the UI schedules a clean repaint.
+    pub fn activity_flash_due(&self) -> Option<Instant> {
+        let act = self.last_activity.as_ref()?;
+        let due = act.at + ACTIVITY_FLASH;
+        (Instant::now() < due).then_some(due)
+    }
+
     pub fn export(&self, path: &Path) -> std::io::Result<()> {
         pod_store::write_atomic(path, self.router().map().to_json().as_bytes())
     }
@@ -454,12 +523,16 @@ impl MidiSurface {
         if self.claimed_pedal_port != key {
             if let Some(ref k) = key {
                 self.leds.remove(k);
+                self.held_notes.retain(|(port, _)| port != k);
                 if let Some(i) = self.wireless.iter().position(|w| w.device.key() == k) {
                     let mut w = self.wireless.remove(i);
                     w.map.save_if_changed();
                     if self.shown == Shown::Bluetooth(k.clone()) {
                         self.shown = Shown::Wired;
                     }
+                }
+                if self.last_activity.as_ref().is_some_and(|a| a.source_key == *k) || !self.any_connected() {
+                    self.last_activity = None;
                 }
             }
             self.claimed_pedal_port = key;
@@ -472,12 +545,30 @@ impl MidiSurface {
         self.bluetooth.as_ref()?.resolve_port_key(link_id)
     }
 
+    /// Returns an already-connected native BLE pedal `(link_id, name)` not in `suppressed`.
+    pub fn connected_ble_pedal(&self, suppressed: &std::collections::HashSet<String>) -> Option<(String, String)> {
+        self.bluetooth.as_ref()?.connected_ble_pedal(suppressed)
+    }
+
     /// Returns `true` when Bluetooth has a connected link owning `port_key`.
     pub fn is_bluetooth_port_connected(&self, port_key: &str) -> bool {
         self.bluetooth
             .as_ref()
             .and_then(|b| b.link_for_port(port_key))
             .is_some_and(|l| l.state == openrig_midi::bluetooth::LinkState::Connected)
+    }
+
+    /// Returns `true` once Bluetooth is running and `link_id` has been explicitly disconnected
+    /// (`!enabled` / `LinkState::Idle`) or forgotten (removed from remembered links).
+    /// Stays `false` while the link is connected or actively reconnecting (`Lost`/`Waiting`/`Connecting`/`Failed`).
+    pub fn is_bluetooth_link_disabled_or_gone(&self, link_id: &str) -> bool {
+        let Some(bt) = self.bluetooth.as_ref().and_then(|b| b.handle()) else {
+            return false;
+        };
+        !bt.state()
+            .links
+            .iter()
+            .any(|l| l.id == link_id && l.enabled && l.state != openrig_midi::bluetooth::LinkState::Idle)
     }
 
     fn is_claimed_pedal_port(&self, device: &DeviceId) -> bool {
@@ -515,6 +606,10 @@ impl MidiSurface {
     /// takes over, as the pedal's when it is the wired one.
     fn attach(&mut self, device: DeviceId, bluetooth: bool, quiet: bool) {
         self.leds.remove(device.key());
+        self.held_notes.retain(|(k, _)| k != device.key());
+        if self.last_activity.as_ref().is_some_and(|a| a.source_key == device.key()) {
+            self.last_activity = None;
+        }
         self.save_all();
         let name = map_name(&self.data_dir, &device);
         let last = last_controller(&self.data_dir);
@@ -526,6 +621,14 @@ impl MidiSurface {
             self.shown = Shown::Bluetooth(device.key().to_string());
             self.wireless.push(Wireless { device, map });
         } else {
+            if let Some(prev) = self.wired.as_ref().filter(|w| w.key() != device.key()) {
+                let prev_key = prev.key().to_string();
+                self.leds.remove(&prev_key);
+                self.held_notes.retain(|(k, _)| k != &prev_key);
+                if self.last_activity.as_ref().is_some_and(|a| a.source_key == prev_key) {
+                    self.last_activity = None;
+                }
+            }
             self.pedal = ControllerMap::load(&self.data_dir, &name, start_from);
             if last.as_deref() != Some(name.as_str()) {
                 let _ = pod_store::write_atomic(&last_controller_path(&self.data_dir), name.as_bytes());
@@ -541,9 +644,16 @@ impl MidiSurface {
 
     fn detach(&mut self, device: &DeviceId) {
         self.leds.remove(device.key());
+        self.held_notes.retain(|(k, _)| k != device.key());
+        let clear_last = |s: &mut Self| {
+            if s.last_activity.as_ref().is_some_and(|a| a.source_key == device.key()) || !s.any_connected() {
+                s.last_activity = None;
+            }
+        };
         if self.wired.as_ref().is_some_and(|w| w.key() == device.key()) {
             self.wired = None;
             if std::mem::take(&mut self.quiet_unplug) {
+                clear_last(self);
                 return;
             }
             self.notice = Some(format!("MIDI controller unplugged: {}. Its mappings stored on the pedal keep working there.", self.pedal.name));
@@ -555,18 +665,35 @@ impl MidiSurface {
                 self.shown = Shown::Wired;
             }
         }
+        clear_last(self);
     }
 
     /// A message from the controller on port `key`: through its own map. A press on a controller
     /// whose map isn't shown shows it, and carries a waiting MIDI Learn over to it.
     fn handle_from(&mut self, key: &str, msg: pod_midi::Message, now: Instant) -> Vec<TonexAction> {
-        let from = if self.wired.as_ref().is_some_and(|w| w.key() == key) {
-            Shown::Wired
-        } else if self.wireless.iter().any(|w| w.device.key() == key) {
-            Shown::Bluetooth(key.to_string())
+        let (from, source_name) = if self.wired.as_ref().is_some_and(|w| w.key() == key) {
+            (Shown::Wired, self.pedal.name.clone())
+        } else if let Some(w) = self.wireless.iter().find(|w| w.device.key() == key) {
+            (Shown::Bluetooth(key.to_string()), w.map.name.clone())
         } else {
             return Vec::new(); // just before its `Connected`, or closed meanwhile
         };
+        self.last_activity = Some(MidiActivity {
+            source_key: key.to_string(),
+            source_name,
+            message: msg,
+            at: now,
+        });
+        if let pod_midi::Message::Note { velocity, .. } = msg {
+            let ctrl = msg.control();
+            if velocity > 0 {
+                if !self.held_notes.iter().any(|(k, c)| k == key && *c == ctrl) {
+                    self.held_notes.push((key.to_string(), ctrl));
+                }
+            } else {
+                self.held_notes.retain(|(k, c)| !(k == key && *c == ctrl));
+            }
+        }
         let touched = match msg {
             pod_midi::Message::Note { velocity, .. } => velocity > 0,
             pod_midi::Message::Cc { .. } | pod_midi::Message::Pc { .. } | pod_midi::Message::Mmc { .. } => true,
@@ -663,6 +790,11 @@ impl MidiSurface {
 
     // --- Each frame -----------------------------------------------------------------------
 
+    /// Takes a newly connected onboard BLE pedal `(link_id, name)` once so `app.rs` can attach to it.
+    pub fn take_connected_ble_pedal(&mut self) -> Option<(String, String)> {
+        self.connected_ble_pedal.take()
+    }
+
     /// Takes in controllers plugged in or out and Bluetooth news, runs their messages and holds,
     /// saves changed maps and lights the pads. Returns the actions and when to wake for a hold.
     pub fn pump(&mut self, tonex_state: Option<&pod_midi::tonex::TonexLedState>) -> (Vec<TonexAction>, Option<Instant>) {
@@ -670,9 +802,12 @@ impl MidiSurface {
         let mut actions = Vec::new();
 
         if let Some(b) = self.bluetooth.as_mut() {
-            let (notes, changed) = b.poll();
+            let (notes, changed, ble_pedal) = b.poll();
             if let Some(n) = notes.into_iter().last() {
                 self.notice = Some(n);
+            }
+            if ble_pedal.is_some() {
+                self.connected_ble_pedal = ble_pedal;
             }
             if changed {
                 self.repick();

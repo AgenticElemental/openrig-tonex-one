@@ -19,6 +19,16 @@
 #define FS_CYCLE_BANK_MAX      15u
 #define FS_CYCLE_MAX           FS_CYCLE_BANK_MAX
 
+/* Full-size TONEX Pedal (ik129) EXT CONTROL jack hardware mode (persisted in persist_v16c_t). */
+#define EXT_JACK_EXP_PEDAL     0u /* Continuous TRS Expression Pedal (default, #183) */
+#define EXT_JACK_SW1_NO        1u /* Single Momentary Footswitch (Normally Open, Tip -> Sleeve) */
+#define EXT_JACK_SW1_NC        2u /* Single Momentary Footswitch (Normally Closed, Tip opens) */
+#define EXT_JACK_SW1_LATCH     3u /* Single Latching Footswitch (Tip toggle triggers on each edge) */
+#define EXT_JACK_SW2_NO        4u /* Dual TRS Momentary Footswitch (Tip = Ext 1, Ring = Ext 2; NO) */
+#define EXT_JACK_SW2_NC        5u /* Dual TRS Momentary Footswitch (Tip = Ext 1, Ring = Ext 2; NC) */
+#define EXT_JACK_SW2_LATCH     6u /* Dual TRS Latching Footswitch (Tip = Ext 1, Ring = Ext 2; Latch) */
+#define EXT_JACK_MODE_MAX      6u
+
 /* 100 Hz ticks (4 ticks = 40 ms) to allow A+B / B+C chords before firing on press. */
 #define FS_PRESS_CHORD_TICKS   4u
 
@@ -51,6 +61,10 @@ static inline uint8_t fs_cycle_bank_sanitize(uint8_t v) {
     return FS_CYCLE_CUSTOM;
 }
 
+static inline uint8_t fs_ext_jack_mode_sanitize(uint8_t v) {
+    return (v <= EXT_JACK_MODE_MAX) ? v : EXT_JACK_EXP_PEDAL;
+}
+
 static inline uint8_t fs_cycle_bank_limit(uint8_t ext_cycle_bank) {
     uint8_t s = fs_cycle_bank_sanitize(ext_cycle_bank);
     if (s == FS_CYCLE_CUSTOM) return 0u;
@@ -63,12 +77,16 @@ static inline void fs_ik129_pend_reset(fs_ik129_pend_t *p) {
     p->ticks = 0u;
 }
 
-/* Looper mode always keeps B+C (STOP ALL) and 1s clear-loop holds regardless of trigger mode. */
+/* Looper mode always keeps B+C (STOP ALL) and 1s clear-loop holds regardless of trigger mode.
+ * Stomp mode (stomp_mode == 1) disables bank chords and holds so stomping A+B toggles both
+ * assigned blocks immediately with 0 ms latency and holding Freeze never trips Tuner/Bypass. */
 static inline int fs_ik129_chords_enabled(uint8_t trigger_mode, uint8_t stomp_mode) {
+    if (stomp_mode == 1u) return 0;
     return (stomp_mode == 3u) || (trigger_mode != FS_TRIG_PRESS_INSTANT);
 }
 
 static inline int fs_ik129_holds_enabled(uint8_t trigger_mode, uint8_t stomp_mode) {
+    if (stomp_mode == 1u) return 0;
     return (stomp_mode == 3u) || (trigger_mode == FS_TRIG_RELEASE);
 }
 
@@ -102,7 +120,7 @@ static inline int fs_ik129_press_step(fs_ik129_pend_t *pend,
     prev_mask &= 0x07u;
     consumed_mask &= 0x07u;
 
-    if (stomp_mode == 3u || trigger_mode == FS_TRIG_RELEASE) {
+    if (stomp_mode == 1u || stomp_mode == 3u || trigger_mode == FS_TRIG_RELEASE) {
         fs_ik129_pend_reset(pend);
         return -1;
     }

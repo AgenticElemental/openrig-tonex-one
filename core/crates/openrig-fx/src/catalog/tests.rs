@@ -6,8 +6,8 @@ use std::collections::HashSet;
 fn firmware_switch(f: Family) -> Vec<Option<u8>> {
     let assignable = |handled: u8, fallback: fn(u8) -> u8| (0..8u8).map(|s| Some(if s < handled { s } else { fallback(s) })).collect();
     match f {
-        // fx_process_gate: 2 = expander, 1 = hard, anything else classic.
-        Family::Gate => assignable(3, |_| 0),
+        // fx_process_gate: 0 classic, 1 hard, 2 expander, 4 soft (sub 3 is FX_MODEL_TWIN_ECHO).
+        Family::Gate => vec![Some(0), Some(1), Some(2), Some(0), Some(4), Some(0), Some(0), Some(0)],
         // comp.c `voice`: all eight cases.
         Family::Comp => assignable(8, |s| s),
         // fx_process_drive: cases 1..6, default TS808.
@@ -18,12 +18,12 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Feedback => assignable(8, |s| s),
         // fx_process_eq: 0..3 tone stacks, 4..7 multi-band.
         Family::Eq => assignable(8, |s| s),
-        // FXCAT_EXT: sub 0..6 are implemented (dyneq + 6 new v1.6 FX); sub 7 pass-through.
-        Family::Ext => (0..8u8).map(|s| (s < 7).then_some(s)).collect(),
-        // fx_process_filter: 2 = pedal, 4 = LFO, 1 = env down, 2 | 3 band-pass, else auto-wah.
-        Family::Filter => assignable(5, |_| 0),
-        // fx_process_mod: 1..4 explicit, else stereo chorus.
-        Family::Mod => assignable(5, |_| 0),
+        // FXCAT_EXT: sub 0..7 are implemented (dyneq + 6 v1.6 FX + attack doubler).
+        Family::Ext => assignable(8, |s| s),
+        // fx_process_filter: 0..4 wah/filter, 5 ringmod (fw/fx_ringmod.c).
+        Family::Filter => assignable(6, |_| 0),
+        // fx_process_mod + fx_v16: 0..4 mod1, 5 modern stereo, 6 classic stereo, 7 stereo expander.
+        Family::Mod => assignable(8, |s| s),
         // fx_process_mod2: <= 2 phasers / vibe, 3, 4, 6 slicer, else rotary.
         Family::Mod2 => assignable(7, |_| 5),
         // fx_process_pitch: 2, 3, 5, 6, 7 explicit, 4 whammy, else ratio (m == 0 ? 0.5 : 2.0).
@@ -92,16 +92,17 @@ fn families_follow_family_all() {
 /// Model ids are stable: never renumbered, renamed or reused. Add new ones at the end of their
 /// family; never edit this list otherwise.
 const IDS: &[&str] = &[
-    "gate.classic", "gate.hard", "gate.expander",
+    "gate.classic", "gate.hard", "gate.expander", "gate.soft",
     "comp.opto", "comp.vca", "comp.dyna", "comp.ross", "comp.blend", "comp.cs3", "comp.fet", "comp.squeezer",
     "drive.ts808", "drive.klon", "drive.rat", "drive.muff", "drive.bluesbreaker", "drive.treble_boost", "drive.sd1",
     "drive2.rc_booster", "drive2.fuzz_ge", "drive2.fuzz_si", "drive2.bitcrusher", "drive2.tape_cassette", "drive2.voltage_sag",
     "feedback.fundamental", "feedback.octave", "feedback.octave_fifth", "feedback.two_octaves",
     "feedback.hold_fundamental", "feedback.hold_octave", "feedback.hold_octave_fifth", "feedback.hold_two_octaves",
     "eq.three_band", "eq.mid_scoop", "eq.british", "eq.tilt", "eq.param3", "eq.graphic10", "eq.param10", "eq.mesa5",
-    "ext.dyneq", "ext.aw_galactic", "ext.aw_cybercity", "ext.lofi_delay", "ext.lofi_reverb", "ext.resonator", "ext.fb_looper",
-    "filter.autowah", "filter.funk_wah", "filter.crybaby", "filter.qtron", "filter.lfo",
+    "ext.dyneq", "ext.aw_galactic", "ext.aw_cybercity", "ext.lofi_delay", "ext.lofi_reverb", "ext.resonator", "ext.fb_looper", "ext.doubler",
+    "filter.autowah", "filter.funk_wah", "filter.crybaby", "filter.qtron", "filter.lfo", "filter.ringmod",
     "mod.chorus", "mod.tri_chorus", "mod.flanger", "mod.jet_flanger", "mod.vibrato",
+    "mod.modern_stereo", "mod.classic_stereo", "mod.stereo_expander",
     "mod2.phaser4", "mod2.phaser8", "mod2.univibe", "mod2.opto_trem", "mod2.harmonic_trem", "mod2.rotary", "mod2.slicer",
     "pitch.octave_down", "pitch.octave_up", "pitch.organ", "pitch.detune", "pitch.whammy", "pitch.drop", "pitch.harmonizer",
     "pitch.glide",
@@ -149,9 +150,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 7), (Filter, 5), (Mod, 5), (Mod2, 7), (Pitch, 8), (Delay, 9), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 4), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 8), (Filter, 6), (Mod, 8), (Mod2, 7), (Pitch, 8), (Delay, 9), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 133);
+    assert_eq!(models().count(), 139);
 }
 
 /// Every knob of every model and every setting outside the knobs.
@@ -252,6 +253,11 @@ fn firmware_formula_spot_checks() {
     assert_eq!(knob("gate.classic", 3).format(127), "-9.1 dB", "floor is 0.35 gain");
     assert_eq!(knob("gate.expander", 1).format(127), "31.0:1", "slope capped at 30");
     assert_eq!(knob("gate.expander", 3).format(127), "120 ms");
+    assert_eq!(knob("gate.soft", 1).format(0), "5.00 ms");
+    assert_eq!(knob("gate.soft", 1).format(127), "800 ms");
+    assert_eq!(knob("gate.soft", 2).format(127), "100%");
+    assert_eq!(knob("gate.soft", 3).format(0), "Mute");
+    assert_eq!(knob("gate.soft", 3).format(127), "-6.0 dB", "floor is 0.50 gain");
     assert_eq!(knob("delay.tape", 0).format(127), "2.00 s");
     assert_eq!(knob("delay.tape", 2).format(127), "100%");
     assert_eq!(knob("delay.slapback", 0).format(127), "150 ms");
@@ -407,7 +413,8 @@ fn tempo_sync() {
         let want = match m.family {
             Family::Delay => Some((0, TempoSync::Time)),
             Family::Ext if m.id == "ext.lofi_delay" => Some((0, TempoSync::Time)),
-            Family::Mod | Family::Mod2 => Some((0, TempoSync::Rate)),
+            Family::Mod if m.sub < 5 => Some((0, TempoSync::Rate)),
+            Family::Mod2 => Some((0, TempoSync::Rate)),
             Family::Filter if m.sub == 4 => Some((0, TempoSync::Rate)),
             _ => None,
         };

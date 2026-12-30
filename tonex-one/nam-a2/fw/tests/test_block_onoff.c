@@ -38,8 +38,9 @@ static float d3_peak(int from, int to) {
 
 typedef void (*proc_fn)(int, float *, float *, const fx_run_t *, int);
 
-/* dB of the largest jump from the switch on, over steady playing */
-static float run(proc_fn proc, const fx_block_t *b) {
+/* dB of the largest jump from the switch on, over steady playing (or raw dry if louder for 100% wet) */
+static float run_ref(proc_fn proc, const fx_block_t *b, int include_dry_ref) {
+    float dry_d3 = 0.0f;
     for (int k = 0; k < BLOCKS; k++) {
         float l[48], r[48];
         for (int i = 0; i < 48; i++) {
@@ -48,11 +49,20 @@ static float run(proc_fn proc, const fx_block_t *b) {
             for (int h = 1; h <= 20; h++) x += sinf(2.0f * 3.14159265f * (float)(h * n) / 240.0f) / (float)h;
             l[i] = r[i] = 0.15f * x;
         }
+        if (include_dry_ref && k == OFF_AT - 10) {
+            memcpy(&g_out[k * 48], l, sizeof l);
+            dry_d3 = d3_peak(k * 48 + 1, (k + 1) * 48 - 2);
+        }
         proc(0, l, r, still(b), k < OFF_AT || k >= ON_AT);
         memcpy(&g_out[k * 48], l, sizeof l);
     }
     float steady = d3_peak((OFF_AT - 250) * 48, OFF_AT * 48 - 4);
+    if (include_dry_ref && dry_d3 > steady) steady = dry_d3;
     return 20.0f * log10f(d3_peak(OFF_AT * 48 - 4, BLOCKS * 48 - 3) / steady);
+}
+
+static float run(proc_fn proc, const fx_block_t *b) {
+    return run_ref(proc, b, 0);
 }
 
 int main(void) {
@@ -81,6 +91,15 @@ int main(void) {
     fx_block_t rev = { 1, 0u, { 100, 60, 64, 96 } }; /* Hall, Mix 50% (dry stays 100% on/off) */
     db = run(fx_process_reverb_trails, &rev);
     printf("reverb off and on: %+.1f dB\n", db);
+    CHECK(db < 4.0f);
+
+    rev_tank_t *rev_t = g_rev[0].t;
+    memset(rev_t, 0, sizeof(*rev_t));
+    memset(&g_rev[0], 0, sizeof(g_rev[0]));
+    g_rev[0].t = rev_t;
+    fx_block_t rev100 = { 1, 0u, { 100, 60, 127, 96 } }; /* Hall, Mix 100% (full dry_cut_slew fade) */
+    db = run_ref(fx_process_reverb_trails, &rev100, 1);
+    printf("reverb 100%% mix off and on: %+.1f dB\n", db);
     CHECK(db < 4.0f);
 
     printf(g_failed ? "test_block_onoff: FAILED\n" : "test_block_onoff: OK\n");

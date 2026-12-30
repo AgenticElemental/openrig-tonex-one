@@ -39,6 +39,14 @@ pub enum TonexAction {
     ToggleAutosave,
     /// The pedal's knob lock (Pedal Lock) flipped.
     ToggleKnobLock,
+    /// Per-preset OUTPUT block 180 deg phase invert flipped.
+    ToggleOutPhase,
+    /// Select per-preset Scene 0..=3 (gapless snapshot).
+    SelectScene(u8),
+    /// Jump directly to preset `slot` (0..=149) on `scene` (0..=3) in one press.
+    SelectSlotScene { slot: u8, scene: u8 },
+    /// Cycle to next (`forward: true`) or previous (`forward: false`) scene in the active preset.
+    StepScene { forward: bool },
     /// Switch a block to a type with its own settings (on/off stays).
     SetBlockType { block: usize, model: u8 },
     /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
@@ -64,6 +72,7 @@ pub enum Switch {
     DelayKillDry,
     Autosave,
     KnobLock,
+    OutPhase,
     LoopReverse(u8),
     LoopHalf(u8),
 }
@@ -79,6 +88,7 @@ pub fn switch_of(target: &Target) -> Option<Switch> {
         Target::TonexDelayKillDry => Switch::DelayKillDry,
         Target::TonexAutosave => Switch::Autosave,
         Target::TonexKnobLock => Switch::KnobLock,
+        Target::TonexOutPhase => Switch::OutPhase,
         Target::TonexLoopReverse { index } => Switch::LoopReverse(*index),
         Target::TonexLoopHalf { index } => Switch::LoopHalf(*index),
         _ => return None,
@@ -110,6 +120,11 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexLoopClear { index } => TonexAction::LooperClear(*index),
         Target::TonexAutosave => TonexAction::ToggleAutosave,
         Target::TonexKnobLock => TonexAction::ToggleKnobLock,
+        Target::TonexOutPhase => TonexAction::ToggleOutPhase,
+        Target::TonexScene { scene } => TonexAction::SelectScene((*scene).min(3)),
+        Target::TonexSlotScene { slot, scene } => TonexAction::SelectSlotScene { slot: *slot, scene: (*scene).min(3) },
+        Target::TonexNextScene => TonexAction::StepScene { forward: true },
+        Target::TonexPrevScene => TonexAction::StepScene { forward: false },
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
         Target::TonexLoopHalf { index } => TonexAction::ToggleLooperHalf(*index),
         Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },
@@ -542,6 +557,11 @@ mod tests {
             Target::TonexLoopClear { index: 2 },
             Target::TonexAutosave,
             Target::TonexKnobLock,
+            Target::TonexOutPhase,
+            Target::TonexScene { scene: 2 },
+            Target::TonexSlotScene { slot: 3, scene: 2 },
+            Target::TonexNextScene,
+            Target::TonexPrevScene,
             Target::TonexPreviousPreset,
             Target::TonexNextPreset,
             Target::TonexPreviousBank,

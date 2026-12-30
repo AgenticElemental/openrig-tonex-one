@@ -23,6 +23,8 @@ pub const NAM_CAPTURE: f32 = 30.9;
 pub const CAB: f32 = 6.0;
 /// A 2048-sample IR: twice the partitions, the same FFTs (scaled 1.75x from the 1024 cost).
 pub const CAB_LONG: f32 = 10.5;
+/// A 200 ms (9600-sample) Acoustic IR: 40-partition DTCM head + evenly-sliced SDRAM 2048-pt tail.
+pub const CAB_AC200: f32 = 12.5;
 /// A Twin Echo: two lines, twice the reads of a Modulated Delay. Measured on the pedal (a 4-Tap: 5.0).
 const TWIN_ECHO: f32 = 6.0;
 /// Delay, Reverb and Pitch each have memory for two blocks; a third one doesn't run.
@@ -44,7 +46,7 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         // 3-band stacks ~1.1 %; multi-band EQs measured on FW v1.4.2
         FX_EQ => [1.1, 1.2, 1.1, 1.1, 1.0, 3.0, 3.0, 2.0],
         FX_FILTER => [2.0; 8],
-        FX_MOD => [1.0; 8],
+        FX_MOD => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5],
         // 6 = Slicer (FW v1.4.2 live probe)
         FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         // 6 = Harmonizer retains 5.5 % active-playing value (silent probe read 2.38 without pitch tracking)
@@ -61,8 +63,8 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         // Retains active-playing values (silent probe read ~1.0 because Feedbacker only tracks when guitar plays)
         FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
         // FXCAT_EXT: 0 = DynEQ (1.0 % on v1.4.2), 1 = Galactic, 2 = CyberCity, 3 = LoFi Delay,
-        // 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper
-        FX_DYNEQ => [1.0, 20.0, 14.1, 6.0, 10.0, 12.0, 5.1, 0.0],
+        // 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper, 7 = Attack Doubler
+        FX_DYNEQ => [1.0, 20.0, 14.1, 6.0, 10.0, 12.0, 5.1, 0.5],
         _ => [0.0; 8],
     };
     row[s]
@@ -86,6 +88,17 @@ impl CpuEstimate {
 /// What the pedal would read for this chain. `nam_capture[i]`: NAM 1 / NAM 2 holds a capture (a NAM
 /// block on capture with none loaded costs nothing). `cab1_long`: Cab 1 plays a 2048-sample IR.
 pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1_long: bool) -> CpuEstimate {
+    estimate_with_cab1(fx, nam_capture, cab1_long, false)
+}
+
+/// Like [`estimate`], distinguishing a 200 ms (9600-sample) Acoustic IR on Cab 1 (`cab1_ac200`).
+pub fn estimate_with_cab1(
+    fx: &[TonexFxBlock; FX_NUM_BLOCKS],
+    nam_capture: [bool; 2],
+    cab1_long: bool,
+    cab1_ac200: bool,
+) -> CpuEstimate {
+    let cab1_takes_cab2 = cab1_long || cab1_ac200;
     let mut parts = Vec::new();
     let mut cat_used = [0usize; 5]; // delay, reverb, pitch, mod, rotary
     for (blk, b) in fx.iter().enumerate() {
@@ -103,15 +116,15 @@ pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1
                     0.0
                 }
             }
-            FX_CAB1 => if cab1_long { CAB_LONG } else { CAB },
-            FX_CAB2 => if cab1_long { 0.0 } else { CAB }, // a long Cab 1 IR takes Cab 2's memory
+            FX_CAB1 => if cab1_ac200 { CAB_AC200 } else if cab1_long { CAB_LONG } else { CAB },
+            FX_CAB2 => if cab1_takes_cab2 { 0.0 } else { CAB }, // a long/200ms Cab 1 IR takes Cab 2's memory
             _ => {
                 let sub = fx_sub_model(blk, b.model);
                 let kind = match eff {
                     FX_DELAY => Some(0),
                     FX_REVERB => Some(1),
                     FX_PITCH => Some(2),
-                    FX_MOD => Some(3),
+                    FX_MOD if crate::tonex::mod1_uses_pool(sub) => Some(3),
                     FX_MOD2 if sub == crate::tonex::MOD2_ROTARY_MODEL => Some(4),
                     _ => None,
                 };
@@ -221,5 +234,21 @@ mod tests {
         assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_REVERB), 10.0);
         assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.0);
         assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.1);
+        assert_eq!(cost(FX_DYNEQ, crate::tonex::FXEXT_DOUBLER), 0.5);
+        assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_MODERN_STEREO), 1.0);
+        assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_CLASSIC_STEREO), 0.5);
+        assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_STEREO_EXPANDER), 0.5);
+    }
+
+    #[test]
+    fn stereo_expanders_stack_past_two_choruses() {
+        let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
+        fx[FX_MOD] = block(true, 0);
+        fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, FX_MOD, 1));
+        fx[FX_FILTER] = block(true, fx_encode_model(FX_FILTER, FX_MOD, crate::tonex::FXMOD_CLASSIC_STEREO));
+        fx[FX_DRIVE] = block(true, fx_encode_model(FX_DRIVE, FX_MOD, crate::tonex::FXMOD_STEREO_EXPANDER));
+        let e = estimate(&fx, [false, false], false);
+        assert_eq!(e.parts.len(), 4);
+        assert_eq!(e.total, BASE + 3.0);
     }
 }

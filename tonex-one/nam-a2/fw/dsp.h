@@ -6,6 +6,7 @@
 #include "dsp_block.h"
 #include "cold.h"
 #include "fx.h"
+#include "pedal_fs.h"
 #include "dyneq.h"
 #include "amp_sim.h"
 #include "cab_ir.h"
@@ -77,8 +78,9 @@ typedef struct {
 #define KNOB_LAYERS       2u    /* 0 = Main, 1 = ALT */
 #define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
 #define KNOB_BLK_EXT      14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
-#define KNOB_EXT_COUNT    33u   /* pidx 0..32 under KNOB_BLK_EXT */
-#define KNOB_MAP_MAGIC    0x4Bu /* 'K' */
+#define KNOB_EXT_COUNT    34u   /* pidx 0..33 under KNOB_BLK_EXT (33 = Scene 1..4) */
+#define KNOB_MAP_MAGIC      0x4Bu /* 'K' */
+#define KNOB_EXT_CTRL_MAGIC 0x45u /* 'E': ext_ctrl_packed valid (v1.4.32, #183) */
 #define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
 #define KNOB_PACK_BUILTIN 0x7Fu /* packed 7-bit target = built-in job */
 #define KNOB_MAP_WIRE     (KNOB_LAYERS * KNOB_COUNT * 2u) /* 12 bytes: Bass/Mid/Treble x 2 layers */
@@ -148,6 +150,8 @@ typedef struct {
     uint8_t rsv;
 } tempo_cfg_t; /* 16 B */
 
+#include "scenes.h"
+
 typedef struct {
     float      gain;
     float      bass;
@@ -195,6 +199,12 @@ typedef struct {
     cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];
     eq_ext_cfg_t  eq_ext;
     knob_map_t    knobs;            /* active preset's knob assignments */
+    uint8_t       ext_ctrl_magic;   /* KNOB_EXT_CTRL_MAGIC when ext_ctrl_packed is valid (#183) */
+    uint8_t       ext_ctrl_packed;  /* packed knob_target_t (KNOB_PACK_BUILTIN = Master Volume) */
+    uint8_t       pedal_fs_magic;   /* PEDAL_FS_MAGIC when pedal_fs is valid (v1.4.39) */
+    pedal_fs_cfg_t pedal_fs;        /* full-size TONEX Pedal Stomp Mode FS A/B/C assignments */
+    uint8_t       ext_fs_magic;     /* EXT_FS_MAGIC when ext_fs is valid (v1.4.41) */
+    ext_fs_cfg_t  ext_fs;           /* full-size TONEX Pedal EXT CONTROL Ext FS 1/2 assignments */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
@@ -225,6 +235,9 @@ typedef struct {
     uint8_t    fs_trigger_mode; /* 0 = Release (default), 1 = Press (keep chords), 2 = Press (instant) */
     uint8_t    fs_active_action;/* TONEX Pedal active switch: 0 = Bypass, 1 = No Bypass, 2 = Reload */
     uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (all 15), 2..14 = First N in bank */
+    uint8_t    ext_ctrl_mode;   /* TONEX Pedal EXT CONTROL jack mode (EXT_JACK_*, fs_opts.h; v1.4.41) */
+    uint8_t    scene_count;     /* Active preset's scene count (1..SCENE_MAX_COUNT, FW v1.4.40) */
+    uint8_t    active_scene;    /* Active scene index (0..scene_count-1, FW v1.4.40) */
 } dsp_state_t;
 
 /* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */
@@ -295,6 +308,10 @@ COLD_TEXT int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB
  * CAB 2 IR entry and CAB 2 passes audio through (switched off unless `silent`). */
 COLD_TEXT int  dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent);
 COLD_TEXT void dsp_clear_ir_unit(int slot, int cab_unit);
+/* 6 persistent 200 ms (9,600-sample) Acoustic IR slots (v1.4.37): store, clear, and assign to CAB 1. */
+COLD_TEXT int  dsp_store_ac200_slot(int ac_slot, const int16_t pcm[CAB_AC200_SAMPLES], float scale, const char *name, int *saved_out);
+COLD_TEXT int  dsp_clear_ac200_slot(int ac_slot, int *saved_out);
+COLD_TEXT int  dsp_assign_ac200_to_slot(int slot, int ac_slot, int silent);
 
 /* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
 COLD_TEXT int  dsp_select_slot(int slot);
@@ -468,6 +485,32 @@ COLD_TEXT void dsp_get_fx_out_vol(int slot_or_live, uint8_t out[FX_NUM_BLOCKS]);
 COLD_TEXT void dsp_set_fx_ext_p(int slot_or_live, uint8_t blk, const uint8_t p[4]);
 COLD_TEXT void dsp_get_fx_ext_p(int slot_or_live, uint8_t blk, uint8_t out[4]);
 COLD_TEXT void dsp_set_env_trig(int slot_or_live, const env_trig_cfg_t *cfg);
+knob_target_t dsp_ext_ctrl_target(const dsp_state_t *st);
+COLD_TEXT void dsp_set_ext_ctrl_target(int slot_or_live, knob_target_t t);
+COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]);
+COLD_TEXT void dsp_pedal_fs_cfg(const dsp_state_t *st, pedal_fs_cfg_t *out);
+COLD_TEXT void dsp_set_pedal_fs(int slot_or_live, const pedal_fs_cfg_t *cfg);
+COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out);
+COLD_TEXT void dsp_ext_fs_cfg(const dsp_state_t *st, ext_fs_cfg_t *out);
+COLD_TEXT void dsp_set_ext_fs(int slot_or_live, const ext_fs_cfg_t *cfg);
+COLD_TEXT void dsp_get_ext_fs(int slot_or_live, ext_fs_cfg_t *out);
+COLD_TEXT void dsp_set_ext_ctrl_mode(uint8_t mode);
+/* Per-preset Scenes (FW v1.4.40+): up to 4 gapless scenes sharing NAM/IR captures. */
+COLD_TEXT int  dsp_select_scene(uint8_t idx);
+COLD_TEXT int  dsp_select_slot_scene(int slot, uint8_t scene);
+COLD_TEXT int  dsp_set_startup_scene(int slot, uint8_t scene);
+#ifdef TONEX_PEDAL_IK129
+COLD_TEXT const char *dsp_active_scene_name(void);
+#endif
+COLD_TEXT int  dsp_add_scene_duplicate(uint8_t src_idx);
+COLD_TEXT int  dsp_delete_scene(uint8_t idx);
+COLD_TEXT int  dsp_rename_scene(int slot_or_live, uint8_t idx, const char *name, size_t len);
+COLD_TEXT void dsp_get_scenes_meta(int slot_or_live, uint8_t *count_out, uint8_t *active_out,
+                                   char names_out[SCENE_MAX_COUNT][SCENE_NAME_LEN + 1u]);
+COLD_TEXT int  dsp_get_scene_snap(int slot_or_live, uint8_t idx, scene_snap_t *out,
+                                  uint8_t *count_out, uint8_t *active_out);
+COLD_TEXT int  dsp_set_scene_snap(int slot_or_live, uint8_t idx, const scene_snap_t *snap,
+                                  uint8_t scene_count, uint8_t active_scene);
 COLD_TEXT void dsp_get_env_trig(int slot_or_live, env_trig_cfg_t *out);
 COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);
@@ -496,7 +539,10 @@ const usb_uac2_dsp_t *dsp_usb2_hooks(void);
  * is waiting. Returns 1 while more work is pending. */
 int dsp_background_step(void);
 
-void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
-                          float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r[DSP_MAX_BLOCK_SIZE],
+                          float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]);
+
+COLD_TEXT void dsp_on_audio_mode_change(void);
+int  dsp_is_switching(void);
 
 #endif /* TONEX_DSP_H */

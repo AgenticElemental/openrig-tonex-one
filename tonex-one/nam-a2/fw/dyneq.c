@@ -161,7 +161,7 @@ EXT_ITCM static void dq_update_coeffs(int slot_idx) {
     }
 }
 
-EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_dq_co || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     if (g_dq_dirty & (1u << slot_idx)) dq_update_coeffs(slot_idx);
 
@@ -171,7 +171,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_B
     const float trim_db = dq_cc_db12(b->k[1]);
     const float lvl_new = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
 
-    float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
+    float dl[DSP_MAX_BLOCK_SIZE], dr[DSP_MAX_BLOCK_SIZE];
     int any = 0;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) { dl[i] = 0.0f; dr[i] = 0.0f; }
 
@@ -201,7 +201,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_B
         float z1l = bs->z1l, z2l = bs->z2l, z1r = bs->z1r, z2r = bs->z2r;
         float env = bs->env;
         float g = bs->g;
-        const float gs = (g_new - g) * (1.0f / (float)DSP_BLOCK_SIZE);
+        const float gs = (g_new - g) * DSP_BLK_INV;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float xl = l[i], xr = r[i];
             float yl = b0 * xl + z1l;           /* band-pass: b1 = 0 */
@@ -228,7 +228,7 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_B
 
     if (!any && lvl_new == 1.0f && st->lvl == 1.0f) return;
 
-    const float ls = (lvl_new - st->lvl) * (1.0f / (float)DSP_BLOCK_SIZE);
+    const float ls = (lvl_new - st->lvl) * DSP_BLK_INV;
     float lv = st->lvl;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         l[i] = (l[i] + dl[i]) * lv;

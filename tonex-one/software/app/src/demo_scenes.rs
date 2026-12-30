@@ -210,6 +210,16 @@ pub fn apply(
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
+            if tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: Some(0),
+                });
+            }
         }
         "duplicate" => {
             tonex.dup_modal = Some(DuplicateDraft {
@@ -885,15 +895,37 @@ pub fn maintain(tonex: &mut TonexManager) {
         "cpu-warn" => {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
+            if tonex.demo_connected && tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: Some(0),
+                });
+            }
         }
-        // The OUT card's USB audio row: a live pedal's own report wins; without one, 24-bit.
-        "fx-output" if tonex.usb_audio.is_none() && tonex.demo_connected => {
-            tonex.usb_audio = Some(pod_midi::tonex::UsbAudioReport {
-                mode: pod_midi::tonex::UsbAudioMode::Uac2,
-                link: pod_midi::tonex::UsbLink::Uac2,
-                uac2_possible: true,
-                stats: Default::default(),
-            });
+        // The OUT card's USB audio and DSP audio mode rows: a live pedal's own report wins.
+        "fx-output" if tonex.demo_connected => {
+            if tonex.usb_audio.is_none() {
+                tonex.usb_audio = Some(pod_midi::tonex::UsbAudioReport {
+                    mode: pod_midi::tonex::UsbAudioMode::Uac2,
+                    link: pod_midi::tonex::UsbLink::Uac2,
+                    uac2_possible: true,
+                    stats: Default::default(),
+                });
+            }
+            if tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: None,
+                });
+            }
         }
         "tuner" => {
             tonex.tuner_active = true;
@@ -970,6 +1002,7 @@ fn footswitch_options_pedal(tonex: &mut TonexManager) {
         trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_CHORD,
         active_action: pod_midi::tonex::FS_ACTIVE_NO_BYPASS,
         ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CUSTOM,
+        ext_ctrl_mode: pod_midi::tonex::EXT_JACK_EXP_PEDAL,
     };
 }
 
@@ -989,6 +1022,7 @@ fn footswitch_options_bank(tonex: &mut TonexManager) {
         trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_INSTANT,
         active_action: pod_midi::tonex::FS_ACTIVE_BYPASS,
         ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+        ext_ctrl_mode: pod_midi::tonex::EXT_JACK_EXP_PEDAL,
     };
 }
 

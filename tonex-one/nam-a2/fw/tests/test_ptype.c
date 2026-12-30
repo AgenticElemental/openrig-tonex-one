@@ -26,7 +26,13 @@ static int g_installed = 1;
 int qspi_is_openrig_installed(void) { return g_installed; }
 
 dsp_state_t *dsp_state(void) { return &g_st; }
-void dsp_set_fx_model(uint8_t block, uint8_t model) { g_st.fx[block].model = model & 0x7Fu; }
+void dsp_set_fx_model(uint8_t block, uint8_t model) {
+    uint8_t m = model & 0x7Fu;
+    uint8_t prev_cat = fx_effective_cat(block, g_st.fx[block].model);
+    uint8_t next_cat = fx_effective_cat(block, m);
+    g_st.fx[block].model = m;
+    if (prev_cat != next_cat) g_st.fx_out_vol[block] = 0u;
+}
 void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
     g_st.fx[block].p[pidx] = val & 0x7Fu;
     if (pidx == 0u) g_st.tempo.div[block] = TEMPO_FREE;
@@ -160,6 +166,28 @@ static void the_preset_holds_two_delays_reverbs_pitches_mod1s_and_two_rotaries(v
     CHECK(pt_switch_type(FX_FILTER, model_of(FXCAT_MOD2, 5u), 0u, 0) == PT_OK, "two rotaries");
     CHECK(pt_switch_type(FX_DRIVE, model_of(FXCAT_MOD2, 5u), 0u, 0) == PT_ROTARY, "a third rotary is refused");
     CHECK(pt_switch_type(FX_DRIVE, model_of(FXCAT_MOD2, 1u), 0u, 0) == PT_OK, "another Mod 2 is fine");
+    CHECK(pt_switch_type(FX_DRIVE, model_of(FXCAT_MOD, 0u), 0u, 0) == PT_OK, "a second Mod 1 chorus fits");
+    CHECK(pt_switch_type(FX_COMP, model_of(FXCAT_MOD, 1u), 0u, 0) == PT_LIMIT, "a third Mod 1 chorus is refused");
+    CHECK(pt_switch_type(FX_COMP, model_of(FXCAT_MOD, FXMOD_MODERN_STEREO), 0u, 0) == PT_OK, "Modern Stereo Widener stacks past 2 choruses");
+    CHECK(pt_switch_type(FX_EQ, model_of(FXCAT_MOD, FXMOD_CLASSIC_STEREO), 0u, 0) == PT_OK, "Classic Haas Widener stacks freely");
+    CHECK(pt_switch_type(FX_REVERB, model_of(FXCAT_MOD, FXMOD_STEREO_EXPANDER), 0u, 0) == PT_OK, "Stereo Expander stacks freely");
+    CHECK(pt_switch_type(FX_COMP, model_of(FXCAT_MOD, 0u), 0u, 0) == PT_LIMIT, "switching stereo expander to chorus still respects 2-chorus cap");
+    uint8_t cat_now = 0u;
+    CHECK(pt_switch_type(FX_GATE, model_of(FXCAT_MOD, 0u), PT_SW_CATEGORY, &cat_now) == PT_OK &&
+              cat_now == model_of(FXCAT_MOD, FXMOD_MODERN_STEREO),
+          "category switch to Mod 1 with 2 choruses full lands on Modern Stereo Widener");
+    /* On default FX_MOD slot itself, fallback must use canonical 0x05 spelling (and return PT_SAME cleanly). */
+    fresh();
+    CHECK(pt_switch_type(FX_MOD, model_of(FXCAT_DRIVE, 0u), 0u, 0) == PT_OK, "FX_MOD moves to Drive (Chorus saved in g_pt)");
+    CHECK(pt_switch_type(FX_GATE, model_of(FXCAT_MOD, 0u), 0u, 0) == PT_OK, "chorus 1 on FX_GATE");
+    CHECK(pt_switch_type(FX_COMP, model_of(FXCAT_MOD, 1u), 0u, 0) == PT_OK, "chorus 2 on FX_COMP");
+    cat_now = 0u;
+    CHECK(pt_switch_type(FX_MOD, 0u, PT_SW_CATEGORY, &cat_now) == PT_OK &&
+              cat_now == (uint8_t)FXMOD_MODERN_STEREO && g_st.fx[FX_MOD].model == (uint8_t)FXMOD_MODERN_STEREO,
+          "FX_MOD category fallback uses canonical 0x05 encoding");
+    CHECK(pt_switch_type(FX_MOD, 0u, PT_SW_CATEGORY, &cat_now) == PT_SAME &&
+              cat_now == (uint8_t)FXMOD_MODERN_STEREO && g_st.fx[FX_MOD].model == (uint8_t)FXMOD_MODERN_STEREO,
+          "FX_MOD category re-select returns PT_SAME with canonical 0x05");
     CHECK(pt_switch_type(20u, 0u, 0u, 0) == PT_BAD && pt_switch_type(FX_CAB1, 40u, 0u, 0) == PT_BAD, "no such block / cab");
 }
 
@@ -439,6 +467,16 @@ static void a_controller_sets_what_the_type_has(void) {
     CHECK(pt_extra_value(FX_NAM1, 3u, 0u, 64u) == -1 && pt_extra_value(FX_REVERB, 0u, 99u, 64u) == -1, "nothing there");
 }
 
+static void category_switch_resets_fx_out_vol_while_submodel_switch_keeps_it(void) {
+    fresh();
+    g_st.fx_out_vol[FX_DELAY] = 90u;
+    uint8_t now = 0u;
+    CHECK(pt_switch_type(FX_DELAY, 2u, 0u, &now) == PT_OK, "Delay sub-model switch ok");
+    CHECK(g_st.fx_out_vol[FX_DELAY] == 90u, "sub-model switch in same category keeps fx_out_vol");
+    CHECK(pt_switch_type(FX_DELAY, model_of(FXCAT_COMP, 0u), 0u, &now) == PT_OK, "Delay -> Comp switch ok");
+    CHECK(g_st.fx_out_vol[FX_DELAY] == 0u, "category switch clears fx_out_vol to unity (0)");
+}
+
 int main(void) {
     a_new_type_starts_from_its_own_defaults_and_the_old_one_is_remembered();
     the_same_type_is_no_switch_and_feedbacker_hold_is_a_mode();
@@ -454,6 +492,7 @@ int main(void) {
     empty_valid_v2_does_not_resurrect_legacy_v1();
     boot_auth_independent_of_preset_load();
     a_controller_sets_what_the_type_has();
+    category_switch_resets_fx_out_vol_while_submodel_switch_keeps_it();
     if (!g_fail) printf("test_ptype: all passed\n");
     return g_fail;
 }

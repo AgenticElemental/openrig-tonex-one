@@ -328,6 +328,38 @@ pub(super) fn twin_echo_rows(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize
     ext_p_chips(ui, tonex, blk, 3, enabled, &spacings, out);
 }
 
+fn format_ring_mod_ratio(v: u8) -> String {
+    let r = if v == 0 || v == 64 {
+        0.5
+    } else if v < 64 {
+        0.05 * (f32::from(v - 1) * (std::f32::consts::LOG2_10 / 63.0)).exp2()
+    } else {
+        0.5 * (f32::from(v - 64) * (3.0 / 63.0)).exp2()
+    };
+    format!("x{r:.2}")
+}
+
+/// Ring Modulator's extended settings (`ext[0]` Ratio, `ext[2]` Carrier Mode), gated on FW v1.4.22+.
+pub(super) fn ring_mod_rows(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, enabled: bool, out: &mut Vec<Intent>) {
+    const NEEDS: &str = "Requires OpenRig firmware v1.4.22+ on the pedal.";
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        0,
+        "Carrier as a ratio of the played note (x0.05 to x4.00, default x0.50)",
+        enabled,
+        NEEDS,
+        format_ring_mod_ratio,
+        out,
+    );
+    let modes: Vec<(u8, &str, &str)> = [(0, "Tracking"), (1, "Manual")]
+        .into_iter()
+        .map(|(v, label)| (v, label, if enabled { "Follow the played note or the Frequency knob" } else { NEEDS }))
+        .collect();
+    ext_p_chips(ui, tonex, blk, 2, enabled, &modes, out);
+}
+
 /// A Delay's or Reverb's two wet cuts; `saved` = (Low, High) of the saved preset.
 pub(super) fn wet_cuts_row(ui: &mut egui::Ui, blk: usize, lo_cc: &mut u8, hi_cc: &mut u8, saved: Option<[u8; 2]>, out: &mut Vec<Intent>) {
     let lo_fmt = |v: u8| if v == 0 { "Off".into() } else { format!("{:.0} Hz", 20.0 * 50.0_f32.powf(v as f32 / 127.0)) };

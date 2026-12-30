@@ -169,7 +169,7 @@ static uint8_t  s_out_low;
 static uint8_t  s_out_got;
 static uint16_t s_out_clean_ms;
 static uint16_t s_out_bump_cd;
-static float    s_out_target = U2_OUT_TARGET;
+static float    s_out_target = 36.0f;
 static float    s_out_avg, s_fb_int;
 static uint32_t s_fb_ms;      /* ms since the OUT stream started (feedback min / max wait 200) */
 /* IN pacing */
@@ -536,25 +536,45 @@ COLD_TEXT int usb_uac2_class_request(uint8_t bm, uint8_t req, uint16_t value, ui
 COLD_TEXT void usb_uac2_set_hold(int hold) {
     irq_off();
     if (hold) {
-        s_hold = 1u;
-        float f = (float)U2_NOM_FRAMES + s_fb_int;
-        if (f > 6.5f) f = 6.5f;
-        if (f < 5.5f) f = 5.5f;
-        s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
-    } else {
-        if (s_dsp && s_in_on) s_dsp->in_align(s_st.in_target);
-        s_in_sum = 0u;
-        s_in_n = 0u;
-        s_in_adj = 0;
-        s_in_avg_q8 = (int32_t)(s_st.in_target << 8);
-        s_out_sum = 0u;
-        s_out_n = 0u;
-        s_out_low = 0u;
-        s_out_got = 0u;
-        s_out_bump_cd = 250u;
-        s_out_avg = s_out_target;
-        s_hold = 0u;
+        if (s_hold == 0u) {
+            float f = (float)U2_NOM_FRAMES + s_fb_int;
+            if (f > 6.5f) f = 6.5f;
+            if (f < 5.5f) f = 5.5f;
+            s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
+        }
+        if (s_hold < 255u) s_hold++;
+    } else if (s_hold > 0u) {
+        if (--s_hold == 0u) {
+            if (s_dsp && s_in_on) s_dsp->in_align(s_st.in_target);
+            s_in_sum = 0u;
+            s_in_n = 0u;
+            s_in_adj = 0;
+            s_in_avg_q8 = (int32_t)(s_st.in_target << 8);
+            s_out_sum = 0u;
+            s_out_n = 0u;
+            s_out_low = 0u;
+            s_out_got = 0u;
+            s_out_bump_cd = 250u;
+            s_out_avg = s_out_target;
+        }
     }
+    if (s_out_on || s_in_on) irq_on();
+}
+
+COLD_TEXT void usb_uac2_on_audio_mode_change(void) {
+    irq_off();
+    s_out_target = U2_OUT_TARGET;
+    s_out_avg = U2_OUT_TARGET;
+    s_out_sum = 0u;
+    s_out_n = 0u;
+    s_out_low = 0u;
+    s_out_clean_ms = 0u;
+    s_st.in_target = U2_IN_TARGET0;
+    s_in_avg_q8 = (int32_t)(U2_IN_TARGET0 << 8);
+    s_in_sum = 0u;
+    s_in_n = 0u;
+    s_in_adj = 0;
+    s_in_clean_ms = 0u;
     if (s_out_on || s_in_on) irq_on();
 }
 

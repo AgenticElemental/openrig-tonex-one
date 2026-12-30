@@ -2,7 +2,7 @@
 //!
 //! - Two one-pole low-passes (~1.1 kHz) and 4x decimation to 12 kHz into a 1024-sample ring.
 //! - Every 35 blocks (35 ms), if the first 512 samples of the window are above the noise gate
-//!   (energy 0.002, about -52 dBFS RMS), a YIN search over lags 9..310 (1333 .. 38.7 Hz) starts,
+//!   (energy 0.000020, about -74 dBFS RMS), a YIN search over lags 9..310 (1333 .. 38.7 Hz) starts,
 //!   14 lags per block, so a result lands 22 blocks later.
 //! - The first dip of the cumulative-mean-normalised difference under 0.18 (walked down to its
 //!   valley; else the global minimum, accepted under 0.22) is refined by a parabola: frequency,
@@ -26,9 +26,15 @@ use crate::math::Buf;
 
 const TUNER_N: usize = 1024;
 const TUNER_W: usize = 512;
+const TUNER_W_TRACK: usize = 320;
+const TUNER_SNAP_TRACK: usize = 640;
 const TAU_MIN: u16 = 9;
 const TAU_MAX: u16 = 310;
 const LAGS_PER_BLOCK: u16 = 14;
+const LAGS_TRACK: u16 = 12;
+const PERIOD_ACTIVE: u32 = 35;
+const PERIOD_TRACK: u32 = 12;
+const IDLE_RECHECK: u32 = 2;
 const HOLD_BLOCKS: u16 = 350;
 
 /// The firmware's `tuner_state_t`.
@@ -126,6 +132,9 @@ pub struct Tuner {
     lp1: f32,
     lp2: f32,
     yin_busy: bool,
+    yin_track_mode: bool,
+    yin_valley: bool,
+    yin_end_tau: u16,
     yin_tau: u16,
     yin_run_sum: f32,
     hold_blocks: u16,
@@ -175,6 +184,9 @@ impl Tuner {
             lp1: 0.0,
             lp2: 0.0,
             yin_busy: false,
+            yin_track_mode: false,
+            yin_valley: false,
+            yin_end_tau: TAU_MAX,
             yin_tau: 0,
             yin_run_sum: 0.0,
             hold_blocks: 0,
@@ -218,6 +230,9 @@ impl Tuner {
         self.ts.cents = 0;
         self.ts.freq_hz = 0.0;
         self.yin_busy = false;
+        self.yin_track_mode = false;
+        self.yin_valley = false;
+        self.yin_end_tau = TAU_MAX;
         self.since_start = 0;
         self.hold_blocks = 0;
         self.cents_smooth = 0.0;
@@ -282,6 +297,10 @@ impl Tuner {
         if !self.ts.active {
             if self.track == 0 {
                 self.level = 0.0;
+                self.yin_busy = false;
+                self.yin_track_mode = false;
+                self.yin_valley = false;
+                self.yin_end_tau = TAU_MAX;
                 return;
             }
             self.track -= 1;
@@ -319,40 +338,101 @@ impl Tuner {
             }
         }
 
+        let period = if self.ts.active { PERIOD_ACTIVE } else { PERIOD_TRACK };
         self.since_start += 1;
-        if !self.yin_busy && self.since_start >= 35 {
-            self.since_start = 0;
-            let mut energy = 0.0f32;
-            let start = wr.wrapping_sub(TUNER_N as u32);
-            for i in 0..TUNER_N {
-                let s = self.ring[(start.wrapping_add(i as u32) & MASK) as usize];
-                self.snap[i] = s;
-                if i < TUNER_W {
+        if !self.yin_busy && self.since_start >= period {
+            if self.ts.active {
+                self.since_start = 0;
+                let mut energy = 0.0f32;
+                let start = wr.wrapping_sub(TUNER_N as u32);
+                for i in 0..TUNER_N {
+                    let s = self.ring[(start.wrapping_add(i as u32) & MASK) as usize];
+                    self.snap[i] = s;
+                    if i < TUNER_W {
+                        energy += s * s;
+                    }
+                }
+                if energy > 0.000020 {
+                    self.yin_busy = true;
+                    self.yin_track_mode = false;
+                    self.yin_valley = false;
+                    self.yin_end_tau = TAU_MAX;
+                    self.yin_tau = 1;
+                    self.yin_run_sum = 0.0;
+                    self.diff[0] = 1.0;
+                }
+            } else {
+                // Fast newest-anchored background tracking (Ring Modulator, Feedbacker):
+                // check newest TUNER_W_TRACK samples first so silence skips the snapshot copy
+                // and stays armed to re-check every IDLE_RECHECK ms instead of sleeping.
+                let mut energy = 0.0f32;
+                let a_start = wr.wrapping_sub(TUNER_W_TRACK as u32);
+                for i in 0..TUNER_W_TRACK {
+                    let s = self.ring[(a_start.wrapping_add(i as u32) & MASK) as usize];
                     energy += s * s;
                 }
-            }
-            if energy > 0.0020 {
-                self.yin_busy = true;
-                self.yin_tau = 1;
-                self.yin_run_sum = 0.0;
-                self.diff[0] = 1.0;
+                if energy > (0.000020 * (TUNER_W_TRACK as f32 / TUNER_W as f32)) {
+                    self.since_start = 0;
+                    let snap_start = wr.wrapping_sub(TUNER_SNAP_TRACK as u32);
+                    for i in 0..TUNER_SNAP_TRACK {
+                        self.snap[i] = self.ring[(snap_start.wrapping_add(i as u32) & MASK) as usize];
+                    }
+                    self.yin_busy = true;
+                    self.yin_track_mode = true;
+                    self.yin_valley = false;
+                    self.yin_end_tau = TAU_MAX;
+                    self.yin_tau = 1;
+                    self.yin_run_sum = 0.0;
+                    self.diff[0] = 1.0;
+                } else {
+                    self.since_start = period.saturating_sub(IDLE_RECHECK);
+                }
             }
         }
 
         if self.yin_busy {
             let mut tau = self.yin_tau;
             let mut rsum = self.yin_run_sum;
-            let end_tau = (tau + LAGS_PER_BLOCK).min(TAU_MAX + 1);
-            while tau < end_tau {
-                let t = tau as usize;
-                let mut d = 0.0f32;
-                for j in 0..TUNER_W {
-                    let diff = self.snap[j] - self.snap[j + t];
-                    d += diff * diff;
+            let lags = if self.yin_track_mode { LAGS_TRACK } else { LAGS_PER_BLOCK };
+            let end_tau = (tau + lags).min(TAU_MAX + 1);
+            if self.yin_track_mode {
+                let a_off = TUNER_SNAP_TRACK - TUNER_W_TRACK;
+                while tau < end_tau {
+                    let t = tau as usize;
+                    let b_off = a_off - t;
+                    let mut d = 0.0f32;
+                    for j in 0..TUNER_W_TRACK {
+                        let diff = self.snap[a_off + j] - self.snap[b_off + j];
+                        d += diff * diff;
+                    }
+                    rsum += d;
+                    let cmnd = if rsum > 1e-12 { d * tau as f32 / rsum } else { 1.0 };
+                    self.diff[t] = cmnd;
+                    if tau >= TAU_MIN {
+                        if self.yin_valley {
+                            if cmnd >= self.diff[t - 1] {
+                                self.yin_end_tau = tau;
+                                tau = TAU_MAX + 1;
+                                break;
+                            }
+                        } else if cmnd < 0.18 {
+                            self.yin_valley = true;
+                        }
+                    }
+                    tau += 1;
                 }
-                rsum += d;
-                self.diff[t] = if rsum > 1e-12 { d * tau as f32 / rsum } else { 1.0 };
-                tau += 1;
+            } else {
+                while tau < end_tau {
+                    let t = tau as usize;
+                    let mut d = 0.0f32;
+                    for j in 0..TUNER_W {
+                        let diff = self.snap[j] - self.snap[j + t];
+                        d += diff * diff;
+                    }
+                    rsum += d;
+                    self.diff[t] = if rsum > 1e-12 { d * tau as f32 / rsum } else { 1.0 };
+                    tau += 1;
+                }
             }
             self.yin_tau = tau;
             self.yin_run_sum = rsum;
@@ -366,13 +446,14 @@ impl Tuner {
 
     fn finish_yin_result(&mut self) {
         let g = &self.diff;
+        let max_tau = if self.yin_track_mode { self.yin_end_tau.min(TAU_MAX) } else { TAU_MAX };
         let mut best_tau = 0u16;
         let mut best_val = 1.0f32;
         let mut tau = TAU_MIN;
-        while tau <= TAU_MAX {
+        while tau <= max_tau {
             let v = g[tau as usize];
             if v < 0.18 {
-                while tau < TAU_MAX && g[tau as usize + 1] < g[tau as usize] {
+                while tau < max_tau && g[tau as usize + 1] < g[tau as usize] {
                     tau += 1;
                 }
                 best_tau = tau;
@@ -386,7 +467,7 @@ impl Tuner {
             tau += 1;
         }
 
-        if (TAU_MIN..TAU_MAX).contains(&best_tau) && best_val < 0.22 {
+        if (TAU_MIN..max_tau).contains(&best_tau) && best_val < 0.22 {
             let b = best_tau as usize;
             let y0 = g[b - 1];
             let y1 = g[b];
@@ -488,7 +569,7 @@ mod tests {
         assert!((t.state().cents - 20).abs() <= 3, "{}", t.state().cents);
         let mut q = Tuner::new();
         q.set_active(true);
-        sine_blocks(&mut q, 110.0, 0.001, 400);
+        sine_blocks(&mut q, 110.0, 0.0001, 400);
         assert!(!q.state().locked);
     }
 
@@ -522,6 +603,138 @@ mod tests {
         }
         assert!(t.state().locked && !t.state().active && t.state().midi_note == 45);
         assert!(seqs.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1) && seqs[399] >= 5, "{}", seqs[399]);
+    }
+
+    #[test]
+    fn background_tracking_note_transitions_are_fast_and_direct() {
+        for (name, f1, f2, max_lat_ms) in [
+            ("C2->150ms->C3", 65.4064f64, 130.8128f64, 75usize),
+            ("C3->150ms->C2", 130.8128f64, 65.4064f64, 75usize),
+        ] {
+            let mut t = Tuner::new();
+            let t1_end = 400usize;
+            let t2_start = t1_end + 150;
+            let total_ms = t2_start + 300;
+            let mut ph1 = 0.0f64;
+            let mut ph2 = 0.0f64;
+            let mut last_seq = t.seq();
+            let mut first_good = None;
+            for ms in 0..total_ms {
+                t.track();
+                let mut b = [0.0f32; 48];
+                for (i, x) in b.iter_mut().enumerate() {
+                    let time_s = (ms * 48 + i) as f64 / 48_000.0;
+                    let ms_f = time_s * 1000.0;
+                    let mut v = 0.0f64;
+                    if ms_f < t1_end as f64 {
+                        let mut env = (-time_s * 1.5).exp();
+                        if ms_f < 5.0 {
+                            env *= ms_f / 5.0;
+                        }
+                        let s = (ph1.sin() + 0.55 * (2.0 * ph1).sin() + 0.30 * (3.0 * ph1).sin() + 0.15 * (4.0 * ph1).sin()) / 1.7;
+                        v += 0.35 * env * s;
+                        ph1 += std::f64::consts::TAU * f1 / 48_000.0;
+                    }
+                    if ms_f >= t2_start as f64 {
+                        let dt = time_s - t2_start as f64 / 1000.0;
+                        let mut env = (-dt * 1.5).exp();
+                        if dt < 0.004 {
+                            env *= dt / 0.004;
+                        }
+                        let s = (ph2.sin() + 0.55 * (2.0 * ph2).sin() + 0.30 * (3.0 * ph2).sin() + 0.15 * (4.0 * ph2).sin()) / 1.7;
+                        v += 0.35 * env * s;
+                        ph2 += std::f64::consts::TAU * f2 / 48_000.0;
+                    }
+                    *x = v as f32;
+                }
+                t.process(&b);
+                if t.seq() != last_seq {
+                    last_seq = t.seq();
+                    if ms >= t2_start {
+                        let f = t.state().freq_hz as f64;
+                        let r1 = (f - f1).abs() / f1;
+                        let r2 = (f - f2).abs() / f2;
+                        assert!(r1 < 0.03 || r2 < 0.03, "{name} at +{} ms: bogus {f:.2} Hz", ms - t2_start);
+                        if r2 < 0.03 && first_good.is_none() {
+                            first_good = Some(ms - t2_start);
+                        }
+                    }
+                }
+            }
+            let lat = first_good.expect("transition should lock onto f2");
+            assert!(lat <= max_lat_ms, "{name}: lock latency {lat} ms > {max_lat_ms} ms");
+        }
+    }
+
+    #[test]
+    fn background_tracking_covers_bass_e1_and_gates_noise() {
+        let mut t = Tuner::new();
+        let mut ph = 0.0f64;
+        for _ in 0..300 {
+            t.track();
+            let mut b = [0.0f32; 48];
+            for x in b.iter_mut() {
+                let s = (0.5 * ph.sin() + 1.0 * (2.0 * ph).sin() + 0.8 * (3.0 * ph).sin() + 0.4 * (4.0 * ph).sin()) / 2.2;
+                *x = (0.25 * s) as f32;
+                ph += std::f64::consts::TAU * 41.2034 / 48_000.0;
+            }
+            t.process(&b);
+        }
+        assert!(t.state().locked && !t.active());
+        let err_cents = (1200.0 * (t.state().freq_hz as f64 / 41.2034).log2()).abs();
+        assert!(err_cents < 2.0, "E1 bg err {err_cents:.2} cents ({} Hz)", t.state().freq_hz);
+
+        let mut q = Tuner::new();
+        let mut qph = 0.0f64;
+        for _ in 0..250 {
+            q.track();
+            let mut b = [0.0f32; 48];
+            for x in b.iter_mut() {
+                *x = (0.0001 * qph.sin()) as f32;
+                qph += std::f64::consts::TAU * 65.4064 / 48_000.0;
+            }
+            q.process(&b);
+        }
+        assert!(!q.state().locked);
+
+        // Quiet notes (~-63 dBFS RMS) lock cleanly in both active and background modes.
+        let mut qa = Tuner::new();
+        qa.set_active(true);
+        sine_blocks(&mut qa, 110.0, 0.001, 600);
+        assert!(qa.state().locked && qa.state().midi_note == 45 && qa.state().cents.abs() <= 2);
+
+        let mut qb = Tuner::new();
+        let mut qbph = 0.0f64;
+        for _ in 0..300 {
+            qb.track();
+            let mut b = [0.0f32; 48];
+            for x in b.iter_mut() {
+                *x = (0.001 * qbph.sin()) as f32;
+                qbph += std::f64::consts::TAU * 65.4064 / 48_000.0;
+            }
+            qb.process(&b);
+        }
+        assert!(qb.state().locked);
+        let qerr = (1200.0 * (qb.state().freq_hz as f64 / 65.4064).log2()).abs();
+        assert!(qerr < 2.0, "bg quiet C2 err {qerr:.2} cents ({} Hz)", qb.state().freq_hz);
+
+        // Pausing tracking mid-scan clears yin_busy so resuming during silence never emits a stale note.
+        let mut p = Tuner::new();
+        let mut pph = 0.0f64;
+        for _ in 0..20 {
+            p.track();
+            let mut b = [0.0f32; 48];
+            for x in b.iter_mut() {
+                *x = (0.3 * pph.sin()) as f32;
+                pph += std::f64::consts::TAU * 110.0 / 48_000.0;
+            }
+            p.process(&b);
+        }
+        assert!(p.probe().yin_busy);
+        for _ in 0..4 {
+            p.process(&[0.0; 48]);
+        }
+        assert!(!p.probe().yin_busy);
     }
 
     #[test]

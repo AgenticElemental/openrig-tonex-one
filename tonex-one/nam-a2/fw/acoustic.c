@@ -2,6 +2,11 @@
 #include "dsp_math.h"
 #include "cold.h"
 
+#ifdef __arm__
+COLD_TEXT __attribute__((flatten)) static float ac_exp2(float x) { return fast_exp2(x); }
+#define fast_exp2 ac_exp2
+#endif
+
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -298,7 +303,7 @@ static inline int16_t ac_to_q15(float x) {
     return (int16_t)(x * 32767.0f);
 }
 
-static inline float ac_read_q15(const int16_t *buf, uint32_t mask, uint32_t wr, float delay) {
+static inline DSP_ALWAYS_INLINE float ac_read_q15(const int16_t *buf, uint32_t mask, uint32_t wr, float delay) {
     int id = (int)delay;
     float fr = delay - (float)id;
     uint32_t p0 = (wr - (uint32_t)id) & mask;
@@ -314,7 +319,7 @@ static inline float ac_sin_lfo(float ph) {
     return 4.0f * x * (1.0f - f_abs(x));
 }
 
-static inline float ac_soft_limit(float x) {
+static inline DSP_ALWAYS_INLINE float ac_soft_limit(float x) {
     float a = f_abs(x);
     if (a <= 0.90f) return x;
     float excess = a - 0.90f;
@@ -322,7 +327,7 @@ static inline float ac_soft_limit(float x) {
     return (x < 0.0f) ? -y : y;
 }
 
-EXT_ITCM void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+EXT_ITCM void acoustic_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS || !b) return;
     acoustic_slot_t *s = &g_ac[slot_idx];
     uint8_t voice = fx_sub_model(b->model);

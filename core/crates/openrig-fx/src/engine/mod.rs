@@ -1159,9 +1159,10 @@ fn run_node(
     if n.mix == 0.0 && target == 0.0 {
         return false;
     }
+    let tracks_pitch = n.family == Family::Filter && (n.b.sub & 7) == 5;
     if n.mix == 1.0 && target == 1.0 {
         n.fx.process(l, r, &n.b, &n.s, ctx);
-        return false;
+        return tracks_pitch;
     }
     // Crossfading on or off over 5 ms: run the block, blend with what went in.
     tmp_l.copy_from_slice(l);
@@ -1179,7 +1180,7 @@ fn run_node(
         // Fully off: the next time it comes on it starts clean, as a freshly enabled pedal block.
         n.fx.reset();
     }
-    false
+    tracks_pitch
 }
 
 /// What an orphaned node leaves behind in the old chain.

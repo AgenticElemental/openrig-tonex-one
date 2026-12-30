@@ -4,6 +4,10 @@
 #include "tuner.h"
 #include "freeze.h"
 #include "dsp_math.h"
+#ifdef __arm__
+COLD_TEXT __attribute__((flatten)) static float fb_exp2(float x) { return fast_exp2(x); }
+#define fast_exp2 fb_exp2
+#endif
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -64,7 +68,7 @@ static inline int near_ratio(float a, float b, float tol) {
     return a > 0.0f && b > 0.0f && a < b * (1.0f + tol) && b < a * (1.0f + tol);
 }
 
-COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int on) {
+COLD_TEXT void feedback_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     fb_state_t *st = &g_fb[slot_idx];
     const tuner_state_t *ts = tuner_state();
@@ -175,7 +179,7 @@ COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[D
     /* Output gain: a share of the note's level here, capped well below clipping */
     float g = lvl * lvl * 1.6f * st->loc_pk * st->amp * st->amp * breath;
     if (g > 0.9f) g = 0.9f;
-    float g0 = st->g, dg = (g - g0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    float g0 = st->g, dg = (g - g0) * DSP_BLK_INV;
     st->g = g;
     if (g0 < 1e-6f && g < 1e-6f) return;
 
